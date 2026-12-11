@@ -332,7 +332,7 @@ pub(crate) fn start_with(
         .join(format!("{:02}", f.month))
         .join(format!("{:02}", f.day));
     fs::create_dir_all(&day)?;
-    let deadline = Instant::now() + RESERVATION_LOCK_WAIT;
+    let deadline = deadline_now() + RESERVATION_LOCK_WAIT;
     let Reservation {
         id,
         directory,
@@ -558,8 +558,90 @@ pub(crate) fn is_deadline(error: &io::Error) -> bool {
         .is_some_and(|cause| cause.is::<DeadlineElapsed>())
 }
 
+#[inline]
+pub(crate) fn deadline_now() -> Instant {
+    #[cfg(test)]
+    if let Some(now) = test_deadline_clock::now() {
+        return now;
+    }
+    Instant::now()
+}
+
+// A scoped clock keeps deadline tests independent of other test threads and real I/O latency.
+#[cfg(test)]
+pub(crate) mod test_deadline_clock {
+    use std::{
+        cell::{Cell, RefCell},
+        time::{Duration, Instant},
+    };
+
+    type LockRetry = Box<dyn Fn(Instant)>;
+
+    thread_local! {
+        static NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+        static LOCK_RETRY: RefCell<Option<LockRetry>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn with_clock<T>(run: impl FnOnce(Instant) -> T) -> T {
+        struct Reset(Option<Instant>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                NOW.set(self.0);
+            }
+        }
+
+        let now = Instant::now();
+        let _reset = Reset(NOW.replace(Some(now)));
+        run(now)
+    }
+
+    pub(super) fn now() -> Option<Instant> {
+        NOW.get()
+    }
+
+    pub(crate) fn advance_to(time: Instant) {
+        assert!(time >= now().expect("test deadline clock is active"));
+        NOW.set(Some(time));
+    }
+
+    pub(super) fn advance_by(delay: Duration) -> bool {
+        if let Some(now) = now() {
+            advance_to(now + delay);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn with_lock_retry<T>(
+        retry: impl Fn(Instant) + 'static,
+        run: impl FnOnce(Instant) -> T,
+    ) -> T {
+        struct Reset(Option<LockRetry>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                LOCK_RETRY.replace(self.0.take());
+            }
+        }
+
+        let _reset = Reset(LOCK_RETRY.replace(Some(Box::new(retry))));
+        with_clock(run)
+    }
+
+    pub(crate) fn retry_lock(deadline: Instant, delay: Duration) -> bool {
+        LOCK_RETRY.with_borrow(|retry| {
+            if let Some(retry) = retry {
+                retry(deadline);
+                true
+            } else {
+                advance_by(delay)
+            }
+        })
+    }
+}
+
 pub(crate) fn check_deadline(deadline: Option<Instant>) -> io::Result<()> {
-    if deadline.is_some_and(|end| Instant::now() >= end) {
+    if deadline.is_some_and(|end| deadline_now() >= end) {
         Err(io::Error::new(io::ErrorKind::TimedOut, DeadlineElapsed))
     } else {
         Ok(())
@@ -574,11 +656,16 @@ pub(crate) fn lock_journal_until(root: &Path, deadline: Instant) -> io::Result<F
         check_deadline(Some(deadline))?;
         match file.try_lock() {
             Ok(()) => return Ok(file),
-            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(10)),
-            ),
+            Err(fs::TryLockError::WouldBlock) => {
+                let delay = deadline
+                    .saturating_duration_since(deadline_now())
+                    .min(Duration::from_millis(10));
+                #[cfg(test)]
+                if test_deadline_clock::advance_by(delay) {
+                    continue;
+                }
+                std::thread::sleep(delay);
+            }
             Err(fs::TryLockError::Error(error)) => return Err(error),
         }
     }
@@ -819,7 +906,9 @@ pub(crate) fn claim_recording_with(
 mod tests {
     use super::*;
     use crate::{Shot, recover, store};
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, mpsc};
+
+    const WATCHDOG: Duration = Duration::from_secs(60);
 
     fn test_root(label: &str) -> PathBuf {
         std::env::temp_dir()
@@ -1010,23 +1099,37 @@ mod tests {
     #[test]
     fn screenshots_and_recordings_racing_get_unique_ids_and_one_entry_each() {
         let root = test_root("race");
-        fs::create_dir_all(&root).unwrap();
-        let barrier = Arc::new(Barrier::new(2));
-        let recorder = {
-            let (root, barrier) = (root.clone(), barrier.clone());
-            std::thread::spawn(move || {
-                barrier.wait();
-                (0..8)
-                    .map(|_| start_recording(&root, &sample()).unwrap().id)
-                    .collect::<Vec<_>>()
-            })
-        };
-        barrier.wait();
         let bounds = [Rect::new(0, 0, 1, 1)];
-        let shots: Vec<_> = (0..8)
-            .map(|_| store(&root, &shot(&bounds), &[0]).unwrap().id)
-            .collect();
-        let recordings = recorder.join().unwrap();
+        let mut shots = Vec::new();
+        let mut recordings = Vec::new();
+        for _ in 0..4 {
+            let (recording, screenshot) = race_reservations(
+                Duration::from_secs(2),
+                |gate| {
+                    start_with(&root, &sample(), |step| match step {
+                        Step::HighWater => gate.while_locked(),
+                        Step::Marker => gate.after_unlock(),
+                        _ => Ok(()),
+                    })
+                },
+                || store(&root, &shot(&bounds), &[0]),
+            );
+            recordings.push(recording.id);
+            shots.push(screenshot.id);
+            let (screenshot, recording) = race_reservations(
+                RESERVATION_LOCK_WAIT,
+                |gate| {
+                    crate::store_with(&root, &shot(&bounds), &[0], false, |step| match step {
+                        crate::Stage::HighWater => gate.while_locked(),
+                        crate::Stage::Reserved => gate.after_unlock(),
+                        _ => Ok(()),
+                    })
+                },
+                || start_recording(&root, &sample()),
+            );
+            shots.push(screenshot.id);
+            recordings.push(recording.id);
+        }
         recover(&root, None).unwrap();
         let mut all: Vec<_> = shots.iter().chain(&recordings).copied().collect();
         all.sort();
@@ -1040,6 +1143,56 @@ mod tests {
         }
         assert_eq!(unfinished_recordings(&root).unwrap().len(), 8);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    struct ReservationGate {
+        holding: mpsc::Sender<()>,
+        contended: mpsc::Receiver<()>,
+        unlocked: mpsc::Sender<()>,
+        completed: mpsc::Receiver<()>,
+    }
+
+    impl ReservationGate {
+        fn while_locked(&self) -> io::Result<()> {
+            self.holding.send(()).map_err(io::Error::other)?;
+            self.contended.recv_timeout(WATCHDOG).map_err(io::Error::other)
+        }
+
+        fn after_unlock(&self) -> io::Result<()> {
+            self.unlocked.send(()).map_err(io::Error::other)?;
+            self.completed.recv_timeout(WATCHDOG).map_err(io::Error::other)
+        }
+    }
+
+    fn race_reservations<H: Send, C>(
+        budget: Duration,
+        hold_first: impl FnOnce(&ReservationGate) -> io::Result<H> + Send,
+        contend: impl FnOnce() -> io::Result<C>,
+    ) -> (H, C) {
+        std::thread::scope(|scope| {
+            let (holding, held) = mpsc::channel();
+            let (retrying, contended) = mpsc::channel();
+            let (unlocked, outside_lock) = mpsc::channel();
+            let (stored, completed) = mpsc::channel();
+            let gate = ReservationGate { holding, contended, unlocked, completed };
+            let holder = scope.spawn(move || test_deadline_clock::with_clock(|_| hold_first(&gate)));
+            held.recv_timeout(WATCHDOG).expect("holder did not reach the locked checkpoint");
+            let contended = std::rc::Rc::new(std::cell::Cell::new(false));
+            let saw_contention = contended.clone();
+            let contender = test_deadline_clock::with_lock_retry(
+                move |deadline| {
+                    assert_eq!(deadline.duration_since(deadline_now()), budget);
+                    assert!(!saw_contention.replace(true));
+                    retrying.send(()).unwrap();
+                    outside_lock.recv_timeout(WATCHDOG).unwrap();
+                },
+                |_| contend(),
+            );
+            let _ = stored.send(());
+            let held_result = holder.join().unwrap();
+            assert!(contended.get(), "contender did not try the held lock");
+            (held_result.unwrap(), contender.unwrap())
+        })
     }
 
     #[test]
@@ -1077,26 +1230,49 @@ mod tests {
 
     #[test]
     fn a_lister_never_sees_a_starting_recorder_as_dead() {
-        use std::sync::atomic::{AtomicBool, Ordering};
         let root = test_root("lister-vs-start");
-        fs::create_dir_all(root.join("tmp")).unwrap();
-        let done = Arc::new(AtomicBool::new(false));
-        let recorder = {
-            let (root, done) = (root.clone(), done.clone());
-            std::thread::spawn(move || {
-                let held: Vec<_> = (0..20)
-                    .map(|_| start_recording(&root, &sample()).unwrap())
-                    .collect();
-                done.store(true, Ordering::SeqCst);
-                held
-            })
-        };
-        while !done.load(Ordering::SeqCst) {
-            for entry in unfinished_recordings(&root).unwrap() {
-                assert!(entry.leased, "{entry:?}");
+        let held = std::thread::scope(|scope| {
+            let (checkpoint, reached) = mpsc::channel();
+            let (listed, proceed) = mpsc::channel();
+            let root = &root;
+            let recorder = scope.spawn(move || {
+                test_deadline_clock::with_clock(|_| {
+                    (0..20)
+                        .map(|_| {
+                            start_with(root, &sample(), |step| {
+                                if matches!(step, Step::Marker | Step::Flushed) {
+                                    checkpoint.send(step).map_err(io::Error::other)?;
+                                    proceed.recv_timeout(WATCHDOG).map_err(io::Error::other)?;
+                                }
+                                Ok(())
+                            })
+                        })
+                        .collect::<io::Result<Vec<_>>>()
+                })
+            });
+
+            let mut checkpoints = 0;
+            loop {
+                let step = match reached.recv_timeout(WATCHDOG) {
+                    Ok(step) => step,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(error) => {
+                        panic!("recorder stalled before checkpoint {checkpoints}: {error}")
+                    }
+                };
+                let entries = unfinished_recordings(root).unwrap();
+                assert_eq!(entries.len(), checkpoints / 2 + 1, "{step:?}");
+                assert!(entries.iter().all(|entry| entry.leased), "{entries:?}");
+                assert_eq!(entries.iter().filter(|entry| !entry.journaled).count(), 1);
+                checkpoints += 1;
+                if listed.send(()).is_err() {
+                    break;
+                }
             }
-        }
-        let held = recorder.join().unwrap();
+            let held = recorder.join().unwrap().expect("start worker failed");
+            assert_eq!(checkpoints, 40);
+            held
+        });
         let listed = unfinished_recordings(&root).unwrap();
         assert_eq!(listed.len(), 20);
         assert!(listed.iter().all(|e| e.leased));

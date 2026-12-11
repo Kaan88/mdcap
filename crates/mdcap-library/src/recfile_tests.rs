@@ -85,10 +85,14 @@ struct Gated {
     permits: Receiver<()>,
     fail_from: Option<usize>,
     count: usize,
+    writing: Option<Sender<()>>,
 }
 
 impl BatchSink for Gated {
     fn write(&mut self, batch: FragmentBatch) -> io::Result<WriteReport> {
+        if let Some(writing) = &self.writing {
+            let _ = writing.send(());
+        }
         let _ = self.permits.recv();
         self.count += 1;
         if self.fail_from.is_some_and(|n| self.count > n) {
@@ -110,6 +114,7 @@ fn gated(
         permits,
         fail_from,
         count: 0,
+        writing: None,
     };
     let dir = path.parent().unwrap().to_path_buf();
     let (w, rx) =
@@ -398,13 +403,13 @@ fn old_queue_drops_frames_and_recovers() {
     let part = dir.0.join("clip.part.mp4");
     let aged = QueueLimits {
         max_bytes: usize::MAX,
-        max_age: Duration::from_millis(500),
+        max_age: Duration::from_secs(3600),
     };
     let (mut w, _rx, permit) = gated(&part, aged, None, plenty());
     let (b, end) = batches().remove(0);
     w.submit(b, end).unwrap();
     assert!(w.admit_frame());
-    thread::sleep(Duration::from_millis(800));
+    *lock(&w.shared).pending.front_mut().unwrap() = Instant::now() - Duration::from_secs(7200);
     assert!(!w.admit_frame());
     permit.send(()).unwrap();
     wait_acked(&w, 1);
@@ -418,7 +423,7 @@ fn a_very_old_queue_raises_stalled_once_and_clears_on_recovery() {
     let part = dir.0.join("clip.part.mp4");
     let aged = QueueLimits {
         max_bytes: usize::MAX,
-        max_age: Duration::from_millis(300),
+        max_age: Duration::from_secs(3600),
     };
     let (mut w, rx, permit) = gated(&part, aged, None, plenty());
     assert_eq!(w.stall_wait(), None);
@@ -426,17 +431,14 @@ fn a_very_old_queue_raises_stalled_once_and_clears_on_recovery() {
     let (b, end) = all.next().unwrap();
     w.submit(b, end).unwrap();
     assert!(w.stall_wait().is_some_and(|wait| !wait.is_zero()));
-    thread::sleep(Duration::from_millis(500));
-    assert!(!w.admit_frame(), "old, but well short of stalled (1.2 s)");
+    *lock(&w.shared).pending.front_mut().unwrap() = Instant::now() - Duration::from_secs(7200);
+    assert!(!w.admit_frame(), "old, but well short of stalled");
     assert!(rx.try_recv().is_err());
     // No frames arrive: a status poll alone raises the event.
-    let start = Instant::now();
-    while !w.status().stalled {
-        assert!(start.elapsed() < LONG, "never stalled");
-        thread::sleep(Duration::from_millis(50));
-    }
+    *lock(&w.shared).pending.front_mut().unwrap() = Instant::now() - Duration::from_secs(14401);
+    assert!(w.status().stalled);
     match rx.recv_timeout(LONG).unwrap() {
-        RecEvent::Stalled { age } => assert!(age >= Duration::from_millis(1200)),
+        RecEvent::Stalled { age } => assert!(age >= Duration::from_secs(14400)),
         other => panic!("unexpected {other:?}"),
     }
     assert_eq!(w.stall_wait(), None, "a latched stall has no repeat deadline");
@@ -485,24 +487,37 @@ fn r16b_waker_covers_empty_acks_durable_acks_low_disk_and_write_failure() {
 fn an_abandoned_worker_writes_at_most_the_batch_in_flight() {
     let dir = TestDir::new();
     let part = dir.0.join("clip.part.mp4");
-    let (mut w, _rx, permit) = gated(&part, limits(), None, plenty());
+    let (permit, permits) = mpsc::channel();
+    let (writing, writes) = mpsc::channel();
+    let sink = Gated {
+        inner: FragmentFile::create(&part).unwrap(),
+        permits,
+        fail_from: None,
+        count: 0,
+        writing: Some(writing),
+    };
+    let (mut w, _rx) = RecFileWorker::start_with(
+        Box::new(sink),
+        dir.0.clone(),
+        limits(),
+        plenty(),
+        Duration::ZERO,
+        None,
+    );
     let all = batches();
     let first_len = all[0].0.byte_len() as u64;
     for (b, end) in all {
         w.submit(b, end).unwrap();
     }
-    // The sink is blocked inside the first write.
-    let report = w.close(Duration::from_millis(100));
+    // Wait for the first write to enter the sink before abandoning the worker.
+    writes.recv_timeout(LONG).unwrap();
+    let report = w.close(Duration::ZERO);
     assert!(!report.finished);
-    for _ in 0..4 {
-        let _ = permit.send(());
-    }
-    let start = Instant::now();
-    while std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0) < first_len {
-        assert!(start.elapsed() < LONG, "in-flight batch never landed");
-        thread::sleep(Duration::from_millis(10));
-    }
-    thread::sleep(Duration::from_millis(300));
+    drop(permit);
+    assert_eq!(
+        writes.recv_timeout(LONG),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
     assert_eq!(std::fs::metadata(&part).unwrap().len(), first_len);
 }
 

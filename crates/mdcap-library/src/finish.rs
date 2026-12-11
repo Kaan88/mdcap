@@ -35,8 +35,8 @@ use mdcap_mux::{
 use crate::{
     CloseReport, FreeSpace, StartedRecording, append, journal_tail,
     recording::{
-        OwnedFile, RESERVATION_LOCK_WAIT, check_deadline, discard_empty_recording, is_deadline,
-        lock_reservation, remove_owned,
+        OwnedFile, RESERVATION_LOCK_WAIT, check_deadline, deadline_now, discard_empty_recording,
+        is_deadline, lock_reservation, remove_owned,
     },
     sync_dir, verified_rewrite,
 };
@@ -292,7 +292,7 @@ fn finish_scanned(
     let part = started.part_path();
     let options = RewriteOptions {
         space,
-        deadline: Some(Instant::now() + LIVE_REWRITE_LIMIT),
+        deadline: Some(deadline_now() + LIVE_REWRITE_LIMIT),
         checkpoint: &checkpoint,
     };
     let prepared = if started.has_unverified_media() {
@@ -303,7 +303,7 @@ fn finish_scanned(
     let mut finished = publish_part(&part, directory, &scanned.movie, prepared, Some(started))?;
     checkpoint(Step::Published)?;
     {
-        let _lock = match lock_reservation(root, Instant::now() + RESERVATION_LOCK_WAIT) {
+        let _lock = match lock_reservation(root, deadline_now() + RESERVATION_LOCK_WAIT) {
             Ok(lock) => lock,
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                 finished.journal_pending = true;
@@ -521,7 +521,7 @@ fn rewrite(
     let estimate = streaming_estimate(plan.len());
     if options
         .deadline
-        .is_some_and(|end| end.saturating_duration_since(Instant::now()) < estimate)
+        .is_some_and(|end| end.saturating_duration_since(deadline_now()) < estimate)
     {
         return Err(Rewrote::Skipped(
             "insufficient time to rewrite and verify the part".into(),

@@ -1,4 +1,5 @@
 use super::*;
+use crate::recording::test_deadline_clock::{advance_to, with_clock};
 use crate::{CloseReport, RecordingStart, SCRATCH_MARGIN, StartedRecording, start_recording};
 use mdcap_model::{
     geom::Rect,
@@ -461,15 +462,14 @@ fn unverified_payload_pair_is_deferred_when_its_comparison_budget_expires() {
     let take = Take::interrupted_finish(&root, finish::Step::Published, &PLENTY);
     verified_rewrite::remove(&take.directory).unwrap();
     let clip = fs::read(&take.clip).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let report = recover_with(&root.0, &PLENTY, deadline, |step| {
-        if step == Step::ComparingPayload {
-            let comparison_deadline = deadline - PUBLISH_MARGIN;
-            while Instant::now() < comparison_deadline {
-                thread::sleep(comparison_deadline.saturating_duration_since(Instant::now()));
+    let report = with_clock(|now| {
+        let deadline = now + Duration::from_secs(2);
+        recover_with(&root.0, &PLENTY, deadline, |step| {
+            if step == Step::ComparingPayload {
+                advance_to(deadline - PUBLISH_MARGIN);
             }
-        }
-        Ok(())
+            Ok(())
+        })
     })
     .unwrap();
     assert!(!report.timed_out && report.recovered.is_empty() && report.unrecoverable.is_empty());
@@ -542,17 +542,19 @@ fn r3b_startup_compares_a_pair_that_fits_the_full_budget_but_not_the_time_left()
     verified_rewrite::remove(&take.directory).unwrap();
 
     let budget = Duration::from_millis(750);
-    let bounded = recover_recordings(&root.0, &PLENTY, Instant::now() + budget).unwrap();
+    let bounded = with_clock(|now| recover_recordings(&root.0, &PLENTY, now + budget)).unwrap();
     assert!(
         matches!(bounded.retry.as_slice(), [(id, detail)] if *id == take.id && detail.contains("insufficient time"))
     );
-    let startup = recover_with_options(
-        &root.0,
-        &PLENTY,
-        Instant::now() + budget,
-        Some(Duration::from_secs(2)),
-        |_| Ok(()),
-    )
+    let startup = with_clock(|now| {
+        recover_with_options(
+            &root.0,
+            &PLENTY,
+            now + budget,
+            Some(Duration::from_secs(2)),
+            |_| Ok(()),
+        )
+    })
     .unwrap();
     take.assert_offered(&root, startup, Published::Progressive);
 }
@@ -563,18 +565,23 @@ fn r3b_startup_comparison_can_outlast_the_budget_without_the_journal_lock() {
     let take = Take::interrupted_finish(&root, finish::Step::Published, &PLENTY);
     verified_rewrite::remove(&take.directory).unwrap();
     let budget = Duration::from_millis(900);
-    let deadline = Instant::now() + budget;
-    let report = recover_with_options(&root.0, &PLENTY, deadline, Some(budget), |step| {
-        if step == Step::ComparingPayload {
-            drop(lock_journal_until(
-                &root.0,
-                Instant::now() + Duration::from_millis(100),
-            )?);
-            thread::sleep(
-                (deadline + Duration::from_millis(20)).saturating_duration_since(Instant::now()),
-            );
-        }
-        Ok(())
+    let report = with_clock(|now| {
+        let deadline = now + budget;
+        let report = recover_with_options(&root.0, &PLENTY, deadline, Some(budget), |step| {
+            if step == Step::ComparingPayload {
+                let journal = crate::open_journal_lock(&root.0)?;
+                journal
+                    .try_lock()
+                    .expect("comparison must not hold the journal lock");
+                advance_to(deadline + Duration::from_millis(1));
+            }
+            Ok(())
+        });
+        assert!(
+            deadline_now() > deadline,
+            "the comparison did not outlast the budget"
+        );
+        report
     })
     .unwrap();
     take.assert_offered(&root, report, Published::Progressive);
@@ -604,18 +611,14 @@ fn r3b_prepares_the_offer_even_if_the_publication_lock_is_busy() {
     let take = Take::abandoned(&root, Some(FIXTURE));
     let budget = Duration::from_secs(2);
     let held = std::cell::RefCell::new(None);
-    let report = recover_with_options(
-        &root.0,
-        &PLENTY,
-        Instant::now() + budget,
-        Some(budget),
-        |step| {
+    let report = with_clock(|now| {
+        recover_with_options(&root.0, &PLENTY, now + budget, Some(budget), |step| {
             if step == Step::SyncingMedia {
                 held.replace(Some(crate::recording::lock_journal(&root.0)?));
             }
             Ok(())
-        },
-    )
+        })
+    })
     .unwrap();
     assert!(report.timed_out);
     drop(held);
@@ -1470,8 +1473,7 @@ fn concurrent_recoveries_publish_and_offer_once() {
             })
         });
         blocked.recv_timeout(TIMEOUT).unwrap();
-        let second =
-            recover_recordings(&root.0, &PLENTY, Instant::now() + Duration::from_secs(2)).unwrap();
+        let second = with_clock(|now| recover_recordings(&root.0, &PLENTY, now + TIMEOUT)).unwrap();
         permit.send(()).unwrap();
         assert!(second.recovered.is_empty() && !second.timed_out);
         take.assert_offered(root, first.join().unwrap(), Published::Progressive);
@@ -1498,12 +1500,14 @@ fn recovery_resumes_after_the_entry_that_used_the_previous_budget() {
     let root = Root::new();
     let first = Take::abandoned(&root, Some(FIXTURE));
     let later = Take::abandoned(&root, Some(FIXTURE));
-    let deadline = Instant::now() + TIMEOUT;
-    let report = recover_with(&root.0, &PLENTY, deadline, |step| {
-        if step == Step::Claimed {
-            check_deadline(Some(Instant::now()))?;
-        }
-        Ok(())
+    let report = with_clock(|now| {
+        let deadline = now + TIMEOUT;
+        recover_with(&root.0, &PLENTY, deadline, |step| {
+            if step == Step::Claimed {
+                advance_to(deadline);
+            }
+            Ok(())
+        })
     })
     .unwrap();
     assert!(report.timed_out);
@@ -1523,13 +1527,20 @@ fn recovery_yields_at_the_deadline_under_journal_contention() {
     thread::scope(|scope| {
         let dir = &root.0;
         scope.spawn(move || {
-            let deadline = Instant::now() + Duration::from_millis(50);
-            out.send(recover_recordings(dir, &PLENTY, deadline))
-                .unwrap();
+            with_clock(|now| {
+                let deadline = now + Duration::from_millis(50);
+                let report = recover_recordings(dir, &PLENTY, deadline);
+                out.send((report, deadline_now() == deadline)).unwrap();
+            });
         });
-        let early = result.recv_timeout(Duration::from_secs(2));
+        let early = result.recv_timeout(TIMEOUT);
         drop(lock);
-        let report = early.unwrap().unwrap();
+        let (report, reached_deadline) = early.unwrap();
+        assert!(
+            reached_deadline,
+            "recovery did not retry the held journal until the deadline"
+        );
+        let report = report.unwrap();
         assert!(report.timed_out && report.recovered.is_empty());
     });
     assert!(take.part.exists() && take.marker.exists() && !take.clip.exists());
@@ -1540,23 +1551,27 @@ fn recovery_yields_at_the_deadline_under_journal_contention() {
 fn recovery_yields_before_publication_when_the_deadline_expires_during_prepare() {
     let root = Root::new();
     let take = Take::abandoned(&root, Some(FIXTURE));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let report = recover_with(&root.0, &PLENTY, deadline, |step| {
-        if step == Step::Finish(finish::Step::Verified) {
-            thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        }
-        Ok(())
+    let report = with_clock(|now| {
+        let deadline = now + Duration::from_secs(2);
+        recover_with(&root.0, &PLENTY, deadline, |step| {
+            if step == Step::Finish(finish::Step::Verified) {
+                advance_to(deadline);
+            }
+            Ok(())
+        })
     })
     .unwrap();
     assert!(report.timed_out && report.recovered.is_empty());
     assert!(take.part.exists() && take.marker.exists() && !take.clip.exists());
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let report = recover_with(&root.0, &PLENTY, deadline, |step| {
-        if step == Step::Finish(finish::Step::Written) {
-            let after_rewrite_deadline = deadline - PUBLISH_MARGIN - Duration::from_millis(100);
-            thread::sleep(after_rewrite_deadline.saturating_duration_since(Instant::now()));
-        }
-        Ok(())
+    let report = with_clock(|now| {
+        let deadline = now + Duration::from_secs(2);
+        recover_with(&root.0, &PLENTY, deadline, |step| {
+            if step == Step::Finish(finish::Step::Written) {
+                // Verification has run out of time, but the journal transaction still fits.
+                advance_to(deadline - PUBLISH_MARGIN * 2);
+            }
+            Ok(())
+        })
     })
     .unwrap();
     assert!(!report.timed_out);
@@ -1576,14 +1591,17 @@ fn recovery_yields_before_publication_when_the_deadline_expires_during_prepare()
 fn recovery_reserves_time_for_publication_before_starting_a_rewrite() {
     let root = Root::new();
     let take = Take::abandoned(&root, Some(FIXTURE));
-    let report = recover_recordings(&root.0, &PLENTY, Instant::now() + PUBLISH_MARGIN).unwrap();
+    let report =
+        with_clock(|now| recover_recordings(&root.0, &PLENTY, now + PUBLISH_MARGIN)).unwrap();
     assert!(report.timed_out && report.recovered.is_empty());
     assert!(take.part.exists() && !take.clip.exists() && root.finished().is_empty());
 
-    let deadline = Instant::now() + PUBLISH_MARGIN + Duration::from_millis(200);
-    let report = recover_with(&root.0, &PLENTY, deadline, |step| {
-        assert_ne!(step, Step::Finish(finish::Step::Written));
-        Ok(())
+    let report = with_clock(|now| {
+        let deadline = now + PUBLISH_MARGIN + Duration::from_millis(200);
+        recover_with(&root.0, &PLENTY, deadline, |step| {
+            assert_ne!(step, Step::Finish(finish::Step::Written));
+            Ok(())
+        })
     })
     .unwrap();
     assert!(!report.timed_out);
