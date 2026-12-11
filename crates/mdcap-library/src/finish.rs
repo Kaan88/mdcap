@@ -35,8 +35,8 @@ use mdcap_mux::{
 use crate::{
     CloseReport, FreeSpace, StartedRecording, append, journal_tail,
     recording::{
-        OwnedFile, RESERVATION_LOCK_WAIT, check_deadline, discard_empty_recording, is_deadline,
-        lock_reservation, remove_owned,
+        OwnedFile, RESERVATION_LOCK_WAIT, check_deadline, deadline_now, discard_empty_recording,
+        is_deadline, lock_reservation, remove_owned,
     },
     sync_dir, verified_rewrite,
 };
@@ -521,7 +521,7 @@ fn rewrite(
     let estimate = streaming_estimate(plan.len());
     if options
         .deadline
-        .is_some_and(|end| end.saturating_duration_since(Instant::now()) < estimate)
+        .is_some_and(|end| end.saturating_duration_since(deadline_now()) < estimate)
     {
         return Err(Rewrote::Skipped(
             "insufficient time to rewrite and verify the part".into(),

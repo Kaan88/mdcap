@@ -558,8 +558,61 @@ pub(crate) fn is_deadline(error: &io::Error) -> bool {
         .is_some_and(|cause| cause.is::<DeadlineElapsed>())
 }
 
+#[inline]
+pub(crate) fn deadline_now() -> Instant {
+    #[cfg(test)]
+    if let Some(now) = test_deadline_clock::now() {
+        return now;
+    }
+    Instant::now()
+}
+
+// A scoped clock keeps deadline tests independent of other test threads and real I/O latency.
+#[cfg(test)]
+pub(crate) mod test_deadline_clock {
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+
+    thread_local! {
+        static NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn with_clock<T>(run: impl FnOnce(Instant) -> T) -> T {
+        struct Reset(Option<Instant>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                NOW.set(self.0);
+            }
+        }
+
+        let now = Instant::now();
+        let _reset = Reset(NOW.replace(Some(now)));
+        run(now)
+    }
+
+    pub(super) fn now() -> Option<Instant> {
+        NOW.get()
+    }
+
+    pub(crate) fn advance_to(time: Instant) {
+        assert!(time >= now().expect("test deadline clock is active"));
+        NOW.set(Some(time));
+    }
+
+    pub(super) fn advance_by(delay: Duration) -> bool {
+        if let Some(now) = now() {
+            advance_to(now + delay);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub(crate) fn check_deadline(deadline: Option<Instant>) -> io::Result<()> {
-    if deadline.is_some_and(|end| Instant::now() >= end) {
+    if deadline.is_some_and(|end| deadline_now() >= end) {
         Err(io::Error::new(io::ErrorKind::TimedOut, DeadlineElapsed))
     } else {
         Ok(())
@@ -574,11 +627,16 @@ pub(crate) fn lock_journal_until(root: &Path, deadline: Instant) -> io::Result<F
         check_deadline(Some(deadline))?;
         match file.try_lock() {
             Ok(()) => return Ok(file),
-            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(10)),
-            ),
+            Err(fs::TryLockError::WouldBlock) => {
+                let delay = deadline
+                    .saturating_duration_since(deadline_now())
+                    .min(Duration::from_millis(10));
+                #[cfg(test)]
+                if test_deadline_clock::advance_by(delay) {
+                    continue;
+                }
+                std::thread::sleep(delay);
+            }
             Err(fs::TryLockError::Error(error)) => return Err(error),
         }
     }
