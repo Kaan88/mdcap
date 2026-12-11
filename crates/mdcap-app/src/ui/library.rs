@@ -994,23 +994,38 @@ mod tests {
         // Two windows open the same capture and both draw.
         let (mut mine, mut theirs) = (open(), open());
         draw(&mut theirs, [30., 20.]);
-        mdcap_library::annotations::save(
+        let saved = mdcap_library::annotations::save(
             &library,
             &theirs.source,
             &theirs.saved,
             &theirs.edit.document,
-        )
-        .unwrap();
+        );
+        super::super::log_annotation_save(&library, &theirs.source, &saved);
+        saved.unwrap();
         draw(&mut mine, [10., 25.]);
         let edits = mine.edit.document.clone();
         assert!(mine.may_save());
-        let error = mdcap_library::annotations::save(
+        let refused = mdcap_library::annotations::save(
             &library,
             &mine.source,
             &mine.saved,
             &mine.edit.document,
-        )
-        .unwrap_err();
+        );
+        super::super::log_annotation_save(&library, &mine.source, &refused);
+        // One line per save: the lock time of the one that published, the reason of the other.
+        let log = std::fs::read_to_string(library.join("log").join("annotation-save.log")).unwrap();
+        let lines: Vec<_> = log.lines().collect();
+        let id = stored.id.to_text();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(
+            lines[0].starts_with(&format!("annotation_save id={id} lock_held_us=")),
+            "{log}"
+        );
+        assert!(
+            lines[1].starts_with(&format!("annotation_save id={id} failed:")),
+            "{log}"
+        );
+        let error = refused.unwrap_err();
         assert!(mdcap_library::annotations::is_conflict(&error));
         mine.save_failed(true, &error.to_string(), false);
         assert_eq!(mine.edit.document, edits);

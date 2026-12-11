@@ -380,7 +380,7 @@ fn decode_object(fields: &[&str]) -> Option<Object> {
 }
 
 mod store;
-pub use store::{Conflict, is_conflict, save, settle, stage_initial};
+pub use store::{Conflict, Saved, is_conflict, save, settle, stage_initial};
 pub(crate) use store::{INITIAL, MAX_BYTES, PENDING, SIDECARS, Seen, Sidecars, classify};
 pub(crate) use store::{Pending, doubtful_without_damage, remove_sidecars};
 
@@ -1282,6 +1282,87 @@ pub(crate) mod tests {
             names.iter().all(|name| !name.ends_with(".tmp")),
             "{names:?}"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Runs `body` with a hook that is called after every reading of a folder's annotation
+    /// files on this thread.
+    fn with_read_hook<T>(hook: impl FnMut(&Path) + 'static, body: impl FnOnce() -> T) -> T {
+        store::READ_HOOK.with_borrow_mut(|slot| *slot = Some(Box::new(hook)));
+        let result = body();
+        store::READ_HOOK.with_borrow_mut(|slot| *slot = None);
+        result
+    }
+
+    #[test]
+    fn a_save_reads_and_decides_without_the_journal_lock() {
+        let (root, stored, area, _, objects) = staged_shot("save-lock-scope");
+        let mark = stage_initial(&stored, &objects).unwrap().unwrap();
+        initial_selection(&root, &stored, area, mark);
+        let source = crate::stored_screenshot_source(&root, &stored).unwrap();
+        let (second, third) = (edited(&objects, [1, 2, 3]), edited(&objects, [4, 5, 6]));
+        save(&root, &source, &objects, &second).unwrap();
+        // An earlier save stopped after its record and before its promotion, so this save
+        // also takes the promotion path.
+        let (promoted, pending) = (
+            stored.directory.join(OBJECTS),
+            stored.directory.join(PENDING),
+        );
+        fs::rename(&promoted, &pending).unwrap();
+        let reads = std::rc::Rc::new(std::cell::Cell::new((0, 0)));
+        let saved = with_read_hook(
+            {
+                let (root, reads) = (root.clone(), reads.clone());
+                move |_| {
+                    // A second handle cannot take the journal lock while this thread holds it.
+                    let locked = matches!(
+                        crate::open_journal_lock(&root).unwrap().try_lock(),
+                        Err(std::fs::TryLockError::WouldBlock)
+                    );
+                    let (all, under_lock) = reads.get();
+                    reads.set((all + 1, under_lock + u32::from(locked)));
+                }
+            },
+            || save(&root, &source, &second, &third).unwrap(),
+        );
+        let (all, under_lock) = reads.get();
+        assert!(all > 0);
+        assert_eq!(
+            under_lock, 0,
+            "annotation files were read under the journal lock"
+        );
+        assert!(saved.lock_held < std::time::Duration::from_secs(2));
+        assert_eq!(current(&root, &stored), third);
+        assert!(!pending.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_staging_slot_that_changes_before_the_lock_is_read_again_and_not_replaced() {
+        let (root, stored, area, _, objects) = staged_shot("save-files-changed");
+        let mark = stage_initial(&stored, &objects).unwrap().unwrap();
+        initial_selection(&root, &stored, area, mark);
+        let source = crate::stored_screenshot_source(&root, &stored).unwrap();
+        let pending = stored.directory.join(PENDING);
+        let before = journal_text(&root);
+        // The slot is empty when the save decides; something else is there before it
+        // publishes. The journal does not change, so only the files can tell.
+        let result = with_read_hook(
+            {
+                let pending = pending.clone();
+                move |_| {
+                    if !pending.exists() {
+                        fs::write(&pending, b"not mdcap's").unwrap();
+                    }
+                }
+            },
+            || save(&root, &source, &objects, &edited(&objects, [1, 2, 3])),
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(PENDING), "{error}");
+        assert_eq!(fs::read(&pending).unwrap(), b"not mdcap's");
+        assert_eq!(journal_text(&root), before);
+        assert_eq!(current(&root, &stored), objects);
         fs::remove_dir_all(root).unwrap();
     }
 

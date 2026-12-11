@@ -2638,7 +2638,10 @@ impl Shell {
         viewer.saving = true;
         let proxy = self.item_sender(cx);
         track_worker(std::thread::spawn(move || {
-            let result = mdcap_library::annotations::save(&root, &source, &previous, &next)
+            let result = mdcap_library::annotations::save(&root, &source, &previous, &next);
+            log_annotation_save(&root, &source, &result);
+            let result = result
+                .map(|_| ())
                 .map_err(|e| (mdcap_library::annotations::is_conflict(&e), e.to_string()));
             proxy(Msg::AnnotationsSaved(next, result));
         }));
@@ -3837,6 +3840,46 @@ pub fn run(args: Vec<OsString>) -> i32 {
             eprintln!("Window: {e}");
             mdcap_proto::exit::FAILED
         }
+    }
+}
+
+/// The log of the editor's annotation saves, one line each, in the library's `log` folder.
+const ANNOTATION_SAVE_LOG: &str = "annotation-save.log";
+const ANNOTATION_SAVE_LOG_MAX: u64 = 256 * 1024;
+
+/// One line per save: the capture, how long the journal lock was held, or why it failed.
+/// The live batch reads the lock time; nothing depends on the line being written.
+fn log_annotation_save(
+    root: &Path,
+    source: &mdcap_library::ScreenshotSource,
+    result: &io::Result<mdcap_library::annotations::Saved>,
+) {
+    use std::io::Write as _;
+    let id = source.entry().capture.id.to_text();
+    let line = match result {
+        Ok(saved) => format!(
+            "annotation_save id={id} lock_held_us={}",
+            saved.lock_held.as_micros()
+        ),
+        Err(error) => format!(
+            "annotation_save id={id} failed: {}",
+            error.to_string().replace(['\r', '\n'], " ")
+        ),
+    };
+    let dir = root.join("log");
+    let path = dir.join(ANNOTATION_SAVE_LOG);
+    if std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > ANNOTATION_SAVE_LOG_MAX) {
+        let _ = std::fs::rename(&path, dir.join("annotation-save.old.log"));
+    }
+    let written = std::fs::create_dir_all(&dir).and_then(|()| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| writeln!(file, "{line}"))
+    });
+    if let Err(error) = written {
+        eprintln!("Cannot log the annotation save: {error}");
     }
 }
 

@@ -472,11 +472,19 @@ Rules:
     renames without replacing. `objects.initial` is never overwritten. The editor's next save
     replaces an uncommitted `objects.pending` only when it decodes as an annotation document.
 - **A save holds the journal lock only to publish.** The new revision is encoded, written to a
-  private temporary file and flushed first. The lock is then taken for the final check (the
-  journal is still the file and length that was read, so the current revision is still the
-  content that was compared) and for publication: at most two renames and one append. An
-  interrupted save is settled when the capture is next opened and when the library recovers at
-  start: a committed `objects.pending` is promoted.
+  private temporary file and flushed, and the capture's annotation files are read, classified
+  and decoded against a snapshot of the journal, all before the lock is taken. The lock is then
+  held for the final check and for publication. The check reads nothing again: the journal is
+  still the file and length that was read, and each annotation file still has the identity,
+  length and write and change times it was read with (only its content can tell on a volume
+  without file identities), so the current revision is still the content that was compared.
+  Publication is the rename into the staging slot, its directory flush, one append and the
+  promotion, whose delete reads back the small file it removes. If the check fails, nothing is
+  written and the save decides again from the new state, where different content is a
+  conflict. A committed `objects.pending` that an earlier save left is promoted first, under a
+  lock of its own. Each save writes one line to `<library>\log\annotation-save.log` with how
+  long it held the lock. An interrupted save is settled when the capture is next opened and
+  when the library recovers at start: a committed `objects.pending` is promoted.
 - **A save conflict keeps the user's edits.** When another window saved a different revision
   first, the edits stay on screen, the conflicting save is not tried again, and the editor
   offers **Discard my changes and reload** (`Ctrl+R`). Sharing and opening another capture are

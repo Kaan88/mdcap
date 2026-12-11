@@ -16,10 +16,12 @@
 //! * which files no committed record explains. Such a file is never replaced, promoted over
 //!   or deleted by mdcap, and its capture is never cleaned.
 //!
-//! An editor save is: write the new bytes to a private temporary file and flush it (no lock);
-//! then, under the journal lock and only if the journal is still the one that was read,
-//! promote a committed `objects.pending`, move the temporary file into that slot, append the
-//! `annotated` record and promote again. Promotion deletes the old `objects.txt` through a
+//! An editor save is: write the new bytes to a private temporary file and flush it, read and
+//! classify the annotation files against a snapshot of the journal (no lock); then, under the
+//! journal lock and only if the journal and the annotation files are still the ones that were
+//! read, move the temporary file into the staging slot, append the `annotated` record and
+//! promote. A committed `objects.pending` an earlier save left is promoted first, in a lock of
+//! its own. Promotion deletes the old `objects.txt` through a
 //! handle whose content was verified to be what the record says it replaces, then renames
 //! without replacing. A crash anywhere leaves a state `classify` reads without guessing:
 //! before the append the new file is uncommitted and the previous revision stays current;
@@ -29,6 +31,7 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::Path,
+    time::{Duration, Instant},
 };
 
 use mdcap_model::{
@@ -208,8 +211,93 @@ pub(crate) fn classify(
     }
 }
 
-/// One annotation file as it is now, with its bytes when it can be one.
-fn see(dir: &Path, name: &str) -> io::Result<Option<(Seen, Vec<u8>)>> {
+/// What shows that an annotation file is still the one that was read, without reading it
+/// again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stamp {
+    Absent,
+    /// A plain file on a volume that gives files an identity: the identity, the length, the
+    /// last write and the last change. A rename, a replacement or a write changes one of them.
+    File {
+        identity: (u64, u128),
+        len: u64,
+        written: i64,
+        changed: i64,
+    },
+    /// A plain file on a volume that gives it no identity: only its content can tell.
+    Content(Revision),
+    /// Something that cannot be an annotation file. It never counts as unchanged.
+    Unknown,
+}
+
+impl Stamp {
+    /// The stamp of an open file whose `bytes` were just read through it.
+    fn of(file: &File, bytes: &[u8]) -> Stamp {
+        match (
+            crate::disk::named_identity(file),
+            crate::disk::file_basic(file),
+        ) {
+            (Ok(identity), Ok(basic)) => Stamp::File {
+                identity,
+                len: bytes.len() as u64,
+                written: basic.LastWriteTime,
+                changed: basic.ChangeTime,
+            },
+            _ => Stamp::Content(Revision::of(bytes)),
+        }
+    }
+
+    /// The stamp `name` has now. Reads the file only on a volume without file identities.
+    fn now(dir: &Path, name: &str) -> io::Result<Stamp> {
+        let path = dir.join(name);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Stamp::Absent),
+            Err(error) => return Err(error),
+        };
+        if !metadata.is_file() || crate::is_reparse_point(&metadata) || metadata.len() > MAX_BYTES {
+            return Ok(Stamp::Unknown);
+        }
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Stamp::Absent),
+            Err(error) => return Err(error),
+        };
+        if let (Ok(identity), Ok(basic)) = (
+            crate::disk::named_identity(&file),
+            crate::disk::file_basic(&file),
+        ) {
+            return Ok(Stamp::File {
+                identity,
+                len: file.metadata()?.len(),
+                written: basic.LastWriteTime,
+                changed: basic.ChangeTime,
+            });
+        }
+        let mut bytes = Vec::new();
+        (&mut file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        Ok(Stamp::Content(Revision::of(&bytes)))
+    }
+}
+
+/// The stamps of a folder's three annotation files, as they were read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamps([Stamp; 3]);
+
+impl Stamps {
+    const NAMES: [&'static str; 3] = [PENDING, OBJECTS, INITIAL];
+
+    /// Whether every annotation file is still the one that was read. A file that cannot be
+    /// examined counts as changed.
+    fn unchanged(&self, dir: &Path) -> bool {
+        Self::NAMES.iter().zip(self.0).all(|(name, stamp)| {
+            stamp != Stamp::Unknown && Stamp::now(dir, name).ok() == Some(stamp)
+        })
+    }
+}
+
+/// One annotation file as it is now, with its bytes when it can be one, and its stamp.
+fn see(dir: &Path, name: &str) -> io::Result<Option<(Seen, Vec<u8>, Stamp)>> {
     let path = dir.join(name);
     let named = |error: io::Error| io::Error::new(error.kind(), format!("{name}: {error}"));
     let metadata = match fs::symlink_metadata(&path) {
@@ -218,22 +306,31 @@ fn see(dir: &Path, name: &str) -> io::Result<Option<(Seen, Vec<u8>)>> {
         Err(error) => return Err(named(error)),
     };
     if !metadata.is_file() || crate::is_reparse_point(&metadata) || metadata.len() > MAX_BYTES {
-        return Ok(Some((Seen::Unverifiable, Vec::new())));
+        return Ok(Some((Seen::Unverifiable, Vec::new(), Stamp::Unknown)));
     }
-    let file = match File::open(&path) {
+    let mut file = match File::open(&path) {
         Ok(file) => file,
         // Promoted or replaced since it was listed.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(named(error)),
     };
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1)
+    (&mut file)
+        .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(named)?;
     if bytes.len() as u64 > MAX_BYTES {
-        return Ok(Some((Seen::Unverifiable, Vec::new())));
+        return Ok(Some((Seen::Unverifiable, Vec::new(), Stamp::Unknown)));
     }
-    Ok(Some((Seen::Is(Revision::of(&bytes)), bytes)))
+    let stamp = Stamp::of(&file, &bytes);
+    Ok(Some((Seen::Is(Revision::of(&bytes)), bytes, stamp)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called on this thread after each reading of a folder's annotation files.
+    pub(crate) static READ_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The annotation files of a folder and their bytes.
@@ -242,15 +339,29 @@ struct Files {
     initial: Vec<u8>,
     objects: Vec<u8>,
     pending: Vec<u8>,
+    stamps: Stamps,
 }
 
 impl Files {
     /// The staging slot is read first: a promotion that runs meanwhile moves it to
     /// `objects.txt`, which is then read after the move.
     fn read(dir: &Path) -> io::Result<Self> {
-        let (pending, pending_bytes) = see(dir, PENDING)?.unzip();
-        let (objects, objects_bytes) = see(dir, OBJECTS)?.unzip();
-        let (initial, initial_bytes) = see(dir, INITIAL)?.unzip();
+        let mut stamps = [Stamp::Absent; 3];
+        let mut look = |index: usize| -> io::Result<_> {
+            Ok(see(dir, Stamps::NAMES[index])?.map(|(seen, bytes, stamp)| {
+                stamps[index] = stamp;
+                (seen, bytes)
+            }))
+        };
+        let (pending, pending_bytes) = look(0)?.unzip();
+        let (objects, objects_bytes) = look(1)?.unzip();
+        let (initial, initial_bytes) = look(2)?.unzip();
+        #[cfg(test)]
+        READ_HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook(dir);
+            }
+        });
         Ok(Self {
             seen: Sidecars {
                 initial,
@@ -260,6 +371,7 @@ impl Files {
             initial: initial_bytes.unwrap_or_default(),
             objects: objects_bytes.unwrap_or_default(),
             pending: pending_bytes.unwrap_or_default(),
+            stamps: Stamps(stamps),
         })
     }
 
@@ -279,6 +391,9 @@ pub(crate) struct Loaded {
     pub pending: Pending,
     /// Whether `objects.pending` holds an annotation document, so a save may replace it.
     replaceable_pending: bool,
+    /// The files this was read from. While they and the journal are unchanged, this is
+    /// still what the capture's annotation files say.
+    stamps: Stamps,
 }
 
 /// Why an editor save was refused although nothing is wrong with the library: the capture's
@@ -335,6 +450,7 @@ pub(crate) fn read(entry: &HistoryEntry) -> io::Result<Loaded> {
             pending: verdict.pending,
             replaceable_pending: verdict.pending != Pending::Uncommitted
                 || decode(&files.pending).is_ok(),
+            stamps: files.stamps,
         });
     }
 }
@@ -366,7 +482,7 @@ fn promote(dir: &Path, state: AnnotationState) -> io::Result<()> {
     };
     let (pending, objects) = (dir.join(PENDING), dir.join(OBJECTS));
     match see(dir, PENDING)? {
-        Some((Seen::Is(revision), _)) if revision == current => {}
+        Some((Seen::Is(revision), _, _)) if revision == current => {}
         _ => return Ok(()),
     }
     let expected = |bytes: &[u8]| {
@@ -427,19 +543,30 @@ pub(crate) fn doubtful_without_damage(capture: &Capture, uncertain: bool, dir: &
     })
 }
 
+/// What a save did, for the log.
+#[derive(Clone, Copy, Debug)]
+pub struct Saved {
+    /// How long the save held the journal lock, in all.
+    pub lock_held: Duration,
+}
+
 /// Saves one edit against the loaded document. A concurrent edit is a [`Conflict`]; a
 /// provenance change requires reopening the capture. The original and exact images are
 /// immutable here.
 ///
-/// Encoding, the temporary file and its flush happen without the journal lock. The lock is
-/// taken only to check that the journal is still the one the decision was made from, and to
-/// publish: at most two renames, one append and the reading of the few small annotation files.
+/// Encoding, the temporary file and its flush, the reading, decoding and classification of
+/// the annotation files and the decision all happen without the journal lock, against a
+/// snapshot of the journal. The lock is taken only to check that the journal and the
+/// annotation files are still the ones the decision was made from (by length and identity,
+/// without reading them again), and to publish: one rename into the staging slot, its
+/// directory flush, one append, and the promotion. When anything changed in between, the
+/// decision is made again from the new state, which is a [`Conflict`] if the content differs.
 pub fn save(
     root: &Path,
     source: &ScreenshotSource,
     previous: &Document,
     document: &Document,
-) -> io::Result<()> {
+) -> io::Result<Saved> {
     document.validate_edit()?;
     let (width, height) = source.confirmed_size();
     document.crop_for(width, height)?;
@@ -447,6 +574,7 @@ pub fn save(
     let revision = Revision::of(&bytes);
     let dir = source.entry().directory()?;
     let mut staged = crate::Staged::write(dir, &bytes)?;
+    let mut lock_held = Duration::ZERO;
     for _ in 0..4 {
         let snapshot = Snapshot::read(root)?;
         let current = crate::history::verified_entry_in(root, &snapshot.replay, source)?;
@@ -454,65 +582,101 @@ pub fn save(
         if &loaded.document != previous {
             return Err(io::Error::other(Conflict));
         }
-        let _lock = lock(root)?;
-        if !snapshot.unchanged(root)? {
-            continue;
-        }
-        // The journal is the one that was read, so the current revision is still that
-        // content. Only the files' arrangement is looked at again.
         let state = current.capture.annotation_state();
         if loaded.pending == Pending::Committed {
-            promote(dir, state)?;
+            // An earlier save stopped before its promotion. Promote it in a lock of its own
+            // and decide again from what that leaves.
+            let lock = lock(root)?;
+            let locked = Instant::now();
+            if snapshot.unchanged(root)? && loaded.stamps.unchanged(dir) {
+                promote(dir, state)?;
+            }
+            drop(lock);
+            lock_held += locked.elapsed();
+            continue;
         }
-        let now = read(&current)?;
-        if now.pending == Pending::Committed {
-            return Err(invalid(
-                "the previous revision is still being promoted. Try again",
-            ));
-        }
-        if !now.replaceable_pending {
+        if !loaded.replaceable_pending {
             return Err(invalid(&format!(
                 "{PENDING} is not an annotation file mdcap can replace"
             )));
         }
-        let replaces = match now.current {
+        let replaces = match loaded.current {
             Current::File(OBJECTS, promoted) => promoted.to_string(),
             _ => "none".into(),
         };
-        let installed = staged.install(&dir.join(PENDING))?;
-        crate::sync_dir(dir)?;
-        let (mut file, tail) = journal_tail(root)?;
-        let before = file.metadata()?.len();
-        if let Err(error) = append(
-            &mut file,
-            &tail,
-            [Record::Annotated {
-                id: current.capture.id,
-                annotated: !document.is_empty(),
-                extra: vec![
-                    format!("objects={revision}"),
-                    format!("replaces={replaces}"),
-                ],
-            }],
-        ) {
-            // With nothing written the staged file is provably uncommitted and ours.
-            if file.metadata().is_ok_and(|after| after.len() == before) {
-                let _ = installed.remove();
-            }
-            return Err(error);
-        }
-        // The flushed journal already names the pending file. A failed promotion is retried
-        // by the next save, the next open and the next start; readers use the pending file.
-        let _ = promote(
+        let lock = lock(root)?;
+        let locked = Instant::now();
+        let published = publish(
+            root,
             dir,
-            AnnotationState::Edited {
-                current: revision,
-                replaces: Revision::parse(&replaces),
-            },
+            &snapshot,
+            &loaded.stamps,
+            &mut staged,
+            current.capture.id,
+            document,
+            revision,
+            &replaces,
         );
-        return Ok(());
+        drop(lock);
+        lock_held += locked.elapsed();
+        if published? {
+            return Ok(Saved { lock_held });
+        }
     }
     Err(invalid("the library kept changing. Try again"))
+}
+
+/// The part of a save that runs under the journal lock. `false` when the journal or an
+/// annotation file is no longer the one the decision was made from; nothing is written then.
+#[allow(clippy::too_many_arguments)]
+fn publish(
+    root: &Path,
+    dir: &Path,
+    snapshot: &Snapshot,
+    stamps: &Stamps,
+    staged: &mut crate::Staged,
+    id: CaptureId,
+    document: &Document,
+    revision: Revision,
+    replaces: &str,
+) -> io::Result<bool> {
+    // The journal is the one that was read, so the current revision is still that content,
+    // and the files are the ones that were read, so their arrangement is too.
+    if !snapshot.unchanged(root)? || !stamps.unchanged(dir) {
+        return Ok(false);
+    }
+    let installed = staged.install(&dir.join(PENDING))?;
+    crate::sync_dir(dir)?;
+    let (mut file, tail) = journal_tail(root)?;
+    let before = file.metadata()?.len();
+    if let Err(error) = append(
+        &mut file,
+        &tail,
+        [Record::Annotated {
+            id,
+            annotated: !document.is_empty(),
+            extra: vec![
+                format!("objects={revision}"),
+                format!("replaces={replaces}"),
+            ],
+        }],
+    ) {
+        // With nothing written the staged file is provably uncommitted and ours.
+        if file.metadata().is_ok_and(|after| after.len() == before) {
+            let _ = installed.remove();
+        }
+        return Err(error);
+    }
+    // The flushed journal already names the pending file. A failed promotion is retried by
+    // the next save, the next open and the next start; readers use the pending file.
+    let _ = promote(
+        dir,
+        AnnotationState::Edited {
+            current: revision,
+            replaces: Revision::parse(replaces),
+        },
+    );
+    Ok(true)
 }
 
 /// Removes the annotation files of a capture the user discarded, each only when it is a
