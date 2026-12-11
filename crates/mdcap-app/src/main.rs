@@ -9,6 +9,8 @@ mod completion;
 #[cfg(windows)]
 mod experiments;
 #[cfg(windows)]
+mod folder_copy;
+#[cfg(windows)]
 mod mf;
 #[cfg(windows)]
 mod record;
@@ -36,7 +38,9 @@ fn main() {
     let role = args.next().and_then(|role| role.into_string().ok());
     // Every role but the cleaner is foreground work the cleaner yields to. Held until exit.
     #[cfg(windows)]
-    let _foreground = announces_at_start(role.as_deref()).then(mdcap_library::presence::announce);
+    if announces_at_start(role.as_deref()) {
+        mdcap_library::presence::announce_process();
+    }
     let status = match role.as_deref() {
         #[cfg(windows)]
         Some(mdcap_proto::args::SHOT) => shot::run(args.collect()),

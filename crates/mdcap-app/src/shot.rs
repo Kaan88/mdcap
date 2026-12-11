@@ -40,6 +40,7 @@ use aim::{Action, Aim};
 struct Options {
     library: Option<PathBuf>,
     folder: Option<PathBuf>,
+    folder_copy: Option<Result<crate::folder_copy::Plan, String>>,
     mode: Option<Mode>,
     after: Option<After>,
     script: Option<PathBuf>,
@@ -858,13 +859,16 @@ impl RecordingOutput {
     }
 
     fn enqueue(&self, message: FromChild, flushed: Option<mpsc::SyncSender<()>>) -> io::Result<()> {
-        self.0.send((message, flushed)).map_err(|_| io::ErrorKind::BrokenPipe.into())
+        self.0
+            .send((message, flushed))
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 
     fn publish(&self, message: FromChild, deadline: std::time::Instant) -> io::Result<()> {
         let (flushed, written) = mpsc::sync_channel(1);
         self.enqueue(message, Some(flushed))?;
-        written.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        written
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
             .map_err(|error| match error {
                 mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
                 mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe.into(),
@@ -878,11 +882,15 @@ fn recording_output(
     let (sender, receiver) = mpsc::channel();
     let (finished, done) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let result = receiver.into_iter().try_for_each(|(message, flushed): (_, Option<mpsc::SyncSender<()>>)| {
-            write(message)?;
-            if let Some(flushed) = flushed { let _ = flushed.send(()); }
-            Ok(())
-        });
+        let result = receiver.into_iter().try_for_each(
+            |(message, flushed): (_, Option<mpsc::SyncSender<()>>)| {
+                write(message)?;
+                if let Some(flushed) = flushed {
+                    let _ = flushed.send(());
+                }
+                Ok(())
+            },
+        );
         let _ = finished.send(result);
     });
     (RecordingOutput(sender), done)
@@ -933,6 +941,7 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
             script: options.script.clone(),
             stamp,
             cancel,
+            instance: options.recorder_instance.clone(),
         },
         &mut recorder,
     );
@@ -964,7 +973,11 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
                 "record picker: the resident did not read the last lines within {} s \
                  (the pick {}); exiting",
                 OUTPUT_DRAIN.as_secs(),
-                if result.is_ok() { "had ended normally" } else { "had failed" }
+                if result.is_ok() {
+                    "had ended normally"
+                } else {
+                    "had failed"
+                }
             );
             warm_start::remove_live_markers();
             std::process::exit(mdcap_proto::exit::FAILED);
@@ -973,8 +986,44 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
     result
 }
 
+/// This capture's after-action and folder-copy plan, read once from the settings.
+///
+/// A scripted or headless run reads no settings: it names its folder on the command line.
+/// Otherwise the plan exists only when the settings file decides it beyond doubt
+/// ([`crate::folder_copy::plan`]); the error is why the capture stays in the library only.
+fn capture_settings(options: &Options) -> (After, Result<crate::folder_copy::Plan, String>) {
+    if options.script.is_some() || options.headless {
+        let plan = crate::folder_copy::resolve(
+            &crate::folder_copy::scripted(),
+            false,
+            options.folder.as_deref(),
+            mdcap_library::default_folder,
+        )
+        .map_err(|error| error.to_string());
+        return (After::Annotate, plan);
+    }
+    let store = match mdcap_settings::Store::for_run(
+        options.library.as_deref(),
+        options.recorder_instance.as_deref(),
+    ) {
+        Ok(store) => store,
+        Err(error) => return (After::Annotate, Err(error.to_string())),
+    };
+    let after = store.load().map_or(After::Annotate, |loaded| {
+        loaded.effective(None).resolve_after(After::AsSetting)
+    });
+    let plan = crate::folder_copy::plan(&store, false, options.folder.as_deref(), || {
+        // A named run keeps its copies inside its own library.
+        match (&options.library, store.contained()) {
+            (Some(root), true) => Ok(root.join("exports")),
+            _ => mdcap_library::default_folder(),
+        }
+    });
+    (after, plan)
+}
+
 fn take(
-    options: Options,
+    mut options: Options,
     stamp: Option<u64>,
     (received, parsed): (Option<u64>, Option<u64>),
     stored_id: &Mutex<Option<String>>,
@@ -982,10 +1031,15 @@ fn take(
     warm: WarmSlot,
     live_workers: &LiveWorkers,
 ) -> ResultBox<()> {
-    let mode = options.mode.as_ref().unwrap_or(&Mode::Select);
-    if matches!(mode, Mode::Record | Mode::RecordLastRegion) {
+    if matches!(options.mode, Some(Mode::Record | Mode::RecordLastRegion)) {
         return record(&options, stamp);
     }
+    if matches!(options.after, None | Some(After::AsSetting)) {
+        let (after, plan) = capture_settings(&options);
+        options.after = Some(after);
+        options.folder_copy = Some(plan);
+    }
+    let mode = options.mode.as_ref().unwrap_or(&Mode::Select);
     if !matches!(
         mode,
         Mode::Select | Mode::Window | Mode::Display | Mode::AllDisplays | Mode::LastRegion
@@ -1012,8 +1066,17 @@ fn take(
         .map_or_else(mdcap_library::default_root, Ok)?;
     // The GDI copy is the durable original: take it before any held GPU work. See NOTES.md.
     let capture = Capture::take(clock)?;
+    // Resident commands already carry the resolved after-action. Read this take's
+    // output settings only after freezing the key-time desktop.
+    if options.folder_copy.is_none() {
+        options.folder_copy = Some(capture_settings(&options).1);
+    }
     let cleanup_root = root.clone();
-    let cleanup_folder = options.folder.clone();
+    let cleanup_folder = options
+        .folder_copy
+        .as_ref()
+        .and_then(|copy| copy.as_ref().ok())
+        .and_then(|copy| copy.target.as_ref().map(|target| target.folder.clone()));
     let gpu_flights = Arc::new(Mutex::new(Vec::<hdr::Flight>::new()));
     let cleanup_flights = Arc::clone(&gpu_flights);
     let cleanup_live = Arc::clone(live_workers);
@@ -1035,10 +1098,9 @@ fn take(
                             .all(thread::JoinHandle::is_finished)
                 },
                 move |deadline| {
-                    let folder = cleanup_folder.map_or_else(mdcap_library::default_folder, Ok);
                     if let Err(error) = mdcap_library::recover_until(
                         &cleanup_root,
-                        folder.as_deref().ok(),
+                        cleanup_folder.as_deref(),
                         deadline,
                     ) {
                         eprintln!("Library recovery: {error}");
@@ -1466,7 +1528,9 @@ fn take(
             let fade = |draw: &mut Option<Draw>, mut live: Option<LiveNotice>| {
                 if !options.headless
                     && !report.notice.is_empty()
-                    && (live.is_none() || report.failure.is_some())
+                    && (live.is_none()
+                        || report.failure.is_some()
+                        || report.notice == crate::folder_copy::UNCERTAIN)
                 {
                     let draw = draw.get_or_insert_with(|| Draw::new(!options.light));
                     live = show_notice(
@@ -1509,6 +1573,9 @@ fn take(
             if delivered.is_ok()
                 && let Some((image, path)) = &report.thumbnail
             {
+                if report.notice == crate::folder_copy::UNCERTAIN {
+                    fade(&mut draw, live_notice.take());
+                }
                 drop(live_notice);
                 let draw = draw.get_or_insert_with(|| Draw::new(!options.light));
                 let result =
@@ -2853,6 +2920,7 @@ fn write_shot(
         ..
     } = commit;
     let mut fields = fields.clone();
+    fields.n = u32::try_from(stored.id.seq().saturating_add(1)).unwrap_or(u32::MAX);
     let mut provenance_update = Vec::new();
     for (key, frozen, late) in [
         ("app", &mut fields.app, &source.app),
@@ -2876,10 +2944,7 @@ fn write_shot(
     let mut interest = worker.initial_interest.clone();
     let delivery = &worker.delivery;
     let wake = worker.wake;
-    let folder = options
-        .folder
-        .clone()
-        .map_or_else(mdcap_library::default_folder, Ok);
+    let copy = options.folder_copy.as_ref();
     let maintenance = warnings.clone();
     let pixels = pixels.as_ref();
     let mut logs = maintenance;
@@ -3005,9 +3070,19 @@ fn write_shot(
         outcome = Outcome::Saved;
         notice = "Saved".into();
         let copy_test = options.hdr_copy_test && pick.action == Action::Copy;
-        let saving = (matches!(pick.action, Action::Save | Action::Quiet | Action::CopyFile)
-            || copy_test)
-            && !options.headless;
+        use mdcap_model::settings::FolderCopyMode;
+        // The copy is made now, by this process, from the plan read for this capture. No
+        // record of it is left in the capture's folder: nothing publishes a screenshot later.
+        let destination = copy.and_then(|copy| copy.as_ref().ok()).and_then(|copy| {
+            (!options.headless
+                && (copy_test
+                    || copy.mode == FolderCopyMode::All
+                    || copy.mode == FolderCopyMode::Explicit && pick.action == Action::Save))
+                .then_some(copy.target.as_ref())
+                .flatten()
+        });
+        let mut folder_warning = copy.and_then(|copy| copy.as_ref().err()).cloned();
+        let saving = destination.is_some();
         let mut notified = None;
         let mut rounded = pick.rounded;
         let key_rect = rect;
@@ -3084,7 +3159,11 @@ fn write_shot(
         }
         let copying = matches!(pick.action, Action::Copy | Action::Quiet) && !options.no_clipboard;
         let copying_file = pick.action == Action::CopyFile && !options.no_clipboard;
-        if needs_delivery_pixels(saving, copying, exact.is_some()) {
+        if needs_delivery_pixels(
+            saving,
+            copying || copying_file || pick.action == Action::Quiet,
+            exact.is_some(),
+        ) {
             fields.width = rect.w as u32;
             fields.height = rect.h as u32;
             let fallback;
@@ -3210,20 +3289,20 @@ fn write_shot(
                     }
                 }
             }
-            if saving && deliver {
-                let saved =
-                    folder.and_then(|folder| mdcap_library::save(root, &folder, &fields, &png));
+            if deliver && let Some(destination) = destination {
+                let saved = mdcap_library::save_with_template(
+                    root,
+                    &destination.folder,
+                    &fields,
+                    &png,
+                    &destination.template,
+                );
                 match saved {
                     Ok(path) => {
                         if options.script.is_some() {
                             mdcap_library::verify_image(&path, picture)?;
                         }
                         export = Some(path);
-                        if pick.action == Action::Quiet
-                            && let Some(image) = picture.scaled_to_fit(308, 171)
-                        {
-                            thumbnail = Some((image, export.as_ref().unwrap().clone()));
-                        }
                         if outcome == Outcome::Copied {
                             outcome = Outcome::CopiedAndSaved;
                         }
@@ -3232,9 +3311,7 @@ fn write_shot(
                         }
                     }
                     Err(error) => {
-                        notice = "Folder save failed".into();
-                        failure =
-                            Some(format!("Saved to the library. Folder copy failed: {error}"));
+                        folder_warning = Some(error.to_string());
                     }
                 }
             }
@@ -3243,7 +3320,30 @@ fn write_shot(
                 notified = Some(confirmed.elapsed().as_micros());
                 wake.post();
             }
-            if copying_file && let Some(path) = export.as_ref() {
+            let file_path = if deliver && (copying_file || pick.action == Action::Quiet) {
+                match export
+                    .clone()
+                    .map_or_else(|| mdcap_library::publish_delivery(stored, &png), Ok)
+                {
+                    Ok(path) => Some(path),
+                    Err(error) => {
+                        logs.push(format!("Could not store the selected file: {error}"));
+                        if copying_file {
+                            failure = Some(format!("Could not store the selected file: {error}"));
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if pick.action == Action::Quiet
+                && let Some(path) = &file_path
+                && let Some(image) = picture.scaled_to_fit(308, 171)
+            {
+                thumbnail = Some((image, path.clone()));
+            }
+            if copying_file && let Some(path) = file_path {
                 let path = std::path::absolute(path)?;
                 let names = [path
                     .to_str()
@@ -3253,7 +3353,11 @@ fn write_shot(
                 match publish_clipboard(&formats) {
                     Ok(()) => {
                         notice = "Copied as file".into();
-                        outcome = Outcome::CopiedAndSaved;
+                        outcome = if export.is_some() {
+                            Outcome::CopiedAndSaved
+                        } else {
+                            Outcome::Copied
+                        };
                     }
                     Err(error) => {
                         notice = "Clipboard busy".into();
@@ -3282,6 +3386,10 @@ fn write_shot(
                     mdcap_library::verify_image(&stored.directory.join("exact.png"), picture)?;
                 }
             }
+        }
+        if let Some(detail) = folder_warning {
+            logs.push(format!("Folder copy: {detail}"));
+            notice = crate::folder_copy::UNCERTAIN.into();
         }
     }
     if outcome != Outcome::Discarded {
@@ -3770,7 +3878,10 @@ mod tests {
         };
         // An unblocked writer confirms at once.
         sender
-            .publish(line.clone(), std::time::Instant::now() + Duration::from_secs(2))
+            .publish(
+                line.clone(),
+                std::time::Instant::now() + Duration::from_secs(2),
+            )
             .unwrap();
         // Behind a blocked write the confirmation never comes: the caller gets its deadline
         // back and has not been held past it.
@@ -4183,13 +4294,26 @@ mod tests {
     #[test]
     fn named_standby_requires_isolated_paths_and_no_clipboard() {
         let args = [
-            "--standby", "--recorder-instance", "batch-idle", "--library", "batch library",
-            "--folder", "batch exports", "--no-clipboard",
+            "--standby",
+            "--recorder-instance",
+            "batch-idle",
+            "--library",
+            "batch library",
+            "--folder",
+            "batch exports",
+            "--no-clipboard",
         ];
         let parsed = parse(args.map(OsString::from).into()).unwrap();
         assert_eq!(parsed.recorder_instance.as_deref(), Some("batch-idle"));
         assert!(parse(args[..7].iter().map(OsString::from).collect()).is_err());
-        assert!(parse(vec!["--standby".into(), "--recorder-instance".into(), "batch-idle".into()]).is_err());
+        assert!(
+            parse(vec![
+                "--standby".into(),
+                "--recorder-instance".into(),
+                "batch-idle".into()
+            ])
+            .is_err()
+        );
     }
 
     #[test]

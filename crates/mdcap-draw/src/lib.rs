@@ -95,6 +95,7 @@ impl Bar {
 pub enum Cell {
     /// Sound: `false` is off, `true` the system mix.
     Sound(bool),
+    ApplicationSound,
     /// A frame-rate choice.
     Rate(FrameRate),
     /// The pointer in the recording, on or off.
@@ -109,6 +110,7 @@ impl Cell {
     fn label(self) -> &'static str {
         match self {
             Self::Sound(false) => "No sound",
+            Self::ApplicationSound => "One application",
             Self::Sound(true) => "System sound",
             Self::Rate(rate) => frame_rate_label(rate),
             Self::Pointer => "Pointer",
@@ -122,6 +124,7 @@ impl Cell {
         match self {
             Self::Sound(false) => 70.0,
             Self::Sound(true) => 92.0,
+            Self::ApplicationSound => 120.0,
             Self::Rate(FrameRate::Display) => 64.0,
             Self::Rate(FrameRate::Fps120) => 44.0,
             Self::Rate(_) => 36.0,
@@ -133,7 +136,11 @@ impl Cell {
 
     fn on(self, options: &Options) -> bool {
         match self {
-            Self::Sound(system) => (options.sound == Sound::System) == system,
+            Self::Sound(system) => options.sound == if system { Sound::System } else { Sound::Off },
+            Self::ApplicationSound => matches!(
+                options.sound,
+                Sound::Application(_) | Sound::RegionApplication
+            ),
             Self::Rate(rate) => options.frame_rate == rate,
             Self::Pointer => options.cursor,
             Self::Countdown => options.countdown,
@@ -142,9 +149,10 @@ impl Cell {
     }
 }
 
-const CELLS: [Cell; 9] = [
+const CELLS: [Cell; 10] = [
     Cell::Sound(false),
     Cell::Sound(true),
+    Cell::ApplicationSound,
     Cell::Rate(FrameRate::Fps30),
     Cell::Rate(FrameRate::Fps60),
     Cell::Rate(FrameRate::Fps120),
@@ -154,7 +162,7 @@ const CELLS: [Cell; 9] = [
     Cell::Record,
 ];
 /// A gap precedes the cell at each of these indices.
-const GAPS: [usize; 3] = [2, 6, 8];
+const GAPS: [usize; 3] = [3, 7, 9];
 const RECORD_RED: mdshared_ui::gfx::Rgb = mdshared_ui::gfx::rgb(0xe5484d);
 
 /// The placement of the recording picker's options bar in device pixels.

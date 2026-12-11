@@ -31,8 +31,9 @@ pub enum Command {
     ToggleRecording,
     /// End a recorder process that is alive but does not answer.
     EndRecording,
-    /// Open the main window (not built yet; the item is disabled).
+    /// Open the main window.
     Open,
+    Settings,
     /// Let go of every hotkey, or take them again.
     PauseHotkeys,
     /// Turn off the Windows screenshot keys (route a of open question 1).
@@ -56,6 +57,7 @@ impl Command {
             Command::ToggleRecording => 111,
             Command::EndRecording => 112,
             Command::Open => 105,
+            Command::Settings => 114,
             Command::PauseHotkeys => 106,
             Command::TakeWindowsKeys => 107,
             Command::GiveWindowsKeysBack => 108,
@@ -76,6 +78,7 @@ impl Command {
             Command::ToggleRecording,
             Command::EndRecording,
             Command::Open,
+            Command::Settings,
             Command::PauseHotkeys,
             Command::TakeWindowsKeys,
             Command::GiveWindowsKeysBack,
@@ -205,6 +208,7 @@ pub fn build(state: &MenuState<'_>) -> Vec<Item> {
             _ => entry(Command::Record, "Record", false, false),
         },
         entry(Command::Open, "Open mdcap", true, false),
+        entry(Command::Settings, "Settings", true, false),
         Item::Separator,
         entry(Command::PauseHotkeys, "Pause hotkeys", true, state.paused),
         Item::Sub {
@@ -364,7 +368,7 @@ mod tests {
         });
         assert_eq!(
             ids(&items),
-            vec![100, 101, 102, 103, 104, 105, 106, 107, 109]
+            vec![100, 101, 102, 103, 104, 105, Command::Settings.id(), 106, 107, 109]
         );
         assert!(matches!(
             find(&items, Command::Record),
@@ -377,6 +381,10 @@ mod tests {
         assert!(matches!(
             find(&items, Command::Open),
             Item::Entry { enabled: true, .. }
+        ));
+        assert!(matches!(
+            find(&items, Command::Settings),
+            Item::Entry { text, enabled: true, .. } if text == "Settings"
         ));
         assert!(matches!(
             find(&items, Command::PauseHotkeys),

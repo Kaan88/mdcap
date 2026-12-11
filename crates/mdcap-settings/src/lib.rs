@@ -12,8 +12,8 @@ use mdcap_model::{
     keytable::KeyTable,
     recording::{Codec, FrameRate, Sound},
     settings::{
-        Backdrop, FolderCopyMode, PictureEncoding, PictureFormat, Preset, RecordingQuality,
-        RecordingSound, ScreenshotAfter, Settings, Theme,
+        Backdrop, FolderCopy, FolderCopyMode, PictureEncoding, PictureFormat, Preset,
+        RecordingQuality, RecordingSound, SAFETY_FIELDS, ScreenshotAfter, Settings, Theme,
     },
 };
 use std::{
@@ -28,10 +28,256 @@ use std::{
 
 const VERSION: u32 = 1;
 
+/// How long a writer waits for another writer. Readers take no lock at all.
+const WRITE_WAIT_MS: u32 = 3_000;
+
+/// One reading of the settings.
+///
+/// `settings` is the typed view: every field the file does not state holds its value from
+/// [`Settings::default`]. For the fields that act outside the library ([`SAFETY_FIELDS`])
+/// that value is the one that does nothing, and the typed view alone never says whether the
+/// user chose it. Code that copies files out of the library or changes Windows asks
+/// [`Loaded::takeover`], [`Loaded::start_with_windows`] or [`Loaded::folder_copy`], which
+/// answer only from an explicit, valid record in a file that leaves no doubt.
 #[derive(Debug)]
 pub struct Loaded {
     pub settings: Settings,
     pub warnings: Vec<String>,
+    present: bool,
+    verified: bool,
+    invalid: BTreeSet<&'static str>,
+    /// The known names the file gives a record for, valid or not.
+    stated: BTreeSet<&'static str>,
+    /// Names this version does not know. One of them may be a misspelt known name.
+    doubts: Vec<String>,
+}
+
+/// What an edit was drafted against: the value, presence and validity of every field as one
+/// reading showed them. See [`Store::edit`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Baseline {
+    present: bool,
+    fields: BTreeMap<&'static str, (String, bool, bool)>,
+}
+
+impl Baseline {
+    fn of(loaded: &Loaded) -> Self {
+        Self {
+            present: loaded.present,
+            fields: encode_changes(&loaded.settings, &loaded.settings, &["*"])
+                .into_iter()
+                .map(|(name, value)| {
+                    (
+                        name,
+                        (
+                            value,
+                            loaded.stated.contains(name),
+                            loaded.invalid.contains(name),
+                        ),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Why [`Store::edit`] wrote nothing. The caller keeps its draft in every case.
+#[derive(Debug)]
+pub enum EditError {
+    /// The file the draft was made against is gone. Nothing was created in its place: a new
+    /// file holding one field would drop every other choice the user had made.
+    Disappeared,
+    /// This field was changed by someone else after the draft's baseline was read.
+    Changed(&'static str),
+    Io(io::Error),
+}
+
+impl std::fmt::Display for EditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disappeared => f.write_str(
+                "The settings file is missing. Nothing was saved and your change is kept here. \
+                 Restore the file, or quit and start mdcap again to begin a new one.",
+            ),
+            Self::Changed(field) => write!(
+                f,
+                "{field} was changed somewhere else. Nothing was saved; check the new value \
+                 and repeat your change."
+            ),
+            Self::Io(error) => error.fmt(f),
+        }
+    }
+}
+
+impl From<io::Error> for EditError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<EditError> for io::Error {
+    fn from(error: EditError) -> Self {
+        match error {
+            EditError::Io(error) => error,
+            other => io::Error::other(other.to_string()),
+        }
+    }
+}
+
+impl Loaded {
+    pub fn present(&self) -> bool {
+        self.present
+    }
+    pub fn trusted(&self, field: &str) -> bool {
+        self.verified && !self.invalid.contains(field)
+    }
+
+    /// Whether the file states this field, explicitly and validly. An omitted, misspelt,
+    /// repeated or damaged record is not a decision, and neither is a missing file.
+    pub fn decided(&self, field: &str) -> bool {
+        self.verified && self.stated.contains(field) && !self.invalid.contains(field)
+    }
+
+    /// Why a safety field is not decided, for the Settings page and the logs.
+    pub fn undecided_reason(&self, field: &str) -> Option<String> {
+        if self.decided(field) {
+            None
+        } else if !self.present {
+            Some("there is no settings file".into())
+        } else if !self.verified {
+            Some("the settings file cannot be relied on".into())
+        } else if self.invalid.contains(field) {
+            Some(format!("{field} is damaged in the settings file"))
+        } else {
+            Some(format!("{field} is not in the settings file"))
+        }
+    }
+
+    /// The user's decision about the Windows capture keys; `None` changes nothing in Windows.
+    pub fn takeover(&self) -> Option<bool> {
+        self.decided("windows_key_takeover")
+            .then_some(self.settings.windows_key_takeover)
+    }
+
+    /// The user's decision about starting at sign-in; `None` changes nothing in Windows.
+    pub fn start_with_windows(&self) -> Option<bool> {
+        self.decided("start_with_windows")
+            .then_some(self.settings.start_with_windows)
+    }
+
+    /// The folder-copy settings, only when nothing about them is in doubt: the mode is
+    /// decided, the folder and the template read, and a folder the file does not state is
+    /// the system's default only when the file holds no unknown name (which might be the
+    /// folder's, misspelt). The error says why the capture stays in the library only.
+    pub fn folder_copy(&self, recording: bool) -> Result<&FolderCopy, String> {
+        if let Some(reason) = self.undecided_reason("folder_copy") {
+            return Err(format!("the folder copy is not decided: {reason}"));
+        }
+        let folder = if recording {
+            "recordings_folder"
+        } else {
+            "screenshots_folder"
+        };
+        for field in [folder, "filename_template"] {
+            if !self.trusted(field) {
+                return Err(format!("{field} is damaged in the settings file"));
+            }
+        }
+        if !self.stated.contains(folder)
+            && let Some(doubt) = self.doubts.first()
+        {
+            return Err(format!(
+                "{folder} is not in the settings file, which holds an {doubt}"
+            ));
+        }
+        Ok(&self.settings.folder_copy)
+    }
+
+    /// Names in the file this version does not know.
+    pub fn doubts(&self) -> &[String] {
+        &self.doubts
+    }
+
+    /// What a draft made from this reading is compared with when it is saved.
+    pub fn baseline(&self) -> Baseline {
+        Baseline::of(self)
+    }
+
+    /// Preserve previously verified values for individual damaged fields.
+    pub fn effective(&self, previous: Option<&Settings>) -> Settings {
+        let Some(previous) = previous else {
+            return if self.verified {
+                self.settings.clone()
+            } else {
+                Settings::default()
+            };
+        };
+        if !self.verified {
+            return previous.clone();
+        }
+        let mut effective = self.settings.clone();
+        if self.invalid.is_empty() {
+            return effective;
+        }
+        let invalid: Vec<_> = self.invalid.iter().copied().collect();
+        let fields = encode_changes(&effective, previous, &invalid);
+        let mut records = String::from("version=1\n");
+        for (name, value) in fields {
+            records.push_str(&format!("{name}={value}\n"));
+        }
+        let repaired = decode(&Document::parse(records.as_bytes())).loaded.settings;
+        macro_rules! retain {
+            ($name:literal, $($member:ident).+) => {
+                if self.invalid.contains($name) {
+                    effective.$($member).+ = repaired.$($member).+;
+                }
+            };
+        }
+        retain!("keys", keys);
+        retain!("windows_key_takeover", windows_key_takeover);
+        retain!("screenshot_after", screenshot_after);
+        retain!("folder_copy", folder_copy.mode);
+        retain!("screenshots_folder", folder_copy.screenshots_folder);
+        retain!("recordings_folder", folder_copy.recordings_folder);
+        retain!("filename_template", folder_copy.filename_template);
+        retain!("picture_format", picture_format);
+        retain!("picture_encoding", picture_encoding);
+        retain!("picture_quality", picture_quality);
+        retain!("presets", presets);
+        retain!("record_codec", recording.codec);
+        retain!("record_rate", recording.frame_rate);
+        retain!("record_sound", recording.sound);
+        retain!("record_quality", recording.quality);
+        retain!("record_pointer", recording.cursor);
+        retain!("record_countdown", recording.countdown);
+        retain!("record_constant_rate", recording.constant_frame_rate);
+        retain!("record_hdr", recording.keep_hdr);
+        retain!("silent_recording_stop", silent_recording_stop);
+        retain!("exclude_pins", exclude_pins);
+        retain!("restore_pins", restore_pins);
+        retain!("retention_days", retention.max_age_days);
+        retain!("retention_bytes", retention.max_bytes);
+        retain!("retention_unused_days", retention.unused_age_days);
+        retain!("retention_min_age_ms", retention.min_age_ms);
+        retain!("theme", theme);
+        retain!("backdrop", backdrop);
+        retain!("start_with_windows", start_with_windows);
+        retain!("check_updates_at_start", check_updates_at_start);
+        effective
+    }
+}
+
+/// Empty paths select the known folder. A relative or malformed path is never a destination.
+pub fn folder_override(value: String) -> Option<Option<String>> {
+    if value.is_empty() {
+        return Some(None);
+    }
+    let path = Path::new(&value);
+    (path.is_absolute()
+        && !value.chars().any(char::is_control)
+        && !value.contains(['*', '"', '<', '>', '|'])
+        && (!value.contains('?') || value.starts_with(r"\\?\") && !value[4..].contains('?')))
+    .then_some(Some(value))
 }
 
 const PICKER_IMPORTED: &str = "legacy_record_choices_imported";
@@ -57,6 +303,9 @@ struct Snapshot {
     sources: Vec<FileRevision>,
     document: Document,
     view: View,
+    /// Recording fields whose shown value comes from the picker's legacy file and is not in
+    /// the settings file yet.
+    legacy: Vec<&'static str>,
 }
 
 impl Snapshot {
@@ -84,7 +333,22 @@ impl Snapshot {
     }
 
     fn apply(&mut self, settings: &Settings, explicit: &[&str]) -> io::Result<()> {
-        let changes = encode_changes(&self.view.loaded.settings, settings, explicit);
+        let mut changes = encode_changes(&self.view.loaded.settings, settings, explicit);
+        // A recording edit was validated against values the legacy picker file supplies.
+        // They are written with it, so the file never states a combination only the legacy
+        // file made valid.
+        let with_legacy: Vec<&str>;
+        let mut explicit = explicit;
+        if !self.legacy.is_empty() && changes.keys().any(|name| name.starts_with("record_")) {
+            with_legacy = explicit
+                .iter()
+                .copied()
+                .chain(self.legacy.iter().copied())
+                .collect();
+            explicit = &with_legacy;
+            changes = encode_changes(&self.view.loaded.settings, settings, explicit);
+            self.replace(PICKER_IMPORTED, "true")?;
+        }
         for name in explicit {
             if !changes.contains_key(name) {
                 return Err(io::Error::new(
@@ -105,6 +369,18 @@ impl Snapshot {
         }
         validate_edits(settings, &changes)?;
         for (name, value) in changes {
+            let value = if name == "keys" && !explicit.contains(&"keys") {
+                self.document
+                    .records()
+                    .iter()
+                    .find(|line| Document::name(line) == Some(b"keys"))
+                    .and_then(|line| unescape_bytes(Document::value(line, name.len())))
+                    .map_or(value, |raw| {
+                        rewrite_key_rows(&raw, &self.view.loaded.settings.keys, &settings.keys)
+                    })
+            } else {
+                value
+            };
             self.replace(name, &value)?;
         }
         Ok(())
@@ -131,8 +407,28 @@ impl Drop for WriteGuard {
     }
 }
 
+/// One name for the directory in every process, whether or not it exists yet: the nearest
+/// existing ancestor resolved by the system, then the components below it.
 fn store_identity(dir: &Path) -> io::Result<String> {
-    Ok(fs::canonicalize(dir)?.to_string_lossy().to_lowercase())
+    let dir = std::path::absolute(dir)?;
+    let mut below = Vec::new();
+    let mut at = dir.as_path();
+    loop {
+        match fs::canonicalize(at) {
+            Ok(mut resolved) => {
+                resolved.extend(below.iter().rev());
+                return Ok(resolved.to_string_lossy().to_lowercase());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let (Some(name), Some(parent)) = (at.file_name(), at.parent()) else {
+                    return Err(error);
+                };
+                below.push(name.to_owned());
+                at = parent;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -174,11 +470,32 @@ impl FileRevision {
 #[derive(Clone, Debug)]
 pub struct Store {
     dir: PathBuf,
+    /// The library whose legacy picker file supplies recording choices not imported yet.
+    library: Option<PathBuf>,
+    /// A named run keeps everything, the folder copies too, inside its own library, and
+    /// changes nothing in Windows. Only such a store has defaults for a missing file.
+    contained: bool,
 }
+
+/// What a contained store without a file stands for, as the records a first write puts in
+/// the file: the folder copy on (it goes to the library's own `exports`), Windows untouched.
+const CONTAINED_SEED: &[u8] =
+    b"version=1\nfolder_copy=all\nwindows_key_takeover=false\nstart_with_windows=false\n";
 
 impl Store {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            library: None,
+            contained: false,
+        }
+    }
+
+    /// Show and edit the recording choices of this library's legacy picker file until they
+    /// are imported.
+    pub fn with_library(mut self, library: impl Into<PathBuf>) -> Self {
+        self.library = Some(library.into());
+        self
     }
     /// `%APPDATA%\mdcap`, shared with the existing key table.
     pub fn per_user() -> io::Result<Self> {
@@ -186,17 +503,106 @@ impl Store {
             .map(|p| Self::new(PathBuf::from(p).join("mdcap")))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA is not set"))
     }
+    /// Named runs keep settings in their own library.
+    pub fn for_run(library: Option<&Path>, instance: Option<&str>) -> io::Result<Self> {
+        match (library, instance) {
+            (Some(root), Some(_)) => Ok(Self {
+                dir: root.join("settings"),
+                library: Some(root.to_owned()),
+                contained: true,
+            }),
+            (None, Some(_)) => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Named settings require a library",
+            )),
+            (Some(root), None) => Self::per_user().map(|store| store.with_library(root)),
+            (None, None) => Self::per_user(),
+        }
+    }
+
+    /// Whether this store's effects stay inside its own library (a named run).
+    pub fn contained(&self) -> bool {
+        self.contained
+    }
+
     pub fn path(&self) -> PathBuf {
         self.dir.join("settings.txt")
     }
     /// Read settings without creating files or migrating on disk.
+    ///
+    /// A reader takes no lock and so never waits for a writer, a suspended one included:
+    /// writers replace the file whole, so every read is of one revision.
     pub fn load(&self) -> io::Result<Loaded> {
-        let _lock = match store_identity(&self.dir) {
-            Ok(identity) => Some(platform::Lock::acquire(&identity)?),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(err) => return Err(err),
-        };
         Ok(self.read_snapshot()?.view.loaded)
+    }
+
+    /// Give a profile mdcap has never used the choices of a new installation, by writing
+    /// them into a new settings file: the only place a default for a safety field comes
+    /// from. Nothing is written, and nothing is decided, when a settings file or a legacy
+    /// key table exists or the caller found any earlier mdcap state (`prior_state`: a
+    /// library, a takeover backup, an old Run entry). `start_with_windows` is the
+    /// installer's answer when there is one. Returns whether the file was created.
+    pub fn initialize_fresh_install(
+        &self,
+        prior_state: bool,
+        start_with_windows: Option<bool>,
+    ) -> io::Result<bool> {
+        if prior_state || self.contained {
+            return Ok(false);
+        }
+        let identity = store_identity(&self.dir)?;
+        let _active = WriteGuard::enter(&identity)?;
+        let _lock = platform::Lock::acquire(&identity, WRITE_WAIT_MS)?;
+        let original = FileRevision::read(self.path())?;
+        let keys = FileRevision::read(self.dir.join("keys.txt"))?;
+        if original.bytes.is_some() || keys.bytes.is_some() {
+            return Ok(false);
+        }
+        let fresh = Settings::fresh_install();
+        let mut chosen = fresh.clone();
+        if let Some(start) = start_with_windows {
+            chosen.start_with_windows = start;
+        }
+        let mut document = Document::parse(b"version=1\n");
+        for (name, value) in encode_changes(&chosen, &chosen, &SAFETY_FIELDS) {
+            document
+                .replace(name.as_bytes(), value.as_bytes())
+                .map_err(io::Error::other)?;
+        }
+        fs::create_dir_all(&self.dir)?;
+        atomic_write(&original, &[keys], &document.bytes())?;
+        Ok(true)
+    }
+
+    /// Save a draft made from the reading `base`, or leave the file as it is.
+    ///
+    /// Under the store's lock the edit runs on the settings as they are now, including the
+    /// legacy picker choices the page shows. It is saved only if the file the draft was made
+    /// against still exists and every field it changes, with the `explicit` ones, still has
+    /// the baseline's value: an edit never overwrites a change it has not seen, and never
+    /// creates a new file in place of one that disappeared.
+    pub fn edit(
+        &self,
+        base: &Baseline,
+        explicit: &[&'static str],
+        edit: impl FnOnce(&mut Settings) -> io::Result<()>,
+    ) -> Result<Loaded, EditError> {
+        self.transaction(|snapshot| {
+            if base.present && snapshot.original.bytes.is_none() {
+                return Err(EditError::Disappeared);
+            }
+            let before = snapshot.view.loaded.settings.clone();
+            let mut settings = before.clone();
+            edit(&mut settings)?;
+            let now = Baseline::of(&snapshot.view.loaded);
+            for name in encode_changes(&before, &settings, explicit).into_keys() {
+                if base.fields.get(name) != now.fields.get(name) {
+                    return Err(EditError::Changed(name));
+                }
+            }
+            snapshot.apply(&settings, explicit)?;
+            Ok(true)
+        })
     }
 
     /// The retention limits for the library cleaner, or why they cannot be relied on.
@@ -228,67 +634,19 @@ impl Store {
         Ok(loaded.settings)
     }
 
+    /// Resolve legacy picker preferences without writing the settings or marker.
+    pub fn load_recording_choices(&self, library: &Path) -> io::Result<Loaded> {
+        self.clone().with_library(library).load()
+    }
+
     /// Import valid choices from the picker's legacy file once.
     pub fn import_recording_choices_once(&self, library: &Path) -> io::Result<Loaded> {
         self.mutate(|snapshot| {
             if snapshot.has(PICKER_IMPORTED) {
                 return Ok(());
             }
-            if let Some(bytes) = snapshot.read_source(library.join("record-choices.txt"))? {
-                let old =
-                    mdcap_model::picker::saved_choices_from_text(&String::from_utf8_lossy(bytes));
-                let mut settings = snapshot.view.loaded.settings.clone();
-                let mut explicit = Vec::new();
-                macro_rules! import {
-                    ($name:literal, $marker:literal, $member:ident, $value:expr) => {
-                        if let Some(value) = $value
-                            && !snapshot.has($name)
-                            && !snapshot.has($marker)
-                        {
-                            settings.recording.$member = value;
-                            explicit.push($name);
-                        }
-                    };
-                }
-                if let Some(codec) = old.codec
-                    && !snapshot.has("record_codec")
-                {
-                    settings.recording.codec = codec;
-                    explicit.push("record_codec");
-                }
-                if let Some(keep_hdr) = old.keep_hdr
-                    && !snapshot.has("record_hdr")
-                {
-                    settings.recording.keep_hdr = keep_hdr;
-                    explicit.push("record_hdr");
-                }
-                import!(
-                    "record_rate",
-                    "legacy_edited_rate",
-                    frame_rate,
-                    old.frame_rate
-                );
-                import!("record_pointer", "legacy_edited_cursor", cursor, old.cursor);
-                import!(
-                    "record_countdown",
-                    "legacy_edited_countdown",
-                    countdown,
-                    old.countdown
-                );
-                import!(
-                    "record_sound",
-                    "legacy_edited_sound",
-                    sound,
-                    old.sound.map(|sound| {
-                        if sound == Sound::System {
-                            RecordingSound::System
-                        } else {
-                            RecordingSound::Off
-                        }
-                    })
-                );
-                snapshot.apply(&settings, &explicit)?;
-            }
+            let (settings, fields) = legacy_choices(snapshot, library)?;
+            snapshot.apply(&settings, &fields)?;
             snapshot.replace(PICKER_IMPORTED, "true")
         })
     }
@@ -296,6 +654,36 @@ impl Store {
     /// Read, edit and commit under one interprocess lock.
     pub fn update(&self, edit: impl FnOnce(&mut Settings)) -> io::Result<Loaded> {
         self.update_resetting(&[], edit)
+    }
+
+    /// Commit a validated edit or leave the original bytes in place on error.
+    pub fn try_update(
+        &self,
+        edit: impl FnOnce(&mut Settings) -> io::Result<()>,
+    ) -> io::Result<Loaded> {
+        self.mutate_when(|snapshot| {
+            let mut settings = snapshot.view.loaded.settings.clone();
+            edit(&mut settings)?;
+            if settings == snapshot.view.loaded.settings {
+                return Ok(false);
+            }
+            snapshot.apply(&settings, &[])?;
+            Ok(true)
+        })
+    }
+
+    /// Commit an explicit edit to one field, including replacing a damaged value
+    /// or masking a legacy value with its current schema default.
+    pub fn try_update_setting(
+        &self,
+        field: &str,
+        edit: impl FnOnce(&mut Settings) -> io::Result<()>,
+    ) -> io::Result<Loaded> {
+        self.mutate(|snapshot| {
+            let mut settings = snapshot.view.loaded.settings.clone();
+            edit(&mut settings)?;
+            snapshot.apply(&settings, &[field])
+        })
     }
 
     /// Persist the named fields even if their typed values remain the same.
@@ -313,10 +701,29 @@ impl Store {
     }
 
     fn mutate(&self, edit: impl FnOnce(&mut Snapshot) -> io::Result<()>) -> io::Result<Loaded> {
-        fs::create_dir_all(&self.dir)?;
+        self.mutate_when(|snapshot| {
+            edit(snapshot)?;
+            Ok(true)
+        })
+    }
+
+    fn mutate_when(
+        &self,
+        edit: impl FnOnce(&mut Snapshot) -> io::Result<bool>,
+    ) -> io::Result<Loaded> {
+        self.transaction(|snapshot| Ok(edit(snapshot)?))
+            .map_err(io::Error::from)
+    }
+
+    /// Read, edit and replace the file under the interprocess writers' lock, waiting for
+    /// another writer only for a bounded time.
+    fn transaction(
+        &self,
+        edit: impl FnOnce(&mut Snapshot) -> Result<bool, EditError>,
+    ) -> Result<Loaded, EditError> {
         let identity = store_identity(&self.dir)?;
         let _active = WriteGuard::enter(&identity)?;
-        let _lock = platform::Lock::acquire(&identity)?;
+        let _lock = platform::Lock::acquire(&identity, WRITE_WAIT_MS)?;
         let mut snapshot = self.read_snapshot()?;
         let version = snapshot.view.version.as_ref().copied().map_err(|reason| {
             io::Error::new(
@@ -324,15 +731,19 @@ impl Store {
                 format!("settings are read-only: {reason}"),
             )
         })?;
-        edit(&mut snapshot)?;
+        if !edit(&mut snapshot)? {
+            return Ok(snapshot.view.loaded);
+        }
         if version < VERSION {
             snapshot.replace("version", &VERSION.to_string())?;
         }
         let bytes = snapshot.document.bytes();
         if snapshot.original.bytes.as_deref() != Some(&bytes) {
+            fs::create_dir_all(&self.dir)?;
             atomic_write(&snapshot.original, &snapshot.sources, &bytes)?;
         }
         let mut loaded = decode(&snapshot.document).loaded;
+        loaded.present = true;
         if version < VERSION {
             loaded
                 .warnings
@@ -343,13 +754,21 @@ impl Store {
 
     fn read_snapshot(&self) -> io::Result<Snapshot> {
         let original = FileRevision::read(self.path())?;
-        let document = Document::parse(original.bytes.as_deref().unwrap_or(b"version=1\n"));
+        // A missing file states nothing, so nothing is decided; only a contained store has
+        // defaults for it, and a first write puts them in the file as explicit records.
+        let absent: &[u8] = if self.contained {
+            CONTAINED_SEED
+        } else {
+            b"version=1\n"
+        };
+        let document = Document::parse(original.bytes.as_deref().unwrap_or(absent));
         let view = decode(&document);
         let mut snapshot = Snapshot {
             original,
             sources: Vec::new(),
             document,
             view,
+            legacy: Vec::new(),
         };
         if (snapshot.original.bytes.is_none() || snapshot.view.version == Ok(0))
             && !snapshot.has("keys")
@@ -359,12 +778,20 @@ impl Store {
             snapshot.replace("keys", &encoded)?;
             snapshot.view = decode(&snapshot.document);
         }
+        snapshot.view.loaded.present = snapshot.original.bytes.is_some();
+        if let Some(library) = &self.library
+            && snapshot.view.loaded.verified
+            && !snapshot.has(PICKER_IMPORTED)
+        {
+            let (settings, fields) = legacy_choices(&mut snapshot, library)?;
+            snapshot.view.loaded.settings = settings;
+            snapshot.legacy = fields;
+        }
         Ok(snapshot)
     }
 
     /// An OS directory-change handle, suitable for an existing Windows wait loop.
     pub fn watch(&self) -> io::Result<Watcher> {
-        fs::create_dir_all(&self.dir)?;
         platform::watch(&self.dir)
     }
 
@@ -407,6 +834,67 @@ impl Reload {
     }
 }
 
+fn legacy_choices(
+    snapshot: &mut Snapshot,
+    library: &Path,
+) -> io::Result<(Settings, Vec<&'static str>)> {
+    if let Some(bytes) = snapshot.read_source(library.join("record-choices.txt"))? {
+        let old = mdcap_model::picker::saved_choices_from_text(&String::from_utf8_lossy(bytes));
+        let mut settings = snapshot.view.loaded.settings.clone();
+        let mut explicit = Vec::new();
+        macro_rules! import {
+            ($name:literal, $marker:literal, $member:ident, $value:expr) => {
+                if let Some(value) = $value
+                    && !snapshot.has($name)
+                    && !snapshot.has($marker)
+                {
+                    settings.recording.$member = value;
+                    explicit.push($name);
+                }
+            };
+        }
+        if let Some(codec) = old.codec
+            && !snapshot.has("record_codec")
+        {
+            settings.recording.codec = codec;
+            explicit.push("record_codec");
+        }
+        if let Some(keep_hdr) = old.keep_hdr
+            && !snapshot.has("record_hdr")
+        {
+            settings.recording.keep_hdr = keep_hdr;
+            explicit.push("record_hdr");
+        }
+        import!(
+            "record_rate",
+            "legacy_edited_rate",
+            frame_rate,
+            old.frame_rate
+        );
+        import!("record_pointer", "legacy_edited_cursor", cursor, old.cursor);
+        import!(
+            "record_countdown",
+            "legacy_edited_countdown",
+            countdown,
+            old.countdown
+        );
+        import!(
+            "record_sound",
+            "legacy_edited_sound",
+            sound,
+            old.sound.map(|sound| {
+                if sound == Sound::System {
+                    RecordingSound::System
+                } else {
+                    RecordingSound::Off
+                }
+            })
+        );
+        return Ok((settings, explicit));
+    }
+    Ok((snapshot.view.loaded.settings.clone(), Vec::new()))
+}
+
 fn escape(s: &str) -> String {
     escape_bytes(s.as_bytes())
 }
@@ -446,6 +934,73 @@ fn unescape_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn rewrite_key_rows(raw: &[u8], previous: &KeyTable, next: &KeyTable) -> String {
+    let previous = previous.rows();
+    let next = next.rows();
+    let prefix = previous
+        .iter()
+        .zip(next)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = previous[prefix..]
+        .iter()
+        .rev()
+        .zip(next[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_end = previous.len() - suffix;
+    let replacements = &next[prefix..next.len() - suffix];
+    let mut result = Vec::with_capacity(raw.len());
+    let mut row = 0;
+    let mut written = 0;
+    for line in raw.split_inclusive(|byte| *byte == b'\n') {
+        let content = Document::content(line);
+        let split = content
+            .iter()
+            .position(|byte| *byte == b'#')
+            .unwrap_or(content.len());
+        let binding = &content[..split];
+        if !std::str::from_utf8(binding)
+            .is_ok_and(|text| mdcap_model::keytable::Row::parse(text.trim()).is_ok())
+        {
+            result.extend(line);
+            continue;
+        }
+        if row == old_end {
+            for replacement in &replacements[written..] {
+                result.extend(replacement.to_text().bytes().chain(*b"\n"));
+            }
+            written = replacements.len();
+        }
+        if (prefix..old_end).contains(&row) {
+            if let Some(replacement) = replacements.get(written) {
+                let begin = binding
+                    .iter()
+                    .position(|byte| !byte.is_ascii_whitespace())
+                    .unwrap_or(split);
+                let end = binding
+                    .iter()
+                    .rposition(|byte| !byte.is_ascii_whitespace())
+                    .map_or(split, |pos| pos + 1);
+                result.extend(&line[..begin]);
+                result.extend(replacement.to_text().bytes());
+                result.extend(&line[end..]);
+                written += 1;
+            }
+        } else {
+            result.extend(line);
+        }
+        row += 1;
+    }
+    for replacement in &replacements[written..] {
+        if !result.is_empty() && !result.ends_with(b"\n") {
+            result.push(b'\n');
+        }
+        result.extend(replacement.to_text().bytes().chain(*b"\n"));
+    }
+    escape_bytes(&result)
+}
+
 fn parse_keys(bytes: &[u8], warnings: &mut Vec<String>) -> KeyTable {
     let parsed = match std::str::from_utf8(bytes) {
         Ok(text) => KeyTable::parse(text),
@@ -482,9 +1037,19 @@ fn parse_keys(bytes: &[u8], warnings: &mut Vec<String>) -> KeyTable {
 fn validate_edits(s: &Settings, changes: &BTreeMap<&str, String>) -> io::Result<()> {
     for name in changes.keys() {
         let invalid = match *name {
-            "filename_template" => s.folder_copy.filename_template.is_empty(),
-            "screenshots_folder" => s.folder_copy.screenshots_folder.as_deref() == Some(""),
-            "recordings_folder" => s.folder_copy.recordings_folder.as_deref() == Some(""),
+            "filename_template" => {
+                !mdcap_model::names::valid_template(&s.folder_copy.filename_template)
+            }
+            "screenshots_folder" => s
+                .folder_copy
+                .screenshots_folder
+                .as_ref()
+                .is_some_and(|path| folder_override(path.clone()).flatten().is_none()),
+            "recordings_folder" => s
+                .folder_copy
+                .recordings_folder
+                .as_ref()
+                .is_some_and(|path| folder_override(path.clone()).flatten().is_none()),
             "picture_quality" => s.picture_quality.is_some_and(|q| q > 100),
             "presets" => s.presets.iter().any(|p| !valid_preset(p)),
             "keys" => {
@@ -535,9 +1100,10 @@ fn encode_changes(
     explicit: &[&str],
 ) -> BTreeMap<&'static str, String> {
     let mut fields = BTreeMap::new();
+    let all = explicit.contains(&"*");
     macro_rules! put {
         ($name:literal, $($member:ident).+, $value:expr) => {
-            if before.$($member).+ != s.$($member).+ || explicit.contains(&$name) {
+            if before.$($member).+ != s.$($member).+ || explicit.contains(&$name) || all {
                 fields.insert($name, escape(&$value.to_string()));
             }
         };
@@ -715,7 +1281,9 @@ fn encode_changes(
 fn decode(document: &Document) -> View {
     let mut values = BTreeMap::new();
     let mut warnings = Vec::new();
+    let mut malformed_record = false;
     let mut doubts = Vec::new();
+    let mut duplicates = BTreeSet::new();
     for (index, record) in document.records().iter().enumerate() {
         let content = Document::content(record);
         if Document::is_comment_or_blank(content) {
@@ -726,15 +1294,21 @@ fn decode(document: &Document) -> View {
         }
         match Document::name(record) {
             Some(name) => {
-                if let Ok(name) = std::str::from_utf8(name)
-                    && values
+                if let Ok(name) = std::str::from_utf8(name) {
+                    if values
                         .insert(name, Document::value(record, name.len()))
                         .is_some()
-                {
-                    doubts.push(format!("{name} is set more than once"));
+                    {
+                        duplicates.insert(name);
+                    }
+                } else {
+                    malformed_record = true;
                 }
             }
-            None => warnings.push(format!("line {}: expected name=value", index + 1)),
+            None => {
+                malformed_record = true;
+                warnings.push(format!("line {}: expected name=value", index + 1));
+            }
         }
     }
     let mut known = PICKER_MARKERS.to_vec();
@@ -803,17 +1377,17 @@ fn decode(document: &Document) -> View {
     );
     field!(
         "screenshots_folder",
-        |v: String| Some(if v.is_empty() { None } else { Some(v) }),
+        folder_override,
         s.folder_copy.screenshots_folder
     );
     field!(
         "recordings_folder",
-        |v: String| Some(if v.is_empty() { None } else { Some(v) }),
+        folder_override,
         s.folder_copy.recordings_folder
     );
     field!(
         "filename_template",
-        |v: String| if v.is_empty() { None } else { Some(v) },
+        |v: String| mdcap_model::names::valid_template(&v).then_some(v),
         s.folder_copy.filename_template
     );
     field!(
@@ -920,6 +1494,17 @@ fn decode(document: &Document) -> View {
     );
     boolean!("start_with_windows", s.start_with_windows);
     boolean!("check_updates_at_start", s.check_updates_at_start);
+    invalid.extend(
+        known
+            .iter()
+            .copied()
+            .filter(|name| duplicates.contains(name)),
+    );
+    warnings.extend(
+        duplicates
+            .iter()
+            .map(|name| format!("{name} is set more than once")),
+    );
     let version = document.writable_version(&known).and_then(|version| {
         if version > VERSION {
             Err(format!("unsupported settings schema version {version}"))
@@ -938,10 +1523,20 @@ fn decode(document: &Document) -> View {
         Ok(0) => warnings.push("settings schema version 0 will migrate on the next write".into()),
         Ok(_) => {}
     }
+    let stated = known
+        .iter()
+        .copied()
+        .filter(|name| values.contains_key(name))
+        .collect();
     View {
         loaded: Loaded {
             settings: s,
             warnings,
+            present: true,
+            verified: version.is_ok() && !malformed_record && !duplicates.contains("version"),
+            invalid: invalid.clone(),
+            stated,
+            doubts: doubts.clone(),
         },
         version,
         invalid,
@@ -1041,12 +1636,12 @@ mod platform {
         Win32::{
             Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
             Storage::FileSystem::{
-                FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-                FindCloseChangeNotification, FindFirstChangeNotificationW,
-                FindNextChangeNotification, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-                MoveFileExW,
+                FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+                FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification,
+                FindFirstChangeNotificationW, FindNextChangeNotification,
+                MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
             },
-            System::Threading::{CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject},
+            System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
         },
         core::PCWSTR,
     };
@@ -1058,7 +1653,7 @@ mod platform {
     }
     pub struct Lock(HANDLE);
     impl Lock {
-        pub fn acquire(identity: &str) -> io::Result<Self> {
+        pub fn acquire(identity: &str, timeout_ms: u32) -> io::Result<Self> {
             let mut hash = 0xcbf29ce484222325u64;
             for b in identity.bytes() {
                 hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
@@ -1068,12 +1663,20 @@ mod platform {
             let handle =
                 unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }.map_err(error)?;
             // SAFETY: handle is a valid mutex, held until Lock is dropped on this thread.
-            let result = unsafe { WaitForSingleObject(handle, INFINITE) };
+            let result = unsafe { WaitForSingleObject(handle, timeout_ms) };
             if result != WAIT_OBJECT_0 && result != WAIT_ABANDONED {
+                let error = if result == WAIT_TIMEOUT {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "The settings are being saved by another mdcap process. Try again.",
+                    )
+                } else {
+                    io::Error::last_os_error()
+                };
                 unsafe {
                     let _ = CloseHandle(handle);
                 }
-                return Err(io::Error::last_os_error());
+                return Err(error);
             }
             Ok(Self(handle))
         }
@@ -1099,42 +1702,79 @@ mod platform {
         }
         .map_err(error)
     }
-    pub fn watch(dir: &Path) -> io::Result<Watcher> {
-        let dir = wide(dir.as_os_str());
-        // SAFETY: the path is terminated; the returned notification handle is owned by Watcher.
-        let handle = unsafe {
-            FindFirstChangeNotificationW(
-                PCWSTR(dir.as_ptr()),
-                false,
-                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
-            )
+    fn nearest_directory(target: &Path) -> io::Result<PathBuf> {
+        for ancestor in target.ancestors() {
+            if ancestor.is_dir() {
+                return Ok(ancestor.into());
+            }
         }
-        .map_err(error)?;
-        Ok(Watcher(handle))
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "No settings directory can be watched",
+        ))
     }
-    /// Directory change notification; rearm before reloading to avoid missing an intervening edit.
-    pub struct Watcher(HANDLE);
+
+    fn open_watch(target: &Path, dir: &Path) -> io::Result<HANDLE> {
+        let path = wide(dir.as_os_str());
+        let filter = if dir == target {
+            FILE_NOTIFY_CHANGE_FILE_NAME
+                | FILE_NOTIFY_CHANGE_LAST_WRITE
+                | FILE_NOTIFY_CHANGE_DIR_NAME
+        } else {
+            FILE_NOTIFY_CHANGE_DIR_NAME
+        };
+        // SAFETY: the path is terminated and the notification handle is owned by the caller.
+        unsafe { FindFirstChangeNotificationW(PCWSTR(path.as_ptr()), false, filter) }.map_err(error)
+    }
+
+    pub fn watch(dir: &Path) -> io::Result<Watcher> {
+        let watched = nearest_directory(dir)?;
+        Ok(Watcher {
+            handle: std::cell::Cell::new(open_watch(dir, &watched)?),
+            watched: RefCell::new(watched),
+            target: dir.to_owned(),
+        })
+    }
+
+    /// Watch an existing directory without creating it. Follow the intended directory
+    /// as its ancestors appear, or reattach to a parent after a rename.
+    pub struct Watcher {
+        handle: std::cell::Cell<HANDLE>,
+        watched: RefCell<PathBuf>,
+        target: PathBuf,
+    }
     impl Watcher {
         pub fn raw_handle(&self) -> isize {
-            self.0.0 as isize
+            self.handle.get().0 as isize
         }
         pub fn wait(&self, timeout_ms: u32) -> io::Result<bool> {
             // SAFETY: the handle stays valid for the lifetime of self.
-            match unsafe { WaitForSingleObject(self.0, timeout_ms) } {
+            match unsafe { WaitForSingleObject(self.handle.get(), timeout_ms) } {
                 WAIT_OBJECT_0 => Ok(true),
                 WAIT_TIMEOUT => Ok(false),
                 _ => Err(io::Error::last_os_error()),
             }
         }
         pub fn rearm(&self) -> io::Result<()> {
+            let current = nearest_directory(&self.target)?;
+            if current != *self.watched.borrow() {
+                let handle = open_watch(&self.target, &current)?;
+                let old = self.handle.replace(handle);
+                // SAFETY: the old handle is no longer used by this watcher.
+                unsafe {
+                    let _ = FindCloseChangeNotification(old);
+                }
+                *self.watched.borrow_mut() = current;
+                return Ok(());
+            }
             // SAFETY: self owns a valid notification handle.
-            unsafe { FindNextChangeNotification(self.0) }.map_err(error)
+            unsafe { FindNextChangeNotification(self.handle.get()) }.map_err(error)
         }
     }
     impl Drop for Watcher {
         fn drop(&mut self) {
             unsafe {
-                let _ = FindCloseChangeNotification(self.0);
+                let _ = FindCloseChangeNotification(self.handle.get());
             }
         }
     }
@@ -1147,7 +1787,7 @@ mod platform {
     use super::*;
     pub struct Lock;
     impl Lock {
-        pub fn acquire(_: &str) -> io::Result<Self> {
+        pub fn acquire(_: &str, _: u32) -> io::Result<Self> {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "settings store requires Windows",
@@ -1279,7 +1919,7 @@ mod tests {
                 s.screenshot_after = ScreenshotAfter::Quiet;
                 s.windows_key_takeover = true;
                 s.folder_copy.mode = FolderCopyMode::Explicit;
-                s.folder_copy.screenshots_folder = Some("C:\\resim\n%Türkçe".into());
+                s.folder_copy.screenshots_folder = Some("C:\\resim\\%Türkçe".into());
                 s.folder_copy.recordings_folder = Some("D:\\clips".into());
                 s.folder_copy.filename_template = "{title}%".into();
                 s.picture_format = PictureFormat::Avif;
@@ -1341,6 +1981,69 @@ mod tests {
                 .contains("nonsense")
         );
     }
+    #[test]
+    fn a_picker_read_preserves_legacy_bytes_and_does_not_create_settings() {
+        let fixture = Fixture::new();
+        let store = Store::new(fixture.0.join("settings"));
+        fs::write(
+            fixture.0.join("record-choices.txt"),
+            "frame_rate=120\nsound=system\n",
+        )
+        .unwrap();
+        let _watch = store.watch().unwrap();
+        let loaded = store.load_recording_choices(&fixture.0).unwrap();
+        assert_eq!(loaded.settings.recording.frame_rate, FrameRate::Fps120);
+        assert_eq!(loaded.settings.recording.sound, RecordingSound::System);
+        assert!(!store.path().parent().unwrap().exists());
+    }
+
+    #[test]
+    fn damaged_fields_retain_last_good_values_and_never_authorize_registry_or_copy() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        fs::write(
+            store.path(),
+            "version=1\nwindows_key_takeover=false\nstart_with_windows=false\nfolder_copy=off\n",
+        )
+        .unwrap();
+        let good = store.load().unwrap().settings;
+        fs::write(store.path(), "version=1\nwindows_key_takeover=bad\nstart_with_windows=bad\nfolder_copy=bad\nscreenshots_folder=relative\ntheme=dark\n").unwrap();
+        let damaged = store.load().unwrap();
+        for field in [
+            "windows_key_takeover",
+            "start_with_windows",
+            "folder_copy",
+            "screenshots_folder",
+        ] {
+            assert!(!damaged.trusted(field), "{field}");
+        }
+        let effective = damaged.effective(Some(&good));
+        assert!(!effective.windows_key_takeover && !effective.start_with_windows);
+        assert_eq!(effective.folder_copy.mode, FolderCopyMode::Off);
+        assert_eq!(effective.theme, Theme::Dark);
+        fs::remove_file(store.path()).unwrap();
+        assert!(!store.load().unwrap().present());
+    }
+
+    #[test]
+    fn changing_one_hotkey_keeps_other_raw_rows_and_comments() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        fs::write(store.path(), "version=1\nkeys=%23%20preamble%0d%0a%20%20F5 = select  %23 keep%0d%0aF6 = window %23 second%0a").unwrap();
+        store
+            .try_update(|settings| {
+                assert!(settings.keys.set(1, Row::parse("F7 = window").unwrap()));
+                Ok(())
+            })
+            .unwrap();
+        let file = fs::read_to_string(store.path()).unwrap();
+        let raw = unescape(file.lines().nth(1).unwrap().strip_prefix("keys=").unwrap()).unwrap();
+        assert_eq!(
+            raw,
+            "# preamble\r\n  F5 = select  # keep\r\nF7 = window # second\n"
+        );
+    }
+
     #[test]
     fn imports_legacy_picker_choices_only_once() {
         let f = Fixture::new();
@@ -1516,11 +2219,11 @@ mod tests {
         let loaded = store.load().unwrap();
         assert_eq!(loaded.warnings.len(), 5);
         assert_eq!(fs::read(store.path()).unwrap(), raw);
-        store.update(|s| s.start_with_windows = false).unwrap();
+        store.update(|s| s.start_with_windows = true).unwrap();
         let before_reset = fs::read(store.path()).unwrap();
         assert_eq!(
             before_reset,
-            [raw.as_slice(), b"start_with_windows=false\n"].concat()
+            [raw.as_slice(), b"start_with_windows=true\n"].concat()
         );
 
         let err = store.update(|s| s.theme = Theme::Dark).unwrap_err();
@@ -1540,7 +2243,7 @@ mod tests {
         );
         let result = fs::read(store.path()).unwrap();
         assert!(result.ends_with(
-            b"theme=dark\nrecord_rate=60\nexclude_pins=\xff\nstart_with_windows=false\n"
+            b"theme=dark\nrecord_rate=60\nexclude_pins=\xff\nstart_with_windows=true\n"
         ));
     }
 
@@ -2056,10 +2759,10 @@ mod tests {
         assert_eq!(updated.settings, store.load().unwrap().settings);
     }
     #[test]
-    fn reload_waits_off_thread_and_completes_after_writer_releases() {
+    fn a_reader_never_waits_for_a_writer_and_a_second_writer_waits_a_bounded_time() {
         let f = Fixture::new();
         let store = f.store();
-        store.load().unwrap();
+        store.update(|s| s.theme = Theme::Light).unwrap();
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let writer = store.clone();
@@ -2073,11 +2776,308 @@ mod tests {
                 .unwrap()
         });
         held_rx.recv().unwrap();
-        let reload = store.begin_reload().unwrap();
-        assert!(!reload.is_finished());
+        // The writer holds the store's lock for as long as it likes (a suspended process
+        // does the same). A reader still returns at once, with the last whole revision.
+        let started = std::time::Instant::now();
+        assert_eq!(store.load().unwrap().settings.theme, Theme::Light);
+        assert_eq!(
+            store
+                .begin_reload()
+                .unwrap()
+                .finish()
+                .unwrap()
+                .settings
+                .theme,
+            Theme::Light
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // Another writer gives up after its bounded wait and changes nothing.
+        let second = store.clone();
+        let blocked = std::thread::spawn(move || second.update(|s| s.backdrop = Backdrop::Off))
+            .join()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(blocked.kind(), io::ErrorKind::TimedOut);
         release_tx.send(()).unwrap();
         thread.join().unwrap();
-        assert_eq!(reload.finish().unwrap().settings.theme, Theme::Dark);
+        let after = store.load().unwrap().settings;
+        assert_eq!(after.theme, Theme::Dark);
+        assert_eq!(after.backdrop, Backdrop::Acrylic);
+    }
+
+    #[test]
+    fn an_omitted_misspelt_or_damaged_safety_field_is_not_a_decision() {
+        let f = Fixture::new();
+        let store = f.store();
+        // No file at all: nothing is decided and the typed view holds the inert values.
+        let none = store.load().unwrap();
+        assert_eq!((none.takeover(), none.start_with_windows()), (None, None));
+        assert!(none.folder_copy(false).is_err() && none.folder_copy(true).is_err());
+        assert_eq!(none.settings.folder_copy.mode, FolderCopyMode::Off);
+        assert!(!none.settings.windows_key_takeover && !none.settings.start_with_windows);
+
+        for text in [
+            // Astra H1: one letter dropped from each name, the header intact.
+            "version=1\nfolder_cop=off\nwindows_key_takeove=false\nstart_with_window=false\n",
+            // An editor paused after writing only the header.
+            "version=1\n",
+            "version=1\nfolder_copy=sometimes\nwindows_key_takeover=yes\nstart_with_windows=1\n",
+            "version=1\nfolder_copy=all\nfolder_copy=off\nwindows_key_takeover=true\n\
+             windows_key_takeover=true\nstart_with_windows=true\nstart_with_windows=true\n",
+            "folder_copy=all\nwindows_key_takeover=true\nstart_with_windows=true\n",
+            "version=7\nfolder_copy=all\nwindows_key_takeover=true\nstart_with_windows=true\n",
+        ] {
+            fs::write(store.path(), text).unwrap();
+            let loaded = store.load().unwrap();
+            assert_eq!(loaded.takeover(), None, "{text}");
+            assert_eq!(loaded.start_with_windows(), None, "{text}");
+            assert!(loaded.folder_copy(false).is_err(), "{text}");
+            assert!(loaded.folder_copy(true).is_err(), "{text}");
+            for field in SAFETY_FIELDS {
+                assert!(loaded.undecided_reason(field).is_some(), "{text}");
+            }
+        }
+
+        fs::write(
+            store.path(),
+            "version=1\nfolder_copy=explicit\nwindows_key_takeover=false\nstart_with_windows=true\n",
+        )
+        .unwrap();
+        let decided = store.load().unwrap();
+        assert_eq!(decided.takeover(), Some(false));
+        assert_eq!(decided.start_with_windows(), Some(true));
+        assert_eq!(
+            decided.folder_copy(false).unwrap().mode,
+            FolderCopyMode::Explicit
+        );
+        // A folder the file does not state is the system default only without unknown names.
+        fs::write(
+            store.path(),
+            "version=1\nfolder_copy=all\nrecordings_foldr=E:\\Captures\n",
+        )
+        .unwrap();
+        let doubtful = store.load().unwrap();
+        assert!(doubtful.folder_copy(true).is_err());
+        fs::write(
+            store.path(),
+            "version=1\nfolder_copy=all\nrecordings_folder=E:\\Captures\nrecordings_foldr=x\n",
+        )
+        .unwrap();
+        assert!(store.load().unwrap().folder_copy(true).is_ok());
+        fs::write(
+            store.path(),
+            "version=1\nfolder_copy=all\nrecordings_folder=relative\n",
+        )
+        .unwrap();
+        let damaged = store.load().unwrap();
+        assert!(damaged.folder_copy(true).is_err());
+        assert!(damaged.folder_copy(false).is_ok());
+    }
+
+    #[test]
+    fn only_a_profile_never_used_gets_the_new_installation_choices_and_as_records() {
+        let f = Fixture::new();
+        let store = f.store();
+        // Earlier mdcap state the caller found: nothing is written or decided.
+        assert!(!store.initialize_fresh_install(true, Some(true)).unwrap());
+        assert!(!store.path().exists());
+        // A legacy key table is earlier state too.
+        fs::write(f.0.join("keys.txt"), "F1 = select\n").unwrap();
+        assert!(!store.initialize_fresh_install(false, None).unwrap());
+        assert!(!store.path().exists());
+        assert_eq!(store.load().unwrap().start_with_windows(), None);
+        fs::remove_file(f.0.join("keys.txt")).unwrap();
+
+        // The installer's answer to "start at sign-in" is part of the first file.
+        assert!(store.initialize_fresh_install(false, Some(false)).unwrap());
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.takeover(), Some(true));
+        assert_eq!(loaded.start_with_windows(), Some(false));
+        assert_eq!(loaded.folder_copy(true).unwrap().mode, FolderCopyMode::All);
+        let text = fs::read_to_string(store.path()).unwrap();
+        for record in [
+            "folder_copy=all\n",
+            "windows_key_takeover=true\n",
+            "start_with_windows=false\n",
+        ] {
+            assert!(text.contains(record), "{text}");
+        }
+        // A second call never replaces an existing file, however little it holds.
+        fs::write(store.path(), "version=1\n").unwrap();
+        assert!(!store.initialize_fresh_install(false, Some(true)).unwrap());
+        assert_eq!(fs::read(store.path()).unwrap(), b"version=1\n");
+        // An ordinary edit of such a file decides nothing it does not name.
+        store.update(|s| s.theme = Theme::Dark).unwrap();
+        let edited = store.load().unwrap();
+        assert_eq!(
+            (edited.takeover(), edited.start_with_windows()),
+            (None, None)
+        );
+        assert!(edited.folder_copy(false).is_err());
+    }
+
+    #[test]
+    fn a_named_run_keeps_its_defaults_when_its_first_write_creates_the_file() {
+        let f = Fixture::new();
+        let store = Store::for_run(Some(&f.0), Some("case")).unwrap();
+        assert!(store.contained());
+        let absent = store.load().unwrap();
+        assert!(!absent.present());
+        assert_eq!(absent.folder_copy(true).unwrap().mode, FolderCopyMode::All);
+        assert_eq!(absent.takeover(), Some(false));
+        assert_eq!(absent.start_with_windows(), Some(false));
+        // The picker saving one choice creates the file; the copy decision goes with it.
+        store.update(|s| s.recording.cursor = false).unwrap();
+        let created = store.load().unwrap();
+        assert!(created.present());
+        assert_eq!(created.folder_copy(true).unwrap().mode, FolderCopyMode::All);
+        assert!(!created.settings.recording.cursor);
+        // An existing file of a named run is held to the same rule as any other.
+        fs::write(store.path(), "version=1\ntheme=dark\n").unwrap();
+        assert!(store.load().unwrap().folder_copy(true).is_err());
+    }
+
+    #[test]
+    fn an_edit_against_a_file_that_disappeared_writes_nothing() {
+        let f = Fixture::new();
+        let store = f.store();
+        fs::write(
+            store.path(),
+            "version=1\nfolder_copy=off\nwindows_key_takeover=false\ntheme=light\n",
+        )
+        .unwrap();
+        let base = store.load().unwrap().baseline();
+        fs::remove_file(store.path()).unwrap();
+        let error = store
+            .edit(&base, &["theme"], |s| {
+                s.theme = Theme::Dark;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(error, EditError::Disappeared), "{error}");
+        assert!(!store.path().exists());
+        // Without its directory too.
+        fs::remove_dir_all(&f.0).unwrap();
+        assert!(matches!(
+            store.edit(&base, &["theme"], |s| {
+                s.theme = Theme::Dark;
+                Ok(())
+            }),
+            Err(EditError::Disappeared)
+        ));
+        assert!(!f.0.exists());
+        fs::create_dir_all(&f.0).unwrap();
+        // A draft made when no file existed may create one; it decides only what it names.
+        let none = store.load().unwrap().baseline();
+        store
+            .edit(&none, &["theme"], |s| {
+                s.theme = Theme::Dark;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(fs::read(store.path()).unwrap(), b"version=1\ntheme=dark\n");
+    }
+
+    #[test]
+    fn an_edit_applies_only_while_its_fields_still_hold_the_baseline() {
+        let f = Fixture::new();
+        let store = f.store();
+        fs::write(
+            store.path(),
+            "version=1\nrecordings_folder=D:\\one\ntheme=light\n",
+        )
+        .unwrap();
+        let base = store.load().unwrap().baseline();
+        // Another window changes the recording folder and something unrelated.
+        store
+            .update(|s| {
+                s.folder_copy.recordings_folder = Some("D:\\two".into());
+                s.backdrop = Backdrop::Mica;
+            })
+            .unwrap();
+        // The stale folder draft is refused; the newer folder stays.
+        let error = store
+            .edit(&base, &["recordings_folder"], |s| {
+                s.folder_copy.recordings_folder = Some("D:\\mine".into());
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, EditError::Changed("recordings_folder")),
+            "{error}"
+        );
+        // A draft of a field nobody else touched still applies, on top of the newer file.
+        let saved = store
+            .edit(&base, &["theme"], |s| {
+                s.theme = Theme::Dark;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(saved.settings.theme, Theme::Dark);
+        assert_eq!(saved.settings.backdrop, Backdrop::Mica);
+        assert_eq!(
+            saved.settings.folder_copy.recordings_folder.as_deref(),
+            Some("D:\\two")
+        );
+        // A field that was stated meanwhile, with the value the draft assumed, is a change
+        // too: confirming "off" over an explicit "off" someone else wrote is not the same act.
+        let base = store.load().unwrap().baseline();
+        store
+            .update_resetting(&["start_with_windows"], |s| s.start_with_windows = false)
+            .unwrap();
+        assert!(matches!(
+            store.edit(&base, &["start_with_windows"], |s| {
+                s.start_with_windows = true;
+                Ok(())
+            }),
+            Err(EditError::Changed("start_with_windows"))
+        ));
+        // An explicit edit writes the record even when the typed value is the same.
+        let base = store.load().unwrap().baseline();
+        fs::write(store.path(), "version=1\n").unwrap();
+        let base_undecided = store.load().unwrap().baseline();
+        assert_ne!(base, base_undecided);
+        let confirmed = store
+            .edit(&base_undecided, &["folder_copy"], |s| {
+                s.folder_copy.mode = FolderCopyMode::Off;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            confirmed.folder_copy(false).unwrap().mode,
+            FolderCopyMode::Off
+        );
+    }
+
+    #[test]
+    fn an_edit_is_validated_against_the_legacy_choices_the_page_shows() {
+        let f = Fixture::new();
+        let store = Store::new(f.0.join("settings")).with_library(&f.0);
+        fs::write(
+            f.0.join("record-choices.txt"),
+            "codec=hevc\nframe_rate=120\n",
+        )
+        .unwrap();
+        let shown = store.load().unwrap();
+        assert_eq!(shown.settings.recording.codec, Codec::Hevc);
+        let saved = store
+            .edit(&shown.baseline(), &["record_hdr"], |s| {
+                if s.recording.codec == Codec::H264 {
+                    return Err(io::Error::other("Choose AV1 or HEVC first"));
+                }
+                s.recording.keep_hdr = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(saved.settings.recording.keep_hdr);
+        // The file now states the codec the edit relied on, for readers without the library.
+        let plain = Store::new(f.0.join("settings")).load().unwrap().settings;
+        assert_eq!(plain.recording.codec, Codec::Hevc);
+        assert_eq!(plain.recording.frame_rate, FrameRate::Fps120);
+        assert!(plain.recording.keep_hdr);
+        // The legacy file is not read again after that.
+        fs::write(f.0.join("record-choices.txt"), "codec=av1\n").unwrap();
+        assert_eq!(store.load().unwrap().settings.recording.codec, Codec::Hevc);
     }
     #[test]
     fn subscribe_before_snapshot_and_rearm_before_reload_catches_writes() {

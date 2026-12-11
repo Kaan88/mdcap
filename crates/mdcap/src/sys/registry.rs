@@ -1,23 +1,27 @@
-//! Applying and undoing the key takeover in the registry, and restarting Explorer.
+//! The system edge of the journalled Windows settings: reading and writing values under
+//! `HKEY_CURRENT_USER`, the journal files, the mutex that serialises mdcap's processes, and
+//! restarting Explorer.
 //!
-//! The values and the backup format are [`crate::takeover`]'s. These functions are reached only
-//! from the tray menu after the user answered the message box, or from `--takeover` and
-//! `--restore` typed by the user. They were not run while this crate was built: they change the
-//! user's settings and need a person to check the result.
+//! What may be written, and when, is decided by [`crate::owned`] alone; nothing here chooses
+//! a value. None of it runs on the resident's message thread ([`super::settings`]).
 
-use std::path::Path;
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RRF_RT_ANY,
-    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+    RegDeleteKeyValueW, RegOpenKeyExW, RegQueryValueExW, RegSetKeyValueW,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 use windows::core::PCWSTR;
 
 use super::{Owned, wide};
-use crate::takeover::{self, Saved, Val};
+use crate::takeover::{self, Val};
 
 /// The value now, under `HKEY_CURRENT_USER`: absent, or why it could not be read
 /// ([`takeover::classify`] decides).
@@ -26,21 +30,40 @@ pub fn read(key: &str, value: &str) -> Result<Val, takeover::Unreadable> {
     let mut kind = REG_VALUE_TYPE(0);
     let mut buf = [0u8; 1024];
     let mut size = buf.len() as u32;
-    // SAFETY: the buffer and the size are ours; the strings outlive the call. RRF_RT_ANY so a
-    // value of another type is reported, not mistaken for absent.
-    let r = unsafe {
-        RegGetValueW(
+    // SAFETY: query the raw bytes without expanding strings or adding a terminator.
+    let status = unsafe {
+        let mut handle = HKEY::default();
+        let opened = RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(k.as_ptr()),
-            PCWSTR(v.as_ptr()),
-            RRF_RT_ANY,
-            Some(&mut kind),
-            Some(buf.as_mut_ptr().cast()),
-            Some(&mut size),
-        )
+            None,
+            KEY_QUERY_VALUE,
+            &mut handle,
+        );
+        if opened != ERROR_SUCCESS {
+            opened
+        } else {
+            let status = RegQueryValueExW(
+                handle,
+                PCWSTR(v.as_ptr()),
+                None,
+                Some(&mut kind),
+                Some(buf.as_mut_ptr()),
+                Some(&mut size),
+            );
+            let _ = RegCloseKey(handle);
+            status
+        }
     };
-    let len = (size as usize).min(buf.len());
-    takeover::classify(r.0, kind.0, &buf[..len])
+    let data = &buf[..(size as usize).min(buf.len())];
+    let value = takeover::classify(status.0, kind.0, data)?;
+    if let Val::Sz(text) = &value {
+        let canonical: Vec<u8> = wide(text).into_iter().flat_map(u16::to_le_bytes).collect();
+        if text.contains('\0') || data != canonical || text.contains(['\r', '\n', '\t']) {
+            return Err("REG_SZ cannot be backed up byte for byte".into());
+        }
+    }
+    Ok(value)
 }
 
 /// Set (or, for [`Val::Absent`], delete) a value under `HKEY_CURRENT_USER`.
@@ -94,84 +117,168 @@ pub fn current() -> Vec<Result<Val, takeover::Unreadable>> {
         .collect()
 }
 
-/// Save the old values to `backup`, then set the new ones. Refuses, changing nothing, when a
-/// backup exists (the keys are already taken) or when any value could not be read. The lines of
-/// the result say what was done.
-pub fn apply(backup: &Path) -> Result<Vec<String>, String> {
-    if backup.exists() {
-        return Err(format!(
-            "{} exists: the keys are already taken (give them back first)",
-            backup.display()
-        ));
+/// How long a worker waits for another mdcap process that is changing the Windows settings.
+pub const PROFILE_WAIT_MS: u32 = 2_000;
+
+/// Run `work` holding the mutex every mdcap process of this user takes before it reads or
+/// changes the journalled Windows settings. The wait is bounded and the system releases the
+/// mutex when its holder ends, so a suspended or killed holder costs a retry, never a hang.
+/// Never called on the resident's message thread.
+pub(super) fn with_profile_lock<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    use windows::Win32::{
+        Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0},
+        System::Threading::{CreateMutexW, WaitForSingleObject},
+    };
+    let sid = mdcap_recorder_ipc::current_user_sid().map_err(|error| error.to_string())?;
+    let name = wide(&format!("Global\\mdcap-windows-settings-{sid}"));
+    // SAFETY: the UTF-16 name is terminated and the handle is owned.
+    let mutex = Owned(
+        unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }.map_err(|e| e.to_string())?,
+    );
+    // An abandoned mutex is taken over: the journal says how far its last holder got.
+    match unsafe { WaitForSingleObject(mutex.raw(), PROFILE_WAIT_MS) } {
+        WAIT_OBJECT_0 | WAIT_ABANDONED => {}
+        _ => return Err("Windows settings are busy in another mdcap process".into()),
     }
-    let saved = takeover::plan_apply(&current())?;
-    if let Some(dir) = backup.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(backup, takeover::write_backup(&saved))
-        .map_err(|e| format!("could not save the backup: {e}"))?;
-    let mut done = vec![format!("saved the previous values to {}", backup.display())];
-    let mut failed = false;
-    for c in takeover::changes() {
-        match write(c.key, c.value, &c.new) {
-            Ok(()) => done.push(format!("set HKCU\\{}\\{} = {}", c.key, c.value, c.new.show())),
-            Err(e) => {
-                failed = true;
-                done.push(format!("FAILED HKCU\\{}\\{}: {e}", c.key, c.value));
+    struct Release(Owned);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            // SAFETY: the acquiring thread releases its own mutex.
+            unsafe {
+                let _ = windows::Win32::System::Threading::ReleaseMutex(self.0.raw());
             }
         }
     }
-    if failed { Err(done.join("
-")) } else { Ok(done) }
+    let _held = Release(mutex);
+    work()
 }
 
-/// The saved values in `backup`, refused when the file is missing, damaged or names a value the
-/// takeover does not change.
-pub fn saved(backup: &Path) -> Result<Vec<Saved>, String> {
-    let text = std::fs::read_to_string(backup).map_err(|_| {
-        format!(
-            "no backup at {}; to undo by hand:\n{}",
-            backup.display(),
-            takeover::manual_undo()
-        )
-    })?;
-    let (saved, bad) = takeover::read_backup(&text);
-    if !bad.is_empty() || !takeover::complete_backup(&saved) {
-        return Err(format!(
-            "the backup {} is damaged; to undo by hand:\n{}",
-            backup.display(),
-            takeover::manual_undo()
-        ));
+/// `HKEY_CURRENT_USER`, for [`crate::owned`].
+pub struct Hkcu;
+
+impl crate::owned::Registry for Hkcu {
+    fn read(&mut self, key: &str, value: &str) -> Result<Val, String> {
+        read(key, value)
     }
-    Ok(saved)
+    fn write(&mut self, key: &str, value: &str, data: &Val) -> Result<(), String> {
+        write(key, value, data)
+    }
 }
 
-/// Write the saved values back and remove the backup when all of them were written.
-pub fn restore(backup: &Path) -> Result<Vec<String>, String> {
-    let saved = saved(backup)?;
-    let mut done = Vec::new();
-    let mut failed = false;
-    for s in &saved {
-        match write(&s.key, &s.value, &s.old) {
-            Ok(()) => done.push(format!(
-                "restored HKCU\\{}\\{} = {}",
-                s.key,
-                s.value,
-                s.old.show()
-            )),
-            Err(e) => {
-                failed = true;
-                done.push(format!("FAILED HKCU\\{}\\{}: {e}", s.key, s.value));
-            }
+/// A journal of [`crate::owned`] in a file, replaced whole and flushed on every save.
+pub struct FileJournal {
+    path: PathBuf,
+    /// The marker an earlier build left beside its backup while giving the keys back.
+    legacy_restoring: Option<PathBuf>,
+}
+
+impl FileJournal {
+    /// The capture keys' journal. It keeps the backup's name, so the first format is found
+    /// where it was left and the uninstaller's check stays true.
+    pub fn takeover(backup: &Path) -> Self {
+        Self {
+            path: backup.to_owned(),
+            legacy_restoring: Some(backup.with_extension("restore")),
         }
     }
-    if failed {
-        return Err(done.join("\n"));
+
+    /// The `Run` entry's journal, beside the capture keys' one.
+    pub fn startup(backup: &Path) -> Self {
+        Self {
+            path: backup.with_file_name("startup-journal.txt"),
+            legacy_restoring: None,
+        }
     }
-    std::fs::remove_file(backup).map_err(|error| {
-        format!("The Windows keys were restored, but the backup {} could not be removed: {error}", backup.display())
-    })?;
-    Ok(done)
+}
+
+fn remove_if_present(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+impl crate::owned::JournalStore for FileJournal {
+    fn load(&mut self) -> Result<Option<String>, String> {
+        let text = match fs::read(&self.path) {
+            Ok(bytes) if bytes.len() > 64 * 1024 => {
+                return Err(format!("{} is too large", self.path.display()));
+            }
+            // Text that is not UTF-8 is no journal of any format: it reads as damaged.
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("{}: {error}", self.path.display())),
+        };
+        let restoring = match &self.legacy_restoring {
+            Some(marker) => marker
+                .try_exists()
+                .map_err(|error| format!("{}: {error}", marker.display()))?,
+            None => false,
+        };
+        Ok(Some(if restoring {
+            format!("{}\n{text}", takeover::LEGACY_RESTORING)
+        } else {
+            text
+        }))
+    }
+
+    fn save(&mut self, text: &str) -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+        let said = |error: std::io::Error| format!("{}: {error}", self.path.display());
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(said)?;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp = self
+            .path
+            .with_extension(format!("new-{}-{stamp}", std::process::id()));
+        let result = (|| -> Result<(), String> {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temp)
+                .map_err(said)?;
+            file.write_all(text.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(said)?;
+            drop(file);
+            let from: Vec<u16> = temp.as_os_str().encode_wide().chain([0]).collect();
+            let to: Vec<u16> = self.path.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: both paths are terminated; the source is a closed file of our own.
+            unsafe {
+                MoveFileExW(
+                    PCWSTR(from.as_ptr()),
+                    PCWSTR(to.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            }
+            .map_err(|error| format!("{}: {error}", self.path.display()))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+            return result;
+        }
+        // The journal now carries the step itself.
+        match &self.legacy_restoring {
+            Some(marker) => remove_if_present(marker),
+            None => Ok(()),
+        }
+    }
+
+    fn remove(&mut self) -> Result<(), String> {
+        remove_if_present(&self.path)?;
+        match &self.legacy_restoring {
+            Some(marker) => remove_if_present(marker),
+            None => Ok(()),
+        }
+    }
 }
 
 /// End the shell's Explorer process and make sure a new one starts.

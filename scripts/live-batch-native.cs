@@ -889,3 +889,63 @@ public static class LiveBatchInput {
         });
     }
 }
+
+public static class LiveBatchRegistry {
+    static readonly IntPtr User = new IntPtr(unchecked((int)0x80000001));
+    static readonly string[] Keys = {
+        @"Software\Microsoft\Windows\CurrentVersion\Run",
+        @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+        @"Control Panel\Keyboard"
+    };
+    static readonly string[] Names = {"mdcap", "DisabledHotkeys", "PrintScreenKeyForSnippingEnabled"};
+
+    public sealed class RawValue {
+        public bool Present;
+        public uint Kind;
+        public string Bytes;
+    }
+
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode)]
+    static extern int RegOpenKeyEx(IntPtr key, string subkey, int options, int access, out IntPtr result);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode)]
+    static extern int RegQueryValueEx(IntPtr key, string value, IntPtr reserved, out uint type, byte[] data, ref int size);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode)]
+    static extern int RegSetKeyValue(IntPtr key, string subkey, string value, uint type, byte[] data, int size);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode)]
+    static extern int RegDeleteKeyValue(IntPtr key, string subkey, string value);
+    [DllImport("advapi32.dll")]
+    static extern int RegCloseKey(IntPtr key);
+
+    static void Check(int result) { if (result != 0) throw new Win32Exception(result); }
+
+    public static RawValue Read(int index) {
+        IntPtr key;
+        int result = RegOpenKeyEx(User, Keys[index], 0, 1, out key);
+        if (result == 2) return new RawValue { Bytes = "" };
+        Check(result);
+        try {
+            uint kind;
+            int size = 0;
+            result = RegQueryValueEx(key, Names[index], IntPtr.Zero, out kind, null, ref size);
+            if (result == 2) return new RawValue { Bytes = "" };
+            Check(result);
+            if (size < 0 || size > 65536) throw new InvalidDataException("Unexpected registry value size");
+            var bytes = new byte[size];
+            result = RegQueryValueEx(key, Names[index], IntPtr.Zero, out kind, bytes, ref size);
+            if (result == 2) return new RawValue { Bytes = "" };
+            Check(result);
+            return new RawValue { Present = true, Kind = kind, Bytes = Convert.ToBase64String(bytes, 0, size) };
+        } finally { RegCloseKey(key); }
+    }
+
+    public static void Write(int index, bool present, uint kind, string text) {
+        if (!present) {
+            int result = RegDeleteKeyValue(User, Keys[index], Names[index]);
+            if (result != 2) Check(result);
+        } else {
+            byte[] bytes = Convert.FromBase64String(text);
+            if (bytes.Length > 65536) throw new InvalidDataException("Unexpected registry value size");
+            Check(RegSetKeyValue(User, Keys[index], Names[index], kind, bytes, bytes.Length));
+        }
+    }
+}

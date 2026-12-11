@@ -779,6 +779,8 @@ The original recording stays in the library; an export is a new file.
 ```
 %APPDATA%\mdcap\settings.txt    the toolkit's settings file layer
 %LOCALAPPDATA%\mdcap\
+  takeover-backup.txt          the journal of the two registry values of the Windows capture keys
+  startup-journal.txt          the journal of the Run entry (both: "Settings that reach outside the library")
   library\
     journal.txt                one line per event (added, changed, starred, removed); replayed at start
     2026\12\04\
@@ -841,7 +843,10 @@ The original recording stays in the library; an export is a new file.
     `mdcap-app clean --confirm-clock`, which records a fresh baseline in place of any stored
     one (also an unreadable one); nothing is trusted at once, the ten minutes still apply,
     and captures dated after the confirmed time are each kept until their own time has
-    passed. Not detectable from one computer: a clock that is wrong forwards and stays so
+    passed. It writes only into a library (a directory whose `journal.txt` is one plain file
+    with this version's header; anything else is refused with nothing written), and it
+    clears only a clock stop from the status: a pass that stopped for another reason keeps
+    its status and its reason. Not detectable from one computer: a clock that is wrong forwards and stays so
     for the whole hold, which reads exactly like a computer that was switched off.
   - *Protected:* the five newest captures, starred captures, captures younger than the minimum
     age, unfinished recordings, recordings that still owe their export, and every capture
@@ -853,7 +858,12 @@ The original recording stays in the library; an export is a new file.
     a screenshot the `region=` committed in that record, so a capture from before that field
     is never cleaned automatically); and every entry in it is a plain single-name file with
     exactly a name mdcap's writers use for that kind. Otherwise the capture is kept and named
-    in the report, and the pass goes on with the others.
+    in the report, and the pass goes on with the others. Those names are one list,
+    `mdcap_library::owned` (`SCREENSHOT`, `RECORDING`), which the writers take their file
+    names from and the cleaner and the discard take their allowlist from. **A new per-capture
+    file is added by adding its constant to that list**; a test writes a capture through
+    every writer and has cleanup delete it, so a writer with a name of its own fails there
+    and not in a user's library.
   - *Not managed:* a capture whose folder fails the ownership check will never be cleaned,
     so its bytes are not part of the size the limit applies to; the pass reports "not
     managed by cleanup: N captures, X GB". Folders still on disk that are named for a capture
@@ -890,16 +900,24 @@ The original recording stays in the library; an export is a new file.
   single-name file.
 - **Cleanup status for the interface:** every pass that has something to say writes the
   sealed `retention-status` in the library: when it ran, how it ended (`ok`, `deferred`,
-  `waiting`, `stopped`), the reason, and the counts (deleted, kept, not managed with bytes,
-  left-over folders, still over the limit, low disk). A pass that made way for foreground
-  work leaves the last status alone. `mdcap_library::retention::read_status(root)` reads
-  it without a lock. **Hook for the Settings page (branch `settings-ui`, not built here):**
-  when the status is `stopped`, Settings ▸ Library and the main window (beside the Repair
-  notice) show "Cleanup paused: <reason>"; `waiting` is shown as plain information, not as
-  a warning; the not-managed and left-over counts belong beside the library's size. When the
-  reason is the clock, the page offers "The clock is right", a dialog that shows the current
-  date and time and on yes runs `mdcap-app clean --confirm-clock` (or calls
-  `retention::confirm_clock`). Nothing in a library has to be deleted by hand.
+  `waiting`, `stopped`), the reason, the counts (deleted, kept, not managed with bytes,
+  left-over folders, still over the limit, low disk) and whether a stop is the clock's
+  (`clock`). A pass that made way for foreground work found nothing out, so it leaves what
+  the last pass found; it only counts itself in that status (`deferred`, with the time of
+  the first in `deferred_since`), so that cleanup which always has to hold off does not
+  read "ok". The next pass that runs starts the count again.
+  `mdcap_library::retention::read_status(root)` reads it without a lock (the first
+  format, without those three fields, still reads). **In Settings ▸ Library:** the three
+  limits, the library's size with the not-managed and left-over counts beside it, the
+  status in one line ("Cleanup paused: <reason>" for `stopped`; `waiting` as plain
+  information; the count of passes that made way), and "Clean now". The main window shows
+  "Cleanup paused: <reason>" beside the Repair notice. When the stop is the clock's, the
+  page offers "The clock is right", a dialog that shows the current date and time and on
+  yes calls `retention::confirm_clock`. Nothing in a library has to be deleted by hand.
+  "Clean now" starts `mdcap-app clean` for this library; because the cleaner makes way for
+  every foreground role and the main window is one, the window withdraws its own
+  announcement for that pass (`presence::withdraw_process`), and a capture or a recording in
+  progress still holds the cleaner back.
 - **Foreground work never waits for cleanup.** No role takes a lock, a lease or a file
   operation on the cleaner's behalf. Every role but the cleaner creates one named event
   (`mdcap_library::presence`) and holds it until its process ends; a standby screenshot child
@@ -926,6 +944,87 @@ An interrupted export can find a moved or deleted copy by file ID on its origina
 ReFS volume. If the original volume is unavailable or the copy cannot be verified, the export
 stays pending quietly. A per-recording **Copy to Videos again** editor action is a follow-up.
 It will create a new export only when requested for that take.
+
+**Where a copy goes is decided once, when the capture is taken,** from settings that leave no
+doubt at that moment (next section). A screenshot is copied at once by the process that took
+it. A recording carries the decision in its `meta.txt`: `folder-copy=off`, or
+`folder-copy=copy`, the folder, the name template and the folder's identity (its volume's
+serial number and its file id on that volume); the folder is created then, if it is not
+there. Whatever publishes the copy later (completion, recovery after a crash, an export that
+waited for the disk) goes by that record alone and never by the settings of the day, and
+before it creates anything it checks that the folder is still the directory the record
+identifies. The same path on another disk, or a folder deleted and made again, is not the
+place the user chose: nothing is created there, the recording stays in the library and the
+copy stays owed. A record without the identity (written by an earlier build) cannot be
+verified and is treated as damaged: library only.
+
+The editor's Export uses the recording folder only from settings that were read and leave no
+doubt. While they are still being read, or are missing or damaged, it asks for a file name
+and location and never falls back to a default folder.
+
+### Settings that reach outside the library
+
+Three settings let mdcap act outside its library: `folder_copy` (files in other folders),
+`windows_key_takeover` (two registry values of the user's account) and `start_with_windows`
+(the `Run` entry). One rule governs them: **when anything is uncertain, keep the last good
+values, do nothing outside the library, and change nothing in Windows.**
+
+- **Only an explicit record decides.** For each of the three, the settings file either holds
+  a valid record or the setting is *not decided*. A missing file, an omitted or misspelt
+  name, a damaged or repeated value, a file without a readable version: none of them is a
+  decision. The typed default of each is the value that does nothing (`off`, `false`,
+  `false`), so code that forgets to ask still does nothing, and the code that acts asks
+  `Loaded::folder_copy`, `takeover` and `start_with_windows`, which answer only from the
+  record. A folder the file does not state is the system's default only while the file holds
+  no unknown name (which might be the folder's, misspelt).
+- **Not decided means hands off:** no folder copy, no registry write, no `Run` entry created
+  or removed, and the Windows capture keys are not registered unless the takeover is already
+  verified in the registry. Settings shows "Not decided yet" with the reason beside the
+  control, and a "Keep off" button; either answer writes the record.
+- **A new installation gets its defaults as records, once.** The choices of a new
+  installation (folder copy for every capture, the keys taken, start at sign-in, the last as
+  answered in the installer) are written into a new settings file by the installer's
+  `--configure-startup` or by the resident's first start, and only when the profile shows no
+  trace of earlier use: no settings file or key table, nothing in `%LOCALAPPDATA%\mdcap` but
+  the installer's lock file, nothing in `%APPDATA%\mdcap`, no `Run` value named mdcap. An
+  upgrade therefore decides nothing by itself: a user who declined the `Run` entry in the
+  old installer keeps not having one until they turn it on.
+- **A named run** (`--instance` with its library) keeps everything inside that library:
+  its copies go to the library's `exports`, it changes nothing in Windows, and so it alone
+  has defaults for a missing file. Its first write puts them in the file as records.
+- **Reading never waits.** Writers replace the file whole under an interprocess lock, with a
+  bounded wait for one another; readers take no lock. An edit from the Settings page is a
+  draft against the reading it was made from: it is saved only if the file it was made
+  against still exists and every field it changes still has that reading's value, so it
+  never overwrites a change it has not seen and never starts a new file in place of one that
+  disappeared. The page shows snapshots from one thread only, in the order they were read.
+- **The registry values are journalled per value.** For each value the journal holds what
+  was there before, what mdcap wrote, and how far the step got (`applying`, `applied`,
+  `restoring`, `restored`); a change is journalled with the result it expects before it is
+  made and marked after it is verified (`mdcap::owned`, which holds the whole table). A value
+  that is neither what mdcap wrote nor the original was changed by the user or by Windows:
+  that is a **conflict**. The automatic paths (the resident at start, a changed settings
+  file) then write nothing for the whole set and report it; Settings shows it with two
+  answers. An explicit command (the tray's items, `--takeover`, `--restore`, uninstalling,
+  those two answers) is the decision: giving back restores the values that are still
+  mdcap's and leaves a changed one as it is; taking again starts over from the value that
+  is there now. No path overwrites a value that is neither what mdcap wrote nor the
+  original. The first builds' backup file (the original values only, `SR` written over
+  them) is read as a journal when the live registry confirms what was written; when it
+  does not, that is a conflict like any other, and giving back still works.
+- **The decision is saved before the registry changes.** An explicit command writes the
+  setting first and the registry second, so a kill between the two is finished by the next
+  start, never contradicted by it.
+- **The `Run` entry** is written only where there is no value and removed only when it is
+  this installation's command; another command under that name is never touched. An entry
+  removed outside mdcap while the setting is on is a conflict, not something to put back.
+- **The resident's message thread never waits** on a lock, the settings file or the registry
+  journal. A worker thread follows the settings file into the registry with bounded waits,
+  keeps a pass that could not finish and tries it again (pauses growing to half a minute),
+  and reports what it verified; the tray's take and give-back commands go through it too.
+  The Windows capture keys (`PrtSc`, `Win+Shift+S`, `Win+Shift+R`) are registered only while
+  that report says the takeover is verified and the user has not decided against it; a
+  restore in progress, a conflict, or a first report still outstanding means they are not.
 
 ### Leaving the tool
 
@@ -1501,7 +1600,8 @@ for it:
   hook route (b) is no longer the assumed one.
 - Checking that the hotkeys are still ours is driven by events, not by a clock: the system's
   messages for resume from sleep, session unlock and the taskbar being created again.
-- No file watching. The library is cleaned at start-up and after a capture, never on a schedule.
+- The settings directory uses a Windows change notification in the resident wait set. The
+  library has no watcher and is cleaned at start-up and after a capture.
 - The update check runs once at start-up and otherwise only when asked.
 - No capture session, no audio session and no encoder exists while idle, so the compositor and
   the audio service do no work for us either.

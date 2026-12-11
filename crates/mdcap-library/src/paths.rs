@@ -39,12 +39,21 @@ pub fn default_folder() -> io::Result<PathBuf> {
 /// The name of a recording's flat copy, without its extension: the default template filled
 /// from the recording's time and source, as the screenshot copy is named.
 pub fn recording_export_stem(capture: &journal::Capture) -> io::Result<String> {
+    recording_export_stem_with_template(capture, crate::TEMPLATE)
+}
+
+/// Fills the configured template from the recording's journal metadata.
+pub fn recording_export_stem_with_template(
+    capture: &journal::Capture,
+    template: &str,
+) -> io::Result<String> {
     let mut fields = local_fields(capture.time_ms)?;
     fields.app.clone_from(&capture.app);
     fields.title.clone_from(&capture.title);
     fields.width = capture.width;
     fields.height = capture.height;
-    Ok(names::render(crate::TEMPLATE, &fields))
+    fields.n = u32::try_from(capture.id.seq().saturating_add(1)).unwrap_or(u32::MAX);
+    Ok(names::render_or_fallback(template, &fields))
 }
 
 /// Converts a timestamp to calendar fields in the current Windows time zone.

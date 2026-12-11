@@ -9,6 +9,9 @@ mod playback;
 #[path = "ui/reuse.rs"]
 #[allow(unsafe_code)]
 mod reuse;
+#[path = "ui/settings.rs"]
+#[allow(unsafe_code)]
+mod settings;
 #[path = "ui/sound.rs"]
 mod sound;
 #[path = "ui/strip.rs"]
@@ -229,6 +232,8 @@ struct Loaded {
 enum Msg {
     /// The inbox has accepted requests to serve.
     Open,
+    /// A report from one of the Settings page's workers.
+    Settings(settings::Note),
     History(io::Result<mdcap_library::History>),
     /// The Repair library action finished.
     Repaired(Result<mdcap_library::Repair, String>),
@@ -278,9 +283,7 @@ struct CloseProgress {
 
 impl CloseProgress {
     fn can_close(&self, save: &SaveProgress, exporting: bool) -> bool {
-        self.requested
-            && (save.status == SaveStatus::Saved || self.force_trim)
-            && !exporting
+        self.requested && (save.status == SaveStatus::Saved || self.force_trim) && !exporting
     }
 
     fn waiting_for_save(&self, save: &SaveProgress) -> bool {
@@ -322,6 +325,7 @@ impl SaveProgress {
     }
 }
 struct Shell {
+    settings: settings::PageState,
     id: Option<CaptureId>,
     next_item: Option<CaptureId>,
     generation: u64,
@@ -1275,6 +1279,7 @@ impl Shell {
     fn new(id: impl Into<Option<CaptureId>>, root: io::Result<PathBuf>, pal: Palette) -> Self {
         let id = id.into();
         Self {
+            settings: settings::PageState::new(),
             id,
             next_item: None,
             generation: 0,
@@ -1528,7 +1533,8 @@ impl Shell {
             return false;
         }
         if self.exporting.is_some() {
-            self.export_note = Some("Export in progress. Wait for it to finish before closing.".into());
+            self.export_note =
+                Some("Export in progress. Wait for it to finish before closing.".into());
             false
         } else {
             true
@@ -1773,10 +1779,7 @@ fn previous_playable_frame(frames: &Frames, at: i64, skipped: Option<(i64, i64)>
 ///
 /// The error carries `entry`, the load's revision tag. A result without it would look
 /// superseded to the window, which would load again, panic again and never stop.
-fn guarded_load(
-    entry: Option<mdcap_library::HistoryEntry>,
-    f: impl FnOnce() -> Loaded,
-) -> Loaded {
+fn guarded_load(entry: Option<mdcap_library::HistoryEntry>, f: impl FnOnce() -> Loaded) -> Loaded {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Loaded {
         state: State::Error("The capture could not be opened because its loader failed.".into()),
         entry,
@@ -1806,6 +1809,18 @@ fn caption(w: f32, b: WinButton) -> Rect {
         },
     )
 }
+/// Where an export asked for in the editor goes.
+enum ExportTo {
+    /// The recording folder of verified settings (`None`: the system's), named by the
+    /// settings' template.
+    Settings {
+        folder: Option<PathBuf>,
+        template: String,
+    },
+    /// The file the user named in a dialog, because the settings were not certain.
+    Chosen(PathBuf),
+}
+
 impl Shell {
     fn clear_export_result(&mut self) {
         self.export_note = None;
@@ -1840,6 +1855,42 @@ impl Shell {
             Arc::clone(&clip.movie),
             clip.export_name.clone(),
         );
+        let capture = self.shown_from.as_ref().map(|entry| entry.capture.clone());
+        // Where the export goes: the recording folder of settings that were read and leave
+        // no doubt, or a file the user names now. While the settings are still being read,
+        // or are missing or damaged, there is no default to fall back to.
+        let destination = match self.settings.recording_export() {
+            Ok((folder, template)) => {
+                let folder = folder.or_else(|| {
+                    self.instance.as_ref()?;
+                    Some(self.root.as_ref().ok()?.join("exports"))
+                });
+                ExportTo::Settings { folder, template }
+            }
+            Err(why) => {
+                let Some(parent) = reuse::hwnd(cx.window()) else {
+                    return;
+                };
+                match library::choose_export_path(parent, &name) {
+                    Ok(Some(path)) => ExportTo::Chosen(path),
+                    Ok(None) => {
+                        self.export_note = Some(format!(
+                            "Not exported: no folder was chosen, and the recording folder \
+                             is not certain ({why})."
+                        ));
+                        self.export_folder = None;
+                        cx.request_redraw_all();
+                        return;
+                    }
+                    Err(error) => {
+                        self.export_note = Some(error.to_string());
+                        self.export_folder = None;
+                        cx.request_redraw_all();
+                        return;
+                    }
+                }
+            }
+        };
         let validated_end = clip
             .fragmented
             .as_ref()
@@ -1853,22 +1904,44 @@ impl Shell {
         let proxy = self.item_sender(cx);
         std::thread::spawn(move || {
             let result = guarded_export(|| {
-                mdcap_library::recordings_folder().and_then(|folder| {
-                    export::run_validated(
-                        &path,
-                        &folder,
-                        &name,
-                        &movie,
-                        range,
-                        full,
-                        validated_end,
-                        resolved,
-                        &cancel,
-                        |p| {
-                            proxy(Msg::ExportProgress(p));
+                let (folder, name) = match destination {
+                    ExportTo::Settings { folder, template } => (
+                        folder.map_or_else(mdcap_library::recordings_folder, Ok)?,
+                        match capture {
+                            Some(capture) => format!(
+                                "{} (trimmed).mp4",
+                                mdcap_library::recording_export_stem_with_template(
+                                    &capture, &template
+                                )?
+                            ),
+                            None => name,
                         },
-                    )
-                })
+                    ),
+                    ExportTo::Chosen(path) => {
+                        let invalid = || io::Error::other("The chosen file has no folder");
+                        (
+                            path.parent().ok_or_else(invalid)?.to_owned(),
+                            path.file_name()
+                                .and_then(|name| name.to_str())
+                                .ok_or_else(invalid)?
+                                .to_owned(),
+                        )
+                    }
+                };
+                export::run_validated(
+                    &path,
+                    &folder,
+                    &name,
+                    &movie,
+                    range,
+                    full,
+                    validated_end,
+                    resolved,
+                    &cancel,
+                    |p| {
+                        proxy(Msg::ExportProgress(p));
+                    },
+                )
             });
             proxy(Msg::Exported(result.map_err(|e| e.to_string())));
         });
@@ -1883,12 +1956,7 @@ impl Shell {
             Event::Resize { .. } | Event::Scale(_) if ready => {
                 self.transport.dimensions(cx);
             }
-            Event::Theme { dark } => {
-                self.pal = if dark { DARK } else { LIGHT };
-                cx.set_dark(dark);
-                cx.set_backdrop(Backdrop::Acrylic, &self.pal);
-                cx.request_redraw_all();
-            }
+            Event::Theme { dark } => self.apply_appearance(cx, dark),
             Event::PointerMove { x, y } => {
                 self.pointer = (x, y);
                 if let State::Screenshot(viewer) = &mut self.state
@@ -1925,6 +1993,8 @@ impl Shell {
                 {
                     self.pressed = Some(b);
                     cx.request_redraw_all();
+                } else if gear(w).contains(x, y) {
+                    self.open_settings(cx);
                 } else if y < chrome::TITLE_H {
                     if clicks == 2 {
                         cx.title_double_click();
@@ -2328,10 +2398,9 @@ impl Shell {
         self.history.error = Some("Repairing the library\u{2026}".into());
         let proxy = cx.proxy();
         track_worker(std::thread::spawn(move || {
-            let result =
-                std::panic::catch_unwind(|| repair_with_consent(&root, ask_keep_deleted))
-                    .unwrap_or_else(|_| Err(io::Error::other("the repair failed unexpectedly")))
-                    .map_err(|error| error.to_string());
+            let result = std::panic::catch_unwind(|| repair_with_consent(&root, ask_keep_deleted))
+                .unwrap_or_else(|_| Err(io::Error::other("the repair failed unexpectedly")))
+                .map_err(|error| error.to_string());
             proxy.send(Msg::Repaired(result));
         }));
     }
@@ -2478,17 +2547,69 @@ impl Shell {
 
     /// Serve the open requests the inbox accepted: the latest named capture is selected and
     /// the window comes up when capture allows.
-    fn serve_opens(&mut self, cx: &mut Cx<'_, Msg>, requests: Vec<Option<CaptureId>>) {
+    fn serve_opens(&mut self, cx: &mut Cx<'_, Msg>, requests: Vec<reuse::Route>) {
         if requests.is_empty() || self.endpoint.is_none() {
             return;
         }
         self.closing = CloseProgress::default();
         cx.cancel_timer(SAVE_DEADLINE);
         self.refresh_history(cx);
-        if let Some(id) = requests.into_iter().flatten().next_back() {
+        let mut capture = None;
+        let mut page = None;
+        for route in requests {
+            match route {
+                reuse::Route::Main => {}
+                reuse::Route::Settings => page = Some(true),
+                reuse::Route::Capture(id) => {
+                    capture = Some(id);
+                    page = Some(false);
+                }
+            }
+        }
+        if let Some(id) = capture {
             self.select(cx, id);
         }
+        match page {
+            Some(true) => self.open_settings(cx),
+            Some(false) => self.settings.shown = false,
+            None => {}
+        }
         self.show_when_admitted(cx);
+    }
+
+    fn open_settings(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.transport.pause(cx);
+        self.settings.opened();
+        self.schedule_hotkey_status(cx);
+        cx.accessibility_changed();
+        cx.request_redraw_all();
+    }
+
+    fn schedule_hotkey_status(&self, cx: &mut Cx<'_, Msg>) {
+        if self.settings.shown {
+            cx.timer_at(
+                "settings-hotkeys",
+                Instant::now() + Duration::from_millis(350),
+            );
+        }
+    }
+
+    fn apply_appearance(&mut self, cx: &mut Cx<'_, Msg>, system_dark: bool) {
+        use mdcap_model::settings::{Backdrop as Style, Theme};
+        let dark = match self.settings.settings.theme {
+            Theme::System => system_dark,
+            Theme::Light => false,
+            Theme::Dark => true,
+        };
+        self.pal = if dark { DARK } else { LIGHT };
+        cx.set_dark(dark);
+        let backdrop = match self.settings.settings.backdrop {
+            Style::Off => Backdrop::Off,
+            Style::Mica => Backdrop::Mica,
+            Style::Acrylic => Backdrop::Acrylic,
+        };
+        cx.set_backdrop(backdrop, &self.pal);
+        cx.request_redraw_all();
     }
 
     fn record_screenshot_output(&mut self, result: &Result<String, String>) {
@@ -2559,27 +2680,31 @@ impl Shell {
                         let verified = mdcap_library::verify_screenshot_output(&root, &source);
                         let stale = verified.is_err();
                         let result = verified
-                        .map_err(|error| match &job {
-                            Some((path, _)) => {
-                                format!("Save failed for {}: {error}", path.display())
-                            }
-                            None => format!("Copy failed: {error}"),
-                        })
-                        .and_then(|()| match job {
-                            Some((path, replace)) => library::save(&image, &path, &root, replace)
-                                .map(|()| {
-                                    format!(
-                                        "Saved {}",
-                                        path.file_name().unwrap_or_default().to_string_lossy()
-                                    )
-                                })
-                                .map_err(|error| {
+                            .map_err(|error| match &job {
+                                Some((path, _)) => {
                                     format!("Save failed for {}: {error}", path.display())
-                                }),
-                            None => library::copy(&image)
-                                .map(|()| "Copied".into())
-                                .map_err(|error| format!("Copy failed: {error}")),
-                        });
+                                }
+                                None => format!("Copy failed: {error}"),
+                            })
+                            .and_then(|()| match job {
+                                Some((path, replace)) => {
+                                    library::save(&image, &path, &root, replace)
+                                        .map(|()| {
+                                            format!(
+                                                "Saved {}",
+                                                path.file_name()
+                                                    .unwrap_or_default()
+                                                    .to_string_lossy()
+                                            )
+                                        })
+                                        .map_err(|error| {
+                                            format!("Save failed for {}: {error}", path.display())
+                                        })
+                                }
+                                None => library::copy(&image)
+                                    .map(|()| "Copied".into())
+                                    .map_err(|error| format!("Copy failed: {error}")),
+                            });
                         (result, stale)
                     });
                     proxy(Msg::ScreenshotOutput { result, stale });
@@ -2593,7 +2718,10 @@ impl Shell {
 impl App for Shell {
     type Message = Msg;
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
-        cx.set_backdrop(Backdrop::Acrylic, &self.pal);
+        self.settings
+            .start(cx, self.root.as_deref().ok(), self.instance.as_deref());
+        self.schedule_hotkey_status(cx);
+        self.apply_appearance(cx, platform::system_is_dark());
         if let Some(name) = self.endpoint_name.take() {
             match reuse::Endpoint::new(&name, cx.proxy(), self.inbox.clone()) {
                 Ok(endpoint) => self.endpoint = Some(endpoint),
@@ -2642,6 +2770,13 @@ impl App for Shell {
             msg => msg,
         };
         let state = match msg {
+            Msg::Settings(note) => {
+                self.settings.note(note);
+                self.schedule_hotkey_status(cx);
+                self.apply_appearance(cx, platform::system_is_dark());
+                cx.accessibility_changed();
+                return;
+            }
             Msg::Open => {
                 let requests = self.inbox.take();
                 self.serve_opens(cx, requests);
@@ -2714,7 +2849,9 @@ impl App for Shell {
                     // title bar, and one fresh load decides what the capture is now: another
                     // picture, a view-only one, or an error. It is not repeated.
                     self.refresh_history(cx);
-                    if let Some(id) = self.id.filter(|_| matches!(self.state, State::Screenshot(_)))
+                    if let Some(id) = self
+                        .id
+                        .filter(|_| matches!(self.state, State::Screenshot(_)))
                     {
                         self.reload(cx, id);
                     }
@@ -2891,6 +3028,11 @@ impl App for Shell {
         self.transport.presented(report);
     }
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == "settings-hotkeys" && self.settings.shown {
+            self.settings.refresh_hotkeys(self.instance.as_deref());
+            cx.accessibility_changed();
+            cx.request_redraw_all();
+        }
         if name == PRESENT {
             self.transport.refresh(cx);
             self.kick_thumbs(cx);
@@ -2909,14 +3051,39 @@ impl App for Shell {
         }
     }
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if matches!(&event, Event::Key(k) if k.mods.ctrl && k.name == Some(KeyName::Char(',')))
+            || matches!(&event, Event::Action(action) if action.target_node == mdshared_ui::a11y::id("open-settings"))
+        {
+            self.open_settings(cx);
+            return;
+        }
+        if let Event::PointerMove { x, y } = &event {
+            self.pointer = (*x, *y);
+        }
+        if self.settings.shown {
+            let title = matches!(&event, Event::Press { y, .. } | Event::Release { y, .. } | Event::PointerMove { y, .. } if *y < chrome::TITLE_H)
+                || self.pressed.is_some();
+            if !title
+                && !matches!(
+                    &event,
+                    Event::CloseRequested | Event::Theme { .. } | Event::Contrast(_)
+                )
+            {
+                if self.settings.event(event, cx.mods(), self.pointer) {
+                    self.apply_appearance(cx, platform::system_is_dark());
+                    cx.accessibility_changed();
+                }
+                return;
+            }
+        }
         // Coming to the front re-reads the library only when the journal changed since the
         // snapshot: one stat instead of a replay and a walk of every capture directory.
         if matches!(event, Event::Focus(true))
             && !self.closing.requested
-            && !self.root.as_ref().is_ok_and(|root| {
-                self.history
-                    .unchanged(mdcap_library::journal_stamp(root))
-            })
+            && !self
+                .root
+                .as_ref()
+                .is_ok_and(|root| self.history.unchanged(mdcap_library::journal_stamp(root)))
         {
             self.refresh_history(cx);
         }
@@ -2925,6 +3092,27 @@ impl App for Shell {
         // Playing may have stopped: the strip's tiles go on.
         self.kick_thumbs(cx);
     }
+    fn accessibility(
+        &mut self,
+        cx: &mut Cx<'_, Msg>,
+        tree: &mut mdshared_ui::a11y::Tree,
+    ) -> mdshared_ui::a11y::accesskit::NodeId {
+        use mdshared_ui::a11y;
+        let root = tree.root();
+        let (children, focus) = if self.settings.shown {
+            self.settings.accessibility(tree)
+        } else {
+            let id = a11y::id("open-settings");
+            tree.add(
+                id,
+                a11y::button("Open settings", "open-settings", gear(cx.size().0), false),
+            );
+            (vec![id], root)
+        };
+        tree.add(root, a11y::window(cx.title(), cx.scale(), children));
+        focus
+    }
+
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, _: Rect) {
         let (w, h) = cx.size();
         let pal = self.pal;
@@ -2935,11 +3123,13 @@ impl App for Shell {
         let restart = self
             .restart_notice
             .then(|| mdcap_proto::RESTART_NOTICE.to_string());
+        let cleanup = self.settings.cleanup_paused();
         if let Some(status) = self
             .output_error
             .as_ref()
             .or(restart.as_ref())
             .or(self.history.error.as_ref())
+            .or(cleanup.as_ref())
         {
             p.text(
                 Face::Ui,
@@ -2977,6 +3167,11 @@ impl App for Shell {
             max.h -= window::EDGE;
         }
         cx.set_maximize_button(Some(max));
+        if self.settings.shown {
+            self.settings.draw(p, &pal, w, h);
+            return;
+        }
+        p.text_center(Face::Ui, 19., gear(w), "⚙", pal.text);
         let row = Rect::new(0., chrome::TITLE_H, w, 44.);
         p.fill(row, pal.bar);
         cx.frost(p, row);
@@ -3402,6 +3597,11 @@ impl Drop for Shell {
         }
     }
 }
+fn gear(width: f32) -> Rect {
+    let close = caption(width, WinButton::Min);
+    Rect::new(close.x - 49., 0., 44., chrome::TITLE_H)
+}
+
 pub fn run(args: Vec<OsString>) -> i32 {
     let Some(open) = reuse::Open::parse(&args) else {
         return mdcap_proto::exit::BAD_ARGUMENTS;
@@ -3413,8 +3613,13 @@ pub fn run(args: Vec<OsString>) -> i32 {
             std::fs::create_dir_all(&root)?;
             root.canonicalize()
         });
+    let route = if open.settings {
+        reuse::Route::Settings
+    } else {
+        open.id.into()
+    };
     let launch = match &root {
-        Ok(root) => match reuse::rendezvous(root, open.instance, open.id) {
+        Ok(root) => match reuse::rendezvous(root, open.instance, route) {
             Ok(reuse::Launch::Forwarded) => return mdcap_proto::exit::OK,
             Ok(launch) => Some(launch),
             Err(error) => {
@@ -3427,6 +3632,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     let dark = platform::system_is_dark();
     let mut shell = Shell::new(open.id, root, if dark { DARK } else { LIGHT });
     shell.instance = open.instance.map(str::to_owned);
+    shell.settings.shown = open.settings;
     if let Some(reuse::Launch::Host { name, .. }) = &launch {
         shell.endpoint_name = Some(name.clone());
         shell.selection_status = shell
@@ -3551,13 +3757,19 @@ pub(crate) mod tests {
         let mut shell = Shell::new(None, Ok(PathBuf::new()), LIGHT);
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        assert_eq!(shell.admission_gate(Admission::Unanswered, at(0), true, false), Show::Defer);
+        assert_eq!(
+            shell.admission_gate(Admission::Unanswered, at(0), true, false),
+            Show::Defer
+        );
         assert_eq!(
             shell.admission_gate(Admission::Unanswered, at(4_000), true, false),
             Show::Defer
         );
         // An answer in between starts the count again.
-        assert_eq!(shell.admission_gate(Admission::Busy, at(4_500), true, false), Show::Defer);
+        assert_eq!(
+            shell.admission_gate(Admission::Busy, at(4_500), true, false),
+            Show::Defer
+        );
         assert_eq!(
             shell.admission_gate(Admission::Unanswered, at(5_500), true, false),
             Show::Defer
@@ -3589,7 +3801,10 @@ pub(crate) mod tests {
         );
         assert!(shell.restart_notice);
         // The notice stays for the life of the window.
-        assert_eq!(shell.admission_gate(Admission::Admit, now, false, false), Show::Activate);
+        assert_eq!(
+            shell.admission_gate(Admission::Admit, now, false, false),
+            Show::Activate
+        );
         assert!(shell.restart_notice);
     }
 
@@ -4683,7 +4898,8 @@ pub(crate) mod tests {
         }
         let status = cargo
             .args(["--test", "preview_sound_live", "--", "--run-live-r24"])
-            .status().unwrap();
+            .status()
+            .unwrap();
         assert!(status.success(), "live preview test exited with {status}");
     }
 
@@ -5034,7 +5250,10 @@ pub(crate) mod tests {
              loopback minus render click times {tap_offsets:.2?}"
         );
         eprintln!("Seek check: zero queued PCM on restart and no extra click in endpoint loopback");
-        assert!(worst_render <= 20.0, "render-clock A/V offset {worst_render:.2} ms");
+        assert!(
+            worst_render <= 20.0,
+            "render-clock A/V offset {worst_render:.2} ms"
+        );
         check_loopback_offsets(&tap_offsets).unwrap_or_else(|error| panic!("{error}"));
     }
 
@@ -5780,7 +5999,10 @@ pub(crate) mod tests {
         assert_eq!(result.as_ref().unwrap_err(), "Save failed unexpectedly");
         shell.record_screenshot_output(&result);
         assert!(!shell.screenshot_output);
-        assert_eq!(shell.output_error.as_deref(), Some("Save failed unexpectedly"));
+        assert_eq!(
+            shell.output_error.as_deref(),
+            Some("Save failed unexpectedly")
+        );
     }
 
     #[test]
@@ -5793,15 +6015,24 @@ pub(crate) mod tests {
         let mut now = at(0);
         // One minute of recording.
         while now < at(60_000) {
-            assert_eq!(shell.admission_gate(Admission::Busy, now, true, false), Show::Defer);
+            assert_eq!(
+                shell.admission_gate(Admission::Busy, now, true, false),
+                Show::Defer
+            );
             asked += 1;
             now = shell.next_admission_check(Admission::Busy, now);
         }
         assert!(asked <= 16 + 59, "asked {asked} times in a minute");
         // The recording ends: the window comes up at the next question, and a later
         // deferral starts quick again.
-        assert_eq!(shell.admission_gate(Admission::Admit, now, true, false), Show::Reveal);
-        assert_eq!(shell.admission_gate(Admission::Busy, now, true, false), Show::Defer);
+        assert_eq!(
+            shell.admission_gate(Admission::Admit, now, true, false),
+            Show::Reveal
+        );
+        assert_eq!(
+            shell.admission_gate(Admission::Busy, now, true, false),
+            Show::Defer
+        );
         assert_eq!(
             shell.next_admission_check(Admission::Busy, now),
             now + Duration::from_millis(125)
@@ -5809,11 +6040,8 @@ pub(crate) mod tests {
     }
 
     fn capture(n: u64, title: &str) -> mdcap_model::journal::Capture {
-        let mut capture = mdcap_model::journal::Capture::new(
-            CaptureId::new(n, 0),
-            n,
-            CaptureKind::Screenshot,
-        );
+        let mut capture =
+            mdcap_model::journal::Capture::new(CaptureId::new(n, 0), n, CaptureKind::Screenshot);
         capture.title = title.into();
         capture.width = 3;
         capture.height = 2;
@@ -5825,10 +6053,8 @@ pub(crate) mod tests {
         use mdcap_library::Repair;
         use mdcap_model::journal::{self, Record};
         let library = |tag: &str, torn_deletion: bool| {
-            let root = std::env::temp_dir().join(format!(
-                "mdcap-repair-consent-{tag}-{}",
-                std::process::id()
-            ));
+            let root = std::env::temp_dir()
+                .join(format!("mdcap-repair-consent-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
             let created = |n: u64| {
@@ -5868,7 +6094,10 @@ pub(crate) mod tests {
         assert!(matches!(declined, Repair::Confirm { .. }));
         assert_eq!(shown.len(), 1);
         assert_eq!(capture_line(&shown[0]), "Screenshot, 3 x 2: shot 1");
-        assert_eq!(std::fs::read_to_string(root.join("journal.txt")).unwrap(), text);
+        assert_eq!(
+            std::fs::read_to_string(root.join("journal.txt")).unwrap(),
+            text
+        );
         // Yes repairs and keeps it deleted.
         let agreed = repair_with_consent(&root, |_| true).unwrap();
         let Repair::Repaired { kept_deleted, .. } = agreed else {
@@ -5877,10 +6106,8 @@ pub(crate) mod tests {
         assert_eq!(kept_deleted, [CaptureId::new(1, 0)]);
         // The Repair action on a library whose star record is damaged: one click, and the
         // capture is still starred afterwards, which the title bar says.
-        let root = std::env::temp_dir().join(format!(
-            "mdcap-repair-consent-star-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("mdcap-repair-consent-star-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let created = journal::encode(&Record::Created {
@@ -5915,7 +6142,10 @@ pub(crate) mod tests {
         );
         let after = journal::replay(&std::fs::read_to_string(root.join("journal.txt")).unwrap());
         assert_eq!(after.damaged, 0);
-        assert!(after.captures[0].starred, "Repair left a damaged star unstarred");
+        assert!(
+            after.captures[0].starred,
+            "Repair left a damaged star unstarred"
+        );
         // The question lists what it is about and says what No means.
         let many: Vec<_> = (1..=11).map(|n| capture(n, "")).collect();
         let question = keep_deleted_question(&many);
@@ -5951,7 +6181,10 @@ pub(crate) mod tests {
             deleted: vec![capture(1, "a.png"), capture(2, "b.png")],
         }))
         .unwrap();
-        assert!(declined.contains("would delete 2 captures") && declined.contains("Nothing was changed"));
+        assert!(
+            declined.contains("would delete 2 captures")
+                && declined.contains("Nothing was changed")
+        );
         let note = Shell::repair_note(&Err("locked".into())).unwrap();
         assert_eq!(note, "The library was not changed: locked");
     }

@@ -109,7 +109,9 @@ pub fn classify(result: u32, kind: u32, data: &[u8]) -> Result<Val, Unreadable> 
                     .to_string(),
             ))
         }
-        other => Err(format!("it has registry type {other}, not REG_SZ or REG_DWORD")),
+        other => Err(format!(
+            "it has registry type {other}, not REG_SZ or REG_DWORD"
+        )),
     }
 }
 
@@ -173,6 +175,109 @@ pub fn changes() -> Vec<Change> {
     ]
 }
 
+/// What the takeover writes for a change, given the value that is there: the letters are
+/// added to any other Explorer shortcuts the user had already disabled.
+pub fn desired(change: &Change, previous: &Val) -> Val {
+    match (&change.new, previous) {
+        (Val::Sz(want), Val::Sz(existing)) => {
+            let mut merged = existing.clone();
+            for letter in want.chars() {
+                if !merged.contains(letter) {
+                    merged.push(letter);
+                }
+            }
+            Val::Sz(merged)
+        }
+        _ => change.new.clone(),
+    }
+}
+
+/// The two values as a set of [`crate::owned`]: its journal is `takeover-backup.txt`.
+pub fn set() -> crate::owned::Set {
+    crate::owned::Set {
+        name: "Windows capture keys",
+        targets: changes()
+            .into_iter()
+            .map(|change| crate::owned::Target {
+                key: change.key.into(),
+                value: change.value.into(),
+                plan: Box::new(move |live: &Val| Ok((live.clone(), desired(&change, live)))),
+                adopt: None,
+            })
+            .collect(),
+        legacy: Some(legacy),
+    }
+}
+
+/// A line [`crate::sys`] puts before a backup of an earlier format when that build had begun
+/// to give the keys back.
+pub const LEGACY_RESTORING: &str = "# restoring";
+
+/// Read a backup written before the journal: the original values, one a line, and (from a
+/// later build) the values written, as `# applied` lines.
+///
+/// The first builds wrote exactly [`Change::new`] over whatever was there (`SR` over `X`), a
+/// later one merged (`XSR`), and neither recorded how far it got. So every value is taken as
+/// applied, with the written value the live registry confirms where two were possible. A
+/// live value that then differs is a conflict by [`crate::owned`]'s rules, and one that is
+/// the original again is simply given back without a write.
+pub fn legacy(text: &str, live: &[Val]) -> Option<Vec<crate::owned::Entry>> {
+    use crate::owned::{Entry, Step};
+    let (original, bad) = read_backup(text);
+    if !bad.is_empty() || !complete_backup(&original) {
+        return None;
+    }
+    let applied_lines: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("# applied\t"))
+        .collect();
+    let applied = if applied_lines.is_empty() {
+        None
+    } else {
+        let (applied, bad) = read_backup(&applied_lines.join("\n"));
+        if !bad.is_empty() || !complete_backup(&applied) {
+            return None;
+        }
+        Some(applied)
+    };
+    let step = if text.lines().any(|line| line == LEGACY_RESTORING) {
+        Step::Restoring
+    } else {
+        Step::Applied
+    };
+    changes()
+        .iter()
+        .zip(live)
+        .map(|(change, live)| {
+            let saved = original
+                .iter()
+                .find(|saved| saved.key == change.key && saved.value == change.value)?;
+            let written = match &applied {
+                Some(applied) => applied
+                    .iter()
+                    .find(|saved| saved.key == change.key && saved.value == change.value)?
+                    .old
+                    .clone(),
+                None => {
+                    let merged = desired(change, &saved.old);
+                    if live == &merged {
+                        merged
+                    } else {
+                        change.new.clone()
+                    }
+                }
+            };
+            Some(Entry {
+                key: saved.key.clone(),
+                value: saved.value.clone(),
+                step,
+                original: saved.old.clone(),
+                written,
+            })
+        })
+        .collect()
+}
+
 /// One line of the backup: where the value lives and what it was.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Saved {
@@ -226,7 +331,11 @@ pub fn complete_backup(saved: &[Saved]) -> bool {
     let known = changes();
     saved.len() == known.len()
         && known.iter().all(|c| {
-            saved.iter().filter(|s| c.key == s.key && c.value == s.value).count() == 1
+            saved
+                .iter()
+                .filter(|s| c.key == s.key && c.value == s.value)
+                .count()
+                == 1
         })
 }
 
@@ -384,14 +493,26 @@ mod tests {
     #[test]
     fn classify_tells_absent_from_unreadable() {
         assert_eq!(classify(READ_NOT_FOUND, 0, &[]), Ok(Val::Absent));
-        assert_eq!(classify(READ_OK, TYPE_DWORD, &1u32.to_le_bytes()), Ok(Val::Dword(1)));
+        assert_eq!(
+            classify(READ_OK, TYPE_DWORD, &1u32.to_le_bytes()),
+            Ok(Val::Dword(1))
+        );
         let sr: Vec<u8> = "SR\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        assert_eq!(classify(READ_OK, TYPE_SZ, &sr), Ok(Val::Sz(String::from("SR"))));
+        assert_eq!(
+            classify(READ_OK, TYPE_SZ, &sr),
+            Ok(Val::Sz(String::from("SR")))
+        );
         assert!(classify(READ_MORE_DATA, 0, &[]).is_err());
         assert!(classify(5, 0, &[]).is_err(), "access denied is not absent");
-        assert!(classify(READ_OK, 3, &[1, 2]).is_err(), "REG_BINARY is refused");
+        assert!(
+            classify(READ_OK, 3, &[1, 2]).is_err(),
+            "REG_BINARY is refused"
+        );
         assert!(classify(READ_OK, TYPE_DWORD, &[1, 2]).is_err());
-        assert_eq!(classify(READ_OK, TYPE_SZ, &[0x41]), Ok(Val::Sz(String::from("A"))));
+        assert_eq!(
+            classify(READ_OK, TYPE_SZ, &[0x41]),
+            Ok(Val::Sz(String::from("A")))
+        );
     }
 
     #[test]
@@ -400,7 +521,10 @@ mod tests {
         assert_eq!(ok[1].old, Val::Dword(1));
         assert_eq!(ok[0].value, "DisabledHotkeys");
         let refused = plan_apply(&[Ok(Val::Absent), Err(String::from("denied"))]).unwrap_err();
-        assert!(refused.contains("Nothing was changed") && refused.contains("PrintScreenKeyForSnippingEnabled"));
+        assert!(
+            refused.contains("Nothing was changed")
+                && refused.contains("PrintScreenKeyForSnippingEnabled")
+        );
         assert!(plan_apply(&[Ok(Val::Absent)]).is_err());
         assert!(take_text(&[Err(String::from("denied"))]).contains("unreadable (denied)"));
     }

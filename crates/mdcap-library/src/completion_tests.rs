@@ -140,7 +140,7 @@ impl Fixture {
     }
 
     fn run(&self, free: u64) -> io::Result<ExportOutcome> {
-        export_recording(
+        export_unverified(
             &ExportLock::acquire(&self.root)?,
             &self.root,
             &self.dir,
@@ -174,6 +174,7 @@ impl Fixture {
             &self.dir,
             self.id,
             &self.dest,
+            None,
             "clip",
             space,
             identity,
@@ -695,7 +696,7 @@ fn exports_of_two_recordings_run_one_at_a_time() {
         // The first export is in its space check and holds the library's export lock.
         entered.wait();
         let second = scope.spawn(|| {
-            export_recording(
+            export_unverified(
                 &ExportLock::acquire(&f.root)?,
                 &f.root,
                 &other_dir,
@@ -903,7 +904,7 @@ fn moving_videos_cleans_an_old_stage_and_recovers_an_old_final_copy() {
                 .is_err()
         );
         let new_destination = f.root.join("new destination");
-        let result = export_recording(
+        let result = export_unverified(
             &ExportLock::acquire(&f.root).unwrap(),
             &f.root,
             &f.dir,
@@ -1102,6 +1103,7 @@ fn suffixed_unicode_filename_round_trips_through_an_interrupted_export() {
             &f.dir,
             f.id,
             &f.dest,
+            None,
             &stem,
             &Space(PLENTY, true),
             stable_identity,
@@ -1323,12 +1325,58 @@ fn an_unreadable_folder_does_not_end_the_list() {
     assert!(listed.iter().any(|pending| pending.id == other));
 }
 
+/// Astra H8: the recorded destination is published to only while it is still the directory
+/// that was decided on when the recording was taken.
+#[test]
+fn a_destination_that_is_no_longer_the_decided_folder_is_not_published_to() {
+    let export = |f: &Fixture, destination: &crate::CopyDestination| {
+        export_recording(
+            &ExportLock::acquire(&f.root).unwrap(),
+            &f.root,
+            &f.dir,
+            f.id,
+            destination,
+            "clip",
+            &Space(PLENTY, true),
+        )
+        .unwrap()
+    };
+    // The folder was removed: it is not made again, and the export stays owed.
+    let f = Fixture::new();
+    let decided = crate::CopyDestination::decide(f.dest.clone(), "{title}".into()).unwrap();
+    fs::remove_dir(&f.dest).unwrap();
+    assert_eq!(export(&f, &decided), ExportOutcome::DeferredDestination);
+    assert!(!f.dest.exists());
+    assert_eq!(f.exported(), 0);
+    assert!(
+        pending_completions(&f.root)
+            .unwrap()
+            .iter()
+            .any(|p| p.id == f.id)
+    );
+    // Another directory stands at the same path (another disk under the same letter).
+    fs::create_dir(&f.dest).unwrap();
+    assert_eq!(export(&f, &decided), ExportOutcome::DeferredDestination);
+    assert_eq!(fs::read_dir(&f.dest).unwrap().count(), 0);
+    assert_eq!(f.exported(), 0);
+    assert!(f.dir.join(CLIP_FILE).is_file());
+
+    // The decided folder, still in place, is published to.
+    let f = Fixture::new();
+    let decided = crate::CopyDestination::decide(f.dest.clone(), "{title}".into()).unwrap();
+    let ExportOutcome::Exported(path) = export(&f, &decided) else {
+        panic!("not exported")
+    };
+    assert_eq!(path, f.dest.join("clip.mp4"));
+    assert_eq!(f.exported(), 1);
+}
+
 #[test]
 fn export_reaches_a_folder_past_max_path() {
     let f = Fixture::new();
     let deep = f.root.join("a".repeat(120)).join("b".repeat(120));
     assert!(deep.as_os_str().len() > 260, "{}", deep.display());
-    let outcome = export_recording(
+    let outcome = export_unverified(
         &ExportLock::acquire(&f.root).unwrap(),
         &f.root,
         &f.dir,

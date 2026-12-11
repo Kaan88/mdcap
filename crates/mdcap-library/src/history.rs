@@ -786,7 +786,7 @@ mod tests {
     fn write_meta(entry: &HistoryEntry, region: &str) {
         let fields = entry.capture.extras.used.join("\n");
         fs::write(
-            entry.directory().unwrap().join("meta.txt"),
+            entry.directory().unwrap().join(crate::owned::META),
             format!("{region}\n{fields}\n"),
         )
         .unwrap();
@@ -829,7 +829,11 @@ mod tests {
         write_meta(entry, &format!("region=-1,0,{width},1"));
         let pixels = (0..width).flat_map(|c| [c as u8, 10, 20, 255]).collect();
         let original = Image::new(width, 1, pixels).unwrap();
-        fs::write(directory.join("original.png"), png(&original).unwrap()).unwrap();
+        fs::write(
+            directory.join(crate::owned::ORIGINAL),
+            png(&original).unwrap(),
+        )
+        .unwrap();
     }
 
     fn shot_with(root: &Fixture, width: u32, journaled: bool, extras: &[&str]) -> HistoryEntry {
@@ -1021,7 +1025,11 @@ mod tests {
         let entry = history(&root.0).unwrap().entries.remove(0);
         write_meta(&entry, "region=-1,0,2,64");
         let original = Image::new(2, 64, vec![7; 2 * 64 * 4]).unwrap();
-        fs::write(directory.join("original.png"), png(&original).unwrap()).unwrap();
+        fs::write(
+            directory.join(crate::owned::ORIGINAL),
+            png(&original).unwrap(),
+        )
+        .unwrap();
         assert!(load_screenshot(&entry, &|| Ok(())).is_ok());
         let calls = std::cell::Cell::new(0);
         let error = load_screenshot(&entry, &|| {
@@ -1083,7 +1091,7 @@ mod tests {
         let compacted = journal::compact(&journal::replay(&text));
         assert!(compacted.contains("\tregion=-2,5,3,1\t"));
         // A metadata origin that drifts is refused, not followed.
-        let meta = stored.directory.join("meta.txt");
+        let meta = stored.directory.join(crate::owned::META);
         let moved = fs::read_to_string(&meta)
             .unwrap()
             .replace("region=-2,5,3,1", "region=-1,5,3,1");
@@ -1102,7 +1110,7 @@ mod tests {
                 "picture=rebuild enhancement=exact.png hdr=original.jxr",
             ],
         );
-        let exact = entry.directory().unwrap().join("exact.png");
+        let exact = entry.directory().unwrap().join(crate::owned::EXACT);
         let image = Image::new(1, 1, vec![1, 2, 3, 255]).unwrap();
         fs::write(&exact, png(&image).unwrap()).unwrap();
         assert_eq!(picture_of(&entry).unwrap().rgba, image.rgba);
@@ -1208,7 +1216,7 @@ mod tests {
         // With the selection still in the metadata the two disagree.
         assert!(picture_of(&uncommitted.entries[0]).is_err());
         fs::write(
-            entry.directory().unwrap().join("meta.txt"),
+            entry.directory().unwrap().join(crate::owned::META),
             "region=-1,0,3,1\n",
         )
         .unwrap();
@@ -1420,10 +1428,10 @@ mod tests {
         .unwrap();
         let exact = Image::new(2, 2, [51, 0, 0, 255].repeat(4)).unwrap();
         let original_png = png(&base).unwrap();
-        fs::write(directory.join("original.png"), &original_png).unwrap();
-        fs::write(directory.join("exact.png"), png(&exact).unwrap()).unwrap();
+        fs::write(directory.join(crate::owned::ORIGINAL), &original_png).unwrap();
+        fs::write(directory.join(crate::owned::EXACT), png(&exact).unwrap()).unwrap();
         fs::write(
-            directory.join("meta.txt"),
+            directory.join(crate::owned::META),
             "region=-3,-4,3,2\npicture_file=exact.png\n",
         )
         .unwrap();
@@ -1448,20 +1456,20 @@ mod tests {
             .push("picture_file=exact.png".into());
         write_meta(&entry, "region=-3,-4,3,2");
         assert_eq!(picture_of(&entry).unwrap().rgba, exact.rgba);
-        fs::write(directory.join("exact.png"), b"damaged").unwrap();
+        fs::write(directory.join(crate::owned::EXACT), b"damaged").unwrap();
         assert!(
             picture_of(&entry)
                 .unwrap_err()
                 .to_string()
                 .contains("Damaged exact.png")
         );
-        fs::remove_file(directory.join("exact.png")).unwrap();
+        fs::remove_file(directory.join(crate::owned::EXACT)).unwrap();
         assert_eq!(
             picture_of(&entry).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
         assert_eq!(
-            fs::read(directory.join("original.png")).unwrap(),
+            fs::read(directory.join(crate::owned::ORIGINAL)).unwrap(),
             original_png
         );
     }

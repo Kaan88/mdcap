@@ -867,8 +867,16 @@ mod tests {
             if point == "foreign-after-deleted" {
                 fs::rename(&foreign, capture.join("renamed-original")).unwrap();
                 fs::write(&foreign, b"foreign clip after tombstone").unwrap();
-                fs::rename(capture.join("cuts.txt"), capture.join("renamed-cuts")).unwrap();
-                fs::write(capture.join("cuts.txt"), b"foreign cuts after tombstone").unwrap();
+                fs::rename(
+                    capture.join(crate::owned::CUTS),
+                    capture.join("renamed-cuts"),
+                )
+                .unwrap();
+                fs::write(
+                    capture.join(crate::owned::CUTS),
+                    b"foreign cuts after tombstone",
+                )
+                .unwrap();
             }
             if point == "marker-removed" {
                 assert!(

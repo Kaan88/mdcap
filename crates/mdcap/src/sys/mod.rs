@@ -16,6 +16,7 @@ pub mod recovery;
 pub mod registry;
 pub mod resident;
 pub mod selftest;
+mod settings;
 mod shutdown;
 pub mod single;
 
@@ -56,6 +57,33 @@ impl Drop for Owned {
 /// `text` as a zero-terminated UTF-16 string.
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub use settings::{Profile, SetReport, Which, apply as apply_windows_setting, inspect_profile};
+
+/// Whether this profile shows any trace of earlier mdcap use, looked for before this process
+/// creates anything. Only a profile with none gets the choices of a new installation
+/// ([`mdcap_settings::Store::initialize_fresh_install`]); when the question cannot be
+/// answered the answer is yes.
+///
+/// Earlier use is: anything in `%LOCALAPPDATA%\mdcap` but the installer's own lock file (a
+/// library, a log, a takeover backup), anything in `%APPDATA%\mdcap` (a key table), or a
+/// `Run` value named mdcap (the old installer's).
+pub fn prior_state() -> bool {
+    let holds_more = |dir: PathBuf, allowed: &[&str]| match std::fs::read_dir(&dir) {
+        Ok(mut entries) => entries.any(|entry| {
+            entry.map_or(true, |entry| {
+                !allowed.iter().any(|name| entry.file_name() == *name)
+            })
+        }),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    };
+    holds_more(env_dir("LOCALAPPDATA").join("mdcap"), &["setup.lock"])
+        || holds_more(env_dir("APPDATA").join("mdcap"), &[])
+        || !matches!(
+            registry::read(crate::startup::KEY, crate::startup::NAME),
+            Ok(crate::takeover::Val::Absent)
+        )
 }
 
 /// A folder from an environment variable, or the current folder when it is not set.
@@ -205,6 +233,28 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
         return shutdown::for_setup(&title, options.setup_exe.as_deref().map(Path::new));
     }
     match command {
+        Command::ConfigureStartup(enabled) => {
+            console();
+            // The installer runs this before anything else of mdcap has run. On a profile
+            // never used it writes the new installation's choices with this answer among
+            // them; on any other it records this one answer and decides nothing else.
+            let prior = prior_state();
+            if let Err(error) = mdcap_settings::Store::per_user()
+                .and_then(|store| store.initialize_fresh_install(prior, Some(enabled)))
+            {
+                eprintln!("Could not save the startup choice: {error}");
+                return 1;
+            }
+            match settings::decide(Which::Startup, enabled)
+                .and_then(|report| settings::console_lines(Which::Startup, report))
+            {
+                Ok(_) => 0,
+                Err(error) => {
+                    eprintln!("Could not apply the startup choice: {error}");
+                    1
+                }
+            }
+        }
         Command::Selftest => {
             console();
             selftest::run()
@@ -224,12 +274,18 @@ pub fn entry<I: IntoIterator<Item = String>>(args: I) -> i32 {
                     return 1;
                 }
             };
+            let enabled = command == Command::Takeover;
+            let result = if options.setup_gate.is_some() {
+                settings::uninstall_windows_settings()
+            } else if options.instance.is_none() {
+                settings::decide(Which::Takeover, enabled)
+                    .and_then(|report| settings::console_lines(Which::Takeover, report))
+            } else {
+                settings::explicit(Which::Takeover, enabled)
+                    .and_then(|report| settings::console_lines(Which::Takeover, report))
+            };
             print_result(
-                if command == Command::Takeover {
-                    registry::apply(&backup_path())
-                } else {
-                    registry::restore(&backup_path())
-                },
+                result,
                 "Restart Explorer (or sign out and in) for this to take effect.",
             )
         }

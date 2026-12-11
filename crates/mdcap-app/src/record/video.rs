@@ -118,8 +118,20 @@ fn r16b_pipeline_wakes_coalesce_until_consumed() {
 }
 
 impl Worker {
-    pub(super) fn spawn(root: &Path, updates: WorkerUpdates) -> io::Result<Self> {
-        Self::spawn_with(root, updates, fail::Hooks::default())
+    pub(super) fn spawn(
+        root: &Path,
+        updates: WorkerUpdates,
+        instance: Option<&str>,
+    ) -> io::Result<Self> {
+        Self::spawn_with(
+            root,
+            updates,
+            fail::Hooks::default(),
+            Some((
+                mdcap_settings::Store::for_run(Some(root), instance),
+                instance.map(str::to_owned),
+            )),
+        )
     }
 
     /// A worker on the real pipeline with one fault injected.
@@ -129,7 +141,7 @@ impl Worker {
         updates: WorkerUpdates,
         fault: InjectedFault,
     ) -> io::Result<Self> {
-        Self::spawn_with(root, updates, fail::Hooks::inject(fault))
+        Self::spawn_with(root, updates, fail::Hooks::inject(fault), None)
     }
 
     /// A worker on the fixture pipeline.
@@ -139,10 +151,15 @@ impl Worker {
         updates: WorkerUpdates,
         fault: Option<InjectedFault>,
     ) -> io::Result<Self> {
-        Self::spawn_with(root, updates, fail::Hooks::fixture(fault))
+        Self::spawn_with(root, updates, fail::Hooks::fixture(fault), None)
     }
 
-    fn spawn_with(root: &Path, updates: WorkerUpdates, hooks: fail::Hooks) -> io::Result<Self> {
+    fn spawn_with(
+        root: &Path,
+        updates: WorkerUpdates,
+        hooks: fail::Hooks,
+        settings: Option<(io::Result<mdcap_settings::Store>, Option<String>)>,
+    ) -> io::Result<Self> {
         let (inputs, received) = mpsc::channel();
         let wake = inputs.clone();
         let (finished, done) = mpsc::channel();
@@ -152,6 +169,7 @@ impl Worker {
             .spawn(move || {
                 Session {
                     root,
+                    settings,
                     identity: mdcap_capture::process_identity().ok(),
                     target: None,
                     recording: None,
@@ -298,6 +316,7 @@ impl Effects for Worker {
 
 struct Session {
     root: PathBuf,
+    settings: Option<(io::Result<mdcap_settings::Store>, Option<String>)>,
     identity: Option<(u32, u64)>,
     target: Option<PreparedTarget>,
     recording: Option<StartedRecording>,
@@ -537,12 +556,49 @@ impl Session {
                     }
                     PreparedSource::Display { .. } => None,
                 };
-                let started = reserve(
+                // The folder copy is decided here, once, from settings that leave no doubt,
+                // and recorded with the recording: the folder is made now and identified, and
+                // whatever publishes the copy later goes by that record alone.
+                let copy = self.settings.as_ref().and_then(|(store, instance)| {
+                    let destination = store
+                        .as_ref()
+                        .map_err(ToString::to_string)
+                        .and_then(|store| {
+                            crate::folder_copy::plan(store, true, None, || {
+                                if instance.is_some() {
+                                    Ok(self.root.join("exports"))
+                                } else {
+                                    mdcap_library::recordings_folder()
+                                }
+                            })
+                        })
+                        .and_then(|plan| {
+                            plan.target
+                                .map(|target| {
+                                    mdcap_library::CopyDestination::decide(
+                                        target.folder,
+                                        target.template,
+                                    )
+                                    .map_err(|error| error.to_string())
+                                })
+                                .transpose()
+                        });
+                    match destination {
+                        Ok(destination) => destination,
+                        Err(error) => {
+                            crate::completion::log(&self.root, &format!("Folder copy: {error}"));
+                            crate::completion::notify_uncertain(instance.as_deref());
+                            None
+                        }
+                    }
+                });
+                let started = reserve_with_copy(
                     &self.root,
                     self.identity,
                     bounds,
                     options,
                     target.source_metadata(),
+                    copy.as_ref(),
                 )?;
                 self.prepared_window = prepared_window;
                 let id = started.id;
@@ -969,12 +1025,24 @@ pub(super) fn target_display(displays: &[mdcap_capture::Display], id: u64) -> Op
     Some(bounds)
 }
 
+#[cfg(test)]
 pub(super) fn reserve(
     root: &Path,
     identity: Option<(u32, u64)>,
     bounds: Rect,
     options: Options,
     source: mdcap_capture::Source,
+) -> Result<StartedRecording, Reason> {
+    reserve_with_copy(root, identity, bounds, options, source, None)
+}
+
+fn reserve_with_copy(
+    root: &Path,
+    identity: Option<(u32, u64)>,
+    bounds: Rect,
+    options: Options,
+    source: mdcap_capture::Source,
+    copy: Option<&mdcap_library::CopyDestination>,
 ) -> Result<StartedRecording, Reason> {
     std::fs::create_dir_all(root).map_err(|e| io_diagnostic("reserve", e))?;
     ensure_free_space(root, &SystemFreeSpace).map_err(|e| diagnostic("free space", e))?;
@@ -994,6 +1062,10 @@ pub(super) fn reserve(
     if let Some((pid, created)) = identity {
         extra.push_str(&format!("recorder_pid={pid}\nrecorder_created={created}\n"));
     }
+    extra.push_str(&copy.map_or_else(
+        || "folder-copy=off\n".into(),
+        mdcap_library::CopyDestination::record,
+    ));
     start_recording(
         root,
         &RecordingStart {

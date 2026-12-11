@@ -134,7 +134,8 @@ const WORKER_FILE: &str = "retention-worker.lock";
 
 const INTENT_HEAD: &str = "mdcap-retention-intent 1";
 const CLOCK_HEAD: &str = "mdcap-retention-clock 2";
-const STATUS_HEAD: &str = "mdcap-retention-status 1";
+const STATUS_HEAD: &str = "mdcap-retention-status 2";
+const STATUS_HEAD_1: &str = "mdcap-retention-status 1";
 
 const ALL: u32 = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0;
 const NO_FOLLOW: u32 = FILE_FLAG_OPEN_REPARSE_POINT.0;
@@ -336,8 +337,7 @@ fn run(root: &Path, limits: Limits, control: &Control<'_>) -> Report {
     };
     report.outcome = outcome;
     report.stopped = why;
-    // What the pass found is kept for the user interface. A pass that made way for
-    // foreground work does nothing more, and leaves the last status as it is.
+    // What the pass found is kept for the user interface.
     if report.examined && outcome != Outcome::Foreground {
         let status = Status::of(&report, control.env.now_ms);
         let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
@@ -346,6 +346,24 @@ fn run(root: &Path, limits: Limits, control: &Control<'_>) -> Report {
         {
             report.outcome = Outcome::Uncertain;
             report.stopped = Some(format!("the cleanup status cannot be written: {error}"));
+        }
+    } else if outcome == Outcome::Foreground {
+        // A pass that made way for foreground work found nothing out, so what the last
+        // pass found stays. Only the holding off itself is counted, in a status this
+        // library already has: cleanup that always has to hold off must not read "ok".
+        let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
+        if let Ok(Some(last)) = read_status(&root) {
+            let status = Status {
+                deferred: last.deferred.saturating_add(1),
+                deferred_since_ms: if last.deferred == 0 {
+                    control.env.now_ms
+                } else {
+                    last.deferred_since_ms
+                },
+                ..last
+            };
+            // Best effort: nothing foreground waits for this, and nothing depends on it.
+            let _ = write_state(&root, STATUS_FILE, &status.encode());
         }
     }
     report
@@ -760,14 +778,30 @@ fn confirm_clock_at(root: &Path, now_ms: u64, uptime_ms: u64) -> io::Result<Stri
     if !Stat::of(&open_directory(&root, 0, ALL)?)?.plain_directory() {
         return Err(io::Error::other("the library is a link, not a directory"));
     }
-    let _worker = lock_worker(&root).map_err(said)?;
-    // The newest capture as far as it can be read; a damaged journal does not stand in the
-    // way of confirming the clock.
-    let journal = match fs::read(root.join("journal.txt")) {
-        Ok(bytes) => journal::replay(&String::from_utf8_lossy(&bytes)).highest_id,
-        Err(error) if not_found(&error) => None,
+    // Only a library gets a clock baseline: a directory with a journal of this version, as
+    // one plain file. Damaged lines further down do not stand in the way of confirming the
+    // clock; a directory that is something else is left without any file of ours.
+    let not_library =
+        || io::Error::other("this directory is not an mdcap library; nothing was written");
+    let journal_file = match open_shared_read(&root.join("journal.txt")) {
+        Ok(file) => file,
+        Err(error) if not_found(&error) => return Err(not_library()),
         Err(error) => return Err(error),
     };
+    if !Stat::of(&journal_file)?.plain_file() {
+        return Err(not_library());
+    }
+    let mut bytes = Vec::new();
+    (&journal_file)
+        .take(MAX_JOURNAL_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    drop(journal_file);
+    let replayed = journal::replay(&String::from_utf8_lossy(&bytes));
+    if replayed.version != Some(journal::VERSION) {
+        return Err(not_library());
+    }
+    let _worker = lock_worker(&root).map_err(said)?;
+    let journal = replayed.highest_id;
     let newest = journal
         .into_iter()
         .chain(high_water(&root).ok().flatten())
@@ -786,12 +820,17 @@ fn confirm_clock_at(root: &Path, now_ms: u64, uptime_ms: u64) -> io::Result<Stri
         "the clock was confirmed; cleanup starts once it has held {} minutes",
         CLOCK_HOLD_MS / 60_000
     );
-    // The interface stops showing the refusal at once. The counts of the last pass stay.
-    if let Ok(Some(last)) = read_status(&root) {
+    // The interface stops showing a clock refusal at once; the counts of the last pass
+    // stay. A pass that stopped for any other reason is not the clock's to clear: that
+    // status is left exactly as it is, and the next pass speaks for itself.
+    if let Ok(Some(last)) = read_status(&root)
+        && (last.outcome != Outcome::Uncertain || last.clock)
+    {
         let status = Status {
             time_ms: now_ms,
             outcome: Outcome::Waiting,
             reason: said.clone(),
+            clock: false,
             ..last
         };
         write_state(&root, STATUS_FILE, &status.encode())?;
@@ -825,6 +864,14 @@ pub struct Status {
     pub still_over: bool,
     /// Whether free space was below the recorder's start guard.
     pub low_disk: bool,
+    /// Whether the pass stopped because the clock is not trusted and a person can confirm
+    /// it ([`confirm_clock`]). Any other stop needs something else.
+    pub clock: bool,
+    /// How many passes since this one have made way for foreground work without getting
+    /// to look at anything. The rest of the status is still the last pass that did.
+    pub deferred: u64,
+    /// When the first of those was, in milliseconds since the Unix epoch; zero for none.
+    pub deferred_since_ms: u64,
 }
 
 impl Status {
@@ -846,6 +893,9 @@ impl Status {
             orphans: report.orphans as u64,
             still_over: report.still_over,
             low_disk: report.low_disk,
+            clock: report.outcome == Outcome::Uncertain && reason.contains(CONFIRM_HINT),
+            deferred: 0,
+            deferred_since_ms: 0,
         }
     }
 
@@ -858,7 +908,8 @@ impl Status {
         };
         format!(
             "{STATUS_HEAD}\ntime={}\noutcome={outcome}\nreason={}\ndeleted={}\nkept={}\n\
-             unmanaged={}\nunmanaged_bytes={}\norphans={}\nstill_over={}\nlow_disk={}\n",
+             unmanaged={}\nunmanaged_bytes={}\norphans={}\nstill_over={}\nlow_disk={}\n\
+             clock={}\ndeferred={}\ndeferred_since={}\n",
             self.time_ms,
             self.reason,
             self.deleted,
@@ -867,15 +918,21 @@ impl Status {
             self.unmanaged_bytes,
             self.orphans,
             u8::from(self.still_over),
-            u8::from(self.low_disk)
+            u8::from(self.low_disk),
+            u8::from(self.clock),
+            self.deferred,
+            self.deferred_since_ms
         )
     }
 
     fn parse(body: &str) -> Option<Status> {
         let mut lines = body.lines();
-        if lines.next()? != STATUS_HEAD {
-            return None;
-        }
+        // The first format had no clock mark and no count of deferrals.
+        let first_format = match lines.next()? {
+            STATUS_HEAD => false,
+            STATUS_HEAD_1 => true,
+            _ => return None,
+        };
         let mut field = |key: &str| lines.next()?.strip_prefix(key)?.strip_prefix('=');
         let time_ms = field("time")?.parse().ok()?;
         let outcome = match field("outcome")? {
@@ -898,6 +955,27 @@ impl Status {
             orphans: number("orphans")?,
             still_over: number("still_over")? == 1,
             low_disk: number("low_disk")? == 1,
+            clock: false,
+            deferred: 0,
+            deferred_since_ms: 0,
+        };
+        if first_format {
+            let status = Status {
+                clock: status.outcome == Outcome::Uncertain && status.reason.contains(CONFIRM_HINT),
+                ..status
+            };
+            let same = status.encode().replacen(STATUS_HEAD, STATUS_HEAD_1, 1);
+            let tail = format!(
+                "clock={}\ndeferred=0\ndeferred_since=0\n",
+                u8::from(status.clock)
+            );
+            return (same.strip_suffix(&tail) == Some(body)).then_some(status);
+        }
+        let status = Status {
+            clock: number("clock")? == 1,
+            deferred: number("deferred")?,
+            deferred_since_ms: number("deferred_since")?,
+            ..status
         };
         (status.encode() == body).then_some(status)
     }
@@ -1351,35 +1429,6 @@ fn high_water(root: &Path) -> Result<Option<CaptureId>, Stop> {
 // ---------------------------------------------------------------------------------------
 // Ownership.
 
-/// Exactly the names mdcap's writers give the files of a capture of this kind.
-fn writer_names(kind: &CaptureKind) -> Option<&'static [&'static str]> {
-    match kind {
-        CaptureKind::Screenshot => Some(&[
-            "original.png",
-            "meta.txt",
-            "pointer.png",
-            "exact.png",
-            "original.jxr",
-            "objects.txt",
-            "thumb.png",
-        ]),
-        CaptureKind::Recording => Some(&[
-            crate::CLIP_FILE,
-            "meta.txt",
-            "cuts.txt",
-            "cuts.txt.lock",
-            "cuts.txt.corrupt",
-            "strip.png",
-            crate::THUMBNAIL,
-            crate::THUMBNAIL_FAILURES,
-            crate::LEGACY_THUMBNAIL_MARKER,
-            crate::completion::THUMBNAIL_TIMEOUTS,
-            crate::completion::THUMBNAIL_LOCK,
-        ]),
-        CaptureKind::Other(_) => None,
-    }
-}
-
 /// The one value of `key` among `lines`; an error when the key is there twice.
 fn single<'a>(
     lines: impl Iterator<Item = &'a str>,
@@ -1402,7 +1451,7 @@ struct Owned {
 
 /// Whether this folder is the capture's, beyond doubt. See the module's "Ownership".
 fn verify(root: &Path, capture: &Capture, folder: &Folder) -> Result<Owned, String> {
-    let names = writer_names(&capture.kind).ok_or("the capture is of an unknown kind")?;
+    let names = crate::owned::names(&capture.kind).ok_or("the capture is of an unknown kind")?;
     if folder.unnamed != 0 {
         return Err("the folder holds an entry whose name is not text".into());
     }
@@ -1433,7 +1482,7 @@ fn verify(root: &Path, capture: &Capture, folder: &Folder) -> Result<Owned, Stri
         return Err("meta.txt is too large to be mdcap's".into());
     }
     let text = (|| {
-        let mut file = open_shared_read(&rel_path(root, &folder.rel).join("meta.txt"))?;
+        let mut file = open_shared_read(&rel_path(root, &folder.rel).join(crate::owned::META))?;
         if Stat::of(&file)? != meta.stat {
             return Err(io::Error::other("it changed while it was read"));
         }
@@ -1586,7 +1635,7 @@ impl Intent {
         let mut field = |key: &str| lines.next()?.strip_prefix(key)?.strip_prefix('=');
         let id = CaptureId::parse(field("id")?)?;
         let kind = CaptureKind::parse(field("kind")?);
-        let names = writer_names(&kind)?;
+        let names = crate::owned::names(&kind)?;
         let root = parse_pair(field("root")?)?;
         let rel = field("path")?.to_owned();
         reserved_path(&rel, id)?;

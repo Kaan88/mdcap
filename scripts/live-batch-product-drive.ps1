@@ -133,6 +133,33 @@ function Get-ProductDefaultKeys {
     ) -join "`r`n"
 }
 
+# A value as settings.txt holds it: printable ASCII as it is, everything else and '%' as %XX.
+function ConvertTo-ProductSettingsValue([byte[]]$Bytes) {
+    -join ($Bytes | ForEach-Object {
+        if ($_ -ge 0x20 -and $_ -le 0x7e -and $_ -ne 0x25) { [char]$_ } else { '%{0:X2}' -f $_ }
+    })
+}
+
+# The three settings that let mdcap act outside its library, as the product route needs them.
+# mdcap does nothing outside the library without an explicit record for each, so the route
+# states them: the Videos copy it checks is on, and the resident changes nothing in Windows
+# on a computer that is not its own (no key takeover, no Run entry).
+$script:ProductSettingsRecords = @('folder_copy=all', 'windows_key_takeover=false', 'start_with_windows=false')
+
+# The settings file the route writes when the profile has none. A settings file takes the
+# place of keys.txt, so the key table (the profile's, or the one the route wrote) goes in it.
+function Get-ProductSettingsSeed([byte[]]$KeyBytes) {
+    $lines = @('version=1') + $script:ProductSettingsRecords
+    if ($KeyBytes -and $KeyBytes.Length) { $lines += 'keys=' + (ConvertTo-ProductSettingsValue $KeyBytes) }
+    [Text.Encoding]::UTF8.GetBytes(($lines -join "`n") + "`n")
+}
+
+# What an existing settings file lacks for the route, as the records to add; empty when it is fit.
+function Get-ProductSettingsGaps([string]$Text) {
+    $lines = @($Text -split "\r?\n")
+    @($script:ProductSettingsRecords | Where-Object { $_ -cnotin $lines })
+}
+
 # ---------------------------------------------------------------------------------------------
 # Pure: pointer and geometry
 # ---------------------------------------------------------------------------------------------

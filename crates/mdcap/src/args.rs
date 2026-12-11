@@ -11,7 +11,7 @@
 //! mdcap.exe --selftest           run the self test with the fake capture child
 //!
 //! options:
-//!   --keys <file>      the key table instead of %APPDATA%\mdcap\keys.txt
+//!   --keys <file>      override the key table from settings.txt
 //!   --app <file>       the capture child instead of mdcap-app.exe beside mdcap.exe
 //!   --log <file>       the log instead of %LOCALAPPDATA%\mdcap\log\resident.log
 //!   --instance <name>  a separate resident (its own mutex and window), for tests
@@ -58,6 +58,8 @@ pub enum Command {
     Takeover,
     /// Undo the key takeover.
     Restore,
+    /// Store the startup choice selected by the installer.
+    ConfigureStartup(bool),
     /// Run the self test.
     Selftest,
 }
@@ -84,6 +86,8 @@ pub enum Request {
     EditorReady(u32),
     /// Check capture admission immediately before a UI window is shown or activated.
     EditorAdmission,
+    /// Read the actual Windows registration result for one configured key.
+    HotkeyStatus(String),
 }
 
 /// The resident's answers to the requests the app executable sends it.
@@ -128,6 +132,7 @@ impl Request {
             Request::Foreground(pid) => format!("foreground\t{pid}\t{version}"),
             Request::EditorReady(pid) => format!("editor-ready\t{pid}\t{version}"),
             Request::EditorAdmission => format!("editor-admission\t{version}"),
+            Request::HotkeyStatus(row) => format!("hotkey-status\t{row}\t{version}"),
         }
     }
 
@@ -162,6 +167,9 @@ impl Request {
             ("status", Some(path)) if !path.is_empty() => Some(Request::Status(String::from(path))),
             ("completion-low-space", None) => Some(Request::CompletionLowSpace),
             ("completion-failed", None) => Some(Request::CompletionFailed),
+            ("hotkey-status", _) => {
+                return versioned(1, &|f| Some(Request::HotkeyStatus(f[0].into())));
+            }
             ("editor-admission", _) => return versioned(0, &|_| Some(Request::EditorAdmission)),
             ("editor-ready", _) => {
                 return versioned(1, &|f| pid(f[0]).map(Request::EditorReady));
@@ -193,9 +201,7 @@ where
     let mut i = 0;
     let set = |command: &mut Option<Command>, c: Command| -> Result<(), String> {
         if command.is_some() {
-            return Err(String::from(
-                "only one of --quit, --capture, --status, --takeover, --restore and --selftest can be given",
-            ));
+            return Err(String::from("only one command can be given"));
         }
         *command = Some(c);
         Ok(())
@@ -248,10 +254,21 @@ where
             }
             "--takeover" => set(&mut command, Command::Takeover)?,
             "--restore" => set(&mut command, Command::Restore)?,
+            "--configure-startup" => {
+                let enabled = match value("--configure-startup")?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--configure-startup takes on or off".into()),
+                };
+                set(&mut command, Command::ConfigureStartup(enabled))?;
+            }
             "--selftest" => set(&mut command, Command::Selftest)?,
             other => return Err(format!("unknown argument \"{other}\"")),
         }
         i += 1;
+    }
+    if matches!(command, Some(Command::ConfigureStartup(_))) && options.instance.is_some() {
+        return Err("--configure-startup requires the default instance".into());
     }
     if options.library.is_some() && options.instance.is_none() {
         return Err("--library requires an isolated --instance".into());
