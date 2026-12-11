@@ -3588,7 +3588,7 @@ mod tests {
             assert_eq!(overlay.shade_holes().unwrap(), [fixture.visible]);
             let action = aim.event(Event::Key(mdcap_capture::Key::Copy)).unwrap();
             assert_eq!(
-                picked(action, &aim, &live, &[capture.rect]).rect,
+                picked(action, false, &aim, &live, &[capture.rect]).rect,
                 Some(fixture.visible)
             );
             aim.close_elements();
