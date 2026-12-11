@@ -894,7 +894,10 @@ annotation objects and crop-edit controls below describe later work. A repair st
 temporary files in the library's `tmp` directory (dead ones there are removed by file identity
 once a minute old), reuses the backup of an earlier failed attempt on the same journal, and
 never brings a capture back: a damaged deletion record is written again and the title bar says
-the capture stays deleted.
+the capture stays deleted. Such a capture is still listed until then, so the repair first asks,
+naming the captures, and writes nothing without a yes; until the user agrees their files stay,
+because the library's cleaning removes only what the journal says is gone. The recorder's identity
+block is readable by the same user only and writable by nobody else.
 
 ```
 +--------------------------------------------------------------+
@@ -1012,7 +1015,9 @@ way has ended), and offers the recovered clip. The process is the one the watche
 the attachment episode that went unanswered, or, when the pipe did not accept at all, the one the
 recorder publishes in a named shared-memory block beside its singleton (it disappears with the
 recorder, so it is never stale). A recorder is marked unresponsive only when the watcher has used
-up its whole retry budget, never because it is slow. With no process that can be verified, the
+up its whole retry budget, never because it is slow, and only if the exit probe still finds its
+process alive five seconds after it went silent: a recorder closes its pipe before it has left,
+so one that is merely exiting ends the take without any notice. With no process that can be verified, the
 notice says how to end the recorder in Task Manager instead. Editors that wait for the desktop
 are queued, not replaced, and started one at a time. An editor may open exactly when Record would
 start. The model reads no clock and

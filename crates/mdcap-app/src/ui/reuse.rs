@@ -481,6 +481,22 @@ pub(super) fn notify(error: &LaunchError) {
     }
 }
 
+/// A yes/no question in a native box, No by default. Called from a worker thread.
+pub(super) fn ask_yes_no(text: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_YESNO};
+    let text = mdcap::sys::wide(text);
+    // SAFETY: a modal box with live, terminated strings and no owner window.
+    let answer = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            w!("mdcap"),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+        )
+    };
+    answer == IDYES
+}
+
 /// How long a launcher tries to reach or become the host.
 const LAUNCH_WAIT: Duration = Duration::from_secs(5);
 /// The host refuses a request this long before its launcher gives up, so an acceptance is

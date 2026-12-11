@@ -66,6 +66,11 @@ pub const STOP_FAILED: &str = "Could not stop the recording.";
 /// The notice when a recorder process exists, does not answer, and could not be identified,
 /// so the tray cannot offer to end it.
 pub const UNREACHABLE: &str = "Could not reach the recorder. A recording may still be active. If it does not end, end the mdcap-app.exe process whose command line starts with \"record\" in Task Manager (Details).";
+/// How long a silent recorder process may still simply be exiting. A recorder closes its pipe
+/// before it has left, so silence alone is not a hang: only a process the exit probe still
+/// finds alive after this is called unresponsive.
+pub const UNRESPONSIVE_GRACE_MS: u64 = 5_000;
+
 /// The notice when a verified recorder process is alive but does not answer. The tray menu
 /// then offers "End recording".
 pub const UNRESPONSIVE: &str = "The recorder is not responding. To end it, choose End recording in the mdcap tray menu. What it recorded so far is kept.";
@@ -248,6 +253,9 @@ pub enum Take {
         /// The recorder process is alive but did not answer a Stop or a question. While this
         /// holds, the tray offers to end that process. Any snapshot from it clears it.
         unresponsive: bool,
+        /// The recorder process went silent and may be hanging or merely exiting. If the exit
+        /// probe still finds it alive at this time, it is unresponsive.
+        suspect: Option<u64>,
     },
 }
 
@@ -349,6 +357,7 @@ impl Take {
             floor,
             stop: None,
             unresponsive: false,
+            suspect: None,
         }
     }
 
@@ -383,16 +392,21 @@ impl Take {
         }
     }
 
-    /// A Stop went unanswered, or the watcher lost the recorder with a Stop undelivered. If
-    /// the take's recorder process is known, it is marked unresponsive; whether it was.
-    pub fn mark_unresponsive(&mut self) -> bool {
+    /// The take's recorder went silent: a Stop was not answered, or nothing named the take.
+    /// With a known recorder process this starts the wait that tells a hang from an exit
+    /// ([`UNRESPONSIVE_GRACE_MS`]); whether it did. Without one there is nothing to wait for
+    /// and the caller reports the failure itself.
+    pub fn suspect(&mut self, now_ms: u64) -> bool {
         match self {
             Take::Live {
                 process: Some(_),
                 unresponsive,
+                suspect,
                 ..
             } => {
-                *unresponsive = true;
+                if !*unresponsive {
+                    suspect.get_or_insert(now_ms.saturating_add(UNRESPONSIVE_GRACE_MS));
+                }
                 true
             }
             _ => false,
@@ -403,7 +417,8 @@ impl Take {
     pub fn deadline(&self) -> Option<u64> {
         match self {
             Take::Probing { deadline, .. } => Some(*deadline),
-            Take::Picking { stop, .. } | Take::Live { stop, .. } => *stop,
+            Take::Picking { stop, .. } => *stop,
+            Take::Live { stop, suspect, .. } => [*stop, *suspect].into_iter().flatten().min(),
             Take::Idle => None,
         }
     }
@@ -795,6 +810,7 @@ impl Take {
                 floor,
                 stop,
                 unresponsive,
+                suspect,
             } => {
                 if let (Some(held), Some(seen)) = (*held, process)
                     && held != seen
@@ -810,6 +826,7 @@ impl Take {
                 }
                 // The recorder answered.
                 *unresponsive = false;
+                *suspect = None;
                 match *key {
                     None => {
                         if live(status.phase) {
@@ -871,6 +888,7 @@ impl Take {
         recorder_exists: bool,
         standby_busy: bool,
         peer: Option<ProcessIdentity>,
+        now_ms: u64,
     ) -> Vec<Effect> {
         match self {
             Take::Probing { press, .. } => {
@@ -878,16 +896,12 @@ impl Take {
                 if recorder_exists {
                     match peer {
                         // A verified recorder process that does not answer. It may be
-                        // recording, so it is held as a take the tray can offer to end.
+                        // recording, so it is held as a take; it may also be exiting, so it
+                        // is only suspected until the exit probe has had its say.
                         Some(process) => {
-                            *self = Take::Live {
-                                key: None,
-                                process: Some(process),
-                                floor: None,
-                                stop: None,
-                                unresponsive: true,
-                            };
-                            vec![Effect::Notice(UNRESPONSIVE)]
+                            *self = Take::alive(None, Some(process), None);
+                            self.suspect(now_ms);
+                            Vec::new()
                         }
                         None => {
                             *self = Take::Idle;
@@ -937,7 +951,7 @@ impl Take {
     pub fn tick(&mut self, now_ms: u64, recorder_exists: bool, standby_busy: bool) -> Vec<Effect> {
         match self {
             Take::Probing { deadline, .. } if now_ms >= *deadline => {
-                self.unreachable(recorder_exists, standby_busy, None)
+                self.unreachable(recorder_exists, standby_busy, None, now_ms)
             }
             // The picker was told to cancel and neither ended nor armed.
             Take::Picking { stop, .. } if stop.is_some_and(|deadline| now_ms >= deadline) => {
@@ -946,13 +960,24 @@ impl Take {
             }
             Take::Live { stop, .. } if stop.is_some_and(|deadline| now_ms >= deadline) => {
                 *stop = None;
-                // Nothing named the take in time. With a known recorder process that the
-                // probe still finds alive, that process is not answering.
-                vec![Effect::Notice(if self.mark_unresponsive() {
-                    UNRESPONSIVE
+                // Nothing named the take in time. With a known recorder process the wait
+                // for the exit probe starts; without one the failure is reported now.
+                if self.suspect(now_ms) {
+                    Vec::new()
                 } else {
-                    STOP_FAILED
-                })]
+                    vec![Effect::Notice(STOP_FAILED)]
+                }
+            }
+            // The edge runs the exit probe before every tick: a process that had exited
+            // would have ended this state. It is alive, silent, and past the grace.
+            Take::Live {
+                suspect,
+                unresponsive,
+                ..
+            } if suspect.is_some_and(|deadline| now_ms >= deadline) => {
+                *suspect = None;
+                *unresponsive = true;
+                vec![Effect::Notice(UNRESPONSIVE)]
             }
             _ => Vec::new(),
         }

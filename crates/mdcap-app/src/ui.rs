@@ -56,6 +56,77 @@ thread_local! {
     static SOUND_SHUTDOWN: RefCell<Option<(Receiver<()>, Instant)>> = const { RefCell::new(None) };
 }
 
+/// One line naming a capture for the repair's question.
+fn capture_line(capture: &mdcap_model::journal::Capture) -> String {
+    let kind = match capture.kind {
+        CaptureKind::Recording => "Recording",
+        _ => "Screenshot",
+    };
+    let name = [capture.title.trim(), capture.app.trim()]
+        .into_iter()
+        .find(|text| !text.is_empty())
+        .map_or_else(|| capture.id.to_text(), String::from);
+    format!("{kind}, {} x {}: {name}", capture.width, capture.height)
+}
+
+/// The question a repair asks before it keeps captures deleted.
+fn keep_deleted_question(deleted: &[mdcap_model::journal::Capture]) -> String {
+    const SHOWN: usize = 8;
+    let mut text = String::from(
+        "The damaged part of the library's journal includes the deletion of these captures, \
+         which the library still lists:\n\n",
+    );
+    for capture in deleted.iter().take(SHOWN) {
+        text.push_str("  ");
+        text.push_str(&capture_line(capture));
+        text.push('\n');
+    }
+    if deleted.len() > SHOWN {
+        text.push_str(&format!("  and {} more\n", deleted.len() - SHOWN));
+    }
+    text.push_str(
+        "\nRepairing completes their deletion: they leave the library. Without the repair \
+         nothing changes and they stay listed.\n\nRepair the library and delete them?",
+    );
+    text
+}
+
+/// Ask the user whether the repair may keep these captures deleted. Declined without asking
+/// when the window runs in the background (tests, scripted runs): nobody is there to agree.
+fn ask_keep_deleted(deleted: &[mdcap_model::journal::Capture]) -> bool {
+    let background = std::env::var(mdshared_ui::host::BACKGROUND_ENV).is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    if background {
+        return false;
+    }
+    reuse::ask_yes_no(&keep_deleted_question(deleted))
+}
+
+/// The Repair library action. One click repairs when nothing the user can see would change.
+/// If the repair would keep captures deleted that the library still lists, `ask` is shown
+/// them first, and only a yes lets the repair write anything.
+fn repair_with_consent(
+    root: &Path,
+    ask: impl FnOnce(&[mdcap_model::journal::Capture]) -> bool,
+) -> io::Result<mdcap_library::Repair> {
+    match mdcap_library::repair_journal(root, &[])? {
+        mdcap_library::Repair::Confirm { deleted } => {
+            if !ask(&deleted) {
+                return Ok(mdcap_library::Repair::Confirm { deleted });
+            }
+            let ids: Vec<_> = deleted.iter().map(|capture| capture.id).collect();
+            // If the journal changed while the question was open, this asks again by
+            // returning `Confirm`, and nothing is written.
+            mdcap_library::repair_journal(root, &ids)
+        }
+        done => Ok(done),
+    }
+}
+
 fn track_worker(worker: JoinHandle<()>) {
     EDITOR_WORKERS.with_borrow_mut(|workers| {
         workers.retain(|worker| !worker.is_finished());
@@ -2257,9 +2328,10 @@ impl Shell {
         self.history.error = Some("Repairing the library\u{2026}".into());
         let proxy = cx.proxy();
         track_worker(std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(|| mdcap_library::repair_journal(&root))
-                .unwrap_or_else(|_| Err(io::Error::other("the repair failed unexpectedly")))
-                .map_err(|error| error.to_string());
+            let result =
+                std::panic::catch_unwind(|| repair_with_consent(&root, ask_keep_deleted))
+                    .unwrap_or_else(|_| Err(io::Error::other("the repair failed unexpectedly")))
+                    .map_err(|error| error.to_string());
             proxy.send(Msg::Repaired(result));
         }));
     }
@@ -2268,6 +2340,14 @@ impl Shell {
     fn repair_note(result: &Result<mdcap_library::Repair, String>) -> Option<String> {
         match result {
             Ok(mdcap_library::Repair::Clean) => None,
+            Ok(mdcap_library::Repair::Confirm { deleted }) => Some(format!(
+                "The library was not repaired: the repair would delete {} and was not \
+                 confirmed. Nothing was changed.",
+                match deleted.len() {
+                    1 => String::from("1 capture"),
+                    n => format!("{n} captures"),
+                }
+            )),
             Ok(mdcap_library::Repair::Repaired {
                 backup,
                 dropped,
@@ -5721,6 +5801,81 @@ pub(crate) mod tests {
         );
     }
 
+    fn capture(n: u64, title: &str) -> mdcap_model::journal::Capture {
+        let mut capture = mdcap_model::journal::Capture::new(
+            CaptureId::new(n, 0),
+            n,
+            CaptureKind::Screenshot,
+        );
+        capture.title = title.into();
+        capture.width = 3;
+        capture.height = 2;
+        capture
+    }
+
+    #[test]
+    fn a_repair_that_would_delete_a_listed_capture_asks_first_and_one_that_would_not_does_not() {
+        use mdcap_library::Repair;
+        use mdcap_model::journal::{self, Record};
+        let library = |tag: &str, torn_deletion: bool| {
+            let root = std::env::temp_dir().join(format!(
+                "mdcap-repair-consent-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let created = |n: u64| {
+                journal::encode(&Record::Created {
+                    id: CaptureId::new(n, 0),
+                    time_ms: n,
+                    kind: CaptureKind::Screenshot,
+                    width: 3,
+                    height: 2,
+                    app: String::new(),
+                    title: format!("shot {n}"),
+                    taken: "gdi-sdr".into(),
+                    extra: vec![],
+                })
+            };
+            let damage = if torn_deletion {
+                format!("deleted\t{}\t\n", CaptureId::new(1, 0).to_text())
+            } else {
+                String::from("garbage\n")
+            };
+            let text = format!("{}{}{}{damage}", journal::header(), created(1), created(2));
+            std::fs::write(root.join("journal.txt"), &text).unwrap();
+            (root, text)
+        };
+        // Ordinary damage: one click, nobody is asked.
+        let (root, _) = library("plain", false);
+        let done = repair_with_consent(&root, |_| panic!("asked without need")).unwrap();
+        assert!(matches!(done, Repair::Repaired { dropped: 1, .. }));
+        // A damaged deletion: the user is shown the capture. No leaves everything as it was.
+        let (root, text) = library("declined", true);
+        let mut shown = Vec::new();
+        let declined = repair_with_consent(&root, |deleted| {
+            shown = deleted.to_vec();
+            false
+        })
+        .unwrap();
+        assert!(matches!(declined, Repair::Confirm { .. }));
+        assert_eq!(shown.len(), 1);
+        assert_eq!(capture_line(&shown[0]), "Screenshot, 3 x 2: shot 1");
+        assert_eq!(std::fs::read_to_string(root.join("journal.txt")).unwrap(), text);
+        // Yes repairs and keeps it deleted.
+        let agreed = repair_with_consent(&root, |_| true).unwrap();
+        let Repair::Repaired { kept_deleted, .. } = agreed else {
+            panic!("the confirmed repair did not run");
+        };
+        assert_eq!(kept_deleted, [CaptureId::new(1, 0)]);
+        // The question lists what it is about and says what No means.
+        let many: Vec<_> = (1..=11).map(|n| capture(n, "")).collect();
+        let question = keep_deleted_question(&many);
+        assert!(question.contains("and 3 more"));
+        assert!(question.contains(&CaptureId::new(1, 0).to_text()));
+        assert!(question.contains("Without the repair nothing changes"));
+    }
+
     #[test]
     fn the_repair_result_is_told_in_the_title_bar() {
         use mdcap_library::Repair;
@@ -5741,6 +5896,11 @@ pub(crate) mod tests {
         assert!(kept.contains("1 capture whose deletion was damaged stays deleted."));
         assert!(note.starts_with("Library repaired: 2 damaged journal records removed."));
         assert!(note.contains("journal-damaged-7.txt") && !note.contains("C:\\lib"));
+        let declined = Shell::repair_note(&Ok(Repair::Confirm {
+            deleted: vec![capture(1, "a.png"), capture(2, "b.png")],
+        }))
+        .unwrap();
+        assert!(declined.contains("would delete 2 captures") && declined.contains("Nothing was changed"));
         let note = Shell::repair_note(&Err("locked".into())).unwrap();
         assert_eq!(note, "The library was not changed: locked");
     }

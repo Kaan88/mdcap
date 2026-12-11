@@ -1120,7 +1120,11 @@ impl App {
                     let exists = !recorder_stopped(self.instance.as_deref());
                     let busy = self.standby.capture_pending();
                     let peer = self.silent_peer();
-                    self.change_take(|a| a.recording.take_mut().unreachable(exists, busy, peer));
+                    self.change_take(|a| {
+                        a.recording
+                            .take_mut()
+                            .unreachable(exists, busy, peer, now_ms())
+                    });
                     self.recording.episode_over();
                 }
                 super::recording::Event::ContactLost { stop_undelivered } => {
@@ -1203,7 +1207,11 @@ impl App {
                         // No watcher at all: the answer is "unreachable", now.
                         let exists = !recorder_stopped(self.instance.as_deref());
                         let busy = self.standby.capture_pending();
-                        effects.extend(self.recording.take_mut().unreachable(exists, busy, None));
+                        effects.extend(
+                            self.recording
+                                .take_mut()
+                                .unreachable(exists, busy, None, now_ms()),
+                        );
                     }
                 }
                 Effect::Notice(text) => self.recording_notice(text),
@@ -1249,22 +1257,22 @@ impl App {
             .or_else(|| published().filter(alive))
     }
 
-    /// A Stop got no answer from the recorder. If the take's recorder process is known and
-    /// still alive it is not responding: say so, and the menu offers to end it.
+    /// A Stop got no answer from the recorder. With a known recorder process nothing is said
+    /// yet: a recorder closes its pipe before it has left, so it may only be exiting. The
+    /// take model waits for the exit probe and reports a process that is still alive after
+    /// the grace as not responding. Without a known process the failure is reported now.
     fn stop_undelivered(&mut self) {
-        let mut unresponsive = false;
+        let mut waiting = false;
         self.change_take(|a| {
-            let alive = a.recording.take().probe_target().flatten().is_some_and(|process| {
-                mdcap_recorder_ipc::process_identity_is_alive((process.pid, process.created_at))
-            });
-            unresponsive = alive && a.recording.take_mut().mark_unresponsive();
+            waiting = a.recording.take_mut().suspect(now_ms());
             Vec::new()
         });
-        self.recording_notice(if unresponsive {
-            crate::take::UNRESPONSIVE
+        if waiting {
+            self.log
+                .line("record: the recorder is silent; waiting to see whether it is exiting");
         } else {
-            "Could not stop the recording. Recording may still be active."
-        });
+            self.recording_notice("Could not stop the recording. Recording may still be active.");
+        }
     }
 
     /// The user confirmed "End recording". The process is ended only if it is still the one
@@ -1554,6 +1562,16 @@ impl App {
             self.record_probe_at = None;
             self.probe_recording_exit();
             self.schedule_recording_probe(now);
+        }
+        if self
+            .recording
+            .take()
+            .deadline()
+            .is_some_and(|deadline| now >= deadline)
+        {
+            // The exit probe always has its say before a deadline is judged: a recorder
+            // that has exited is over, not unresponsive.
+            self.probe_recording_exit();
         }
         if self
             .recording
@@ -2696,7 +2714,10 @@ mod tests {
         app.recording.take_mut().picker_sent(7);
         app.recording.take_mut().picker_armed(7, armed);
         app.recording.take_mut().picker_accepting(7, armed);
-        app.recording.take_mut().mark_unresponsive();
+        app.recording.take_mut().suspect(0);
+        app.recording
+            .take_mut()
+            .tick(crate::take::UNRESPONSIVE_GRACE_MS, true, false);
         for wrong in [PathBuf::new(), PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe")] {
             app.app = wrong;
             app.end_recording(process);
@@ -2715,7 +2736,11 @@ mod tests {
         assert!(app.ending.is_none());
         assert!(!app.child(1).unwrap().has_exited());
         // Marked unresponsive, the offer is for that identity only.
-        assert!(app.recording.take_mut().mark_unresponsive());
+        assert!(app.recording.take_mut().suspect(0));
+        assert_eq!(app.recording.take().end_offer(), None);
+        app.recording
+            .take_mut()
+            .tick(crate::take::UNRESPONSIVE_GRACE_MS, true, false);
         assert_eq!(app.recording.take().end_offer(), Some(process));
         app.end_recording(ProcessIdentity {
             pid,
@@ -2775,6 +2800,44 @@ mod tests {
         assert_eq!(app.recording.peer(), None);
         drop(published);
         assert_eq!(app.silent_peer(), None);
+    }
+
+    #[test]
+    fn a_recorder_that_is_exiting_after_closing_its_pipe_is_never_called_unresponsive() {
+        use crate::take::{Armed, TakeKey};
+        use mdcap_proto::recording::{AttemptId, ProcessIdentity, SessionToken};
+        let mut app = ready_standby();
+        app.instance = Some(format!("exiting-recorder-{}", std::process::id()));
+        // A process to stand for the recorder: alive now, gone before the grace is over.
+        let mut recorder = sleeping_child(&app.job);
+        let (_, created_at) = mdcap_recorder_ipc::process_identity_of(recorder.pid).unwrap();
+        let armed = Armed {
+            key: TakeKey {
+                session: SessionToken(1),
+                attempt: AttemptId(1),
+            },
+            process: ProcessIdentity {
+                pid: recorder.pid,
+                created_at,
+            },
+            sequence: 1,
+        };
+        let edge = app.record_edge();
+        app.recording.press(record_shot(), edge, 0);
+        app.recording.take_mut().picker_sent(7);
+        app.recording.take_mut().picker_armed(7, armed);
+        app.recording.take_mut().picker_accepting(7, armed);
+        // Its pipe is closed and a Stop went unanswered: no notice yet, nothing offered.
+        app.stop_undelivered();
+        assert!(app.recording.take().is_live());
+        assert_eq!(app.recording.take().end_offer(), None);
+        let deadline = app.recording.take().deadline().expect("the grace");
+        // It exits. At the deadline the probe runs first and ends the take: never offered.
+        recorder.kill();
+        assert!(recorder.close_and_wait(5_000));
+        app.tick_recording(deadline);
+        assert!(!app.recording.take().outstanding());
+        assert_eq!(app.recording.take().end_offer(), None);
     }
 
     #[test]

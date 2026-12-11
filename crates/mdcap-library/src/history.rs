@@ -989,7 +989,7 @@ mod tests {
         drop(file);
         // The repair removes the torn lines; both captures are whole again afterwards.
         assert!(matches!(
-            repair_journal(&root.0).unwrap(),
+            repair_journal(&root.0, &[]).unwrap(),
             Repair::Repaired { dropped: 4, .. }
         ));
         let repaired = super::history(&root.0).unwrap();
@@ -1269,10 +1269,51 @@ mod tests {
         assert!(picture_of(&history(&root.0).unwrap().entries[0]).is_err());
         // And a repair does not turn either into pixels.
         assert!(matches!(
-            repair_journal(&root.0).unwrap(),
+            repair_journal(&root.0, &[]).unwrap(),
             Repair::Repaired { dropped: 1, .. }
         ));
         assert!(picture_of(&history(&root.0).unwrap().entries[0]).is_err());
+    }
+
+    #[test]
+    fn a_capture_with_a_damaged_deletion_keeps_its_files_until_the_user_agrees() {
+        let root = Fixture::new();
+        let entry = shot(&root, 4, &["selection=0,0,4,1", "selection_rounding=none"]);
+        let id = entry.capture.id;
+        let directory = entry.directory.clone().unwrap();
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(root.0.join("journal.txt"))
+            .unwrap();
+        // Its deletion was being recorded when the write was cut short.
+        writeln!(file, "deleted\t{}\t", id.to_text()).unwrap();
+        drop(file);
+        let files = |directory: &Path| {
+            let mut names: Vec<_> = fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let kept = files(&directory);
+        assert!(!kept.is_empty());
+        // The capture is still listed, and the repair asks before it would delete it.
+        assert_eq!(history(&root.0).unwrap().entries.len(), 1);
+        let Repair::Confirm { deleted } = repair_journal(&root.0, &[]).unwrap() else {
+            panic!("the repair did not ask");
+        };
+        assert_eq!(deleted[0].id, id);
+        // Declined: neither the repair nor the library's own cleaning touches its files.
+        recover(&root.0, None).unwrap();
+        assert_eq!(files(&directory), kept);
+        assert_eq!(history(&root.0).unwrap().entries.len(), 1);
+        // Agreed: it is deleted in the journal.
+        assert!(matches!(
+            repair_journal(&root.0, &[id]).unwrap(),
+            Repair::Repaired { .. }
+        ));
+        assert!(history(&root.0).unwrap().entries.is_empty());
     }
 
     #[test]

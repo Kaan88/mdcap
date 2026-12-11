@@ -511,12 +511,36 @@ pub fn publish_recorder_identity(mutex_name: &str) -> io::Result<RecorderIdentit
     };
     let (pid, created) = process_identity()?;
     let name = identity_name(mutex_name);
-    // SAFETY: a pagefile-backed mapping of 16 bytes; the name outlives the call.
+    // Owned by this user, who alone (with the system) may open it, and only to read: no
+    // other account can read or replace what the tray will take as the recorder's identity.
+    let user = current_user_sid()?;
+    let sddl = wide(&format!(
+        "O:{user}D:P(A;;GR;;;{user})(A;;GA;;;SY)S:(ML;;NW;;;ME)"
+    ));
+    let mut raw = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: valid SDDL; the descriptor is released by the wrapper.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut raw,
+            None,
+        )
+    }
+    .map_err(os_error)?;
+    let descriptor = Descriptor(raw);
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0.0,
+        bInheritHandle: false.into(),
+    };
+    // SAFETY: a pagefile-backed mapping of 16 bytes; attributes and name outlive the call.
+    // The creating handle keeps full access whatever the descriptor grants later openers.
     let mapping = Handle(
         unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
-                None,
+                Some(&attrs),
                 PAGE_READWRITE,
                 0,
                 16,
@@ -1645,6 +1669,16 @@ mod identity_tests {
             published_recorder_identity(&name).unwrap(),
             Some(process_identity().unwrap())
         );
+        // Other openers get it read-only: the published identity cannot be rewritten.
+        {
+            use windows::Win32::System::Memory::{FILE_MAP_WRITE, OpenFileMappingW};
+            let wide_name = identity_name(&name);
+            // SAFETY: opens the named mapping; a returned handle is owned and closed.
+            let writable = unsafe {
+                OpenFileMappingW(FILE_MAP_WRITE.0, false, PCWSTR(wide_name.as_ptr()))
+            };
+            assert!(writable.map(Handle).is_err(), "the identity block opened for writing");
+        }
         // It is a kernel object: gone with its owner, never stale.
         drop(published);
         assert_eq!(published_recorder_identity(&name).unwrap(), None);

@@ -46,6 +46,14 @@ pub enum Repair {
         /// written again: they stay deleted instead of coming back.
         kept_deleted: Vec<CaptureId>,
     },
+    /// Nothing was written. The repair would delete these captures, which the library still
+    /// lists: their deletion record is among the unreadable lines, and a repair writes it
+    /// again instead of bringing them back. It runs only when called with exactly their
+    /// ids, which is the caller's word that the user agreed.
+    Confirm {
+        /// The captures that would stay deleted, oldest first.
+        deleted: Vec<journal::Capture>,
+    },
 }
 
 /// How long a repair waits for the journal lock.
@@ -62,7 +70,10 @@ const REPAIR_LOCK_WAIT: Duration = Duration::from_secs(5);
 /// 3. Build the repaired text ([`journal::repair`]: the same lines minus the unreadable ones,
 ///    with an unreadable deletion written again) and check that it replays to exactly the
 ///    same captures minus those kept deleted, the same highest id and the same unknown
-///    lines, with no damage. Otherwise stop with an error.
+///    lines, with no damage. Otherwise stop with an error. If captures would be kept deleted
+///    and `confirmed` does not name exactly them, stop with [`Repair::Confirm`]: until the
+///    user agrees, those captures stay listed and their files stay where they are, because
+///    the library's cleaning removes only what the journal says is gone.
 /// 4. Make sure a backup `journal-damaged-<time>.txt` with exactly the journal's bytes
 ///    exists beside it. A backup an earlier attempt left for this same journal is used
 ///    again, so a replace that keeps failing does not pile up copies. A new one is written
@@ -74,14 +85,15 @@ const REPAIR_LOCK_WAIT: Duration = Duration::from_secs(5);
 /// Both temporary files are made in the library's own `tmp` directory, not beside the
 /// journal. A crash before step 5 leaves the journal untouched; a crash after it leaves the
 /// repaired journal; the backup exists in full before the journal changes in either case.
-pub fn repair_journal(root: &Path) -> io::Result<Repair> {
-    repair_journal_with(root, |tmp, path, text| {
+pub fn repair_journal(root: &Path, confirmed: &[CaptureId]) -> io::Result<Repair> {
+    repair_journal_with(root, confirmed, |tmp, path, text| {
         write_through(tmp, path, text, true, false)
     })
 }
 
 fn repair_journal_with(
     root: &Path,
+    confirmed: &[CaptureId],
     replace: impl FnOnce(&Path, &Path, &[u8]) -> io::Result<()>,
 ) -> io::Result<Repair> {
     let _lock = lock_until(root, Instant::now() + REPAIR_LOCK_WAIT)?;
@@ -124,6 +136,18 @@ fn repair_journal_with(
         return Err(io::Error::other(
             "The repaired journal would not describe the same captures; nothing was changed",
         ));
+    }
+    let agreed = repaired.deleted.len() == confirmed.len()
+        && repaired.deleted.iter().all(|id| confirmed.contains(id));
+    if !agreed {
+        let mut deleted: Vec<_> = before
+            .captures
+            .iter()
+            .filter(|capture| repaired.deleted.contains(&capture.id))
+            .cloned()
+            .collect();
+        deleted.sort_by_key(|capture| capture.id);
+        return Ok(Repair::Confirm { deleted });
     }
     // Nothing was written so far. From here the temporaries need their directory.
     fs::create_dir_all(&tmp)?;
@@ -428,7 +452,7 @@ mod tests {
         let before = journal::replay(&original);
         let Repair::Repaired {
             backup, dropped, ..
-        } = repair_journal(&root).unwrap()
+        } = repair_journal(&root, &[]).unwrap()
         else {
             panic!("a damaged journal was reported clean");
         };
@@ -443,7 +467,7 @@ mod tests {
         assert!(repaired.contains(deleted.as_str()));
         // No temporary file is left, and a second repair has nothing to do.
         assert!(names(&root).iter().all(|name| !name.ends_with(".tmp")));
-        assert_eq!(repair_journal(&root).unwrap(), Repair::Clean);
+        assert_eq!(repair_journal(&root, &[]).unwrap(), Repair::Clean);
         assert_eq!(
             fs::read_to_string(root.join("journal.txt")).unwrap(),
             repaired
@@ -457,7 +481,7 @@ mod tests {
         let mut bytes = format!("{}torn\n", journal::header()).into_bytes();
         bytes.extend_from_slice(b"\xff\xfe\n");
         fs::write(root.join("journal.txt"), &bytes).unwrap();
-        assert!(repair_journal(&root).is_err());
+        assert!(repair_journal(&root, &[]).is_err());
         assert_eq!(fs::read(root.join("journal.txt")).unwrap(), bytes);
         assert_eq!(names(&root), ["journal.lock", "journal.txt"]);
         fs::remove_dir_all(root).unwrap();
@@ -479,7 +503,7 @@ mod tests {
         let appended = journal_stamp(&root).unwrap();
         assert_ne!(appended, empty);
         assert!(matches!(
-            repair_journal(&root).unwrap(),
+            repair_journal(&root, &[]).unwrap(),
             Repair::Repaired { .. }
         ));
         assert_ne!(journal_stamp(&root).unwrap(), appended);
@@ -598,8 +622,9 @@ mod tests {
     fn a_replace_that_keeps_failing_leaves_one_backup_and_the_journal_as_it_was() {
         let (root, original) = damaged_library("pileup");
         for _ in 0..3 {
-            let error = repair_journal_with(&root, |_, _, _| Err(io::Error::other("disk full")))
-                .unwrap_err();
+            let error =
+                repair_journal_with(&root, &[], |_, _, _| Err(io::Error::other("disk full")))
+                    .unwrap_err();
             assert_eq!(error.to_string(), "disk full");
             assert_eq!(fs::read(root.join("journal.txt")).unwrap(), original);
             assert_eq!(backups(&root).len(), 1, "failed attempts piled up backups");
@@ -608,7 +633,7 @@ mod tests {
         let kept = backups(&root);
         let Repair::Repaired {
             backup, dropped, ..
-        } = repair_journal(&root).unwrap()
+        } = repair_journal(&root, &[]).unwrap()
         else {
             panic!("the journal was damaged");
         };
@@ -619,7 +644,7 @@ mod tests {
         // A file that only looks like a backup, with other bytes, is never taken for one.
         let (other, original) = damaged_library("lookalike");
         fs::write(other.join("journal-damaged-1.txt"), b"something else").unwrap();
-        let Repair::Repaired { backup, .. } = repair_journal(&other).unwrap() else {
+        let Repair::Repaired { backup, .. } = repair_journal(&other, &[]).unwrap() else {
             panic!("the journal was damaged");
         };
         assert_ne!(backup, other.join("journal-damaged-1.txt"));
@@ -666,7 +691,7 @@ mod tests {
         fs::write(root.join(".mdcap-4242-9.tmp"), b"beside the journal").unwrap();
 
         assert!(matches!(
-            repair_journal(&root).unwrap(),
+            repair_journal(&root, &[]).unwrap(),
             Repair::Repaired { .. }
         ));
         assert!(!dead.exists(), "the dead repair's temp was not swept");
@@ -707,11 +732,25 @@ mod tests {
             journal::encode(&created(2)),
         );
         fs::write(root.join("journal.txt"), &text).unwrap();
+        // Unasked, nothing is written: the repair names what it would keep deleted.
+        let before = fs::read(root.join("journal.txt")).unwrap();
+        let Repair::Confirm { deleted } = repair_journal(&root, &[]).unwrap() else {
+            panic!("a capture would be deleted without the user's word");
+        };
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].id, CaptureId::new(1, 0));
+        // Agreeing to some other capture is not agreeing to this one.
+        assert!(matches!(
+            repair_journal(&root, &[CaptureId::new(2, 0)]).unwrap(),
+            Repair::Confirm { .. }
+        ));
+        assert_eq!(fs::read(root.join("journal.txt")).unwrap(), before);
+        assert_eq!(names(&root), ["journal.lock", "journal.txt"]);
         let Repair::Repaired {
             dropped,
             kept_deleted,
             ..
-        } = repair_journal(&root).unwrap()
+        } = repair_journal(&root, &[CaptureId::new(1, 0)]).unwrap()
         else {
             panic!("the journal was damaged");
         };
@@ -726,6 +765,6 @@ mod tests {
             "the repair resurrected a deleted capture"
         );
         assert_eq!(after.highest_id, Some(CaptureId::new(2, 0)));
-        assert_eq!(repair_journal(&root).unwrap(), Repair::Clean);
+        assert_eq!(repair_journal(&root, &[]).unwrap(), Repair::Clean);
     }
 }

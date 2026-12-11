@@ -94,6 +94,21 @@ fn picking() -> Take {
     take
 }
 
+/// A take whose recorder stayed silent and alive past the grace.
+fn unresponsive(mut take: Take) -> Take {
+    assert!(take.suspect(0));
+    assert_eq!(
+        take.end_offer(),
+        None,
+        "offered before the exit probe had its say"
+    );
+    assert_eq!(
+        take.tick(UNRESPONSIVE_GRACE_MS, true, false),
+        vec![Effect::Notice(UNRESPONSIVE)]
+    );
+    take
+}
+
 fn live() -> Take {
     let mut take = picking();
     assert!(take.picker_accepting(1, armed(1, 4, 9, 5)).is_empty());
@@ -443,7 +458,7 @@ fn a_press_on_an_unknown_recorder_becomes_stop_or_start_once_it_answers() {
     let mut take = Take::Idle;
     take.press(shot(), env(None), 0);
     assert_eq!(
-        take.unreachable(false, false, None),
+        take.unreachable(false, false, None, 0),
         vec![Effect::Dispatch(shot())]
     );
 }
@@ -969,7 +984,10 @@ impl World {
             WatchMsg::Settled => {
                 let exists = self.recorder.is_some();
                 let busy = self.standby_busy();
-                let effects = self.view.take_mut().unreachable(exists, busy, None);
+                let effects = self
+                    .view
+                    .take_mut()
+                    .unreachable(exists, busy, None, self.now);
                 self.run(effects, false);
             }
         }
@@ -1370,8 +1388,7 @@ fn ending_the_recorder_is_offered_only_for_a_known_process_that_does_not_answer(
     probing.press(shot(), env(None), 0);
     assert_eq!(probing.end_offer(), None);
     // A Stop went unanswered: offered for exactly that process.
-    let mut take = live();
-    assert!(take.mark_unresponsive());
+    let mut take = unresponsive(live());
     assert_eq!(take.end_offer(), Some(process(9)));
     // Still Stop for the key; the offer is in addition.
     assert!(take.action(env(None)).offers_stop());
@@ -1386,9 +1403,18 @@ fn ending_the_recorder_is_offered_only_for_a_known_process_that_does_not_answer(
     );
     assert_eq!(take.end_offer(), None);
     // The process ending withdraws it too.
-    let mut take = live();
-    take.mark_unresponsive();
+    let mut take = unresponsive(live());
     assert!(take.probe(|_| false, || panic!("the process is known")));
+    assert_eq!(take.end_offer(), None);
+    // A recorder that answers inside the grace was never unresponsive.
+    let mut take = live();
+    assert!(take.suspect(0));
+    take.observe(
+        &status(1, 6, Phase::Running, Some((4, 1))),
+        Some(process(9)),
+        false,
+    );
+    assert!(take.tick(u64::MAX, true, false).is_empty());
     assert_eq!(take.end_offer(), None);
     // Without a known process there is nothing that could be ended by identity.
     let mut unnamed = Take::Idle;
@@ -1396,11 +1422,11 @@ fn ending_the_recorder_is_offered_only_for_a_known_process_that_does_not_answer(
     unnamed.picker_sent(1);
     unnamed.picker_started(1);
     assert!(unnamed.is_live());
-    assert!(!unnamed.mark_unresponsive());
+    assert!(!unnamed.suspect(0));
     assert_eq!(unnamed.end_offer(), None);
     for other in [Take::Idle, picking()] {
         let mut other = other;
-        assert!(!other.mark_unresponsive());
+        assert!(!other.suspect(0));
     }
 }
 
@@ -1418,16 +1444,36 @@ fn a_silent_recorder_found_by_a_press_becomes_a_take_that_can_be_ended() {
     );
     assert_eq!(slow.end_offer(), None);
     // The watcher's episode settled without an answer from a verified process: now it is.
+    // It is held as a take, but not offered for ending yet: it may only be exiting.
+    assert!(
+        take.unreachable(true, false, Some(process(9)), 100)
+            .is_empty()
+    );
+    assert!(take.is_live());
+    assert_eq!(take.end_offer(), None);
+    assert_eq!(take.deadline(), Some(100 + UNRESPONSIVE_GRACE_MS));
+    // It was exiting: the probe finds it gone inside the grace, and nothing is ever said.
+    let mut exiting = take.clone();
+    assert!(exiting.probe(|_| false, || panic!("the process is known")));
+    assert_eq!(exiting, Take::Idle);
+    assert!(exiting.tick(u64::MAX, false, false).is_empty());
+    // It is still alive after the grace: now it is unresponsive.
+    assert!(
+        take.tick(100 + UNRESPONSIVE_GRACE_MS - 1, true, false)
+            .is_empty()
+    );
+    assert!(!take.probe(|_| true, || panic!("the process is known")));
     assert_eq!(
-        take.unreachable(true, false, Some(process(9))),
+        take.tick(100 + UNRESPONSIVE_GRACE_MS, true, false),
         vec![Effect::Notice(UNRESPONSIVE)]
     );
     assert_eq!(take.end_offer(), Some(process(9)));
+    assert_eq!(take.deadline(), None);
     // Settled with no process that could be verified: the notice says how to end it by hand.
     let mut unknown = Take::Idle;
     unknown.press(shot(), env(None), 0);
     assert_eq!(
-        unknown.unreachable(true, false, None),
+        unknown.unreachable(true, false, None, 0),
         vec![Effect::Notice(UNREACHABLE)]
     );
     assert!(UNREACHABLE.contains("Task Manager") && UNREACHABLE.contains("record"));
