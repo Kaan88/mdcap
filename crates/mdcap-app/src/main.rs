@@ -3,6 +3,8 @@
 #![deny(unsafe_code)]
 
 #[cfg(windows)]
+mod cleanup;
+#[cfg(windows)]
 mod completion;
 #[cfg(windows)]
 mod experiments;
@@ -33,11 +35,11 @@ fn main() {
         }
     };
     let mut args = std::env::args_os().skip(1);
-    let status = match args
-        .next()
-        .and_then(|role| role.into_string().ok())
-        .as_deref()
-    {
+    let role = args.next().and_then(|role| role.into_string().ok());
+    // Every role but the cleaner is foreground work the cleaner yields to. Held until exit.
+    #[cfg(windows)]
+    let _foreground = announces_at_start(role.as_deref()).then(mdcap_library::presence::announce);
+    let status = match role.as_deref() {
         #[cfg(windows)]
         Some(mdcap_proto::args::SHOT) => shot::run(args.collect()),
         #[cfg(windows)]
@@ -46,6 +48,8 @@ fn main() {
         Some(mdcap_proto::args::COMPLETE) => completion::run(args),
         #[cfg(windows)]
         Some(mdcap_proto::args::RECOVER_RECORDINGS) => recovery::run(args),
+        #[cfg(windows)]
+        Some(mdcap_proto::args::CLEAN) => cleanup::run(args),
         #[cfg(windows)]
         Some("--selftest") => selftest::run(args.next().as_deref()),
         #[cfg(windows)]
@@ -90,9 +94,46 @@ fn main() {
             mdcap_codec::run_worker()
         }
         _ => {
-            eprintln!("usage: mdcap-app shot | record | ui --open ID [--library DIR]");
+            eprintln!("usage: mdcap-app shot | record | ui --open ID | clean [--library DIR]");
             mdcap_proto::exit::BAD_ARGUMENTS
         }
     };
     std::process::exit(status);
+}
+
+/// Whether a role announces itself as foreground work the moment its process starts.
+///
+/// The cleaner never does. The screenshot role announces in `shot::run` instead, because a
+/// standby child sits idle for hours and is foreground work only from its capture line on.
+#[cfg(windows)]
+fn announces_at_start(role: Option<&str>) -> bool {
+    !matches!(
+        role,
+        Some(mdcap_proto::args::CLEAN | mdcap_proto::args::SHOT)
+    )
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::announces_at_start;
+    use mdcap_proto::args;
+
+    #[test]
+    fn every_role_but_the_cleaner_and_the_standby_capable_shot_announces_at_start() {
+        for role in [
+            args::UI,
+            args::RECORD,
+            args::COMPLETE,
+            args::RECOVER_RECORDINGS,
+            args::CODEC,
+            args::PIN,
+            "--selftest",
+            "anything-new",
+        ] {
+            assert!(announces_at_start(Some(role)), "{role}");
+        }
+        assert!(announces_at_start(None));
+        assert!(!announces_at_start(Some(args::CLEAN)));
+        assert!(!announces_at_start(Some(args::SHOT)));
+    }
 }

@@ -1,5 +1,6 @@
 //! The screenshot library and its flat PNG exports. Call from a file worker.
-//! Deliberately not here: retention policy, capture timing, and the clipboard.
+//! Deliberately not here: capture timing and the clipboard. The cleaning rule is in
+//! mdcap-model; `retention` applies it and is the only code here that deletes unasked.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,6 +20,10 @@ use mdcap_model::{
 use mdshared_text::image::{self, Image};
 
 const TEMPLATE: &str = "{yyyy}-{MM}-{dd} {HH}.{mm}.{ss} {program}";
+/// The line a screenshot's final `used` record and its `meta.txt` carry when the user closed
+/// the overlay themselves (Esc, right click, the close button). Only such a capture has the
+/// shorter "not used" lifetime; an overlay that was lost, a crash or a recovery never writes it.
+pub const USER_CANCEL: &str = "cancel=user";
 const CAPTURE_CLEANUP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const COMPRESSED_ORIGINAL_TAG: &[u8] = b"mdcap-compression\0deflate";
 const COMPRESSED_ORIGINAL_CHUNK: &[u8] =
@@ -2316,6 +2321,10 @@ pub use completion::{
     pending_completions, recording_in_progress, sweep_export_stages, thumbnail_needed,
 };
 mod recording;
+#[cfg(windows)]
+pub mod presence;
+#[cfg(windows)]
+pub mod retention;
 mod verified_rewrite;
 pub use recording::{
     ClaimedRecording, PART_FILE, RecordingStart, StartedRecording, UnfinishedRecording,
