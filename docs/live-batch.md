@@ -365,7 +365,11 @@ right after the button's outline appears must take the window, and one made
 after the outline has been up for 96 ms must take the button. The test then
 runs a second time with a new fixture-owned window placed in front of the
 fixture window after the freeze: no control may be offered, and the window
-itself still is. The test manipulates only windows it created
+itself still is. In both runs the window must be outlined at the first paint,
+before the scan exists. The test prints the facts each rule reads and the
+product's own log lines for the scan (`elements window=0 offered=1` in the
+first run, `elements window=0 withheld=changed` in the second), and requires
+them. The test manipulates only windows it created
 and sends no system input. The fixture requires
 the unlocked interactive desktop and runs under the laptop batch's `-OnAcOnly` option.
 To select it, use `-Phase regression -Only '*live_own_window_control_rectangles*'`.

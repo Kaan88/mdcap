@@ -10,9 +10,9 @@ use std::{
 };
 
 use super::{
-    Element, ElementBatch, ElementFreeze, ElementIndex, Withdrawal,
+    Element, ElementBatch, ElementFreeze, Reason, Withdrawal,
     geometry::{FreezeGeometry, WindowCheck, WindowTarget},
-    next_freeze, uia,
+    uia,
     verify::Verification,
 };
 use crate::{BackgroundThread, FrozenPixels, Wake};
@@ -28,7 +28,7 @@ static SCANS: WorkerSlots = WorkerSlots::new(1);
 /// Work limits for one frozen screenshot.
 #[derive(Clone, Copy, Debug)]
 pub struct ScanLimits {
-    /// Deadline for reading the display colour state and building the freeze geometry.
+    /// Deadline for reading the display colour state.
     pub prepare: Duration,
     /// Deadline for a window, including native checks, UIA and pixel verification.
     pub per_window: Duration,
@@ -53,9 +53,9 @@ impl Default for ScanLimits {
 }
 
 impl ScanLimits {
-    /// Prepares the visible edges and compares window frames, but asks no program for
+    /// Compares window frames with the freeze, but asks no program for
     /// its controls.
-    pub fn edges_only() -> Self {
+    pub fn no_controls() -> Self {
         Self {
             max_nodes_per_window: 0,
             ..Self::default()
@@ -76,48 +76,51 @@ impl ScanLimits {
 /// What a scan reports, in order. Each one arrives with a wake, and one more wake follows
 /// the end of the scan.
 pub enum ScanEvent {
-    /// Preparation finished. The index starts with visible window edges and no controls.
-    Ready(ElementIndex),
+    /// Preparation finished: of `windows` picks, `eligible` will be asked for controls.
+    Prepared { windows: usize, eligible: usize },
     /// The verified controls of one window.
     Elements(ElementBatch),
     /// A window of the freeze has moved, changed size, been hidden or gone.
     Withdrawn(Withdrawal),
+    /// An eligible window was asked and offers no controls. It stays a whole-window pick.
+    Withheld { window_index: usize, reason: Reason },
 }
 
 /// What one walked window came to.
 pub(super) enum Outcome {
     Elements(Vec<Element>),
     /// No controls can be offered. The window itself is as the freeze recorded it.
-    Nothing,
+    Nothing(Reason),
     /// The window is no longer where the freeze recorded it.
     Moved,
 }
 
 /// The desktop side of a scan, so the scheduling can be tested without one.
 pub(super) trait Work: Send + Sync + 'static {
-    fn prepare(&self, keep_going: &dyn Fn() -> bool) -> Option<FreezeGeometry>;
+    /// Settles which windows are eligible and returns the freeze's geometry.
+    fn prepare(&self, keep_going: &dyn Fn() -> bool) -> Option<Arc<FreezeGeometry>>;
     fn moved(&self, check: &WindowCheck) -> bool;
     fn query(&self, geometry: &FreezeGeometry, target: &WindowTarget, attempt: &Attempt)
     -> Outcome;
+    /// Runs on a provider thread as its last act, to release what `query` set up there.
+    fn finish(&self) {}
 }
 
 struct Desktop {
-    freeze: ElementFreeze,
+    geometry: Arc<FreezeGeometry>,
+    fixture: Option<(usize, u32)>,
     verification: Verification,
 }
 
 impl Work for Desktop {
-    fn prepare(&self, keep_going: &dyn Fn() -> bool) -> Option<FreezeGeometry> {
-        // Without an answer no display counts as SDR, and only window edges are prepared.
+    fn prepare(&self, keep_going: &dyn Fn() -> bool) -> Option<Arc<FreezeGeometry>> {
+        // Without an answer no display counts as SDR and no window is asked for controls.
         let sdr = crate::warm::Warm::sdr_outputs(keep_going).unwrap_or_default();
-        FreezeGeometry::new(
-            next_freeze(),
-            self.freeze.windows.clone(),
-            &self.freeze.stacking,
-            &self.freeze.displays,
-            &sdr,
-            keep_going,
-        )
+        if !keep_going() {
+            return None;
+        }
+        self.geometry.admit(&sdr);
+        Some(Arc::clone(&self.geometry))
     }
 
     fn moved(&self, check: &WindowCheck) -> bool {
@@ -135,8 +138,12 @@ impl Work for Desktop {
             attempt,
             &self.verification,
             geometry.bounds,
-            self.freeze.fixture,
+            self.fixture,
         )
+    }
+
+    fn finish(&self) {
+        uia::close_session();
     }
 }
 
@@ -164,8 +171,10 @@ impl ElementScan {
         )
     }
 
-    /// Starts the background work for the first freeze: preparation, then one look at
+    /// Starts the background work for the first freeze: the SDR query, then one look at
     /// every window frame, then the controls of the eligible windows, front to back.
+    /// Whole windows and edges do not wait for any of it: they are in
+    /// [`ElementFreeze::index`] already.
     ///
     /// Call it only while the overlay is open and after its first presentation. Pass the
     /// overlay's wake sender to be woken for each event and at the end. Fails when
@@ -175,18 +184,41 @@ impl ElementScan {
         limits: ScanLimits,
         wake: Option<Wake>,
     ) -> io::Result<Self> {
-        let verification = Verification::new(freeze.clock, &freeze.pixels, freeze.displays.clone());
-        let pixels = freeze.pixels.clone();
+        let verification = Verification::new(freeze.clock, &freeze.pixels, freeze.displays);
         Self::spawn(
             limits,
             wake,
             (&SCANS, &PROVIDERS),
-            Some(pixels),
+            Some(freeze.pixels),
             Desktop {
-                freeze,
+                geometry: freeze.geometry,
+                fixture: freeze.fixture,
                 verification,
             },
         )
+    }
+
+    /// Starts a scan of `geometry` as [`Self::start`] does, through the same process-wide
+    /// slots, with work that touches no desktop: no window moved, and every eligible window
+    /// fails in its provider.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn start_offline(
+        geometry: Arc<FreezeGeometry>,
+        limits: ScanLimits,
+    ) -> io::Result<Self> {
+        struct Offline(Arc<FreezeGeometry>);
+        impl Work for Offline {
+            fn prepare(&self, _: &dyn Fn() -> bool) -> Option<Arc<FreezeGeometry>> {
+                Some(Arc::clone(&self.0))
+            }
+            fn moved(&self, _: &WindowCheck) -> bool {
+                false
+            }
+            fn query(&self, _: &FreezeGeometry, _: &WindowTarget, _: &Attempt) -> Outcome {
+                Outcome::Nothing(Reason::Provider)
+            }
+        }
+        Self::spawn(limits, None, (&SCANS, &PROVIDERS), None, Offline(geometry))
     }
 
     /// Reads the next event without waiting. Disconnected means the scan is complete.
@@ -194,8 +226,7 @@ impl ElementScan {
         self.results.try_recv()
     }
 
-    /// Waits for the next event. For callers that replay a script and want the edges in
-    /// place before its first event; the interface never waits.
+    /// Waits for the next event. For tests; the interface never waits.
     pub fn recv_timeout(&self, timeout: Duration) -> Result<ScanEvent, RecvTimeoutError> {
         self.results.recv_timeout(timeout)
     }
@@ -222,7 +253,6 @@ impl ElementScan {
         let watchdog = thread::Builder::new()
             .name("mdcap-element-watchdog".into())
             .spawn(move || {
-                let _permit = permit;
                 let _background = BackgroundThread::enter();
                 // A stalled UIA worker holds only a weak reference until it can compare pixels.
                 let _pixels = pixels;
@@ -234,6 +264,8 @@ impl ElementScan {
                     wake,
                 };
                 scan.run(&send);
+                // The slot is free before anyone can see that the scan has ended.
+                drop(permit);
                 drop(send);
                 if let Some(wake) = wake {
                     wake.post();
@@ -280,11 +312,13 @@ impl<W: Work> Watchdog<W> {
         else {
             return;
         };
-        let geometry = Arc::new(geometry);
         if canceled()
             || !self.publish(
                 send,
-                ScanEvent::Ready(ElementIndex::new(Arc::clone(&geometry))),
+                ScanEvent::Prepared {
+                    windows: geometry.window_count(),
+                    eligible: geometry.targets().len(),
+                },
             )
         {
             return;
@@ -299,8 +333,11 @@ impl<W: Work> Watchdog<W> {
         };
         let mut moved = Vec::new();
         for check in &geometry.checks {
-            if canceled() || Instant::now() >= finish_by {
+            if canceled() {
                 return;
+            }
+            if Instant::now() >= finish_by {
+                break;
             }
             if self.work.moved(check) {
                 moved.push(check.index);
@@ -311,16 +348,28 @@ impl<W: Work> Watchdog<W> {
         }
         let mut remaining = MAX_PIECES_PER_SCAN;
         let mut provider = None;
-        for target in &geometry.targets {
-            if canceled()
-                || Instant::now() >= finish_by
-                || remaining == 0
-                || self.limits.max_depth == 0
-                || self.limits.max_nodes_per_window == 0
-            {
+        for target in geometry.targets() {
+            if canceled() || self.limits.max_depth == 0 || self.limits.max_nodes_per_window == 0 {
                 break;
             }
             if moved.contains(&target.index) {
+                continue;
+            }
+            let withheld = |reason| ScanEvent::Withheld {
+                window_index: target.index,
+                reason,
+            };
+            let unavailable = if Instant::now() >= finish_by {
+                Some(Reason::Timeout)
+            } else if remaining == 0 {
+                Some(Reason::Budget)
+            } else {
+                None
+            };
+            if let Some(reason) = unavailable {
+                if !self.publish(send, withheld(reason)) {
+                    break;
+                }
                 continue;
             }
             let deadline = finish_by.min(Instant::now() + self.limits.per_window);
@@ -329,8 +378,10 @@ impl<W: Work> Watchdog<W> {
                 provider = self.provider(&geometry);
             }
             let Some(active) = &provider else {
-                // All provider threads are still busy. Keep the remaining windows as fallbacks.
-                break;
+                if !self.publish(send, withheld(Reason::Provider)) {
+                    break;
+                }
+                continue;
             };
             let attempt = Attempt {
                 deadline,
@@ -344,6 +395,9 @@ impl<W: Work> Watchdog<W> {
                 // next window gets a fresh thread.
                 provider = None;
             }
+            if canceled() {
+                break;
+            }
             let event = match outcome {
                 Some(Outcome::Elements(elements)) if !elements.is_empty() && keep_going() => {
                     remaining -= elements.len();
@@ -354,9 +408,13 @@ impl<W: Work> Watchdog<W> {
                         elements,
                     })
                 }
+                Some(Outcome::Elements(elements)) if elements.is_empty() => {
+                    withheld(Reason::NoControls)
+                }
                 // A move is reported even when the deadline passed while it was found.
-                Some(Outcome::Moved) if !canceled() => gone(target.index, target.identity),
-                _ => continue,
+                Some(Outcome::Moved) => gone(target.index, target.identity),
+                Some(Outcome::Nothing(reason)) => withheld(reason),
+                Some(Outcome::Elements(_)) | None => withheld(Reason::Timeout),
             };
             if !self.publish(send, event) {
                 break;
@@ -379,6 +437,17 @@ impl<W: Work> Watchdog<W> {
                 // Held until this thread returns, however long another program keeps it.
                 let _permit = permit;
                 let _background = BackgroundThread::enter();
+                // Whatever the walks set up on this thread is released by this thread
+                // while it still runs: at the end of the loop, or during unwinding when a
+                // walk panics. Nothing is left for thread-local destructors, which run
+                // under the loader lock.
+                struct Finish<'a, W: Work>(&'a W);
+                impl<W: Work> Drop for Finish<'_, W> {
+                    fn drop(&mut self) {
+                        self.0.finish();
+                    }
+                }
+                let finish = Finish(&*work);
                 while let Ok((target, attempt)) = queue.recv() {
                     let outcome = work.query(&geometry, &target, &attempt);
                     if send.send(outcome).is_err() {
@@ -386,6 +455,7 @@ impl<W: Work> Watchdog<W> {
                     }
                     watchdog.unpark();
                 }
+                drop(finish);
             })
             .ok()?;
         Some(Provider { jobs, results })
@@ -454,7 +524,13 @@ impl WorkerSlots {
     }
 }
 
-struct WorkerPermit(&'static WorkerSlots);
+pub(super) struct WorkerPermit(&'static WorkerSlots);
+
+/// Takes the process's one scan slot, as a scan still running holds it.
+#[cfg(feature = "test-hooks")]
+pub(super) fn occupy_scan_slot() -> Option<WorkerPermit> {
+    SCANS.acquire()
+}
 
 impl Drop for WorkerPermit {
     fn drop(&mut self) {
@@ -464,7 +540,7 @@ impl Drop for WorkerPermit {
 
 #[cfg(test)]
 mod tests {
-    use mdcap_model::geom::Rect;
+    use mdcap_model::geom::{Pt, Rect};
     use std::sync::Mutex;
 
     use super::*;
@@ -483,6 +559,19 @@ mod tests {
         prepare: P,
         moved: Vec<usize>,
         query: Q,
+        finished: Option<Sender<thread::ThreadId>>,
+    }
+
+    fn two_windows() -> Arc<FreezeGeometry> {
+        let windows: Vec<_> = [Rect::new(-100, 0, 100, 80), Rect::new(0, 0, 100, 80)]
+            .into_iter()
+            .enumerate()
+            .map(|(id, rect)| window(id, rect))
+            .collect();
+        let visual = windows.iter().map(plain).collect();
+        let geometry = FreezeGeometry::new(FreezeId(1), windows, &stacking(visual), &[DISPLAY]);
+        geometry.admit(&[DISPLAY]);
+        Arc::new(geometry)
     }
 
     impl<P, Q> Work for Fake<P, Q>
@@ -490,24 +579,8 @@ mod tests {
         P: Fn(&dyn Fn() -> bool) -> bool + Send + Sync + 'static,
         Q: Fn(&WindowTarget, &Attempt) -> Outcome + Send + Sync + 'static,
     {
-        fn prepare(&self, keep_going: &dyn Fn() -> bool) -> Option<FreezeGeometry> {
-            if !(self.prepare)(keep_going) {
-                return None;
-            }
-            let windows: Vec<_> = [Rect::new(-100, 0, 100, 80), Rect::new(0, 0, 100, 80)]
-                .into_iter()
-                .enumerate()
-                .map(|(id, rect)| window(id, rect))
-                .collect();
-            let visual = windows.iter().map(plain).collect();
-            FreezeGeometry::new(
-                FreezeId(1),
-                windows,
-                &stacking(visual),
-                &[DISPLAY],
-                &[DISPLAY],
-                keep_going,
-            )
+        fn prepare(&self, keep_going: &dyn Fn() -> bool) -> Option<Arc<FreezeGeometry>> {
+            (self.prepare)(keep_going).then(two_windows)
         }
 
         fn moved(&self, check: &WindowCheck) -> bool {
@@ -516,6 +589,12 @@ mod tests {
 
         fn query(&self, _: &FreezeGeometry, target: &WindowTarget, attempt: &Attempt) -> Outcome {
             (self.query)(target, attempt)
+        }
+
+        fn finish(&self) {
+            if let Some(finished) = &self.finished {
+                let _ = finished.send(thread::current().id());
+            }
         }
     }
 
@@ -527,10 +606,14 @@ mod tests {
         let work = Fake {
             prepare: |_: &dyn Fn() -> bool| true,
             moved: Vec::new(),
+            finished: None,
             query,
         };
         let scan = ElementScan::spawn(limits, None, slots, None, work).unwrap();
-        assert!(matches!(scan.recv_timeout(WAIT), Ok(ScanEvent::Ready(_))));
+        assert!(matches!(
+            scan.recv_timeout(WAIT),
+            Ok(ScanEvent::Prepared { .. })
+        ));
         scan
     }
 
@@ -540,18 +623,27 @@ mod tests {
         Outcome::Elements(elements)
     }
 
+    /// The next batch, past any report of a window that offers nothing.
     fn batch(scan: &ElementScan) -> ElementBatch {
-        match scan.recv_timeout(WAIT) {
-            Ok(ScanEvent::Elements(batch)) => batch,
-            _ => panic!("expected a batch"),
+        loop {
+            match scan.recv_timeout(WAIT) {
+                Ok(ScanEvent::Elements(batch)) => return batch,
+                Ok(ScanEvent::Withheld { .. }) => {}
+                _ => panic!("expected a batch"),
+            }
         }
     }
 
+    /// Whether the scan ends within the time, reporting nothing but withheld windows.
     fn ended(scan: &ElementScan, within: Duration) -> bool {
-        matches!(
-            scan.recv_timeout(within),
-            Err(RecvTimeoutError::Disconnected)
-        )
+        let until = Instant::now() + within;
+        loop {
+            match scan.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(ScanEvent::Withheld { .. }) => {}
+                Err(RecvTimeoutError::Disconnected) => return true,
+                _ => return false,
+            }
+        }
     }
 
     #[test]
@@ -604,7 +696,7 @@ mod tests {
             move |window, attempt| {
                 entered.send((window.identity.0, attempt.clone())).unwrap();
                 let _ = blocked.lock().unwrap().recv();
-                Outcome::Nothing
+                Outcome::Nothing(Reason::Provider)
             },
         );
         let (id, first) = started.recv_timeout(WAIT).unwrap();
@@ -691,6 +783,7 @@ mod tests {
         let work = |prepare| Fake {
             prepare,
             moved: Vec::new(),
+            finished: None,
             query: |_: &WindowTarget, _: &Attempt| -> Outcome {
                 panic!("nothing may be walked without a prepared freeze")
             },
@@ -729,48 +822,166 @@ mod tests {
         let work = Fake {
             prepare: |_: &dyn Fn() -> bool| true,
             moved: vec![0],
+            finished: None,
             query: |window: &WindowTarget, attempt: &Attempt| {
                 assert_eq!(window.index, 1);
                 if attempt.limits.max_depth == 16 {
                     Outcome::Moved
                 } else {
-                    Outcome::Nothing
+                    Outcome::Nothing(Reason::Provider)
                 }
             },
         };
         let scan =
             ElementScan::spawn(ScanLimits::default(), None, (&SCANS, &SLOTS), None, work).unwrap();
-        let Ok(ScanEvent::Ready(mut index)) = scan.recv_timeout(WAIT) else {
-            panic!("expected the index first");
-        };
+        assert!(matches!(
+            scan.recv_timeout(WAIT),
+            Ok(ScanEvent::Prepared {
+                windows: 2,
+                eligible: 2
+            })
+        ));
+        let mut index = crate::elements::ElementIndex::new(two_windows());
         // The frame comparison withdraws window 0. The walk then finds window 1 moved.
         for expected in [0, 1] {
             let Ok(ScanEvent::Withdrawn(gone)) = scan.recv_timeout(WAIT) else {
                 panic!("expected a withdrawal");
             };
-            assert!(index.window_available(expected));
+            let at = Pt::new(if expected == 0 { -50 } else { 50 }, 40);
+            assert!(index.window_shows(expected, at));
             assert!(index.withdraw(gone));
-            assert!(!index.window_available(expected));
+            assert!(index.window_shows(expected, at));
         }
         assert!(ended(&scan, WAIT));
     }
 
     #[test]
-    fn edges_only_prepares_and_compares_frames_without_walking() {
+    fn without_controls_the_scan_compares_frames_and_walks_nothing() {
         static SCANS: WorkerSlots = WorkerSlots::new(1);
         static SLOTS: WorkerSlots = WorkerSlots::new(2);
         let work = Fake {
             prepare: |_: &dyn Fn() -> bool| true,
             moved: vec![1],
+            finished: None,
             query: |_: &WindowTarget, _: &Attempt| -> Outcome { panic!("walked") },
         };
-        let scan = ElementScan::spawn(ScanLimits::edges_only(), None, (&SCANS, &SLOTS), None, work)
-            .unwrap();
-        assert!(matches!(scan.recv_timeout(WAIT), Ok(ScanEvent::Ready(_))));
+        let scan = ElementScan::spawn(
+            ScanLimits::no_controls(),
+            None,
+            (&SCANS, &SLOTS),
+            None,
+            work,
+        )
+        .unwrap();
+        assert!(matches!(
+            scan.recv_timeout(WAIT),
+            Ok(ScanEvent::Prepared { .. })
+        ));
         assert!(matches!(
             scan.recv_timeout(WAIT),
             Ok(ScanEvent::Withdrawn(_))
         ));
         assert!(ended(&scan, WAIT));
+    }
+
+    #[test]
+    fn each_window_without_controls_says_why_and_the_provider_thread_cleans_up_itself() {
+        static SCANS: WorkerSlots = WorkerSlots::new(1);
+        static SLOTS: WorkerSlots = WorkerSlots::new(2);
+        let (finished, done) = mpsc::channel();
+        let (walked, walkers) = mpsc::channel();
+        let work = Fake {
+            prepare: |_: &dyn Fn() -> bool| true,
+            moved: Vec::new(),
+            query: move |window: &WindowTarget, _: &Attempt| {
+                walked.send(thread::current().id()).unwrap();
+                if window.index == 0 {
+                    Outcome::Nothing(Reason::Budget)
+                } else {
+                    Outcome::Elements(Vec::new())
+                }
+            },
+            finished: Some(finished),
+        };
+        let scan =
+            ElementScan::spawn(ScanLimits::default(), None, (&SCANS, &SLOTS), None, work).unwrap();
+        assert!(matches!(
+            scan.recv_timeout(WAIT),
+            Ok(ScanEvent::Prepared { .. })
+        ));
+        for expected in [(0, Reason::Budget), (1, Reason::NoControls)] {
+            let Ok(ScanEvent::Withheld {
+                window_index,
+                reason,
+            }) = scan.recv_timeout(WAIT)
+            else {
+                panic!("expected a withheld window");
+            };
+            assert_eq!((window_index, reason), expected);
+        }
+        assert!(matches!(
+            scan.recv_timeout(WAIT),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        // The slot was given back before the end could be seen: a new scan starts at once.
+        let again = fake_scan((&SCANS, &SLOTS), ScanLimits::no_controls(), |_, _| {
+            panic!("walked")
+        });
+        drop(again);
+        // One thread walked both windows, and that thread released what it held.
+        let walker = walkers.recv_timeout(WAIT).unwrap();
+        assert_eq!(walkers.recv_timeout(WAIT).unwrap(), walker);
+        assert_eq!(done.recv_timeout(WAIT).unwrap(), walker);
+    }
+
+    #[test]
+    fn a_provider_thread_whose_walk_panics_still_cleans_up_itself() {
+        static SCANS: WorkerSlots = WorkerSlots::new(1);
+        static SLOTS: WorkerSlots = WorkerSlots::new(2);
+        let (finished, done) = mpsc::channel();
+        let (walked, walkers) = mpsc::channel();
+        let work = Fake {
+            prepare: |_: &dyn Fn() -> bool| true,
+            moved: Vec::new(),
+            query: move |window: &WindowTarget, _: &Attempt| -> Outcome {
+                walked.send(thread::current().id()).unwrap();
+                if window.index == 0 {
+                    panic!("a walk failed");
+                }
+                Outcome::Nothing(Reason::NoControls)
+            },
+            finished: Some(finished),
+        };
+        let limits = ScanLimits {
+            per_window: Duration::from_secs(2),
+            overall: WAIT,
+            ..Default::default()
+        };
+        let scan = ElementScan::spawn(limits, None, (&SCANS, &SLOTS), None, work).unwrap();
+        assert!(matches!(
+            scan.recv_timeout(WAIT),
+            Ok(ScanEvent::Prepared { .. })
+        ));
+        // The panicking window has no answer; the next one gets a fresh thread.
+        for expected in [(0, Reason::Timeout), (1, Reason::NoControls)] {
+            let Ok(ScanEvent::Withheld {
+                window_index,
+                reason,
+            }) = scan.recv_timeout(WAIT)
+            else {
+                panic!("expected a withheld window");
+            };
+            assert_eq!((window_index, reason), expected);
+        }
+        assert!(ended(&scan, WAIT));
+        let first = walkers.recv_timeout(WAIT).unwrap();
+        let second = walkers.recv_timeout(WAIT).unwrap();
+        assert_ne!(first, second);
+        let mut cleaned = [
+            done.recv_timeout(WAIT).unwrap(),
+            done.recv_timeout(WAIT).unwrap(),
+        ];
+        cleaned.sort_by_key(|id| *id != first);
+        assert_eq!(cleaned, [first, second]);
     }
 }

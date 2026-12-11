@@ -2,7 +2,7 @@
 //!
 //! The scan reads the window list, layout and Z order that the first freeze recorded. It
 //! never enumerates the desktop again to replace them: everything it observes later can
-//! only withdraw a target. Controls are offered only for opaque rectangular windows on
+//! only rule out control offers. Controls are offered only for opaque rectangular windows on
 //! SDR displays, where the frozen GDI copy is the picture on screen.
 
 #[cfg(feature = "test-hooks")]
@@ -18,41 +18,100 @@ mod worker;
 pub use geometry::ElementIndex;
 pub use worker::{ElementScan, ScanEvent, ScanLimits};
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use mdcap_model::geom::Rect;
 
-use crate::{Clock, FrozenPixels, Metadata, Stacking, Window};
+use crate::{Clock, FrozenPixels, Metadata};
 
 /// Identity shared by an element scan, its events and the index for one freeze.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FreezeId(u64);
 
-/// The first freeze as element detection reads it: the flushed GDI copy and a copy of the
-/// window list, stacking record and display layout sampled with it.
-///
-/// Building one only copies. All work happens in [`ElementScan::start`].
+/// The first freeze as element detection reads it: the flushed GDI copy, and the geometry
+/// worked out from the window list, stacking record and display layout sampled with it.
 pub struct ElementFreeze {
     clock: Clock,
     pixels: FrozenPixels,
-    windows: Vec<Window>,
-    stacking: Stacking,
+    geometry: Arc<geometry::FreezeGeometry>,
     displays: Vec<Rect>,
     // The one window of this process a test may have read. Always `None` in the product.
     fixture: Option<(usize, u32)>,
 }
 
 impl ElementFreeze {
-    /// Copies what the scan reads. `metadata` must be the first freeze's own metadata, the
-    /// one aiming takes its window picks from.
+    /// Works out, here and now, what the freeze shows of every window pick and where
+    /// their visible edges run. This is computation over the three lists only: it asks
+    /// Windows nothing, waits for nothing and cannot fail. `metadata` must be the first
+    /// freeze's own metadata, the one aiming takes its window picks from.
     pub fn new(clock: Clock, pixels: FrozenPixels, metadata: &Metadata) -> Self {
+        let displays: Vec<Rect> = metadata.displays.iter().map(|d| d.rect).collect();
         Self {
             clock,
             pixels,
-            windows: metadata.windows.clone(),
-            stacking: metadata.stacking.clone(),
-            displays: metadata.displays.iter().map(|d| d.rect).collect(),
+            geometry: Arc::new(geometry::FreezeGeometry::new(
+                next_freeze(),
+                metadata.windows.clone(),
+                &metadata.stacking,
+                &displays,
+            )),
+            displays,
             fixture: None,
+        }
+    }
+
+    /// The index for this freeze. Whole windows and visible edges are in it from the
+    /// start, whether or not a scan ever runs; controls arrive with a scan's reports.
+    pub fn index(&self) -> ElementIndex {
+        ElementIndex::new(Arc::clone(&self.geometry))
+    }
+}
+
+/// Why a window that was asked for its controls offers none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// The node or piece budget ran out before the whole tree was read.
+    Budget,
+    /// The tree goes deeper than the walk does.
+    Depth,
+    /// A control region was too fragmented or a visible control had an off-screen parent.
+    Skipped,
+    /// A control reaches outside its parent.
+    Overflow,
+    /// A container without size has children.
+    Sizeless,
+    /// The window's shape, state or the windows in front of it are not as frozen.
+    Changed,
+    /// The program is elevated, or is this one.
+    Protected,
+    /// UI Automation failed or was cut off.
+    Provider,
+    /// The window's time ran out.
+    Timeout,
+    /// The tree was read whole and holds no control that shows.
+    NoControls,
+    /// No control's pixels could be confirmed against the frozen copy.
+    Unverified,
+}
+
+impl Reason {
+    /// A fixed word for logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Budget => "budget",
+            Self::Depth => "depth",
+            Self::Skipped => "skipped",
+            Self::Overflow => "overflow",
+            Self::Sizeless => "sizeless",
+            Self::Changed => "changed",
+            Self::Protected => "protected",
+            Self::Provider => "provider",
+            Self::Timeout => "timeout",
+            Self::NoControls => "no-controls",
+            Self::Unverified => "unverified",
         }
     }
 }
@@ -107,10 +166,17 @@ impl ElementBatch {
 }
 
 /// A window of the first freeze that a later look found moved, resized, hidden or gone.
-/// Neither its controls nor the window itself may be offered any more.
+/// Its controls are no longer eligible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Withdrawal {
     freeze: FreezeId,
     window_index: usize,
     window_identity: (usize, u32),
+}
+
+impl Withdrawal {
+    /// Position in the freeze's window list.
+    pub fn window_index(&self) -> usize {
+        self.window_index
+    }
 }

@@ -11,9 +11,10 @@ use mdcap_model::geom::Rect;
 
 pub use super::fixture::{LiveFixture, Scenario, with_live_fixture};
 use super::{
-    ElementBatch, ElementIndex, ElementScan, FreezeId, ScanEvent, Withdrawal,
+    ElementBatch, ElementIndex, ElementScan, FreezeId, Reason, ScanEvent, ScanLimits, Withdrawal,
     geometry::{FreezeGeometry, append_pieces},
     next_freeze,
+    worker::{WorkerPermit, occupy_scan_slot},
 };
 use crate::{Stacking, Window, desktop::VisualWindow};
 
@@ -26,10 +27,27 @@ pub struct Feed {
     canceled: Arc<AtomicBool>,
 }
 
+/// The process's one scan slot, taken as a scan still running holds it. Another scan
+/// cannot start until this is dropped.
+pub struct BusyScanSlot {
+    _permit: WorkerPermit,
+}
+
+/// Takes the scan slot. `None` when a scan is running.
+pub fn busy_scan_slot() -> Option<BusyScanSlot> {
+    occupy_scan_slot().map(|permit| BusyScanSlot { _permit: permit })
+}
+
 /// A scan fed by hand. The windows are front to back, each one opaque, rectangular and
 /// on an SDR display, with the frame it has in the list.
 pub fn stream(windows: Vec<Window>, displays: Vec<Rect>) -> (ElementScan, Feed) {
     stream_under(Vec::new(), windows, displays)
+}
+
+/// A scan fed by hand for one window that is maximised on `monitor`, which its frame
+/// overhangs.
+pub fn stream_maximised(window: Window, monitor: Rect, displays: Vec<Rect>) -> (ElementScan, Feed) {
+    build(Vec::new(), vec![window], Some(monitor), displays)
 }
 
 /// As [`stream`], with these rectangles recorded in front of every window as windows that
@@ -39,13 +57,22 @@ pub fn stream_under(
     windows: Vec<Window>,
     displays: Vec<Rect>,
 ) -> (ElementScan, Feed) {
+    build(covers, windows, None, displays)
+}
+
+fn build(
+    covers: Vec<Rect>,
+    windows: Vec<Window>,
+    clip: Option<Rect>,
+    displays: Vec<Rect>,
+) -> (ElementScan, Feed) {
     let freeze = next_freeze();
     let record = |identity, rect| VisualWindow {
         identity,
         rect,
         frame: Some(rect),
         plain: true,
-        clip: None,
+        clip,
     };
     let stacking = Stacking {
         bounds: displays
@@ -64,17 +91,9 @@ pub fn stream_under(
             )
             .collect(),
     };
-    let geometry = Arc::new(
-        FreezeGeometry::new(
-            freeze,
-            windows.clone(),
-            &stacking,
-            &displays,
-            &displays,
-            &|| true,
-        )
-        .expect("nothing stops this preparation"),
-    );
+    let geometry = FreezeGeometry::new(freeze, windows.clone(), &stacking, &displays);
+    geometry.admit(&displays);
+    let geometry = Arc::new(geometry);
     let (scan, send, canceled) = ElementScan::test_stream();
     (
         scan,
@@ -89,11 +108,34 @@ pub fn stream_under(
 }
 
 impl Feed {
-    /// Publishes the prepared index, as the scan does first.
+    /// The index of the freeze, as [`super::ElementFreeze::index`] gives it before any
+    /// scan runs: whole windows and edges, no controls.
+    pub fn index(&self) -> ElementIndex {
+        ElementIndex::new(Arc::clone(&self.geometry))
+    }
+
+    /// Starts a real scan of this freeze, through the process-wide slot that
+    /// [`ElementScan::start`] takes, on work that touches no desktop: no window has moved
+    /// and every eligible window fails in its provider. Fails as `start` does when
+    /// another scan holds the slot.
+    pub fn start(&self, limits: ScanLimits) -> std::io::Result<ElementScan> {
+        ElementScan::start_offline(Arc::clone(&self.geometry), limits)
+    }
+
+    /// Publishes the end of preparation, as the scan does first.
     pub fn ready(&self) {
-        self.publish(ScanEvent::Ready(ElementIndex::new(Arc::clone(
-            &self.geometry,
-        ))));
+        self.publish(ScanEvent::Prepared {
+            windows: self.windows.len(),
+            eligible: self.geometry.targets().len(),
+        });
+    }
+
+    /// The report that the window at `window` offers no controls.
+    pub fn withheld(&self, window: usize, reason: Reason) -> ScanEvent {
+        ScanEvent::Withheld {
+            window_index: window,
+            reason,
+        }
     }
 
     /// A batch with these controls, each fully visible, for the window at `window`.

@@ -18,18 +18,24 @@ and from `Metadata::displays`. Nothing enumerates again to replace them.
 
 Aiming hit-tests `Metadata::windows` itself for the frontmost pick at a point.
 `ElementIndex` holds no window picks: it answers, by position in that list,
-whether a window is still available (`window_available`), whether the freeze
-shows it at a point (`window_shows`), which verified control lies under a
-point (`element_in`), whether a rectangle is still offered (`offers`), and
+whether the freeze shows the window at a point (`window_shows`), which verified
+control lies under a point (`element_in`), whether a rectangle is still offered (`offers`), and
 where a dragged point snaps (`snap`).
 
 A whole window is offered at a point only where `window_shows` holds: the
 point is on a display, inside the window's own shape, and under nothing the
 stacking record has in front of it. Where a window that is no pick covers the
-point, nothing is offered, not the window behind either. Until the index
-arrives, and if the scan never prepares one, the frozen overlay offers no
-window at all. A maximised window is cut to its monitor: its frame overhangs
-it and the compositor shows none of the overhang.
+point, nothing is offered, not the window behind either. A maximised window
+is cut to its monitor, in what it shows and in the rectangle a pick of it
+takes: its frame overhangs the monitor and the compositor shows none of the
+overhang.
+
+All of this is in `ElementFreeze::index()`, which `ElementFreeze::new` works
+out on the spot from the three lists: plain computation that asks Windows
+nothing, has no deadline and cannot fail. Whole windows, `W` and snapping are
+therefore in force from the overlay's first paint and never depend on the
+scan. If the scan cannot start, ends without a report or runs out of time,
+windows are offered exactly the same and controls are simply absent.
 
 ### Scope
 
@@ -64,18 +70,18 @@ display are dropped for good. Live mode and a refreeze end element detection.
 
 ### The scan
 
-`ElementScan::start` takes an `ElementFreeze` (the flushed GDI copy and copies
-of the three metadata fields) and runs everything on a watchdog thread:
+`ElementScan::start` takes the `ElementFreeze` and runs the rest on a watchdog
+thread. Its reports change only the control offers:
 
-1. Preparation, 250 ms at most: the SDR query, then `FreezeGeometry`, which
-   computes what the freeze shows of each window, the visible stretches of its
-   edges, and the eligible targets. Each loop asks the cancellation flag and
-   the deadline before every step.
-2. `ScanEvent::Ready(ElementIndex)`.
+1. Preparation, 250 ms at most: the SDR query, which settles once which of the
+   plain windows are eligible (`FreezeGeometry::admit`). Until then, and if it
+   never answers, no window is a target and `ElementIndex::apply` refuses
+   every batch.
+2. `ScanEvent::Prepared`, with the number of picks and of eligible windows.
 3. One comparison of every window's frame with the freeze. A window that is
    gone, hidden, minimized, cloaked, owned by another process or at another
-   frame is reported as `ScanEvent::Withdrawn`: neither it nor its controls
-   are offered again, and its edges stop snapping.
+   frame is reported as `ScanEvent::Withdrawn`. Its controls stop being
+   eligible. Whole-window picks and snap edges still use the frozen geometry.
 4. The eligible windows front to back, 100 ms each and 450 ms for all, on up
    to four provider threads process-wide. Before the walk and again after the
    fresh pixel copy the worker requires the same frame, a still plain surface,
@@ -87,9 +93,20 @@ of the three metadata fields) and runs everything on a watchdog thread:
    Elevated targets and targets whose token cannot be read are skipped.
    One provider thread serves the whole scan, so COM and the UI Automation
    client are set up once; a thread that stalls in another program is left
-   behind with its slot and the next window gets a fresh one.
+   behind with its slot and the next window gets a fresh one. A provider
+   thread releases the client and leaves its apartment itself, as its last
+   act (`uia::close_session`, also when a walk panics): the thread-local that
+   holds them is empty by the time its destructor runs under the loader lock.
+5. For every eligible window asked, one report: `ScanEvent::Elements`, or
+   `ScanEvent::Withheld` with the reason (`budget`, `depth`, `overflow`,
+   `sizeless`, `skipped`, `changed`, `protected`, `provider`, `timeout`, `no-controls`,
+   `unverified`), or `Withdrawn`. `Aim` turns them into lines for the
+   capture's log (`elements windows=N eligible=M`, `elements window=I
+   offered=K`, `elements window=I withheld=reason`), so that real use shows
+   how often controls are offered at all.
 
 One scan runs at a time process-wide; a second `start` is refused, not queued.
+The slot is given back before the scan's end can be observed.
 Dropping the scan cancels preparation and outstanding work. A stalled provider
 thread keeps its slot until COM returns and holds only a weak reference to the
 frozen bitmap. Depth 16, 256 control-view nodes per window, 1024 pieces per
@@ -98,25 +115,37 @@ window and 8192 per scan bound the work.
 ### The walk (`elements/walk.rs`)
 
 The walk is generic over a `Tree`, so its offers are tested exactly without UI
-Automation. Every control met must lie inside its parent's rectangle, so that
-a parent holds everything drawn for its subtree:
+Automation. It offers controls only for a tree it has read completely: every
+node to the bottom, those beneath a node reported off screen included. A part
+it has not read may hold a popup painted over the controls it has, so any of
+these ends the walk with no controls for the window, which stays a whole-window
+pick:
 
-- a control that is not reported off screen and reaches outside its parent
-  (an absolutely positioned dropdown, a popup, a partly scrolled-out row whose
-  provider does not clip it) ends the walk as `Stopped::Overflow`;
-- a container without size that has children (a portal root) ends it as
-  `Stopped::EmptyContainer`.
+- the node budget (256) or the piece budget runs out with nodes unread
+  (`Stopped::Budget`);
+- the tree goes deeper than the walk (16 levels, `Stopped::Depth`);
+- a control region fragments beyond the region limit, or a control with size
+  that is not reported off screen lies beneath one that is: where it is painted
+  is unknown (`Stopped::Skipped`);
+- a control that is not reported off screen reaches outside its parent: an
+  absolutely positioned dropdown, a popup, a partly scrolled-out row whose
+  provider does not clip it (`Stopped::Overflow`);
+- a container without size has children, a portal root
+  (`Stopped::EmptyContainer`);
+- a deadline, a cancellation or a provider failure (`Stopped::Ended`).
 
-Either way the window offers no controls and stays a whole-window pick. The
-window's own rectangle counts as reported, invisible resize borders included,
-so a caption that reaches into them is inside it and is cut to the DWM frame.
-The check covers the nodes the walk visits. A subtree it never reaches, past the
-node or depth budget, is not checked.
+Where nothing of a control can be offered (it lies outside the frame, behind
+another window or wholly under a sibling) its subtree is still read and checked,
+with nothing to offer in, and counts against the budgets. The window's own rectangle counts
+as reported, invisible resize borders included, so a caption that reaches
+into them is inside it and is cut to the DWM frame.
+
+Most large programs (browsers, long lists) exceed the node budget and so offer
+whole windows only. That is accepted; the log line per window gives the number.
 
 A control is then cut to what the freeze shows of the window. Where two
 siblings overlap, the provider does not say which is painted on top: the
 overlap is removed from both siblings and from everything beneath either. A
-sibling group that the node budget cuts short offers none of its members. A
 control seen in part is offered as its visible pieces; one that is fully
 visible across several bands is one rectangle.
 
@@ -132,8 +161,7 @@ the same.
 
 - The hover target is recomputed only when the pointer moves. Controls and
   withdrawals update the index silently; the interface does not repaint for
-  them. The one repaint on a scan report is the first outline: when the
-  index arrives and the pointer has not moved since the overlay opened.
+  them. No scan report causes a repaint.
 - The painter reports what it put on screen (`Aim::presented`) with the input
   clock's reading. A mouse-down takes that outline if it covers the press, is
   still offered there, and has been that outline for 64 ms by the press's own
@@ -141,8 +169,7 @@ the same.
   place of a different one; hiding and showing the same outline (a press and
   release, `Esc`) does not restart them.
 - Any other press with no selection up takes the whole window the freeze
-  shows under the press (`window_target_at`), which is nothing for a moved
-  window or where no window shows. With a selection up, a click outside it
+  shows under the press (`window_target_at`). With a selection up, a click outside it
   only clears it. No hit test is made on mouse-up.
 - `ElementIndex::snap` moves a dragged point only onto visible stretches of
   window and control edges, each with its own span; the snapped point lies on

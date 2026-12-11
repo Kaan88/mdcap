@@ -1603,21 +1603,20 @@ fn interact(
             clock.ms(key, clock.now()),
         ));
     }
-    aim.aim_at_frozen_picture(key_elements.is_some());
+    // Which window shows where was worked out with the freeze. Whole windows, `W` and
+    // snapping are in force from this first paint and owe nothing to the scan below.
+    aim.aim_at_frozen_picture(key_elements.as_ref().map(ElementFreeze::index));
     paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
     overlay.install_wheel()?;
-    // Everything element detection does starts here, after the first paint, and ends when
+    // The scan only affects controls. It starts here, after the first paint, and ends when
     // `aim` closes it: on leaving this function, on entering live mode, or on `Close`.
-    if let Some(freeze) = key_elements {
-        if scripted {
-            // A replayed script clicks windows and expects the same snapping on every
-            // run: no controls, and the edges in place before its first event.
-            aim.start_elements(freeze, ScanLimits::edges_only(), wake);
-            if aim.wait_for_edges(Duration::from_millis(300)) {
-                paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
-            }
-        } else {
-            aim.start_elements(freeze, ScanLimits::default(), wake);
+    // A replayed script picks from the frozen windows and edges.
+    if let Some(freeze) = key_elements
+        && !scripted
+    {
+        aim.start_elements(freeze, ScanLimits::default(), wake);
+        for line in aim.take_element_log() {
+            request.log(line);
         }
     }
     let mut last_pump = clock.now();
@@ -1777,12 +1776,12 @@ fn interact(
             (event, false)
         };
         if matches!(event, Event::Wake) {
-            // Controls and withdrawals update the index and nothing else: they are not
-            // painted and cannot change the outline, and the next pointer move reads
-            // them. The one repaint is for the freeze's geometry arriving while the
-            // pointer still rests where it was at the key.
-            if aim.elements_wake() {
-                paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
+            // Scan reports update the index and nothing else. They are not painted and
+            // cannot change the outline: the next pointer move reads them. What each
+            // window came to (controls offered, or why none) goes to the capture's log.
+            aim.elements_wake();
+            for line in aim.take_element_log() {
+                request.log(line);
             }
             continue;
         }
@@ -3458,7 +3457,7 @@ mod tests {
                 &displays,
                 &Mode::Select,
             );
-            aim.aim_at_frozen_picture(true);
+            aim.aim_at_frozen_picture(Some(fixture.freeze.index()));
             // The real overlay, covering the fixture window's frame and nothing else.
             let mut overlay = Overlay::open_with_hidden(
                 capture,
@@ -3475,8 +3474,8 @@ mod tests {
                 paint(overlay, aim, &mut draw, false, None, &picture, &live).unwrap();
             };
             show(&mut aim, &mut overlay);
-            // Before the freeze's geometry arrives nothing is outlined.
-            assert!(aim.outline().is_none());
+            // The window is outlined at the first paint, before any scan exists.
+            assert_eq!(aim.outline().map(|target| target.rect), Some(whole));
 
             // As in `interact`: the scan starts after the first paint with the overlay
             // open, and its reports arrive as wakes on this thread's message queue.
@@ -3494,11 +3493,23 @@ mod tests {
             while !aim.scan_finished() {
                 assert!(Instant::now() < deadline, "the scan did not finish");
                 // Only wakes are taken. Anything else on the queue is not this test's input.
-                if matches!(next_event(Some(20)).unwrap(), Event::Wake) && aim.elements_wake() {
-                    show(&mut aim, &mut overlay);
+                if matches!(next_event(Some(20)).unwrap(), Event::Wake) {
+                    aim.elements_wake();
                 }
             }
-            // The geometry's arrival outlined the window where the pointer rests.
+            // What the product logs for the capture: which windows were asked, and what
+            // each offers or why it offers nothing.
+            let log = aim.take_element_log();
+            for line in &log {
+                eprintln!("element fixture {:?}: {line}", fixture.scenario);
+            }
+            let expected = if fixture.controls {
+                "elements window=0 offered=1"
+            } else {
+                "elements window=0 withheld=changed"
+            };
+            assert!(log.iter().any(|line| line == expected), "{log:?}");
+            // No scan report changed the outline.
             assert_eq!(aim.outline().map(|target| target.rect), Some(whole));
 
             // Input goes to the reducer as fixture-local points. No system input, hotkey,
@@ -3600,8 +3611,7 @@ mod tests {
             overlay.hide();
         };
         with_live_fixture(Scenario::Still, run);
-        // The first scan's thread gives its slot back just after its last wake.
-        thread::sleep(Duration::from_millis(300));
+        // The first scan gave its slot back before its end could be seen.
         with_live_fixture(Scenario::WindowInFront, run);
     }
 

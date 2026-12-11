@@ -15,7 +15,7 @@ use windows::{
 };
 
 use super::{
-    Element,
+    Element, Reason,
     geometry::WindowTarget,
     verify,
     walk::{self, Budget, Edges, Stopped, Tree},
@@ -36,12 +36,14 @@ pub(super) fn query(
 ) -> Outcome {
     let hwnd = HWND(target.identity.0 as *mut c_void);
     let state = || window_state(target.identity, target.frame);
-    let outcome = |state| match state {
+    // Whatever the reason, a window that is no longer where it was is reported as moved.
+    let nothing = |reason| match state() {
         State::Moved => Outcome::Moved,
-        _ => Outcome::Nothing,
+        _ => Outcome::Nothing(reason),
     };
-    if attempt.time_left().is_none() {
-        return Outcome::Nothing;
+    let timed_out = || attempt.time_left().is_none();
+    if timed_out() {
+        return Outcome::Nothing(Reason::Timeout);
     }
     let still_offered = || {
         state() == State::Same
@@ -50,16 +52,40 @@ pub(super) fn query(
                 attempt.time_left().is_some()
             }) == Some(true)
     };
-    if !still_offered() || (fixture != Some(target.identity) && !may_query(target.identity.1)) {
-        return outcome(state());
+    if !still_offered() {
+        return nothing(Reason::Changed);
     }
-    let Ok(elements) = read(hwnd, target.frame, &target.visible, attempt) else {
-        return outcome(state());
+    if fixture != Some(target.identity) && !may_query(target.identity.1) {
+        return nothing(Reason::Protected);
+    }
+    let elements = match read(hwnd, target.frame, &target.visible, attempt) {
+        Ok(elements) if elements.is_empty() => return nothing(Reason::NoControls),
+        Ok(elements) => elements,
+        Err(stopped) => {
+            return nothing(match stopped {
+                Stopped::Budget => Reason::Budget,
+                Stopped::Depth => Reason::Depth,
+                Stopped::Skipped => Reason::Skipped,
+                Stopped::Overflow => Reason::Overflow,
+                Stopped::EmptyContainer => Reason::Sizeless,
+                Stopped::Ended if timed_out() => Reason::Timeout,
+                Stopped::Ended => Reason::Provider,
+            });
+        }
     };
     match verification.validate(&target.visible, elements, attempt, still_offered) {
-        Some(elements) => Outcome::Elements(elements),
-        None => outcome(state()),
+        Some(elements) if !elements.is_empty() => Outcome::Elements(elements),
+        _ if timed_out() => Outcome::Nothing(Reason::Timeout),
+        _ if !still_offered() => nothing(Reason::Changed),
+        _ => nothing(Reason::Unverified),
     }
+}
+
+/// Releases this thread's UI Automation client and leaves its COM apartment. The
+/// provider thread calls it as its last act, so that no COM object is left for the
+/// thread-local destructor, which would run under the loader lock.
+pub(super) fn close_session() {
+    drop(SESSION.take());
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

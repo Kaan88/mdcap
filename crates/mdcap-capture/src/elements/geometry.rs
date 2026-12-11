@@ -1,4 +1,7 @@
-use std::{cmp::Reverse, sync::Arc};
+use std::{
+    cmp::Reverse,
+    sync::{Arc, OnceLock},
+};
 
 use mdcap_model::geom::{Pt, Rect};
 
@@ -35,7 +38,6 @@ struct Segment {
     at: i32,
     from: i32,
     to: i32,
-    window: usize,
 }
 
 impl Segment {
@@ -61,37 +63,33 @@ impl Segment {
 }
 
 /// Everything derived from the first freeze's window list, stacking record and layout.
-/// Built once and never updated.
+/// Pure computation, done once when the freeze is taken, and never updated. Only which
+/// windows may be asked for controls waits for the scan, which knows the SDR displays.
 pub(super) struct FreezeGeometry {
     pub id: FreezeId,
     pub bounds: Rect,
-    pub targets: Vec<WindowTarget>,
     pub checks: Vec<WindowCheck>,
     windows: Vec<Window>,
+    displays: Vec<Rect>,
+    /// Windows that may be asked for controls if their displays turn out to be SDR.
+    candidates: Vec<WindowTarget>,
+    targets: OnceLock<Vec<WindowTarget>>,
     /// What the freeze shows of each window pick, by position in the list. Empty for a
     /// window that is covered, off the displays, past the cap or too fragmented.
     shown: Vec<Vec<Rect>>,
+    /// The monitor of each maximised window pick.
+    clips: Vec<Option<Rect>>,
     edges: Vec<Segment>,
 }
 
 impl FreezeGeometry {
-    /// `sdr` lists the displays known to be SDR. Returns `None` when `keep_going` ends it.
-    pub fn new(
-        id: FreezeId,
-        windows: Vec<Window>,
-        stacking: &Stacking,
-        displays: &[Rect],
-        sdr: &[Rect],
-        keep_going: &dyn Fn() -> bool,
-    ) -> Option<Self> {
-        let mut targets = Vec::new();
+    pub fn new(id: FreezeId, windows: Vec<Window>, stacking: &Stacking, displays: &[Rect]) -> Self {
+        let mut candidates = Vec::new();
         let mut checks = Vec::new();
         let mut edges = Vec::new();
         let mut shown = vec![Vec::new(); windows.len()];
+        let mut clips = vec![None; windows.len()];
         for (index, window) in windows.iter().take(MAX_WINDOWS).enumerate() {
-            if !keep_going() {
-                return None;
-            }
             let Some(z) = stacking
                 .windows
                 .iter()
@@ -106,12 +104,10 @@ impl FreezeGeometry {
                 record.clip,
                 above.iter().map(|other| other.rect),
                 displays,
-                keep_going,
+                &|| true,
             );
-            if !keep_going() {
-                return None;
-            }
             shown[index].clone_from(&visible);
+            clips[index] = record.clip;
             let Some(frame) = record.frame else {
                 continue;
             };
@@ -121,14 +117,10 @@ impl FreezeGeometry {
                 frame,
             });
             for &piece in &visible {
-                sides(piece, frame, index, &mut edges);
+                sides(piece, frame, &mut edges);
             }
-            if record.plain
-                && window.pass_through.is_none()
-                && !visible.is_empty()
-                && on_sdr(window.rect, displays, sdr)
-            {
-                targets.push(WindowTarget {
+            if record.plain && window.pass_through.is_none() && !visible.is_empty() {
+                candidates.push(WindowTarget {
                     index,
                     identity: window.identity,
                     frame,
@@ -141,15 +133,39 @@ impl FreezeGeometry {
                 });
             }
         }
-        Some(Self {
+        Self {
             id,
             bounds: stacking.bounds,
-            targets,
             checks,
             windows,
+            displays: displays.to_vec(),
+            candidates,
+            targets: OnceLock::new(),
             shown,
+            clips,
             edges,
-        })
+        }
+    }
+
+    /// Settles, once, which windows may be asked for controls: the candidates that lie
+    /// wholly on displays in `sdr`.
+    pub fn admit(&self, sdr: &[Rect]) {
+        let _ = self.targets.set(
+            self.candidates
+                .iter()
+                .filter(|target| on_sdr(self.windows[target.index].rect, &self.displays, sdr))
+                .cloned()
+                .collect(),
+        );
+    }
+
+    /// The windows that may be asked for controls. None until [`Self::admit`].
+    pub fn targets(&self) -> &[WindowTarget] {
+        self.targets.get().map_or(&[], Vec::as_slice)
+    }
+
+    pub fn window_count(&self) -> usize {
+        self.windows.len()
     }
 }
 
@@ -161,7 +177,7 @@ fn on_sdr(rect: Rect, displays: &[Rect], sdr: &[Rect]) -> bool {
     touched.peek().is_some() && touched.all(|display| sdr.contains(display))
 }
 
-fn sides(piece: Rect, whole: Rect, window: usize, edges: &mut Vec<Segment>) {
+fn sides(piece: Rect, whole: Rect, edges: &mut Vec<Segment>) {
     if piece.is_empty() {
         return;
     }
@@ -184,7 +200,6 @@ fn sides(piece: Rect, whole: Rect, window: usize, edges: &mut Vec<Segment>) {
                 at,
                 from,
                 to,
-                window,
             });
         }
     }
@@ -201,8 +216,8 @@ fn smallest_element(elements: &[Element], at: Pt) -> Option<&Element> {
 /// Verified controls and visible edges for the first freeze.
 ///
 /// It holds no window picks of its own. The caller keeps hit testing the first freeze's
-/// window list and asks this index, by position in that list, whether the window is still
-/// available and which control lies under a point.
+/// window list and asks this index, by position in that list, where the window shows
+/// and which control lies under a point.
 pub struct ElementIndex {
     geometry: Arc<FreezeGeometry>,
     batches: Vec<Vec<Element>>,
@@ -244,7 +259,7 @@ impl ElementIndex {
             || self.replaced[index]
             || !self
                 .geometry
-                .targets
+                .targets()
                 .iter()
                 .any(|target| target.index == index)
         {
@@ -254,7 +269,7 @@ impl ElementIndex {
         true
     }
 
-    /// Makes a window and its controls unavailable for the rest of the freeze.
+    /// Makes a window's controls unavailable for the rest of the freeze.
     pub fn withdraw(&mut self, gone: Withdrawal) -> bool {
         let index = gone.window_index;
         if !self.matches(gone.freeze, index, gone.window_identity) {
@@ -276,11 +291,6 @@ impl ElementIndex {
         }
     }
 
-    /// Whether the window at this position in the first freeze's list may still be offered.
-    pub fn window_available(&self, window: usize) -> bool {
-        !self.withdrawn.get(window).copied().unwrap_or(false)
-    }
-
     /// Whether the freeze shows that window at the point: the point is on a display, inside
     /// the window's own shape, and under nothing the stacking record has in front of it,
     /// whether or not that thing can itself be picked.
@@ -289,6 +299,11 @@ impl ElementIndex {
             .shown
             .get(window)
             .is_some_and(|pieces| pieces.iter().any(|piece| piece.contains(at)))
+    }
+
+    /// The monitor a maximised window is cut to. Its frame overhangs it.
+    pub fn window_clip(&self, window: usize) -> Option<Rect> {
+        self.geometry.clips.get(window).copied().flatten()
     }
 
     /// The smallest verified control of that window under the point.
@@ -321,16 +336,12 @@ impl ElementIndex {
                 }
             }
         };
-        for &segment in &self.geometry.edges {
-            if !self.withdrawn[segment.window] {
-                keep(segment);
-            }
-        }
+        self.geometry.edges.iter().copied().for_each(&mut keep);
         let mut scratch = Vec::new();
-        for (window, batch) in self.batches.iter().enumerate() {
+        for batch in &self.batches {
             for element in batch {
                 scratch.clear();
-                sides(element.rect, element.bounds, window, &mut scratch);
+                sides(element.rect, element.bounds, &mut scratch);
                 scratch.drain(..).for_each(&mut keep);
             }
         }
@@ -494,7 +505,7 @@ pub(super) fn append_pieces(
     depth: usize,
     visible: &[Rect],
     limit: usize,
-) {
+) -> bool {
     let group = elements.len();
     let mut pieces: Vec<_> = visible
         .iter()
@@ -508,7 +519,7 @@ pub(super) fn append_pieces(
         coalesce(&mut pieces);
     }
     if pieces.len() > limit.saturating_sub(elements.len()) {
-        return;
+        return false;
     }
     elements.extend(pieces.into_iter().map(|piece| Element {
         rect: piece,
@@ -516,6 +527,7 @@ pub(super) fn append_pieces(
         bounds: rect,
         group,
     }));
+    true
 }
 
 pub(super) fn area(rect: Rect) -> i64 {
@@ -602,17 +614,14 @@ pub(super) mod tests {
         displays: &[Rect],
         sdr: &[Rect],
     ) -> Arc<FreezeGeometry> {
-        Arc::new(
-            FreezeGeometry::new(
-                FreezeId(freeze),
-                windows.to_vec(),
-                &stacking(visual),
-                displays,
-                sdr,
-                GO,
-            )
-            .unwrap(),
-        )
+        let geometry = FreezeGeometry::new(
+            FreezeId(freeze),
+            windows.to_vec(),
+            &stacking(visual),
+            displays,
+        );
+        geometry.admit(sdr);
+        Arc::new(geometry)
     }
 
     fn batch(freeze: u64, index: usize, window: &Window, controls: &[Rect]) -> ElementBatch {
@@ -674,8 +683,8 @@ pub(super) mod tests {
         let prepared = geometry(1, &windows, visual, &[left, right], &[left]);
         // The rear window is the only target. Every other window is cut out of it as a
         // full rectangle, including the shaped, layered and holed ones.
-        assert_eq!(prepared.targets.len(), 1);
-        let target = &prepared.targets[0];
+        assert_eq!(prepared.targets().len(), 1);
+        let target = &prepared.targets()[0];
         assert_eq!((target.index, target.identity), (5, rear.identity));
         for front in [&shaped, &layered, &holed, &straddling] {
             assert!(
@@ -701,7 +710,7 @@ pub(super) mod tests {
         let visual: Vec<_> = windows.iter().map(plain).collect();
         assert!(
             geometry(2, &windows, visual, &[left, right], &[])
-                .targets
+                .targets()
                 .is_empty()
         );
     }
@@ -719,7 +728,7 @@ pub(super) mod tests {
             &[DISPLAY],
             &[DISPLAY],
         );
-        assert!(geometry.targets.is_empty());
+        assert!(geometry.targets().is_empty());
         assert!(geometry.checks.is_empty());
         assert!(geometry.edges.is_empty());
         let mut index = ElementIndex::new(geometry);
@@ -776,7 +785,7 @@ pub(super) mod tests {
             &[left, right],
             &[left, right],
         );
-        let seen: i64 = prepared.targets[0]
+        let seen: i64 = prepared.targets()[0]
             .visible
             .iter()
             .map(|&piece| area(piece))
@@ -841,19 +850,17 @@ pub(super) mod tests {
         assert!(!index.offers(0, Rect::new(-30, 0, 60, 29)));
         assert!(index.element_in(1, at).is_none());
         assert!(index.element_in(7, at).is_none());
-        assert!(index.window_available(7));
 
         assert!(!index.withdraw(gone(2, 0, &front)));
         assert!(!index.withdraw(gone(1, 0, &rear)));
-        assert!(index.window_available(0));
         assert!(index.withdraw(gone(1, 0, &front)));
-        assert!(!index.window_available(0));
+        assert!(index.window_shows(0, at));
         assert!(index.element_in(0, at).is_none());
         assert!(!index.offers(0, control));
-        // A batch that was already on its way cannot bring the window back.
+        // A batch that was already on its way cannot bring the controls back.
         assert!(!index.apply(batch(1, 0, &front, &[control])));
         assert!(index.element_in(0, at).is_none());
-        assert!(index.window_available(1));
+        assert!(!index.window_shows(1, at));
     }
 
     #[test]
@@ -878,7 +885,7 @@ pub(super) mod tests {
         index.picture_replaced(left);
         assert!(index.element_in(0, Pt::new(-130, 25)).is_none());
         assert!(!index.offers(0, in_a));
-        assert!(index.window_available(0));
+        assert!(index.window_shows(0, Pt::new(-130, 25)));
         assert!(!index.apply(batch(1, 0, &a, &[in_a])));
         assert_eq!(index.element_in(1, Pt::new(70, 25)).unwrap().rect, in_b);
     }
@@ -925,33 +932,25 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn preparation_stops_when_told_and_reports_nothing() {
-        let windows: Vec<_> = (0..40)
-            .map(|i| window(i, Rect::new(-190 + i as i32 * 3, -90 + i as i32, 120, 90)))
-            .collect();
-        let visual: Vec<_> = windows.iter().map(plain).collect();
-        for limit in [0, 1, 7, 60] {
-            let calls = std::cell::Cell::new(0);
-            let keep_going = || {
-                calls.set(calls.get() + 1);
-                calls.get() <= limit
-            };
-            assert!(
-                FreezeGeometry::new(
-                    FreezeId(1),
-                    windows.clone(),
-                    &stacking(visual.clone()),
-                    &[DISPLAY],
-                    &[DISPLAY],
-                    &keep_going,
-                )
-                .is_none(),
-                "{limit}"
-            );
-            // It gave up at the refusal instead of finishing the window list: at most one
-            // more question follows it.
-            assert!((limit + 1..=limit + 2).contains(&calls.get()), "{limit}");
-        }
+    fn nothing_is_a_target_before_the_sdr_displays_are_known_and_they_are_settled_once() {
+        let a = window(1, Rect::new(-100, 0, 80, 60));
+        let prepared = FreezeGeometry::new(
+            FreezeId(1),
+            vec![a.clone()],
+            &stacking(vec![plain(&a)]),
+            &[DISPLAY],
+        );
+        assert!(prepared.targets().is_empty());
+        let prepared = Arc::new(prepared);
+        let mut index = ElementIndex::new(Arc::clone(&prepared));
+        // The window itself shows from the start; a batch has nowhere to go yet.
+        assert!(index.window_shows(0, Pt::new(-90, 10)));
+        assert!(!index.apply(batch(1, 0, &a, &[Rect::new(-90, 10, 20, 20)])));
+        prepared.admit(&[DISPLAY]);
+        assert_eq!(prepared.targets().len(), 1);
+        prepared.admit(&[]);
+        assert_eq!(prepared.targets().len(), 1);
+        assert!(index.apply(batch(1, 0, &a, &[Rect::new(-90, 10, 20, 20)])));
         assert!(cut_region(vec![DISPLAY], [Rect::new(0, 0, 1, 1)], &|| false).is_none());
     }
 
@@ -1028,9 +1027,9 @@ pub(super) mod tests {
         assert_eq!(index.snap(Pt::new(-95, 60), 3), Pt::new(-95, 60));
         assert_eq!(index.snap(Pt::new(-98, 60), 3), Pt::new(-100, 60));
 
-        // A withdrawn window loses its own edges and its controls' edges.
+        // A withdrawn window loses its control edges.
         assert!(index.withdraw(gone(1, 0, &window)));
-        assert_eq!(index.snap(Pt::new(-98, 60), 3), Pt::new(-98, 60));
+        assert_eq!(index.snap(Pt::new(-98, 60), 3), Pt::new(-100, 60));
         assert_eq!(index.snap(Pt::new(-94, 20), 3), Pt::new(-94, 20));
     }
 }
