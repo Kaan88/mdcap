@@ -735,6 +735,13 @@ fn user_cancel(action: Action, event: Event) -> bool {
         )
 }
 
+/// Whether an event may count as the user's own input. A scripted event stands in for the
+/// user only in a test build; a release build never gives a capture the shorter life on a
+/// script's word.
+fn speaks_for_the_user(from_script: bool, test_build: bool) -> bool {
+    !from_script || test_build
+}
+
 /// The pick that stands in when the overlay's side is gone without having picked. It ends
 /// the capture like a cancel but is not the user's: nothing here says they meant to.
 fn lost_pick() -> Pick {
@@ -1804,7 +1811,8 @@ fn interact(
             } else {
                 action
             };
-            let by_user = user_cancel(action, event);
+            let by_user = user_cancel(action, event)
+                && speaks_for_the_user(from_script, cfg!(debug_assertions));
             return Ok(picked(action, by_user, aim, &live, &outputs));
         }
         if quiet
@@ -4029,6 +4037,10 @@ mod tests {
         ] {
             assert!(!user_cancel(action, Event::Key(Key::Escape)), "{action:?}");
         }
+        // A script speaks for the user in a test build only, and real input always does.
+        assert!(!speaks_for_the_user(true, false));
+        assert!(speaks_for_the_user(true, true));
+        assert!(speaks_for_the_user(false, false));
         // The pick made up when the overlay or its input channel is lost ends the capture
         // like a cancel and carries no mark; nor do the quiet and missed picks.
         assert_eq!(lost_pick().action, Action::Cancel);

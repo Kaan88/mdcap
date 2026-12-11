@@ -98,7 +98,8 @@ impl Fixture {
     fn trust_clock(&self) {
         let now = now_ms();
         let body = format!(
-            "mdcap-retention-clock 1\nwall={now}\nuptime={}\nverified=1\ntrusted={now}\n",
+            "mdcap-retention-clock 2\nwall={now}\nuptime={}\nverified=1\ntrusted={now}\n\
+             hold=600000\nacknowledged=0\n",
             retention::uptime_ms()
         );
         fs::write(
@@ -169,14 +170,18 @@ fn settings_that_leave_any_doubt_delete_nothing() {
 }
 
 #[test]
-fn the_first_pass_deletes_nothing_and_a_trusted_clock_lets_the_next_one_work() {
+fn the_first_pass_waits_without_failing_and_a_trusted_clock_lets_the_next_one_work() {
     let fixture = Fixture::new("clock");
+    // Expected states succeed: the first pass, and a baseline that has not held yet.
     let output = fixture.clean();
-    assert!(!output.status.success(), "{output:?}");
-    assert!(said(&output, "first pass"), "{output:?}");
+    assert!(output.status.success(), "{output:?}");
+    assert!(said(&output, "waiting: first pass"), "{output:?}");
     let output = fixture.clean();
-    assert!(said(&output, "is trusted after"), "{output:?}");
+    assert!(output.status.success(), "{output:?}");
+    assert!(said(&output, "minutes old"), "{output:?}");
     assert!(fixture.untouched());
+    let status = retention::read_status(&fixture.root).unwrap().unwrap();
+    assert_eq!(status.outcome, retention::Outcome::Waiting);
 
     fixture.trust_clock();
     let output = fixture.clean();
@@ -184,6 +189,55 @@ fn the_first_pass_deletes_nothing_and_a_trusted_clock_lets_the_next_one_work() {
     assert!(said(&output, "removed 1 captures"), "{output:?}");
     assert!(!dir_is(&fixture.folders[0]));
     assert!(fixture.folders[1..].iter().all(|folder| dir_is(folder)));
+    let status = retention::read_status(&fixture.root).unwrap().unwrap();
+    assert_eq!(
+        (status.outcome, status.deleted),
+        (retention::Outcome::Done, 1)
+    );
+}
+
+#[test]
+fn a_wrong_clock_fails_visibly_and_confirm_clock_is_the_way_out() {
+    let fixture = Fixture::new("confirm");
+    // The last cleanup trusted a time a year from now: the clock is behind it.
+    let ahead = now_ms() + 365 * DAY_MS;
+    let body = format!(
+        "mdcap-retention-clock 2\nwall={ahead}\nuptime=0\nverified=1\ntrusted={ahead}\n\
+         hold=600000\nacknowledged=0\n"
+    );
+    let baseline = fixture.root.join(retention::CLOCK_FILE);
+    fs::write(&baseline, retention::sealed(&body)).unwrap();
+    for _ in 0..2 {
+        let output = fixture.clean();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(said(&output, "clean --confirm-clock"), "{output:?}");
+    }
+    let status = retention::read_status(&fixture.root).unwrap().unwrap();
+    assert_eq!(status.outcome, retention::Outcome::Uncertain);
+    assert!(status.reason.contains("behind the last verified cleanup"));
+
+    let output = fixture
+        .role(&["clean", "--confirm-clock", "--library"])
+        .arg(&fixture.root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(said(&output, "the clock was confirmed"), "{output:?}");
+    // Confirming deletes nothing and trusts nothing at once: the hold still applies.
+    let output = fixture.clean();
+    assert!(output.status.success(), "{output:?}");
+    assert!(said(&output, "waiting:"), "{output:?}");
+    assert!(fixture.untouched());
+
+    for bad in [
+        &["clean", "--confirm-clock", "--confirm-clock"][..],
+        &["clean", "--library"],
+        &["clean", "--library", ""],
+        &["clean", "now"],
+    ] {
+        let output = fixture.role(bad).output().unwrap();
+        assert_eq!(output.status.code(), Some(mdcap_proto::exit::BAD_ARGUMENTS));
+    }
 }
 
 #[test]

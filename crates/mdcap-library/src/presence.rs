@@ -6,11 +6,15 @@
 //! only asks whether one exists, before every operation, and stops when it does.
 //!
 //! Announcing is one kernel call that takes no lock, waits for nothing, touches no file and
-//! cannot fail the caller: a role that could not create the event simply runs unannounced.
-//! Asking is fail-safe the other way: every answer except "no such object" counts as present.
+//! cannot fail the caller. A role that cannot create the event says so on its standard
+//! error and tries a second name, which the cleaner asks for as well. Asking is fail-safe
+//! the other way: every answer except "no such object" counts as present.
 //!
-//! The name is scoped by the settings directory (`%APPDATA%`), which is the same for every
-//! role of one user and is what the isolated tests replace.
+//! The names are in the `Global\` namespace, so a role in another session of the same user
+//! (remote desktop, fast user switching) is seen too. They are scoped by the settings
+//! directory (`%APPDATA%`), which is the same for every role of one user, differs between
+//! users, and is what the isolated tests replace. An event of another account cannot be
+//! opened, which reads as present.
 
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
@@ -46,7 +50,10 @@ fn scope() -> OsString {
     std::env::var_os("APPDATA").unwrap_or_default()
 }
 
-fn name(scope: &OsStr) -> Vec<u16> {
+/// The first name every role uses, and the one it falls back to.
+const KINDS: [&str; 2] = ["foreground", "foreground-2"];
+
+fn name(scope: &OsStr, kind: &str) -> Vec<u16> {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for unit in scope.encode_wide() {
         // Windows paths compare without case; fold the ASCII range so one directory is one scope.
@@ -59,9 +66,16 @@ fn name(scope: &OsStr) -> Vec<u16> {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
-    format!("Local\\mdcap-foreground-{hash:016x}\0")
+    format!("Global\\mdcap-{kind}-{hash:016x}\0")
         .encode_utf16()
         .collect()
+}
+
+impl Foreground {
+    /// Whether the announcement was made. A role goes on working either way.
+    pub fn announced(&self) -> bool {
+        self.0.is_some()
+    }
 }
 
 /// Announce foreground work for this user. Never blocks and never fails the caller.
@@ -71,9 +85,22 @@ pub fn announce() -> Foreground {
 
 /// Announce foreground work in an explicit scope (the settings directory's parent path).
 pub fn announce_in(scope: &OsStr) -> Foreground {
-    let name = name(scope);
-    // SAFETY: the name is terminated and outlives the call; the handle is owned by the result.
-    Foreground(unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }.ok())
+    announce_as(scope, &KINDS)
+}
+
+fn announce_as(scope: &OsStr, kinds: &[&str]) -> Foreground {
+    for kind in kinds {
+        let name = name(scope, kind);
+        // SAFETY: the name is terminated and outlives the call; the handle is owned by the
+        // result.
+        match unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) } {
+            Ok(handle) => return Foreground(Some(handle)),
+            Err(error) => eprintln!(
+                "mdcap: cannot announce foreground work to the library cleaner ({kind}): {error}"
+            ),
+        }
+    }
+    Foreground(None)
 }
 
 /// Whether any foreground role of this user is announced. Unknown counts as yes.
@@ -83,18 +110,20 @@ pub fn active() -> bool {
 
 /// Whether any foreground role is announced in this scope. Unknown counts as yes.
 pub fn active_in(scope: &OsStr) -> bool {
-    let name = name(scope);
-    // SAFETY: the name is terminated and outlives the call.
-    match unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) } {
-        Ok(handle) => {
-            // SAFETY: the handle was just opened and is closed once.
-            unsafe {
-                let _ = CloseHandle(handle);
+    KINDS.iter().any(|kind| {
+        let name = name(scope, kind);
+        // SAFETY: the name is terminated and outlives the call.
+        match unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) } {
+            Ok(handle) => {
+                // SAFETY: the handle was just opened and is closed once.
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                true
             }
-            true
+            Err(error) => error.code() != ERROR_FILE_NOT_FOUND.to_hresult(),
         }
-        Err(error) => error.code() != ERROR_FILE_NOT_FOUND.to_hresult(),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -107,7 +136,7 @@ mod tests {
         assert!(!active_in(&scope));
         let first = announce_in(&scope);
         let second = announce_in(&scope);
-        assert!(first.0.is_some() && second.0.is_some());
+        assert!(first.announced() && second.announced());
         assert!(active_in(&scope));
         drop(first);
         assert!(active_in(&scope), "one holder is still alive");
@@ -121,5 +150,26 @@ mod tests {
         let _held = announce_in(OsStr::new(&scope));
         assert!(active_in(OsStr::new(&scope.to_uppercase())));
         assert!(!active_in(OsStr::new(&format!("{scope}-other"))));
+    }
+
+    #[test]
+    fn a_role_that_cannot_use_the_first_name_is_still_seen() {
+        use windows::Win32::System::Threading::CreateMutexW;
+        let scope = OsString::from(format!("presence-squat-{}", std::process::id()));
+        // Something of another kind holds the first name: an event cannot be created there.
+        let squat = name(&scope, KINDS[0]);
+        // SAFETY: the name is terminated and outlives the call.
+        let mutex = unsafe { CreateMutexW(None, false, PCWSTR(squat.as_ptr())) }.unwrap();
+        // The cleaner cannot tell what holds the name, so it already counts as present.
+        assert!(active_in(&scope));
+        let held = announce_in(&scope);
+        assert!(held.announced(), "the second name was used");
+        // SAFETY: the handle is owned here and closed once.
+        unsafe { CloseHandle(mutex) }.unwrap();
+        assert!(active_in(&scope), "seen through the second name alone");
+        drop(held);
+        assert!(!active_in(&scope));
+        // With no name left the role is told so, and goes on unannounced.
+        assert!(!announce_as(&scope, &[]).announced());
     }
 }

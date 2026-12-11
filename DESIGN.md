@@ -803,13 +803,21 @@ The original recording stays in the library; an export is a new file.
     is not this version's (a misspelt limit would otherwise become its default; a missing file
     means the defaults); or the clock is not trusted. A refusal applies to age, size and
     low-disk deletions and to finishing a pending deletion alike.
-  - *The clock* is trusted only while the wall clock agrees (within five minutes) with a
-    baseline in the library's `retention-clock` plus the system's elapsed time, and that
-    baseline has held for ten minutes within one run of the system. The first pass, a restart
-    and a stepped clock each record a new baseline and delete nothing. A clock behind the
-    newest capture or behind the last trusted time, or more than thirty days past it across a
-    restart, is refused without replacing the baseline, so repeating the pass cannot ratify
-    it; a person checks the clock and deletes `retention-clock`.
+  - *The clock* is trusted only while the wall clock agrees (within five minutes, plus a ten
+    thousandth of the time passed) with a baseline in the library's `retention-clock` plus
+    the system's elapsed time, and that baseline has held for ten minutes within one run of
+    the system. The first pass, a restart and a stepped clock each record a new baseline and
+    wait. These are expected states ("waiting"), not failures, and the role exits with
+    success. How long the computer was off does not matter by itself; a step of more than
+    thirty days only lengthens the hold to an hour, so that the system's time
+    synchronisation can correct a wrong clock first. Refused as wrong, without replacing
+    the baseline so that repeating the pass cannot ratify it: a clock behind the last
+    trusted time, and a clock behind the newest capture. The way out is
+    `mdcap-app clean --confirm-clock`, which records a fresh baseline in place of any stored
+    one (also an unreadable one); nothing is trusted at once, the ten minutes still apply,
+    and captures dated after the confirmed time are each kept until their own time has
+    passed. Not detectable from one computer: a clock that is wrong forwards and stays so
+    for the whole hold, which reads exactly like a computer that was switched off.
   - *Protected:* the five newest captures, starred captures, captures younger than the minimum
     age, unfinished recordings, recordings that still owe their export, and every capture
     something in `tmp` is named for (being written, recording, recovery offer, export,
@@ -821,22 +829,52 @@ The original recording stays in the library; an export is a new file.
     is never cleaned automatically); and every entry in it is a plain single-name file with
     exactly a name mdcap's writers use for that kind. Otherwise the capture is kept and named
     in the report, and the pass goes on with the others.
-  - *Size* is the allocated bytes of each distinct file identity. *Low disk* (below the
-    recorder's start guard, 1.5 GiB) deletes further eligible captures oldest first only when
-    a size limit is set, and asks for the free space again before each one.
+  - *Not managed:* a capture whose folder fails the ownership check will never be cleaned,
+    so its bytes are not part of the size the limit applies to; the pass reports "not
+    managed by cleanup: N captures, X GB". Folders still on disk that are named for a capture
+    the journal says is deleted are counted and reported, and never touched.
+  - *Size* is the allocated bytes of each distinct file identity, of the captures cleanup
+    manages or protects. The age rule deletes every managed capture over its own age. The
+    size rule deletes the oldest managed captures in order and stops at the first older
+    capture that had to be kept for a cause, at planning or at the moment of its deletion:
+    it never deletes a capture newer than one it could not. *Low disk* (below the recorder's
+    start guard, 1.5 GiB) follows the same order, only when a size limit is set and only
+    when deleting everything reachable would lift the volume over the guard (otherwise it
+    deletes nothing and says so); it asks for the free space again before each deletion.
   - Every candidate is read again from disk and verified immediately before its deletion; a
     pass deletes at most 64 captures.
-- **A deletion and its crash recovery:** the worker writes `retention-intent` (the directory
-  identities and, per member, the file identity, size, creation, last-write and change time)
-  and flushes it; appends the journal's `deleted` record under the shared journal lock, only
-  if the journal is still exactly the file that was verified, and flushes it; opens the folder
-  and each member still there, denying writers, and compares every one with the intent before
-  the first unlink; unlinks through those handles; flushes the parent; removes the intent. A
-  process killed anywhere leaves either an intent the journal never committed, which the next
-  pass drops (nothing was unlinked), or a committed one, which the next pass finishes with the
-  same comparison: missing members are tolerated, and a new, replaced or rewritten member
-  stops every further deletion until a person has looked. The two state files are published
-  by renaming a fresh temporary file over a name that is absent or a plain single-name file.
+- **A deletion and its crash recovery:** (1) the worker opens the folder and every member,
+  denying writers, and compares each with what it just read (file identity, size, creation,
+  last-write and change time); whatever does not fit keeps the capture with nothing written.
+  (2) It writes `retention-intent` with those values and flushes it. (3) It appends the
+  journal's `deleted` record under the shared journal lock, only if the journal is still
+  exactly the file that was verified, and flushes it: the commit. (4) It unlinks through the
+  handles of step 1, held all along, and flushes the parent. (5) It removes the intent.
+  Without a crash nothing is refused after the commit except a new file created in the folder
+  meanwhile. Killed between 2 and 3, the next pass drops the intent (nothing was unlinked).
+  Killed after 3, the next pass opens and compares again, tolerating members already gone,
+  and finishes. If the folder has changed by then (a new, replaced or rewritten member, a
+  replaced directory) the deletion is **given up**: the intent is dropped, the remaining
+  files are left as they are, the pass goes on, and the folder is from then on one of the
+  reported "folders of deleted captures still on disk". The journal's `deleted` record
+  stands: a journal never brings a deleted id back, the record was true of the folder that
+  was verified, and part of that folder may already be gone. Dropping the intent is one
+  unlink, so a kill before it repeats the comparison and a kill after it changes nothing. A
+  member that only cannot be opened now stays pending and is tried again. The state files
+  are published by renaming a fresh temporary file over a name that is absent or a plain
+  single-name file.
+- **Cleanup status for the interface:** every pass that has something to say writes the
+  sealed `retention-status` in the library: when it ran, how it ended (`ok`, `deferred`,
+  `waiting`, `stopped`), the reason, and the counts (deleted, kept, not managed with bytes,
+  left-over folders, still over the limit, low disk). A pass that made way for foreground
+  work leaves the last status alone. `mdcap_library::retention::read_status(root)` reads
+  it without a lock. **Hook for the Settings page (branch `settings-ui`, not built here):**
+  when the status is `stopped`, Settings ▸ Library and the main window (beside the Repair
+  notice) show "Cleanup paused: <reason>"; `waiting` is shown as plain information, not as
+  a warning; the not-managed and left-over counts belong beside the library's size. When the
+  reason is the clock, the page offers "The clock is right", a dialog that shows the current
+  date and time and on yes runs `mdcap-app clean --confirm-clock` (or calls
+  `retention::confirm_clock`). Nothing in a library has to be deleted by hand.
 - **Foreground work never waits for cleanup.** No role takes a lock, a lease or a file
   operation on the cleaner's behalf. Every role but the cleaner creates one named event
   (`mdcap_library::presence`) and holds it until its process ends; a standby screenshot child
@@ -844,7 +882,11 @@ The original recording stays in the library; an export is a new file.
   every operation and ends the pass when it does. It opens what it shares with other roles
   (the library's directories, the journal) with full sharing and reads other captures by
   attributes only; it holds the shared journal lock, taken with a try-lock, for one unflushed
-  append; it reads the settings without the settings lock. Exports are independent of
+  append, and leaves background priority for exactly that time so that a starved cleaner can
+  never be what a writer waits on; it reads the settings without the settings lock. The
+  event's name is in the `Global\` namespace and scoped by the settings directory, so a
+  role in another session of the same user is seen too; a role that cannot create it says
+  so on standard error and uses a second name the cleaner also asks for. Exports are independent of
   retention.
 
 ### The folder copy
@@ -1472,7 +1514,7 @@ few bounded lines and clears the slot. The intended calls, from events the resid
 has and without an idle wakeup or linking the resident to the library:
 
 - once after startup recovery has left the library idle (this pass records the clock baseline
-  after a restart and deletes nothing);
+  after a restart, deletes nothing and exits with success: "waiting");
 - after a screenshot or a recorder and completion chain has finished (a later pass in the same
   run of the system is the one that deletes);
 - after a low-disk recording start was refused and the recorder has exited.

@@ -13,28 +13,56 @@
 //! 5. List every directory under the library. A directory that cannot be listed, or a link in
 //!    place of one, ends the pass.
 //! 6. Finish the pending deletion, if the journal says it was committed.
-//! 7. Decide with the pure rule in `mdcap_model::retention`, then delete oldest first. Each
-//!    capture is read again from disk and verified immediately before its deletion.
+//! 7. Decide, then delete oldest first. Each capture is read again from disk and verified
+//!    immediately before its deletion.
 //!
 //! **Ownership.** A folder is deleted only when it is the single folder in the library named
 //! for the capture's id, at `YYYY\MM\DD\HHMMSS-<id>`; its `meta.txt` states the same id, kind
 //! and time as the journal's checksummed `created` record and the same rectangle; and every
 //! entry in it is a plain, single-link file with exactly a name mdcap's writers use for that
-//! kind of capture. Anything else keeps the capture and is reported.
+//! kind of capture. Anything else keeps the capture and is reported. Such a capture is "not
+//! managed": cleanup will never delete it, so its bytes are left out of the size the limit
+//! applies to, and are reported instead.
 //!
-//! **A deletion** is: write the intent (the folder's and every member's file identity, size and
-//! times) and flush it; append the journal's `deleted` record and flush it; open the folder and
-//! every member that is still there, denying writers, and compare each with the intent; unlink
-//! them through those handles; flush the parent; remove the intent. A crash anywhere leaves
-//! either an intent the journal never committed (dropped by the next pass, nothing was
-//! unlinked) or a committed one that the next pass finishes with the same comparison. A member
-//! that is new or differs from the intent stops everything until a person has looked.
+//! **What is deleted.** Age: every managed capture over its own age. Size and low disk: the
+//! oldest managed captures, in order, and never past an older capture that had to be kept
+//! for a cause. Low disk only when deleting everything reachable would lift the volume over
+//! the recorder's guard, asking for the free space again before each deletion.
+//!
+//! **A deletion** is, in this order:
+//!
+//! 1. Open the folder and every member, denying writers, and compare each with what was just
+//!    read: file identity, size and the three times. Anything that does not fit keeps the
+//!    capture, with nothing written.
+//! 2. Write the intent (those identities, sizes and times) and flush it.
+//! 3. Append the journal's `deleted` record and flush it. This is the commit.
+//! 4. Unlink through the handles of step 1, which were held all along; flush the parent.
+//! 5. Remove the intent.
+//!
+//! Without a crash nothing can be refused after the commit except a new file created in the
+//! folder in the meantime, which no handle prevents. A process killed between 2 and 3 leaves
+//! an intent the journal never committed; the next pass drops it, and nothing was unlinked.
+//! Killed after 3, the next pass opens and compares again, tolerating members that are
+//! already gone, and finishes.
+//!
+//! **A committed deletion whose folder has changed is given up**, not retried for ever: the
+//! intent is dropped, the remaining files are left exactly as they are, and the pass goes on.
+//! The journal's `deleted` record stands. It cannot be taken back (a journal never brings a
+//! deleted id back, and a second `created` is damage to every reader), and it need not be:
+//! the record was true of the folder that was verified when it was written, and some of that
+//! folder may already be unlinked. What is on disk now is someone's later change, which is
+//! theirs to keep. Dropping the intent is a single unlink: killed before it, the next pass
+//! compares again and arrives at the same place; after it, the folder is one of the
+//! "folders of deleted captures still on disk" that every pass counts and never touches.
+//! A member that merely cannot be opened now (it is open elsewhere) is not a change: the
+//! deletion stays pending and is tried again.
 //!
 //! **Foreground work never waits for this.** No foreground role takes a lock, a lease or a file
 //! operation on the cleaner's behalf. The cleaner opens everything it shares with them (the
 //! library's directories, the journal) with full sharing, reads other captures by attributes
 //! only, never opens the files of the five newest captures or of a capture with a marker, and
-//! holds the shared journal lock only for one unflushed append, taken with a try-lock.
+//! holds the shared journal lock only for one unflushed append, taken with a try-lock and
+//! made at normal priority.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -57,7 +85,13 @@ use windows::Win32::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
         FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     },
-    System::SystemInformation::GetTickCount64,
+    System::{
+        SystemInformation::GetTickCount64,
+        Threading::{
+            GetCurrentProcess, PROCESS_MODE_BACKGROUND_BEGIN, PROCESS_MODE_BACKGROUND_END,
+            SetPriorityClass,
+        },
+    },
 };
 
 use crate::{
@@ -80,8 +114,10 @@ pub const PASS_BUDGET: Duration = Duration::from_secs(60);
 const CLOCK_DRIFT_MS: u64 = 5 * 60 * 1000;
 /// How long a new baseline must hold before it is trusted.
 pub const CLOCK_HOLD_MS: u64 = 10 * 60 * 1000;
-/// The longest step across a restart that is accepted without a person confirming the clock.
-const CLOCK_MAX_GAP_MS: u64 = 30 * DAY_MS;
+/// A step of the clock beyond this, across a restart, makes the new baseline hold longer.
+const CLOCK_LONG_GAP_MS: u64 = 30 * DAY_MS;
+/// How long a baseline must hold after such a step.
+pub const CLOCK_LONG_HOLD_MS: u64 = 60 * 60 * 1000;
 
 const MAX_JOURNAL_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
@@ -92,10 +128,13 @@ const MAX_KEPT: usize = 8;
 pub const INTENT_FILE: &str = "retention-intent";
 /// The clock baseline, in the library's root.
 pub const CLOCK_FILE: &str = "retention-clock";
+/// What the last pass found, in the library's root. See [`read_status`].
+pub const STATUS_FILE: &str = "retention-status";
 const WORKER_FILE: &str = "retention-worker.lock";
 
 const INTENT_HEAD: &str = "mdcap-retention-intent 1";
-const CLOCK_HEAD: &str = "mdcap-retention-clock 1";
+const CLOCK_HEAD: &str = "mdcap-retention-clock 2";
+const STATUS_HEAD: &str = "mdcap-retention-status 1";
 
 const ALL: u32 = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0;
 const NO_FOLLOW: u32 = FILE_FLAG_OPEN_REPARSE_POINT.0;
@@ -121,26 +160,65 @@ pub fn uptime_ms() -> u64 {
     unsafe { GetTickCount64() }
 }
 
+/// How a pass ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Outcome {
+    /// It ran to its end.
+    #[default]
+    Done,
+    /// It made way for foreground work, a busy journal or another cleaner. Nothing is wrong
+    /// and nothing is worth telling the user.
+    Foreground,
+    /// It used up its time or its deletion count; the rest waits for the next pass.
+    OutOfBudget,
+    /// The clock baseline is new and not trusted yet: the expected state after a first pass,
+    /// a restart or a confirmed clock. Nothing is wrong.
+    Waiting,
+    /// Something could not be verified. Nothing more was deleted.
+    Uncertain,
+}
+
 /// What one pass did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
     /// The captures deleted, in order.
     pub deleted: Vec<CaptureId>,
+    /// How the pass ended.
+    pub outcome: Outcome,
     /// Why the pass ended before its end, if it did.
     pub stopped: Option<String>,
-    /// Whether it ended because something was uncertain, rather than to yield.
-    pub uncertain: bool,
     /// Why single captures were kept, the first few.
     pub kept: Vec<String>,
     /// How many captures were kept for a reason in `kept`.
     pub skipped: usize,
+    /// How many captures cleanup cannot manage because their folder is not provably theirs.
+    /// Their bytes are not part of the size the limit applies to.
+    pub unmanaged: usize,
+    /// The bytes those captures occupy.
+    pub unmanaged_bytes: u64,
+    /// Folders still on disk that are named for a capture the journal says is deleted.
+    /// They are counted and never touched.
+    pub orphans: usize,
+    /// A deletion an earlier, killed pass had committed and that was given up because the
+    /// folder had changed since: the capture's id and what changed. Its files were left.
+    pub abandoned: Option<String>,
     /// Whether free space was below the recorder's start guard.
     pub low_disk: bool,
+    /// Whether free space was low but everything deletable together could not lift it over
+    /// the guard, so nothing was deleted for it.
+    pub low_disk_unreachable: bool,
     /// Whether the library stays over its size limit after everything deletable is gone.
     pub still_over: bool,
+    /// Whether the directory held a library with a journal at all.
+    pub examined: bool,
 }
 
 impl Report {
+    /// Whether the pass ended because something was uncertain.
+    pub fn uncertain(&self) -> bool {
+        self.outcome == Outcome::Uncertain
+    }
+
     fn keep(&mut self, id: CaptureId, reason: &str) {
         self.skipped += 1;
         if self.kept.len() < MAX_KEPT {
@@ -155,8 +233,12 @@ impl Report {
 enum Stop {
     /// Something could not be verified. Nothing more is deleted.
     Uncertain(String),
-    /// Foreground work, another pass, or the budget. Nothing is wrong.
-    Yield(String),
+    /// The clock baseline is new and has not held yet.
+    Waiting(String),
+    /// Foreground work, a busy or changed journal, another cleaner.
+    Foreground(String),
+    /// The pass's time or deletion count is used up.
+    Budget(String),
 }
 
 fn uncertain(what: impl std::fmt::Display) -> Stop {
@@ -171,7 +253,9 @@ fn unreadable(what: &str) -> impl Fn(io::Error) -> Stop + '_ {
 enum Step {
     Replay,
     BeforeIntent,
+    Opened,
     Intent,
+    Locked,
     Journaled,
     Verified,
     File,
@@ -190,25 +274,28 @@ struct Control<'a> {
 impl Control<'_> {
     fn check(&self) -> Result<(), Stop> {
         if (self.env.foreground)() {
-            return Err(Stop::Yield("a foreground mdcap role is active".into()));
+            return Err(Stop::Foreground("a foreground mdcap role is active".into()));
         }
         if Instant::now() >= self.deadline {
-            return Err(Stop::Yield("the pass ran out of time".into()));
+            return Err(Stop::Budget("the pass ran out of time".into()));
         }
         Ok(())
     }
 }
 
-/// One pass with the real clock and the real foreground signal.
-pub fn clean(root: &Path, limits: Limits, space: &dyn FreeSpace) -> Report {
-    let now_ms = std::time::SystemTime::now()
+fn wall_ms() -> Option<u64> {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
-        .and_then(|now| u64::try_from(now.as_millis()).ok());
-    let Some(now_ms) = now_ms else {
+        .and_then(|now| u64::try_from(now.as_millis()).ok())
+}
+
+/// One pass with the real clock and the real foreground signal.
+pub fn clean(root: &Path, limits: Limits, space: &dyn FreeSpace) -> Report {
+    let Some(now_ms) = wall_ms() else {
         return Report {
             stopped: Some("the system clock cannot be read".into()),
-            uncertain: true,
+            outcome: Outcome::Uncertain,
             ..Report::default()
         };
     };
@@ -240,15 +327,59 @@ pub fn clean_in(root: &Path, limits: Limits, env: &Env<'_>) -> Report {
 
 fn run(root: &Path, limits: Limits, control: &Control<'_>) -> Report {
     let mut report = Report::default();
-    match pass(root, limits, control, &mut report) {
-        Ok(()) => {}
-        Err(Stop::Uncertain(why)) => {
-            report.uncertain = true;
-            report.stopped = Some(why);
+    let (outcome, why) = match pass(root, limits, control, &mut report) {
+        Ok(()) => (Outcome::Done, None),
+        Err(Stop::Uncertain(why)) => (Outcome::Uncertain, Some(why)),
+        Err(Stop::Waiting(why)) => (Outcome::Waiting, Some(why)),
+        Err(Stop::Foreground(why)) => (Outcome::Foreground, Some(why)),
+        Err(Stop::Budget(why)) => (Outcome::OutOfBudget, Some(why)),
+    };
+    report.outcome = outcome;
+    report.stopped = why;
+    // What the pass found is kept for the user interface. A pass that made way for
+    // foreground work does nothing more, and leaves the last status as it is.
+    if report.examined && outcome != Outcome::Foreground {
+        let status = Status::of(&report, control.env.now_ms);
+        let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
+        if let Err(error) = write_state(&root, STATUS_FILE, &status.encode())
+            && outcome != Outcome::Uncertain
+        {
+            report.outcome = Outcome::Uncertain;
+            report.stopped = Some(format!("the cleanup status cannot be written: {error}"));
         }
-        Err(Stop::Yield(why)) => report.stopped = Some(why),
     }
     report
+}
+
+/// Run the journal-locked section at normal priority.
+///
+/// The role runs in background mode, where the system may starve it of processor and disk
+/// time for long stretches. Holding the shared journal lock in that state would make a
+/// foreground writer wait on a starved process, so background mode is left before the lock
+/// is tried and entered again once it is released.
+struct NormalPriority(bool);
+
+impl NormalPriority {
+    fn enter() -> Self {
+        // SAFETY: the mode is changed on the current process's pseudo-handle. The call fails,
+        // harmlessly, when the process is not in background mode.
+        Self(unsafe { SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_END) }.is_ok())
+    }
+}
+
+impl Drop for NormalPriority {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = enter_background();
+        }
+    }
+}
+
+/// Put the process in background mode: low processor, disk and memory priority.
+pub fn enter_background() -> io::Result<()> {
+    // SAFETY: the mode is changed on the current process's pseudo-handle.
+    unsafe { SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN) }
+        .map_err(io::Error::from)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -445,16 +576,23 @@ struct Clock {
     verified: bool,
     /// The latest wall time a pass trusted; zero when none has.
     trusted: u64,
+    /// How long this baseline must hold before it is trusted.
+    hold: u64,
+    /// The time of the newest capture when a person confirmed the clock: captures up to it
+    /// may lie in the clock's future without the clock being called wrong.
+    acknowledged: u64,
 }
 
 impl Clock {
     fn encode(&self) -> String {
         format!(
-            "{CLOCK_HEAD}\nwall={}\nuptime={}\nverified={}\ntrusted={}\n",
+            "{CLOCK_HEAD}\nwall={}\nuptime={}\nverified={}\ntrusted={}\nhold={}\nacknowledged={}\n",
             self.wall,
             self.uptime,
             u8::from(self.verified),
-            self.trusted
+            self.trusted,
+            self.hold,
+            self.acknowledged
         )
     }
 
@@ -480,31 +618,38 @@ impl Clock {
                 _ => return None,
             },
             trusted: number("trusted")?,
+            hold: number("hold")?,
+            acknowledged: number("acknowledged")?,
         };
         (clock.encode() == body).then_some(clock)
     }
 }
 
-/// The time the rule may use, or the reason the clock is not trusted.
+const CONFIRM_HINT: &str = "if the clock is right, confirm it (mdcap-app clean --confirm-clock)";
+
+/// The time the rule may use, or the reason the clock is not trusted yet.
 ///
 /// A wall clock is trusted only while it agrees with a baseline that an earlier pass wrote
-/// and the system's elapsed time since: the baseline must have held for [`CLOCK_HOLD_MS`]
-/// within one run of the system. A first pass, a restart and a stepped clock each record a
-/// new baseline and delete nothing. A clock behind the newest capture or behind the last
-/// trusted time, or more than thirty days past it across a restart, is refused without
-/// replacing the baseline, so repeated passes cannot ratify it.
+/// plus the system's elapsed time since, and that baseline has held for its hold time within
+/// one run of the system. A first pass, a restart and a stepped clock each record a new
+/// baseline and wait: the expected states, not errors. How long the computer was off does not
+/// matter by itself; a step of more than thirty days only lengthens the hold from ten minutes
+/// to an hour, so that the system's own time synchronisation can correct a wrong clock first.
+///
+/// What is refused as wrong, without replacing the baseline, so that repeating the pass
+/// cannot ratify it: a clock behind the last trusted time, and a clock behind the newest
+/// capture. A person confirms the clock to leave that state ([`confirm_clock`]).
+///
+/// Not detectable from this computer alone: a clock that is wrong forwards and stays so for
+/// the whole hold. It reads exactly like a computer that was switched off.
 fn trusted_now(root: &Path, env: &Env<'_>, newest_ms: u64) -> Result<u64, Stop> {
     let now = env.now_ms;
-    if newest_ms > now {
-        return Err(uncertain(
-            "the system clock is behind the newest capture; nothing is deleted",
-        ));
-    }
     let stored = match read_state(root, CLOCK_FILE)? {
-        Some(body) => Some(
-            Clock::parse(&body)
-                .ok_or_else(|| uncertain("retention-clock is not a baseline this version wrote"))?,
-        ),
+        Some(body) => Some(Clock::parse(&body).ok_or_else(|| {
+            uncertain(format!(
+                "{CLOCK_FILE} is not a baseline this version wrote; {CONFIRM_HINT}"
+            ))
+        })?),
         None => None,
     };
     let record = |clock: Clock| {
@@ -517,61 +662,267 @@ fn trusted_now(root: &Path, env: &Env<'_>, newest_ms: u64) -> Result<u64, Stop> 
             uptime: env.uptime_ms,
             verified: false,
             trusted: 0,
+            hold: CLOCK_HOLD_MS,
+            acknowledged: 0,
         })?;
-        return Err(uncertain(
-            "first pass: the clock baseline was recorded and nothing is deleted",
-        ));
+        return Err(Stop::Waiting(format!(
+            "first pass: the clock baseline was recorded; cleanup starts once it has held {} \
+             minutes",
+            CLOCK_HOLD_MS / 60_000
+        )));
+    };
+    if newest_ms > now && newest_ms > stored.acknowledged {
+        return Err(uncertain(format!(
+            "the system clock is behind the newest capture; {CONFIRM_HINT}"
+        )));
+    }
+    let behind = || {
+        uncertain(format!(
+            "the system clock is behind the last verified cleanup; {CONFIRM_HINT}"
+        ))
     };
     let predicted = env
         .uptime_ms
         .checked_sub(stored.uptime)
         .map(|elapsed| (elapsed, stored.wall.saturating_add(elapsed)));
     if let Some((elapsed, predicted)) = predicted
-        && now.abs_diff(predicted) <= CLOCK_DRIFT_MS
+        && now.abs_diff(predicted) <= CLOCK_DRIFT_MS + elapsed / 10_000
     {
-        if !stored.verified && elapsed < CLOCK_HOLD_MS {
-            return Err(uncertain(format!(
-                "the clock baseline is {} s old and is trusted after {} s; nothing is deleted",
-                elapsed / 1000,
-                CLOCK_HOLD_MS / 1000
+        if !stored.verified && elapsed < stored.hold {
+            return Err(Stop::Waiting(format!(
+                "the clock baseline is {} minutes old; cleanup starts once it has held {} minutes",
+                elapsed / 60_000,
+                stored.hold / 60_000
             )));
         }
         // Never move the trusted time on by more than the system's own elapsed time.
         let policy = now.min(predicted);
         if policy < stored.trusted {
-            return Err(uncertain(
-                "the system clock is behind the last verified cleanup; nothing is deleted",
-            ));
+            return Err(behind());
         }
         record(Clock {
             wall: policy,
             uptime: env.uptime_ms,
             verified: true,
             trusted: policy,
+            hold: CLOCK_HOLD_MS,
+            acknowledged: stored.acknowledged,
         })?;
         return Ok(policy);
     }
     if now < stored.trusted {
-        return Err(uncertain(
-            "the system clock is behind the last verified cleanup; nothing is deleted",
-        ));
+        return Err(behind());
     }
-    if stored.trusted != 0 && now - stored.trusted > CLOCK_MAX_GAP_MS {
-        return Err(uncertain(format!(
-            "the system clock is {} days past the last verified cleanup; check the clock, then \
-             delete {CLOCK_FILE} in the library to let cleanup start again",
-            (now - stored.trusted) / DAY_MS
-        )));
-    }
+    let moved = if stored.trusted == 0 {
+        0
+    } else {
+        now - stored.trusted
+    };
+    let hold = if moved > CLOCK_LONG_GAP_MS {
+        CLOCK_LONG_HOLD_MS
+    } else {
+        CLOCK_HOLD_MS
+    };
     record(Clock {
         wall: now,
         uptime: env.uptime_ms,
         verified: false,
         trusted: stored.trusted,
+        hold,
+        acknowledged: stored.acknowledged,
     })?;
-    Err(uncertain(
-        "restart or clock change: a new clock baseline was recorded and nothing is deleted",
-    ))
+    Err(Stop::Waiting(format!(
+        "restart or clock change ({} days since the last cleanup): a new clock baseline was \
+         recorded; cleanup starts once it has held {} minutes",
+        moved / DAY_MS,
+        hold / 60_000
+    )))
+}
+
+/// Record that a person has confirmed the system clock: a fresh baseline replaces the stored
+/// one, whatever state it was in. Nothing is trusted at once; the baseline still has to hold
+/// ten minutes like any other, so the next passes wait and then clean.
+///
+/// Captures dated after the confirmed time (taken while the clock was wrong) no longer make
+/// the clock count as wrong; each of them is simply kept until its own time has passed.
+pub fn confirm_clock(root: &Path) -> io::Result<String> {
+    let now = wall_ms().ok_or_else(|| io::Error::other("the system clock cannot be read"))?;
+    confirm_clock_at(root, now, uptime_ms())
+}
+
+fn confirm_clock_at(root: &Path, now_ms: u64, uptime_ms: u64) -> io::Result<String> {
+    let said = |stop: Stop| match stop {
+        Stop::Uncertain(why) | Stop::Waiting(why) | Stop::Foreground(why) | Stop::Budget(why) => {
+            io::Error::other(why)
+        }
+    };
+    let root = std::path::absolute(root)?;
+    if !Stat::of(&open_directory(&root, 0, ALL)?)?.plain_directory() {
+        return Err(io::Error::other("the library is a link, not a directory"));
+    }
+    let _worker = lock_worker(&root).map_err(said)?;
+    // The newest capture as far as it can be read; a damaged journal does not stand in the
+    // way of confirming the clock.
+    let journal = match fs::read(root.join("journal.txt")) {
+        Ok(bytes) => journal::replay(&String::from_utf8_lossy(&bytes)).highest_id,
+        Err(error) if not_found(&error) => None,
+        Err(error) => return Err(error),
+    };
+    let newest = journal
+        .into_iter()
+        .chain(high_water(&root).ok().flatten())
+        .max()
+        .map_or(0, CaptureId::time_ms);
+    let clock = Clock {
+        wall: now_ms,
+        uptime: uptime_ms,
+        verified: false,
+        trusted: 0,
+        hold: CLOCK_HOLD_MS,
+        acknowledged: if newest > now_ms { newest } else { 0 },
+    };
+    write_state(&root, CLOCK_FILE, &clock.encode())?;
+    let said = format!(
+        "the clock was confirmed; cleanup starts once it has held {} minutes",
+        CLOCK_HOLD_MS / 60_000
+    );
+    // The interface stops showing the refusal at once. The counts of the last pass stay.
+    if let Ok(Some(last)) = read_status(&root) {
+        let status = Status {
+            time_ms: now_ms,
+            outcome: Outcome::Waiting,
+            reason: said.clone(),
+            ..last
+        };
+        write_state(&root, STATUS_FILE, &status.encode())?;
+    }
+    Ok(said)
+}
+
+// ---------------------------------------------------------------------------------------
+// The status a pass leaves for the user interface.
+
+/// What the last pass that had something to say found. See [`read_status`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    /// When the pass ran, in milliseconds since the Unix epoch.
+    pub time_ms: u64,
+    /// How it ended. Never [`Outcome::Foreground`]: such a pass leaves the status alone.
+    pub outcome: Outcome,
+    /// Why it ended early; empty when it ran to its end.
+    pub reason: String,
+    /// How many captures it deleted.
+    pub deleted: u64,
+    /// How many captures it kept for a cause of their own.
+    pub kept: u64,
+    /// How many captures cleanup cannot manage, and the bytes they occupy.
+    pub unmanaged: u64,
+    /// See `unmanaged`.
+    pub unmanaged_bytes: u64,
+    /// Folders left on disk of captures the journal says are deleted.
+    pub orphans: u64,
+    /// Whether the library stays over its size limit.
+    pub still_over: bool,
+    /// Whether free space was below the recorder's start guard.
+    pub low_disk: bool,
+}
+
+impl Status {
+    fn of(report: &Report, time_ms: u64) -> Status {
+        let mut reason = report.stopped.clone().unwrap_or_default();
+        if let Some(abandoned) = &report.abandoned
+            && reason.is_empty()
+        {
+            reason = format!("a deletion was given up and its files were left: {abandoned}");
+        }
+        Status {
+            time_ms,
+            outcome: report.outcome,
+            reason: reason.replace(['\r', '\n'], " "),
+            deleted: report.deleted.len() as u64,
+            kept: report.skipped as u64,
+            unmanaged: report.unmanaged as u64,
+            unmanaged_bytes: report.unmanaged_bytes,
+            orphans: report.orphans as u64,
+            still_over: report.still_over,
+            low_disk: report.low_disk,
+        }
+    }
+
+    fn encode(&self) -> String {
+        let outcome = match self.outcome {
+            Outcome::Done | Outcome::Foreground => "ok",
+            Outcome::OutOfBudget => "deferred",
+            Outcome::Waiting => "waiting",
+            Outcome::Uncertain => "stopped",
+        };
+        format!(
+            "{STATUS_HEAD}\ntime={}\noutcome={outcome}\nreason={}\ndeleted={}\nkept={}\n\
+             unmanaged={}\nunmanaged_bytes={}\norphans={}\nstill_over={}\nlow_disk={}\n",
+            self.time_ms,
+            self.reason,
+            self.deleted,
+            self.kept,
+            self.unmanaged,
+            self.unmanaged_bytes,
+            self.orphans,
+            u8::from(self.still_over),
+            u8::from(self.low_disk)
+        )
+    }
+
+    fn parse(body: &str) -> Option<Status> {
+        let mut lines = body.lines();
+        if lines.next()? != STATUS_HEAD {
+            return None;
+        }
+        let mut field = |key: &str| lines.next()?.strip_prefix(key)?.strip_prefix('=');
+        let time_ms = field("time")?.parse().ok()?;
+        let outcome = match field("outcome")? {
+            "ok" => Outcome::Done,
+            "deferred" => Outcome::OutOfBudget,
+            "waiting" => Outcome::Waiting,
+            "stopped" => Outcome::Uncertain,
+            _ => return None,
+        };
+        let reason = field("reason")?.to_owned();
+        let mut number = |key: &str| -> Option<u64> { field(key)?.parse().ok() };
+        let status = Status {
+            time_ms,
+            outcome,
+            reason,
+            deleted: number("deleted")?,
+            kept: number("kept")?,
+            unmanaged: number("unmanaged")?,
+            unmanaged_bytes: number("unmanaged_bytes")?,
+            orphans: number("orphans")?,
+            still_over: number("still_over")? == 1,
+            low_disk: number("low_disk")? == 1,
+        };
+        (status.encode() == body).then_some(status)
+    }
+}
+
+/// The status the last pass left in the library, for the Settings page and the main window.
+///
+/// `Ok(None)` when no pass has written one. A status whose `outcome` is
+/// [`Outcome::Uncertain`] is what the interface shows as "Cleanup paused: <reason>";
+/// [`Outcome::Waiting`] is the expected wait after a first pass, a restart or a confirmed
+/// clock. Reading takes no lock and shares the file fully.
+pub fn read_status(root: &Path) -> io::Result<Option<Status>> {
+    let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+    let body = match read_state(root, STATUS_FILE) {
+        Ok(body) => body,
+        Err(
+            Stop::Uncertain(why) | Stop::Waiting(why) | Stop::Foreground(why) | Stop::Budget(why),
+        ) => {
+            return Err(invalid(why));
+        }
+    };
+    body.map(|body| {
+        Status::parse(&body).ok_or_else(|| invalid(format!("{STATUS_FILE} is not a status")))
+    })
+    .transpose()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -629,7 +980,9 @@ fn read_journal(root: &Path) -> Result<Option<Journal>, Stop> {
     file.read_to_end(&mut bytes)
         .map_err(unreadable("the journal cannot be read"))?;
     if Stamp::of(&file)? != stamp || bytes.len() as u64 != stamp.len {
-        return Err(Stop::Yield("the journal changed while it was read".into()));
+        return Err(Stop::Foreground(
+            "the journal changed while it was read".into(),
+        ));
     }
     let text = String::from_utf8(bytes)
         .map_err(|_| uncertain("the library needs repair: the journal is not text"))?;
@@ -685,7 +1038,8 @@ enum Append {
 /// Append the `deleted` record, if the journal is still exactly the one that was verified.
 ///
 /// The shared journal lock is only tried, and held for one write; the flush happens after it
-/// is released, and the caller unlinks nothing before this returns.
+/// is released, and the caller unlinks nothing before this returns. The process leaves
+/// background mode for exactly the time it holds the lock.
 fn append_deleted(
     root: &Path,
     expected: Stamp,
@@ -693,6 +1047,8 @@ fn append_deleted(
     control: &Control<'_>,
 ) -> Result<Stamp, Append> {
     let not_written = |stop| Append::NotWritten(stop);
+    // Declared before the lock, so the lock is released first on every way out.
+    let normal = NormalPriority::enter();
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -705,7 +1061,9 @@ fn append_deleted(
     match lock.try_lock() {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => {
-            return Err(not_written(Stop::Yield("the journal is in use".into())));
+            return Err(not_written(Stop::Foreground(
+                "the journal is in use".into(),
+            )));
         }
         Err(fs::TryLockError::Error(error)) => {
             return Err(not_written(uncertain(format!("the journal lock: {error}"))));
@@ -720,10 +1078,11 @@ fn append_deleted(
         .open(root.join("journal.txt"))
         .map_err(|error| not_written(uncertain(format!("the journal: {error}"))))?;
     if Stamp::of(&file).map_err(not_written)? != expected {
-        return Err(not_written(Stop::Yield(
+        return Err(not_written(Stop::Foreground(
             "the journal changed since it was verified".into(),
         )));
     }
+    (control.step)(Step::Locked).map_err(not_written)?;
     let line = journal::encode(&Record::Deleted {
         id,
         extra: vec!["retention".into()],
@@ -732,6 +1091,7 @@ fn append_deleted(
         .map_err(|error| Append::Unknown(uncertain(format!("the journal append: {error}"))))?;
     let stamp = Stamp::of(&file).map_err(Append::Unknown)?;
     drop(lock);
+    drop(normal);
     file.sync_all()
         .map_err(|error| Append::Unknown(uncertain(format!("the journal flush: {error}"))))?;
     if stamp.identity != expected.identity
@@ -777,7 +1137,7 @@ fn rel_path(root: &Path, rel: &str) -> PathBuf {
 fn read_folder(root: &Path, rel: &str, control: &Control<'_>) -> Result<Folder, Stop> {
     let unlistable = |error: io::Error| -> Stop {
         if not_found(&error) {
-            Stop::Yield(format!("{rel} changed while it was listed"))
+            Stop::Foreground(format!("{rel} changed while it was listed"))
         } else {
             uncertain(format!("{rel} cannot be listed completely: {error}"))
         }
@@ -815,7 +1175,9 @@ fn read_folder(root: &Path, rel: &str, control: &Control<'_>) -> Result<Folder, 
         .and_then(|file| Stat::of(&file))
         .map_err(unlistable)?;
     if leaf.identity != dirs[3] {
-        return Err(Stop::Yield(format!("{rel} changed while it was listed")));
+        return Err(Stop::Foreground(format!(
+            "{rel} changed while it was listed"
+        )));
     }
     Ok(Folder {
         rel: rel.to_owned(),
@@ -868,7 +1230,7 @@ fn walk(
     let shown = if rel.is_empty() { "the library" } else { rel };
     let unlistable = |error: io::Error| -> Stop {
         if not_found(&error) {
-            Stop::Yield(format!("{shown} changed while it was listed"))
+            Stop::Foreground(format!("{shown} changed while it was listed"))
         } else {
             uncertain(format!("{shown} cannot be listed completely: {error}"))
         }
@@ -936,7 +1298,9 @@ fn walk(
         .and_then(|file| Stat::of(&file))
         .map_err(unlistable)?;
     if after.identity != before.identity {
-        return Err(Stop::Yield(format!("{shown} changed while it was listed")));
+        return Err(Stop::Foreground(format!(
+            "{shown} changed while it was listed"
+        )));
     }
     Ok(())
 }
@@ -1272,19 +1636,54 @@ fn read_intent(root: &Path) -> Result<Option<Intent>, Stop> {
     }
 }
 
-/// Unlink what a committed intent names, and nothing else.
+/// Why a folder cannot be opened for the deletion an intent describes.
+enum Unfit {
+    /// It is provably not what the intent recorded: a new entry, a replaced or rewritten
+    /// member, a replaced directory.
+    Changed(String),
+    /// It could not be examined now (it is open elsewhere, or an error). It may be later.
+    Unreadable(String),
+}
+
+/// A capture folder held open for its deletion: nothing in it can be written, replaced or
+/// removed by anyone else while these handles are open.
+struct Opened {
+    path: PathBuf,
+    day: File,
+    leaf: Option<File>,
+    files: Vec<File>,
+    expected: Vec<String>,
+}
+
+fn entry_names(path: &Path, intent: &Intent) -> Result<Vec<String>, Unfit> {
+    let unreadable = |error: io::Error| Unfit::Unreadable(format!("the folder: {error}"));
+    let mut names = Vec::new();
+    for entry in fs::read_dir(path).map_err(unreadable)? {
+        let name = entry
+            .map_err(unreadable)?
+            .file_name()
+            .into_string()
+            .map_err(|_| Unfit::Changed("the folder holds a new entry".into()))?;
+        if !intent.members.iter().any(|member| member.name == name) {
+            return Err(Unfit::Changed(format!(
+                "the folder holds a new entry {name:?}"
+            )));
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
+/// Open what an intent names and compare all of it with the intent, before anything is
+/// committed or unlinked.
 ///
-/// The folder is reached through directories with the identities the intent recorded. Every
-/// member still present is opened, denying writers, and compared with the intent before the
-/// first unlink; a missing member is tolerated, and a new or different one ends the pass with
-/// nothing unlinked in this attempt.
-fn execute(root: &Path, intent: &Intent, control: &Control<'_>) -> Result<(), Stop> {
-    let pending = |what: String| {
-        uncertain(format!(
-            "the deletion of {} is pending and was stopped: {what}",
-            intent.id
-        ))
-    };
+/// The folder is reached through directories with the identities the intent recorded. It
+/// and every member are opened denying writers and compared: identity, size and the three
+/// times. For a new deletion every member must be there. When an earlier pass was killed
+/// after committing (`replay`), members and the folder itself may already be gone: `None`
+/// says that nothing is left at all.
+fn open_for_unlink(root: &Path, intent: &Intent, replay: bool) -> Result<Option<Opened>, Unfit> {
+    let unreadable = |what: &str, error: io::Error| Unfit::Unreadable(format!("{what}: {error}"));
     let mut path = root.to_owned();
     let mut day = None;
     for (index, part) in intent.rel.split('/').take(3).enumerate() {
@@ -1293,65 +1692,113 @@ fn execute(root: &Path, intent: &Intent, control: &Control<'_>) -> Result<(), St
         let directory = match open_directory(&path, access, ALL) {
             Ok(directory) => directory,
             // Without its parent the folder is not there either.
-            Err(error) if not_found(&error) => return Ok(()),
-            Err(error) => return Err(pending(format!("{part}: {error}"))),
+            Err(error) if not_found(&error) && replay => return Ok(None),
+            Err(error) if not_found(&error) => {
+                return Err(Unfit::Changed(format!("the directory {part} is gone")));
+            }
+            Err(error) => return Err(unreadable(part, error)),
         };
-        let stat = Stat::of(&directory).map_err(|error| pending(error.to_string()))?;
+        let stat = Stat::of(&directory).map_err(|error| unreadable(part, error))?;
         if !stat.plain_directory() || stat.identity != intent.dirs[index] {
-            return Err(pending(format!("the directory {part} was replaced")));
+            return Err(Unfit::Changed(format!("the directory {part} was replaced")));
         }
         day = Some(directory);
     }
-    let day = day.ok_or_else(|| pending("the intent names no directory".into()))?;
+    let day = day.ok_or_else(|| Unfit::Changed("the intent names no directory".into()))?;
     path.push(intent.rel.rsplit('/').next().unwrap_or_default());
     let leaf = match open_directory(&path, DELETE.0, FILE_SHARE_READ.0) {
-        Ok(leaf) => Some(leaf),
-        Err(error) if not_found(&error) => None,
-        Err(error) => return Err(pending(format!("the folder cannot be opened: {error}"))),
-    };
-    if let Some(leaf) = leaf {
-        let stat = Stat::of(&leaf).map_err(|error| pending(error.to_string()))?;
-        if !stat.plain_directory() || stat.identity != intent.dirs[3] {
-            return Err(pending("the folder was replaced".into()));
+        Ok(leaf) => leaf,
+        Err(error) if not_found(&error) && replay => {
+            return Ok(Some(Opened {
+                path,
+                day,
+                leaf: None,
+                files: Vec::new(),
+                expected: Vec::new(),
+            }));
         }
-        let listed = || -> Result<Vec<String>, Stop> {
-            let mut names = Vec::new();
-            for entry in fs::read_dir(&path).map_err(|error| pending(error.to_string()))? {
-                let name = entry
-                    .map_err(|error| pending(error.to_string()))?
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| pending("the folder holds a new entry".into()))?;
-                if !intent.members.iter().any(|member| member.name == name) {
-                    return Err(pending(format!("the folder holds a new entry {name:?}")));
-                }
-                names.push(name);
-            }
-            Ok(names)
-        };
-        let names = listed()?;
-        let mut files = Vec::new();
-        for member in &intent.members {
-            if !names.contains(&member.name) {
+        Err(error) if not_found(&error) => {
+            return Err(Unfit::Changed("the folder is gone".into()));
+        }
+        Err(error) => return Err(unreadable("the folder", error)),
+    };
+    let stat = Stat::of(&leaf).map_err(|error| unreadable("the folder", error))?;
+    if !stat.plain_directory() || stat.identity != intent.dirs[3] {
+        return Err(Unfit::Changed("the folder was replaced".into()));
+    }
+    let names = entry_names(&path, intent)?;
+    let mut files = Vec::new();
+    let mut expected = Vec::new();
+    for member in &intent.members {
+        let gone = || Unfit::Changed(format!("{} is gone", member.name));
+        if !names.contains(&member.name) {
+            if replay {
                 continue;
             }
-            let file = OpenOptions::new()
-                .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
-                .share_mode(FILE_SHARE_READ.0)
-                .custom_flags(NO_FOLLOW)
-                .open(path.join(&member.name))
-                .map_err(|error| pending(format!("{}: {error}", member.name)))?;
-            let stat = Stat::of(&file).map_err(|error| pending(error.to_string()))?;
-            if !member.matches(&stat) {
-                return Err(pending(format!("{} was replaced or changed", member.name)));
-            }
-            files.push(file);
+            return Err(gone());
         }
-        if listed()?.len() != files.len() {
-            return Err(pending("the folder changed while it was checked".into()));
+        let file = match OpenOptions::new()
+            .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(NO_FOLLOW)
+            .open(path.join(&member.name))
+        {
+            Ok(file) => file,
+            Err(error) if not_found(&error) && !replay => return Err(gone()),
+            Err(error) => return Err(unreadable(&member.name, error)),
+        };
+        let stat = Stat::of(&file).map_err(|error| unreadable(&member.name, error))?;
+        if !member.matches(&stat) {
+            return Err(Unfit::Changed(format!(
+                "{} was replaced or changed",
+                member.name
+            )));
+        }
+        files.push(file);
+        expected.push(member.name.clone());
+    }
+    if entry_names(&path, intent)?.len() != files.len() {
+        return Err(Unfit::Changed(
+            "the folder changed while it was checked".into(),
+        ));
+    }
+    Ok(Some(Opened {
+        path,
+        day,
+        leaf: Some(leaf),
+        files,
+        expected,
+    }))
+}
+
+/// Unlink a folder that was opened and compared, through the handles that were compared.
+///
+/// Called only once the journal's `deleted` record is on disk. A failure here leaves the
+/// intent, and the next pass settles it.
+fn unlink(id: CaptureId, opened: Opened, control: &Control<'_>) -> Result<(), Stop> {
+    let pending = |what: String| {
+        uncertain(format!(
+            "the deletion of {id} is pending and was stopped: {what}"
+        ))
+    };
+    if let Some(leaf) = opened.leaf {
+        // The handles keep every member as it was compared. Only a new entry can still
+        // appear, and with one the folder is left whole for the next pass to give up on.
+        let mut names: Vec<String> = fs::read_dir(&opened.path)
+            .and_then(|entries| {
+                entries
+                    .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                    .collect()
+            })
+            .map_err(|error: io::Error| pending(error.to_string()))?;
+        names.sort();
+        let mut expected = opened.expected.clone();
+        expected.sort();
+        if names != expected {
+            return Err(pending("the folder holds a new entry".into()));
         }
         (control.step)(Step::Verified)?;
-        for file in files {
+        for file in opened.files {
             delete_on_close(&file).map_err(|error| pending(error.to_string()))?;
             drop(file);
             (control.step)(Step::File)?;
@@ -1361,8 +1808,36 @@ fn execute(root: &Path, intent: &Intent, control: &Control<'_>) -> Result<(), St
         drop(leaf);
         (control.step)(Step::Directory)?;
     }
-    sync_directory_handle(&day).map_err(|error| pending(error.to_string()))?;
+    sync_directory_handle(&opened.day).map_err(|error| pending(error.to_string()))?;
     (control.step)(Step::Flushed)
+}
+
+/// One cleaner at a time. Only cleaners ever open this file.
+fn lock_worker(root: &Path) -> Result<File, Stop> {
+    let worker = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(ALL)
+        .custom_flags(NO_FOLLOW)
+        .open(root.join(WORKER_FILE))
+        .map_err(unreadable("the cleaner's own lock"))?;
+    if !Stat::of(&worker)
+        .map_err(unreadable("the cleaner's own lock"))?
+        .plain_file()
+    {
+        return Err(uncertain("the cleaner's own lock is not a plain file"));
+    }
+    match worker.try_lock() {
+        Ok(()) => Ok(worker),
+        Err(fs::TryLockError::WouldBlock) => {
+            Err(Stop::Foreground("another cleanup pass is running".into()))
+        }
+        Err(fs::TryLockError::Error(error)) => {
+            Err(uncertain(format!("the cleaner's own lock: {error}")))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1392,6 +1867,8 @@ fn pass(
         ));
     }
     let root_id = root_stat.identity;
+    // From here on what the pass finds is worth keeping for the user interface.
+    report.examined = open_attributes(&root.join("journal.txt")).is_ok();
 
     let Some(journal) = read_journal(root)? else {
         return match read_state(root, INTENT_FILE)? {
@@ -1402,31 +1879,7 @@ fn pass(
         };
     };
 
-    // One cleaner at a time. Only cleaners ever open this file.
-    let worker = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(ALL)
-        .custom_flags(NO_FOLLOW)
-        .open(root.join(WORKER_FILE))
-        .map_err(unreadable("the cleaner's own lock"))?;
-    if !Stat::of(&worker)
-        .map_err(unreadable("the cleaner's own lock"))?
-        .plain_file()
-    {
-        return Err(uncertain("the cleaner's own lock is not a plain file"));
-    }
-    match worker.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => {
-            return Err(Stop::Yield("another cleanup pass is running".into()));
-        }
-        Err(fs::TryLockError::Error(error)) => {
-            return Err(uncertain(format!("the cleaner's own lock: {error}")));
-        }
-    }
+    let _worker = lock_worker(root)?;
 
     let intent = read_intent(root)?;
     let newest_ms = journal
@@ -1442,33 +1895,76 @@ fn pass(
     walk(&mut scan, root, "", true, 0, control)?;
 
     // Everything is verified. First settle the deletion an earlier pass left.
+    let mut settled = None;
     if let Some(intent) = intent {
         if intent.root != root_id {
             return Err(uncertain(
                 "the pending deletion belongs to another library directory",
             ));
         }
+        let drop_intent =
+            || remove_state(root, INTENT_FILE).map_err(unreadable("retention-intent"));
         if journal.replayed.get(intent.id).is_some() {
             // The journal never committed it, so nothing was unlinked.
-            remove_state(root, INTENT_FILE).map_err(unreadable("retention-intent"))?;
+            drop_intent()?;
         } else if journal.deleted.contains(&intent.id) {
             (control.step)(Step::Replay)?;
-            execute(root, &intent, control)?;
-            remove_state(root, INTENT_FILE).map_err(unreadable("retention-intent"))?;
-            (control.step)(Step::Complete)?;
-            report.deleted.push(intent.id);
+            settled = Some(intent.id);
+            match open_for_unlink(root, &intent, true) {
+                Ok(opened) => {
+                    if let Some(opened) = opened {
+                        unlink(intent.id, opened, control)?;
+                    }
+                    drop_intent()?;
+                    (control.step)(Step::Complete)?;
+                    report.deleted.push(intent.id);
+                }
+                Err(Unfit::Unreadable(what)) => {
+                    return Err(uncertain(format!(
+                        "the deletion of {} is pending and was stopped: {what}",
+                        intent.id
+                    )));
+                }
+                Err(Unfit::Changed(what)) => {
+                    // The folder is no longer what was committed for deletion, so nothing
+                    // more of it is unlinked, now or later. Dropping the intent is one
+                    // unlink: killed before it, the next pass compares again and comes
+                    // here again; after it, the folder is counted with the orphans below.
+                    drop_intent()?;
+                    settled = None;
+                    report.abandoned = Some(format!("{}: {what}", intent.id));
+                }
+            }
         } else {
             return Err(uncertain(
                 "the pending deletion names a capture the journal does not know",
             ));
         }
     }
+    report.orphans = scan
+        .placed
+        .iter()
+        .map(|(id, folders)| (id, folders.len()))
+        .chain(scan.stray.iter().map(|(id, paths)| (id, paths.len())))
+        .filter(|(id, _)| journal.deleted.contains(id) && settled != Some(**id))
+        .map(|(_, count)| count)
+        .sum();
 
     // Decide. Captures that are held back are never opened; the others are verified now and
     // again immediately before they are deleted.
+    struct Candidate {
+        id: CaptureId,
+        time_ms: u64,
+        bytes: u64,
+        managed: bool,
+    }
     let captures = &journal.replayed.captures;
     let mut entries = Vec::with_capacity(captures.len());
+    let mut queue = Vec::new();
+    let mut sizes = BTreeMap::new();
     let mut counted = BTreeSet::new();
+    // The bytes the size limit applies to: every capture cleanup can manage or protects.
+    let mut total = 0u64;
     for (index, capture) in captures.iter().enumerate() {
         control.check()?;
         let located = scan.folder(capture.id);
@@ -1492,17 +1988,27 @@ fn pass(
                             .finished
                             .iter()
                             .any(|field| field == crate::completion::EXPORT_OWED))));
+        let mut managed = true;
         let owned = if held || capture.starred {
             None
         } else {
             match located.and_then(|folder| verify(root, capture, folder)) {
                 Ok(owned) => Some(owned),
                 Err(reason) => {
+                    // Not provably the capture's folder: cleanup will never delete it, so
+                    // its bytes are not held against the captures it can delete.
+                    managed = false;
                     report.keep(capture.id, &reason);
+                    report.unmanaged += 1;
+                    report.unmanaged_bytes = report.unmanaged_bytes.saturating_add(bytes);
                     None
                 }
             }
         };
+        if managed {
+            total = total.saturating_add(bytes);
+        }
+        sizes.insert(capture.id, bytes);
         entries.push(Entry::new(
             capture.id,
             time_ms,
@@ -1511,37 +2017,57 @@ fn pass(
             !owned.as_ref().is_some_and(|owned| owned.user_cancelled),
             owned.is_none(),
         ));
+        if !held && !capture.starred && now.saturating_sub(time_ms) >= limits.min_age_ms {
+            queue.push(Candidate {
+                id: capture.id,
+                time_ms,
+                bytes,
+                managed,
+            });
+        }
     }
-    let planned = plan(&entries, limits, now);
-    report.still_over = planned.still_over;
+    queue.sort_by_key(|candidate| (candidate.time_ms, candidate.id));
 
     let mut stamp = journal.stamp;
-    let mut delete = |id: CaptureId, report: &mut Report| -> Result<(), Stop> {
+    // Whether the capture was deleted; `false` when it was kept for a cause of its own.
+    let mut delete = |id: CaptureId, report: &mut Report| -> Result<bool, Stop> {
         control.check()?;
         if report.deleted.len() >= control.max {
-            return Err(Stop::Yield(
+            return Err(Stop::Budget(
                 "the pass reached its deletion count; the rest waits for the next".into(),
             ));
         }
         let (Some(capture), Ok(scanned)) = (journal.replayed.get(id), scan.folder(id)) else {
-            return Ok(());
+            return Ok(false);
         };
         // Decide on what is on disk now, not on what the listing saw.
         let folder = read_folder(root, &scanned.rel, control)?;
         if folder != *scanned {
             report.keep(id, "the folder changed during the pass");
-            return Ok(());
+            return Ok(false);
         }
         if let Err(reason) = verify(root, capture, &folder) {
             report.keep(id, &reason);
-            return Ok(());
+            return Ok(false);
         }
         if self::marked(root, control)?.contains(&id) {
             report.keep(id, "the capture is in use");
-            return Ok(());
+            return Ok(false);
         }
         let intent = Intent::new(id, &capture.kind, root_id, &folder);
         (control.step)(Step::BeforeIntent)?;
+        // Hold the folder and every member, denying writers, and compare them before
+        // anything is committed. Whatever does not fit is found here, with nothing written.
+        let opened = match open_for_unlink(root, &intent, false) {
+            Ok(Some(opened)) => opened,
+            Ok(None) => return Ok(false),
+            Err(Unfit::Changed(what) | Unfit::Unreadable(what)) => {
+                report.keep(id, &what);
+                return Ok(false);
+            }
+        };
+        (control.step)(Step::Opened)?;
+        control.check()?;
         write_state(root, INTENT_FILE, &intent.encode())
             .map_err(unreadable("the deletion intent cannot be written"))?;
         (control.step)(Step::Intent)?;
@@ -1549,51 +2075,85 @@ fn pass(
             Ok(after) => stamp = after,
             Err(Append::NotWritten(stop)) => {
                 // The capture is still live. Without this the next pass drops the intent.
+                drop(opened);
                 let _ = remove_state(root, INTENT_FILE);
                 return Err(stop);
             }
             Err(Append::Unknown(stop)) => return Err(stop),
         }
         (control.step)(Step::Journaled)?;
-        execute(root, &intent, control)?;
+        unlink(id, opened, control)?;
         remove_state(root, INTENT_FILE).map_err(unreadable("retention-intent"))?;
         (control.step)(Step::Complete)?;
         report.deleted.push(id);
-        Ok(())
+        Ok(true)
     };
-    for id in &planned.ids {
-        delete(*id, report)?;
-    }
 
-    // Low disk: only with a size limit set, oldest first, and only while the volume is still
-    // short when asked again before each deletion.
-    if limits.max_bytes != 0 {
-        let mut rest: Vec<&Entry> = entries
-            .iter()
-            .filter(|entry| {
-                !entry.starred
-                    && !entry.unfinished
-                    && now.saturating_sub(entry.time_ms) >= limits.min_age_ms
-                    && !planned.ids.contains(&entry.id)
-            })
-            .collect();
-        rest.sort_by_key(|entry| (entry.time_ms, entry.id));
-        let free = || {
-            control
-                .env
-                .space
-                .free_bytes(root)
-                .map_err(unreadable("free space cannot be read"))
-        };
-        report.low_disk = free()? < START_FREE_BYTES;
-        for entry in rest {
-            control.check()?;
-            if free()? >= START_FREE_BYTES {
-                break;
-            }
-            delete(entry.id, report)?;
+    // Age: every capture over its own age, whatever the others are.
+    let aged = plan(
+        &entries,
+        Limits {
+            max_bytes: 0,
+            ..limits
+        },
+        now,
+    )
+    .ids;
+    let mut gone = BTreeSet::new();
+    let mut kept_for_cause = BTreeSet::new();
+    for id in aged {
+        if delete(id, report)? {
+            total = total.saturating_sub(sizes.get(&id).copied().unwrap_or(0));
+            gone.insert(id);
+        } else {
+            kept_for_cause.insert(id);
         }
     }
+
+    // Size and low disk: oldest first, and never past a capture that had to be kept for a
+    // cause. Deleting newer captures while an older one stays would turn "oldest first"
+    // into "whatever can be verified first".
+    let size_limited = limits.max_bytes != 0;
+    let reachable: Vec<&Candidate> = queue
+        .iter()
+        .filter(|candidate| !gone.contains(&candidate.id))
+        .take_while(|candidate| candidate.managed && !kept_for_cause.contains(&candidate.id))
+        .collect();
+    let free = || {
+        control
+            .env
+            .space
+            .free_bytes(root)
+            .map_err(unreadable("free space cannot be read"))
+    };
+    // Low disk counts only with a size limit set, and only when deleting everything
+    // reachable would lift the volume over the guard. Otherwise captures would be lost
+    // and the recorder still could not start.
+    let mut low = false;
+    if size_limited {
+        let free_now = free()?;
+        report.low_disk = free_now < START_FREE_BYTES;
+        if report.low_disk {
+            let reclaimable = reachable
+                .iter()
+                .fold(0u64, |sum, candidate| sum.saturating_add(candidate.bytes));
+            low = free_now.saturating_add(reclaimable) >= START_FREE_BYTES;
+            report.low_disk_unreachable = !low;
+        }
+    }
+    for candidate in reachable {
+        control.check()?;
+        let over = size_limited && total > limits.max_bytes;
+        // The free space is asked for again before each deletion made for it.
+        if !over && !(low && free()? < START_FREE_BYTES) {
+            break;
+        }
+        if !delete(candidate.id, report)? {
+            break;
+        }
+        total = total.saturating_sub(candidate.bytes);
+    }
+    report.still_over = size_limited && total > limits.max_bytes;
     drop(pin);
     Ok(())
 }
