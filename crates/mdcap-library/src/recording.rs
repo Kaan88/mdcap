@@ -326,8 +326,6 @@ pub(crate) fn start_with(
         ));
     }
     fs::create_dir_all(root)?;
-    #[cfg(windows)]
-    let _activity = crate::retention::protect(root)?;
     let f = &start.fields;
     let day = root
         .join(format!("{:04}", f.year))
@@ -474,11 +472,7 @@ impl JournalStamp {
 }
 
 pub(crate) fn marker_id(path: &Path) -> Option<CaptureId> {
-    if !path
-        .extension()?
-        .to_str()?
-        .eq_ignore_ascii_case(MARKER_EXTENSION)
-    {
+    if path.extension()?.to_str()? != MARKER_EXTENSION {
         return None;
     }
     CaptureId::parse(path.file_stem()?.to_str()?)
@@ -816,7 +810,7 @@ pub(crate) fn recording_marker_present(root: &Path, id: CaptureId) -> io::Result
         .try_exists()
 }
 
-pub(crate) fn lease_held(path: &Path) -> io::Result<bool> {
+fn lease_held(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && !crate::is_reparse_point(&meta) => {}
         Ok(_) => return Ok(false),

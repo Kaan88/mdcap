@@ -61,10 +61,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> i32 {
     let mut out = io::stdout().lock();
     let result = library
         .map_or_else(mdcap_library::default_root, Ok)
-        .and_then(|root| {
-            let _activity = mdcap_library::retention::protect(&root)?;
-            recover(&root, instance.as_deref(), complete, &mut out, offer_ack)
-        });
+        .and_then(|root| recover(&root, instance.as_deref(), complete, &mut out, offer_ack));
     match result {
         Ok(()) => exit::OK,
         Err(error) => {

@@ -125,41 +125,22 @@ pub struct Plan {
 /// future has an age of zero and is not deleted. The result has no repeats and is ordered by time
 /// and then by id, which is creation order.
 pub fn plan(entries: &[Entry], limits: Limits, now_ms: u64) -> Plan {
-    plan_checked(entries, limits, now_ms, || {
-        Ok::<(), std::convert::Infallible>(())
-    })
-    .unwrap()
-}
+    let mut candidates: Vec<&Entry> = entries
+        .iter()
+        .filter(|entry| {
+            !entry.starred
+                && !entry.unfinished
+                && now_ms.saturating_sub(entry.time_ms) >= limits.min_age_ms
+        })
+        .collect();
+    candidates.sort_by_key(|entry| (entry.time_ms, entry.id));
 
-/// Build the same plan with cooperative checkpoints in every pass.
-pub fn plan_checked<E>(
-    entries: &[Entry],
-    limits: Limits,
-    now_ms: u64,
-    mut check: impl FnMut() -> Result<(), E>,
-) -> Result<Plan, E> {
-    let mut candidates = std::collections::BTreeMap::new();
-    let mut total = 0u64;
-    for (index, entry) in entries.iter().enumerate() {
-        check()?;
-        total = total.saturating_add(entry.bytes);
-        if !entry.starred
-            && !entry.unfinished
-            && now_ms.saturating_sub(entry.time_ms) >= limits.min_age_ms
-        {
-            candidates.insert((entry.time_ms, entry.id, index), entry);
-        }
-    }
-    let mut ordered = Vec::with_capacity(candidates.len());
-    for entry in candidates.into_values() {
-        check()?;
-        ordered.push(entry);
-    }
-    let candidates = ordered;
     let mut remove = vec![false; candidates.len()];
+    let mut total = entries
+        .iter()
+        .fold(0_u64, |sum, entry| sum.saturating_add(entry.bytes));
 
     for (index, entry) in candidates.iter().enumerate() {
-        check()?;
         if over_age(entry, limits, now_ms) {
             remove[index] = true;
             total = total.saturating_sub(entry.bytes);
@@ -168,7 +149,6 @@ pub fn plan_checked<E>(
 
     if limits.max_bytes > 0 {
         for (index, entry) in candidates.iter().enumerate() {
-            check()?;
             if total <= limits.max_bytes {
                 break;
             }
@@ -180,17 +160,14 @@ pub fn plan_checked<E>(
         }
     }
 
-    let mut ids = Vec::new();
-    for (entry, remove) in candidates.into_iter().zip(remove) {
-        check()?;
-        if remove {
-            ids.push(entry.id);
-        }
-    }
-    Ok(Plan {
-        ids,
+    Plan {
+        ids: candidates
+            .iter()
+            .zip(remove)
+            .filter_map(|(entry, remove)| remove.then_some(entry.id))
+            .collect(),
         still_over: limits.max_bytes > 0 && total > limits.max_bytes,
-    })
+    }
 }
 
 /// Whether a capture is past one of its two ages.

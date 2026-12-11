@@ -51,10 +51,6 @@ const MAGIC: &str = "#mdcap-journal";
 /// a capture written by a newer version still appears (and is written back unchanged) rather
 /// than being lost or turned into a screenshot.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "journal-checkpoint",
-    derive(serde::Serialize, serde::Deserialize)
-)]
 pub enum CaptureKind {
     /// A screenshot.
     Screenshot,
@@ -91,10 +87,6 @@ impl CaptureKind {
 
 /// How a finished recording ended up: how long it runs and how large its file is.
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "journal-checkpoint",
-    derive(serde::Serialize, serde::Deserialize)
-)]
 pub struct Finished {
     /// The length of the recording in milliseconds.
     pub duration_ms: u64,
@@ -115,10 +107,6 @@ impl Finished {
 /// this version knows. `compact` writes them back after the known fields, so an older version
 /// saving the journal does not throw away a newer version's data.
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "journal-checkpoint",
-    derive(serde::Serialize, serde::Deserialize)
-)]
 pub struct Extras {
     /// Extra fields of the `created` record.
     pub created: Vec<String>,
@@ -141,10 +129,6 @@ pub struct Extras {
 /// folder copy or the export, when one was made. `finished` is set for a recording that was
 /// stopped; a recording without it is the unfinished one that start-up recovery offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "journal-checkpoint",
-    derive(serde::Serialize, serde::Deserialize)
-)]
 pub struct Capture {
     /// The id, which is also the name of its folder.
     pub id: CaptureId,
@@ -298,10 +282,6 @@ pub enum Record {
 /// `compact` to write back. `highest_id` is the greatest id in any record, including the captures
 /// that were deleted, so `Ids::resume` can continue after it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "journal-checkpoint",
-    derive(serde::Serialize, serde::Deserialize)
-)]
 pub struct Replayed {
     /// The captures that exist now, newest first.
     pub captures: Vec<Capture>,
@@ -321,18 +301,28 @@ pub struct Replayed {
     pub highest_id: Option<CaptureId>,
     /// Lines of an unknown record kind, kept verbatim and in their original order.
     pub unknown_lines: Vec<String>,
-    /// Durable retention deletions whose files still need to be removed.
-    pub retention_pending: std::collections::BTreeMap<CaptureId, Vec<String>>,
+    /// The live captures whose present state a damaged line may have changed.
+    ///
+    /// A capture is listed only when a damaged line still shows, beyond doubt, that it was a
+    /// `used` or `deleted` record of that capture (the record word and the complete id are
+    /// readable) and no intact `created` or `used` record of the capture follows it. Those
+    /// are the only records that say which pixels a capture is or whether it exists.
+    ///
+    /// Everything else casts no doubt: a damaged `starred`, `annotated`, `exported` or
+    /// `finished` record cannot change pixels, and a line with no readable id is not held
+    /// against every capture before it. A reader that outputs pixels does not rely on this
+    /// set alone for that case; it also requires the capture's own metadata to agree with
+    /// the journal's selection record, which a lost `used` record cannot satisfy.
+    pub uncertain: HashSet<CaptureId>,
+    /// The live captures whose star a damaged line may have set.
+    ///
+    /// A damaged line that readably was a `starred` record of a capture, with no intact
+    /// `starred` record of it after, leaves it unknown whether the capture is starred. A
+    /// star is what protects a capture from being cleaned, so the doubt is resolved towards
+    /// keeping: such a capture is replayed with `starred` set, and listed here so a reader
+    /// can say that the star is assumed.
+    pub star_assumed: HashSet<CaptureId>,
 }
-
-/// Extra field on a deleted record that commits a retention deletion.
-pub const RETENTION_INTENT: &str = "retention-intent-v2";
-/// A legacy intent without member identities. It survives compaction for manual review.
-pub const LEGACY_RETENTION_INTENT: &str = "retention-intent-v1";
-/// A durably recorded explicit cancel that qualifies for the shorter retention lifetime.
-pub const EXPLICIT_UNUSED: &str = "retention=explicit-unused-v1";
-/// Extra field on a deleted record once retention has durably removed the directory.
-pub const RETENTION_COMPLETE: &str = "retention-complete-v1";
 
 impl Replayed {
     /// The capture with this id, if the journal has it.
@@ -573,130 +563,108 @@ fn extras_from(fields: &[&str], known: usize) -> Result<Vec<String>, LineError> 
 /// so a journal of any length replays in one pass. The result is newest capture first, with the
 /// unfinished recordings called out and the highest id seen kept for `Ids::resume`.
 pub fn replay(text: &str) -> Replayed {
-    let mut replay = Replay::new();
-    for raw in text.lines() {
-        replay.line(raw);
-    }
-    replay.finish()
-}
-
-/// Incremental journal replay, with a checkpoint after any complete line.
-#[cfg_attr(
-    feature = "journal-checkpoint",
-    derive(serde::Serialize, serde::Deserialize)
-)]
-#[derive(Clone)]
-pub struct Replay {
-    replayed: Replayed,
-    fold: Fold,
-    first_line: bool,
-}
-
-impl Default for Replay {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Replay {
-    pub fn new() -> Self {
-        Self {
-            replayed: Replayed::default(),
-            fold: Fold::default(),
-            first_line: true,
-        }
-    }
-
-    pub fn line(&mut self, raw: &str) {
+    let mut replayed = Replayed::default();
+    let mut fold = Fold::default();
+    let mut first_line = true;
+    // Where each capture's use was last settled by an intact record, and where damage fell.
+    let mut settled: HashMap<CaptureId, usize> = HashMap::new();
+    let mut damage_for: HashMap<CaptureId, usize> = HashMap::new();
+    // The same for the star: the last intact `starred` record, and a damaged one.
+    let mut star_settled: HashMap<CaptureId, usize> = HashMap::new();
+    let mut star_damage: HashMap<CaptureId, usize> = HashMap::new();
+    for (line_number, raw) in text.lines().enumerate() {
         if raw.trim().is_empty() {
-            return;
+            continue;
         }
-        if std::mem::take(&mut self.first_line)
-            && let Some(version) = header_version(raw)
-        {
-            self.replayed.version = Some(version);
-            self.replayed.newer_than_known = version > VERSION;
-            return;
+        if first_line {
+            first_line = false;
+            if let Some(version) = header_version(raw) {
+                replayed.version = Some(version);
+                replayed.newer_than_known = version > VERSION;
+                continue;
+            }
         }
         match decode_line(raw) {
             Ok(record) => {
                 let id = record_id(&record);
-                self.replayed.highest_id = Some(match self.replayed.highest_id {
+                replayed.highest_id = Some(match replayed.highest_id {
                     Some(highest) => highest.max(id),
                     None => id,
                 });
-                if let Record::Deleted { extra, .. } = &record {
-                    match extra.first().map(String::as_str) {
-                        Some(RETENTION_INTENT | LEGACY_RETENTION_INTENT) => {
-                            self.replayed.retention_pending.insert(id, extra.clone());
-                        }
-                        Some(RETENTION_COMPLETE) => {
-                            self.replayed.retention_pending.remove(&id);
-                        }
-                        _ => {}
+                match &record {
+                    Record::Created { .. } => {
+                        settled.entry(id).or_insert(line_number);
                     }
+                    Record::Used { .. } => {
+                        settled.insert(id, line_number);
+                    }
+                    Record::Starred { .. } => {
+                        star_settled.insert(id, line_number);
+                    }
+                    _ => {}
                 }
-                self.fold.apply(record);
+                fold.apply(record);
             }
             Err(LineError::UnknownKind(_)) => {
-                self.replayed.unknown += 1;
+                replayed.unknown += 1;
                 if let Some(id) = unknown_line_id(raw) {
-                    self.replayed.highest_id = Some(match self.replayed.highest_id {
+                    replayed.highest_id = Some(match replayed.highest_id {
                         Some(highest) => highest.max(id),
                         None => id,
                     });
                 }
-                self.replayed
+                replayed
                     .unknown_lines
                     .push(String::from(raw.trim_end_matches('\r')));
             }
-            Err(_) => self.replayed.damaged += 1,
-        }
-    }
-
-    pub fn status(&self) -> &Replayed {
-        &self.replayed
-    }
-
-    pub fn finish(self) -> Replayed {
-        self.finish_checked(|| Ok::<(), std::convert::Infallible>(()))
-            .unwrap()
-    }
-
-    /// Finish replay with cooperative checkpoints while building creation order.
-    pub fn finish_checked<E>(
-        self,
-        mut check: impl FnMut() -> Result<(), E>,
-    ) -> Result<Replayed, E> {
-        let Self {
-            mut replayed, fold, ..
-        } = self;
-        replayed.duplicates = fold.duplicates;
-        let mut captures = std::collections::BTreeMap::new();
-        for capture in fold.finish() {
-            check()?;
-            captures.insert(capture.id, capture);
-        }
-        for capture in captures.into_values().rev() {
-            check()?;
-            if capture.kind == CaptureKind::Recording && capture.finished.is_none() {
-                replayed.unfinished.push(capture.id);
+            Err(_) => {
+                replayed.damaged += 1;
+                if let Some(id) = damaged_pixel_record(raw) {
+                    damage_for.insert(id, line_number);
+                }
+                if let Some(id) = damaged_star(raw) {
+                    star_damage.insert(id, line_number);
+                }
             }
-            replayed.captures.push(capture);
         }
-        Ok(replayed)
     }
+    replayed.duplicates = fold.duplicates;
+    let mut captures = fold.finish();
+    replayed.uncertain = captures
+        .iter()
+        .map(|capture| capture.id)
+        .filter(|id| {
+            let settled = settled.get(id).copied();
+            damage_for
+                .get(id)
+                .is_some_and(|&damage| settled.is_none_or(|settled| damage > settled))
+        })
+        .collect();
+    for capture in &mut captures {
+        let settled = star_settled.get(&capture.id).copied();
+        if star_damage
+            .get(&capture.id)
+            .is_some_and(|&damage| settled.is_none_or(|settled| damage > settled))
+        {
+            capture.starred = true;
+            replayed.star_assumed.insert(capture.id);
+        }
+    }
+    captures.sort_by_key(|capture| std::cmp::Reverse(capture.id));
+    replayed.unfinished = captures
+        .iter()
+        .filter(|capture| capture.kind == CaptureKind::Recording && capture.finished.is_none())
+        .map(|capture| capture.id)
+        .collect();
+    replayed.captures = captures;
+    replayed
 }
 
 /// The captures as they are folded, with a map from id to place for a one-pass replay.
 ///
 /// A deleted capture keeps its place and is marked dead instead of being removed, so deleting
 /// does not shift the other indices and the whole replay stays linear.
-#[derive(Clone, Default)]
-#[cfg_attr(
-    feature = "journal-checkpoint",
-    derive(serde::Serialize, serde::Deserialize)
-)]
+#[derive(Default)]
 struct Fold {
     captures: Vec<Capture>,
     live: Vec<bool>,
@@ -792,11 +760,12 @@ impl Fold {
     }
 
     /// The captures that were not deleted, in the order they were created.
-    fn finish(self) -> impl Iterator<Item = Capture> {
+    fn finish(self) -> Vec<Capture> {
         self.captures
             .into_iter()
             .zip(self.live)
             .filter_map(|(capture, live)| live.then_some(capture))
+            .collect()
     }
 }
 
@@ -825,14 +794,144 @@ fn unknown_line_id(line: &str) -> Option<CaptureId> {
     CaptureId::parse(fields.next()?)
 }
 
+/// The capture whose pixels or existence a damaged line was about, if that is beyond doubt.
+///
+/// A line torn by a crash is a prefix of a good record. When that prefix holds the word of a
+/// record that decides pixels (`used`) or existence (`deleted`) and a complete id field (the
+/// tab after the id is there), the record was about that capture and no other. A damaged
+/// record of any other kind cannot have changed what a capture's pixels are.
+fn damaged_pixel_record(line: &str) -> Option<CaptureId> {
+    let mut fields = line.trim_end_matches(['\r', '\n']).split('\t');
+    let known = matches!(fields.next()?, "used" | "deleted");
+    let id = fields.next()?;
+    // A third field proves the id was written whole.
+    fields.next()?;
+    CaptureId::parse(id).filter(|parsed| known && parsed.to_text() == id)
+}
+
+/// A damaged line that readably was a `starred` record of one capture: the word and a
+/// complete id field are there. Whether it set or cleared the star cannot be trusted.
+fn damaged_star(line: &str) -> Option<CaptureId> {
+    let mut fields = line.trim_end_matches(['\r', '\n']).split('\t');
+    let known = fields.next()? == "starred";
+    let id = fields.next()?;
+    fields.next()?;
+    CaptureId::parse(id).filter(|parsed| known && parsed.to_text() == id)
+}
+
+/// A damaged line that readably was the `deleted` record of one capture.
+fn damaged_deletion(line: &str) -> Option<CaptureId> {
+    damaged_pixel_record(line).filter(|_| line.starts_with("deleted\t"))
+}
+
+/// A journal with its unreadable lines taken out. See [`repair`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repaired {
+    /// The repaired journal text.
+    pub text: String,
+    /// How many unreadable lines were left out.
+    pub dropped: usize,
+    /// Captures whose `deleted` record was unreadable and was written again, oldest first.
+    /// They stay deleted.
+    pub deleted: Vec<CaptureId>,
+    /// Captures whose star was in doubt because a `starred` record was unreadable. A whole
+    /// `starred` record is written for each: they are kept starred.
+    pub starred: Vec<CaptureId>,
+}
+
+/// The repair for a damaged journal.
+///
+/// Every readable record and every line of an unknown kind is kept byte for byte and in
+/// order, deleted captures included, so ids are never reused and a newer version's data
+/// survives. Lines [`replay`] counts as damaged are left out, with one exception: a damaged
+/// line that readably was the `deleted` record of a capture is replaced by a whole `deleted`
+/// record for it. The user asked for that capture to be deleted; leaving the line out would
+/// bring the capture back, so it stays deleted and the caller says so. A missing or damaged
+/// version line is replaced by this version's.
+///
+/// A repair never turns doubt into a definite "not starred" either. A capture whose star is
+/// assumed because a `starred` record is unreadable ([`Replayed::star_assumed`]) gets a
+/// whole `starred` record at the end, so the cleaned journal says what the damaged one was
+/// read as, and the caller reports it.
+///
+/// Replaying the result gives the same captures as replaying `text`, minus the captures in
+/// `deleted`, with no damage.
+///
+/// It is deliberately not [`compact`]: compaction rewrites every record and forgets deleted
+/// ids, which is more than a repair needs to risk.
+pub fn repair(text: &str) -> Repaired {
+    let before = replay(text);
+    let alive: HashSet<CaptureId> = before.captures.iter().map(|capture| capture.id).collect();
+    let mut repaired = Repaired {
+        text: String::with_capacity(text.len()),
+        dropped: 0,
+        deleted: Vec::new(),
+        starred: Vec::new(),
+    };
+    let mut first_line = true;
+    for raw in text.lines() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let line = raw.trim_end_matches('\r');
+        if std::mem::take(&mut first_line) {
+            if header_version(raw).is_some() {
+                repaired.text.push_str(line);
+                repaired.text.push('\n');
+                continue;
+            }
+            repaired.text.push_str(&header());
+        }
+        match decode_line(raw) {
+            Ok(_) | Err(LineError::UnknownKind(_)) => {
+                repaired.text.push_str(line);
+                repaired.text.push('\n');
+            }
+            Err(_) => {
+                repaired.dropped += 1;
+                if let Some(id) = damaged_deletion(raw)
+                    && alive.contains(&id)
+                    && !repaired.deleted.contains(&id)
+                {
+                    repaired
+                        .text
+                        .push_str(&encode(&Record::Deleted { id, extra: vec![] }));
+                    repaired.deleted.push(id);
+                }
+            }
+        }
+    }
+    let mut starred: Vec<CaptureId> = before
+        .star_assumed
+        .iter()
+        .copied()
+        .filter(|id| !repaired.deleted.contains(id))
+        .collect();
+    starred.sort();
+    for id in &starred {
+        repaired.text.push_str(&encode(&Record::Starred {
+            id: *id,
+            starred: true,
+            extra: vec![],
+        }));
+    }
+    repaired.starred = starred;
+    repaired
+}
+
+/// The text of [`repair`].
+pub fn without_damage(text: &str) -> String {
+    repair(text).text
+}
+
 /// The shortest journal that replays to the same captures, version line included.
 ///
 /// Captures are written oldest first, each with only the state records that differ from a new
 /// capture: a used capture, unstarred, unannotated, with no copy and no recording end needs just
 /// its `created` line. Extra fields from a newer version are written after the known ones, and a
 /// record is kept when it carries extras even if its known state is the default. A deleted
-/// capture keeps its retention intent until file removal completes. Lines of an unknown kind
-/// are written after the known records in their original order. Feeding the
+/// capture needs no line at all. Lines of an unknown kind are written after the known records in
+/// their original order, so an older version never destroys a newer version's data. Feeding the
 /// result to `replay` gives the same captures; the damage counts are not part of the state and
 /// start at zero.
 pub fn compact(replayed: &Replayed) -> String {
@@ -888,12 +987,6 @@ pub fn compact(replayed: &Replayed) -> String {
                 extra: capture.extras.finished.clone(),
             }));
         }
-    }
-    for (&id, extra) in &replayed.retention_pending {
-        text.push_str(&encode(&Record::Deleted {
-            id,
-            extra: extra.clone(),
-        }));
     }
     for line in &replayed.unknown_lines {
         text.push_str(line);

@@ -380,8 +380,21 @@ pub(crate) fn gdi_bench() -> i32 {
     }
 }
 
-pub(crate) fn run() -> i32 {
-    match check() {
+pub(crate) fn run(case: Option<&std::ffi::OsStr>) -> i32 {
+    let result = match case {
+        None => check(),
+        Some(case) if case == "record_picker" => {
+            run_record_picker(&std::env::temp_dir(), record_picker)
+        }
+        Some(case) if case == "recorder_launch" => recorder_launch(),
+        // The child the launch probe starts: it only has to exist and leave.
+        Some(case) if case == "recorder_launch_child" => Ok(()),
+        Some(_) => {
+            eprintln!("usage: mdcap-app --selftest [record_picker|recorder_launch]");
+            return mdcap_proto::exit::BAD_ARGUMENTS;
+        }
+    };
+    match result {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("selftest: {error}");
@@ -390,7 +403,62 @@ pub(crate) fn run() -> i32 {
     }
 }
 
-fn check() -> ResultBox<()> {
+/// Whether this process, where it runs now, can start a recorder the way a self-test's
+/// picker does. A harness runs this before its long stages: a job or token that forbids
+/// the launch fails here in a moment instead of in the picker self-test much later. The
+/// outcome of a user's launch from the same place is printed for the log and never fails
+/// the probe: a harness's kill-on-close job is expected to refuse it.
+fn recorder_launch() -> ResultBox<()> {
+    use mdcap_capture::{RecorderOwner, start_recorder_process};
+    let executable = std::env::current_exe()?;
+    let args = [
+        std::ffi::OsString::from("--selftest"),
+        std::ffi::OsString::from("recorder_launch_child"),
+    ];
+    match start_recorder_process(&executable, &args, RecorderOwner::User) {
+        Ok(process) => println!(
+            "user launch: started{}",
+            if process.used_breakaway_fallback() { " inside the job" } else { "" }
+        ),
+        Err(error) => println!("user launch: refused here ({error})"),
+    }
+    let process = start_recorder_process(&executable, &args, RecorderOwner::Test)
+        .map_err(|error| format!("a self-test recorder cannot be started here: {error}"))?;
+    println!(
+        "test launch: started{}",
+        if process.used_breakaway_fallback() { " inside the job" } else { "" }
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !process.has_exited() {
+        if std::time::Instant::now() >= deadline {
+            return Err("the launched child did not exit".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+fn run_record_picker(temp: &Path, check: impl FnOnce(&Path) -> ResultBox<()>) -> ResultBox<()> {
+    let tick = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let folder = temp.join(format!("mdcap-record-picker-{}-{tick}", std::process::id()));
+    fs::create_dir(&folder)?;
+    println!("Test files: {}", folder.display());
+    check(&folder)
+}
+
+#[test]
+fn standalone_record_picker_uses_the_supplied_temp_directory() {
+    let temp = std::env::temp_dir();
+    run_record_picker(&temp, |folder| {
+        assert_eq!(folder.parent(), Some(temp.as_path()));
+        assert!(folder.is_dir());
+        fs::remove_dir(folder)?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn selftest_folder() -> ResultBox<PathBuf> {
     let id = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
@@ -398,6 +466,11 @@ fn check() -> ResultBox<()> {
         .join(id.to_string());
     fs::create_dir_all(&folder)?;
     println!("Test files: {}", folder.display());
+    Ok(folder)
+}
+
+fn check() -> ResultBox<()> {
+    let folder = selftest_folder()?;
     if std::env::var_os("MDCAP_PRECREATE_AB").is_some() {
         return standby_windows_ab(&folder);
     }

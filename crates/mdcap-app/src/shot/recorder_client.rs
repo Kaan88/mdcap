@@ -78,14 +78,14 @@ pub(super) struct Client {
     cancelled: Arc<AtomicBool>,
     pulse: Arc<UiPulse>,
     accept_gate: Arc<AtomicU8>,
-    output: Sender<mdcap_proto::FromChild>,
+    output: super::RecordingOutput,
 }
 
 impl Client {
     pub fn new(
         root: PathBuf,
         instance: Option<String>,
-        output: Sender<mdcap_proto::FromChild>,
+        output: super::RecordingOutput,
     ) -> Self {
         let (notify, events) = mpsc::channel();
         Self {
@@ -143,14 +143,64 @@ impl RecorderLink for Client {
         thread::spawn(move || {
             let result = connect_or_start(&root, instance.as_deref(), &cancelled, &output)
                 .and_then(|protocol| match protocol {
-                    Some(protocol) => drive_with_heartbeat(
-                        protocol,
-                        inputs,
-                        &cancelled,
-                        &accept_gate,
-                        Duration::from_secs(10),
-                        || pulse.fresh(),
-                    ),
+                    Some(protocol) => {
+                        let session = protocol
+                            .session
+                            .ok_or("Recorder session was not verified")?;
+                        let attempt = AttemptId(protocol.id.client);
+                        let server_pid = protocol
+                            .transport
+                            .pipe
+                            .server_process_id()
+                            .map_err(|error| format!("Cannot identify recorder: {error}"))?;
+                        let (pid, created_at) = mdcap_capture::process_identity_of(server_pid)
+                            .map_err(|error| format!("Cannot identify recorder: {error}"))?;
+                        drive_with_heartbeat(
+                            protocol,
+                            inputs,
+                            &cancelled,
+                            &accept_gate,
+                            Duration::from_secs(10),
+                            || pulse.fresh(),
+                            |progress| {
+                                let held = |sequence| mdcap_proto::PickerAttempt {
+                                    session,
+                                    attempt,
+                                    sequence,
+                                    process: mdcap_proto::recording::ProcessIdentity {
+                                        pid,
+                                        created_at,
+                                    },
+                                };
+                                match progress {
+                                    PickerProgress::Armed(sequence) => output
+                                        .send(mdcap_proto::FromChild::RecordingAttempt(held(
+                                            sequence,
+                                        )))
+                                        .map_err(|error| error.to_string()),
+                                    // The resident must hold the take's identity before the
+                                    // recorder can own a take: the picker may die right after
+                                    // Accept. The line goes through the ordered output worker
+                                    // and is waited for only until the accept deadline, so a
+                                    // reader that does not drain the pipe makes the pick fail
+                                    // without Accept instead of blocking it.
+                                    PickerProgress::Accepting(sequence, deadline) => output
+                                        .publish(
+                                            mdcap_proto::FromChild::RecordingAccepting(held(
+                                                sequence,
+                                            )),
+                                            deadline,
+                                        )
+                                        .map_err(|error| {
+                                            format!(
+                                                "The resident did not take the accept notice \
+                                                 ({error}); recording was not started"
+                                            )
+                                        }),
+                                }
+                            },
+                        )
+                    }
                     None => Ok(LinkEvent::Cancelled),
                 });
             let event = result.unwrap_or_else(|detail| {
@@ -201,8 +251,28 @@ impl RecorderLink for Client {
     }
 }
 
+/// Marks a failure detail as "the recorder is another build".
+const OTHER_BUILD: &str = "recorder of another build";
+
+/// Why a recorder frame could not be read. A recorder of another build is named as such, so
+/// the user is told to restart instead of "the recorder stopped".
+fn frame_failure(error: mdcap_proto::recording::FrameError) -> String {
+    match error {
+        mdcap_proto::recording::FrameError::Protocol(mdcap_proto::ProtoError::WrongVersion(
+            version,
+        )) => format!(
+            "{OTHER_BUILD}: the recorder is build {version}, this helper is {}",
+            mdcap_proto::VERSION
+        ),
+        other => other.to_string(),
+    }
+}
+
 fn user_failure_message(detail: &str) -> &str {
-    if detail.contains("may still be active") {
+    if detail.contains(OTHER_BUILD) {
+        // Restarting the tray would not help: the recorder is a detached process.
+        mdcap_proto::OTHER_BUILD_RECORDER
+    } else if detail.contains("may still be active") {
         "Recorder communication failed. Recording may still be active."
     } else if detail == "Recorder is already busy" {
         "A recording is already in progress"
@@ -217,7 +287,7 @@ fn connect_or_start(
     root: &Path,
     instance: Option<&str>,
     cancelled: &AtomicBool,
-    output: &Sender<mdcap_proto::FromChild>,
+    output: &super::RecordingOutput,
 ) -> Result<Option<Protocol<PipeTransport>>, String> {
     let (root, library_identity) = crate::record::canonical_library(root)
         .map_err(|e| format!("Cannot access recording library: {e}"))?;
@@ -228,10 +298,13 @@ fn connect_or_start(
         "--library".into(),
         root.as_os_str().to_owned(),
     ];
+    // A self-test's recorder ends with its picker and may stay in the test harness's job.
+    let mut owner = mdcap_capture::RecorderOwner::User;
     if let Some(instance) = instance {
         args.extend(["--instance".into(), instance.into()]);
         if instance.starts_with("selftest-") {
             args.extend(["--stop-on-picker-loss".into(), "1".into()]);
+            owner = mdcap_capture::RecorderOwner::Test;
         }
     }
     let began = Instant::now();
@@ -255,7 +328,7 @@ fn connect_or_start(
             Err(error) => Err(format!("Cannot connect to recorder: {error}")),
         },
         || {
-            let process = start_recorder_process(&executable, &args)
+            let process = start_recorder_process(&executable, &args, owner)
                 .map_err(|e| format!("Cannot start recorder: {e}"))?;
             if process.used_breakaway_fallback() {
                 let detail =
@@ -424,7 +497,7 @@ impl PipeTransport {
                     } else {
                         std::str::from_utf8(&line)
                             .map_err(|e| e.to_string())
-                            .and_then(|line| FromRecorder::decode(line).map_err(|e| e.to_string()))
+                            .and_then(|line| FromRecorder::decode(line).map_err(frame_failure))
                     };
                     if sender.send(parsed).is_err() {
                         return;
@@ -862,7 +935,16 @@ fn drive_connected<T: Transport>(
         &AtomicU8::new(0),
         Duration::from_secs(10),
         || true,
+        |_| Ok(()),
     )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PickerProgress {
+    /// Arm was acknowledged at this status sequence.
+    Armed(u64),
+    /// Accept is next; the notice must be out by the deadline.
+    Accepting(u64, Instant),
 }
 
 fn drive_with_heartbeat<T: Transport>(
@@ -872,6 +954,7 @@ fn drive_with_heartbeat<T: Transport>(
     accept_gate: &AtomicU8,
     interval: Duration,
     mut ui_active: impl FnMut() -> bool,
+    mut report: impl FnMut(PickerProgress) -> Result<(), String>,
 ) -> Result<LinkEvent, String> {
     let attempt = AttemptId(protocol.id.client);
     let mut selection = Selection {
@@ -879,6 +962,7 @@ fn drive_with_heartbeat<T: Transport>(
         generation: 1,
     };
     let mut target = None;
+    let mut armed_at = 0;
     let mut heartbeat = Instant::now();
     loop {
         match inputs.try_recv() {
@@ -886,7 +970,8 @@ fn drive_with_heartbeat<T: Transport>(
                 if cancelled.load(Ordering::SeqCst) {
                     return Ok(LinkEvent::Cancelled);
                 }
-                protocol.command(Command::Arm { attempt, monitor })?;
+                armed_at = protocol.command(Command::Arm { attempt, monitor })?.sequence;
+                report(PickerProgress::Armed(armed_at))?;
                 target = Some(Target::Display(monitor));
                 heartbeat = Instant::now();
             }
@@ -899,10 +984,15 @@ fn drive_with_heartbeat<T: Transport>(
                         .generation
                         .checked_add(1)
                         .ok_or("Too many target changes")?;
-                    protocol.command(Command::Retarget {
+                    if let Err(error) = protocol.command(Command::Retarget {
                         selection,
                         target: next,
-                    })?;
+                    }) {
+                        if protocol.externally_cancelled(attempt) {
+                            return Ok(LinkEvent::Cancelled);
+                        }
+                        return Err(error);
+                    }
                     target = Some(next);
                 }
             }
@@ -920,6 +1010,9 @@ fn drive_with_heartbeat<T: Transport>(
                         return Err(error);
                     }
                 }
+                // Publish before claiming the gate: while the notice is not out, the picker
+                // window can still time the accept out, and Accept is never sent.
+                report(PickerProgress::Accepting(armed_at, deadline))?;
                 if Instant::now() >= deadline
                     || accept_gate
                         .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
@@ -1395,6 +1488,7 @@ mod tests {
                 &AtomicU8::new(0),
                 Duration::from_millis(10),
                 || true,
+                |_| Ok(()),
             )
         });
         sender.send(Input::Arm(8)).unwrap();
@@ -1416,6 +1510,98 @@ mod tests {
     }
 
     #[test]
+    fn a_recorder_of_another_build_is_reported_as_a_restart_notice() {
+        let line = "v1\trecord-status\n";
+        let detail = FromRecorder::decode(line).map_err(frame_failure).unwrap_err();
+        assert_eq!(
+            user_failure_message(&format!("Cannot verify recorder: {detail}")),
+            mdcap_proto::OTHER_BUILD_RECORDER
+        );
+        // The notice must not send the user to restart the tray: that leaves the detached
+        // recorder running.
+        assert!(!mdcap_proto::OTHER_BUILD_RECORDER.contains("restart"));
+        assert!(mdcap_proto::OTHER_BUILD_RECORDER.encode_utf16().count() <= 255);
+        // Any other unreadable frame keeps the general message.
+        let detail = FromRecorder::decode(&format!("{}\tnonsense\n", mdcap_proto::VERSION))
+            .map_err(frame_failure)
+            .unwrap_err();
+        assert_eq!(
+            user_failure_message(&detail),
+            "The recorder stopped or could not start"
+        );
+    }
+
+    #[test]
+    fn a_refused_arm_never_announces_an_attempt_and_accept_requires_publication() {
+        for refuse_arm in [true, false] {
+            let shared = Shared::default();
+            let mut protocol = Protocol::new(FakeTransport::new(shared.clone()));
+            let snapshot = protocol.command(Command::Snapshot).unwrap();
+            protocol.session = Some(snapshot.session);
+            if refuse_arm {
+                protocol
+                    .command(Command::Arm {
+                        attempt: AttemptId(88),
+                        monitor: 8,
+                    })
+                    .unwrap();
+            }
+            let (sender, inputs) = mpsc::channel();
+            sender.send(Input::Arm(8)).unwrap();
+            sender
+                .send(Input::Accept(
+                    Decision {
+                        target: Target::Display(8),
+                        options: Options::default(),
+                    },
+                    Instant::now() + WAIT,
+                ))
+                .unwrap();
+            let mut reported = Vec::new();
+            let gate = AtomicU8::new(0);
+            let result = drive_with_heartbeat(
+                protocol,
+                inputs,
+                &AtomicBool::new(false),
+                &gate,
+                Duration::from_secs(10),
+                || true,
+                |progress| {
+                    reported.push(progress);
+                    if matches!(progress, PickerProgress::Accepting(..)) {
+                        Err("resident pipe closed".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert!(result.is_err());
+            if refuse_arm {
+                assert!(reported.is_empty());
+            } else {
+                // The notice carries the sequence of the Arm acknowledgement, and it is asked
+                // for before the accept gate is claimed: a notice that cannot be delivered
+                // leaves the picker free to time the accept out.
+                let [PickerProgress::Armed(armed), PickerProgress::Accepting(accepting, _)] =
+                    reported.as_slice()
+                else {
+                    panic!("unexpected progress {reported:?}");
+                };
+                assert_eq!(armed, accepting);
+                assert_eq!(gate.load(Ordering::SeqCst), 0);
+            }
+            assert!(
+                !shared
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event == "accept")
+            );
+        }
+    }
+
+    #[test]
     fn a_hung_overlay_does_not_send_heartbeats() {
         let shared = Shared::default();
         let mut protocol = Protocol::new(FakeTransport::new(shared.clone()));
@@ -1430,6 +1616,7 @@ mod tests {
                 &AtomicU8::new(0),
                 Duration::from_millis(5),
                 || false,
+                |_| Ok(()),
             )
         });
         sender.send(Input::Arm(8)).unwrap();
@@ -1819,6 +2006,7 @@ mod tests {
             &AtomicU8::new(0),
             Duration::from_secs(10),
             || false,
+            |_| Ok(()),
         )
         .unwrap();
         assert!(matches!(result, LinkEvent::Cancelled));
@@ -1895,7 +2083,7 @@ mod tests {
             *shared.events.lock().unwrap(),
             ["snapshot", "arm", "accept", "stop"]
         );
-        let (output, _) = mpsc::channel();
+        let (output, _written) = super::super::recording_output(|_| Ok(()));
         let mut client = Client::new(PathBuf::new(), None, output);
         client.accept_gate.store(1, Ordering::SeqCst);
         assert!(!client.abort_pending_accept());

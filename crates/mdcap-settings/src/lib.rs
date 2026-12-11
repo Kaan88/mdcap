@@ -47,6 +47,9 @@ struct View {
     loaded: Loaded,
     version: Result<u32, String>,
     invalid: BTreeSet<&'static str>,
+    /// What a reader that must not guess holds against the file: a name set twice, or a name
+    /// this version does not know (which may be a misspelt one whose default then applies).
+    doubts: Vec<String>,
 }
 
 struct Snapshot {
@@ -194,6 +197,26 @@ impl Store {
             Err(err) => return Err(err),
         };
         Ok(self.read_snapshot()?.view.loaded)
+    }
+
+    /// The retention limits for the library cleaner, or why they cannot be relied on.
+    ///
+    /// The cleaner deletes files, so it takes the limits only from a file that leaves no
+    /// doubt: every line reads, the version is this one, no name is set twice and no name is
+    /// unknown (a misspelt limit would otherwise silently become its default). A missing file
+    /// means the defaults. The file is read without the store's lock, so a reader never makes
+    /// another role wait; writers replace the file whole, so the read is of one revision.
+    pub fn retention_for_cleanup(
+        &self,
+    ) -> io::Result<Result<mdcap_model::retention::Limits, String>> {
+        let view = self.read_snapshot()?.view;
+        if let Some(reason) = view.loaded.warnings.first().or(view.doubts.first()) {
+            return Ok(Err(reason.clone()));
+        }
+        if view.version != Ok(VERSION) {
+            return Ok(Err("unsupported settings version".into()));
+        }
+        Ok(Ok(view.loaded.settings.retention))
     }
 
     /// Load and pass every recovery warning to the caller's log.
@@ -680,6 +703,7 @@ fn encode_changes(
 fn decode(document: &Document) -> View {
     let mut values = BTreeMap::new();
     let mut warnings = Vec::new();
+    let mut doubts = Vec::new();
     for (index, record) in document.records().iter().enumerate() {
         let content = Document::content(record);
         if Document::is_comment_or_blank(content) {
@@ -690,8 +714,12 @@ fn decode(document: &Document) -> View {
         }
         match Document::name(record) {
             Some(name) => {
-                if let Ok(name) = std::str::from_utf8(name) {
-                    values.insert(name, Document::value(record, name.len()));
+                if let Ok(name) = std::str::from_utf8(name)
+                    && values
+                        .insert(name, Document::value(record, name.len()))
+                        .is_some()
+                {
+                    doubts.push(format!("{name} is set more than once"));
                 }
             }
             None => warnings.push(format!("line {}: expected name=value", index + 1)),
@@ -887,6 +915,12 @@ fn decode(document: &Document) -> View {
             Ok(version)
         }
     });
+    doubts.extend(
+        values
+            .keys()
+            .filter(|name| **name != "version" && !known.contains(name))
+            .map(|name| format!("unknown setting {name}")),
+    );
     match &version {
         Err(reason) => warnings.push(format!("settings are read-only: {reason}")),
         Ok(0) => warnings.push("settings schema version 0 will migrate on the next write".into()),
@@ -899,6 +933,7 @@ fn decode(document: &Document) -> View {
         },
         version,
         invalid,
+        doubts,
     }
 }
 
@@ -1123,6 +1158,68 @@ mod platform {
 }
 #[cfg(not(windows))]
 pub use platform::Watcher;
+
+#[cfg(test)]
+mod cleanup_limits_tests {
+    use super::*;
+
+    fn limits(name: &str, text: Option<&[u8]>) -> Result<mdcap_model::retention::Limits, String> {
+        let dir = std::env::temp_dir().join(format!(
+            "mdcap-settings-cleanup-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(&dir);
+        if let Some(text) = text {
+            fs::write(store.path(), text).unwrap();
+        }
+        let result = store.retention_for_cleanup().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        result
+    }
+
+    #[test]
+    fn a_missing_or_clean_file_gives_its_limits() {
+        let defaults = Settings::default().retention;
+        assert_eq!(limits("missing", None), Ok(defaults));
+        assert_eq!(
+            limits("plain", Some(b"version=1\ntheme=dark\n")),
+            Ok(defaults)
+        );
+        let set = limits(
+            "set",
+            Some(b"version=1\nretention_days=7\nretention_bytes=0\n"),
+        )
+        .unwrap();
+        assert_eq!((set.max_age_days, set.max_bytes), (7, 0));
+    }
+
+    #[test]
+    fn any_doubt_about_the_file_withholds_the_limits() {
+        let cases: [(&str, &[u8]); 10] = [
+            ("misspelt", b"version=1\nretention_dayz=3650\n"),
+            ("unknown", b"version=1\nretention_days=3650\nfuture=1\n"),
+            (
+                "twice",
+                b"version=1\nretention_days=3650\nretention_days=1\n",
+            ),
+            ("invalid", b"version=1\nretention_days=%GG\n"),
+            (
+                "other-invalid",
+                b"version=1\nretention_days=3650\ntheme=purple\n",
+            ),
+            ("newer", b"version=9\nretention_days=3650\n"),
+            ("older", b"version=0\nretention_days=3650\n"),
+            ("no-version", b"retention_days=3650\n"),
+            ("torn", b"version=1\nretention_days=3650\nretention_by"),
+            ("not-text", b"version=1\nretention_days=3650\n\xff=1\n"),
+        ];
+        for (name, text) in cases {
+            assert!(limits(name, Some(text)).is_err(), "{name}");
+        }
+    }
+}
 
 #[cfg(all(test, windows))]
 mod tests {

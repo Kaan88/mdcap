@@ -15,6 +15,7 @@
 
 pub mod geom;
 pub mod ids;
+pub mod image_export;
 pub mod journal;
 pub mod keytable;
 pub mod names;

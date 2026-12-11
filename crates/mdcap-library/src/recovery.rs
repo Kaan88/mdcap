@@ -36,7 +36,7 @@ use crate::{
 // Leave one margin to acquire the lock after a rewrite and one for the durable transaction.
 const PUBLISH_MARGIN: Duration = Duration::from_millis(250);
 const MAX_EMPTY_TAIL: u64 = 16;
-pub(crate) const OFFER_EXTENSION: &str = "recording-recovery-offer";
+const OFFER_EXTENSION: &str = "recording-recovery-offer";
 #[cfg(test)]
 const DISCARD_EXTENSION: &str = "recording-discard";
 
@@ -107,13 +107,9 @@ pub fn pending_recovery_offers(root: &Path) -> io::Result<Vec<(CaptureId, u64)>>
     for entry in fs::read_dir(&tmp)? {
         let entry = entry?;
         let path = entry.path();
-        if path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case(OFFER_EXTENSION))
+        if path.extension().and_then(|ext| ext.to_str()) == Some(OFFER_EXTENSION)
             && let Some(name) = path.file_stem().and_then(|name| name.to_str())
-            && let Some(id) =
-                CaptureId::parse(name).filter(|id| id.to_text().eq_ignore_ascii_case(name))
+            && let Some(id) = CaptureId::parse(name).filter(|id| id.to_text() == name)
             && matches!(ordinary_file(&path), Ok(true))
         {
             ids.insert(id);

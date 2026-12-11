@@ -1,2 +1,6 @@
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+# Both libwebp-sys2 layers must bypass vcpkg and use the locked vendored C sources.
+VCPKGRS_NO_LIBWEBP = { value = "1", force = true }

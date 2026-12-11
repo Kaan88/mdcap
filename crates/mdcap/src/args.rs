@@ -15,7 +15,7 @@
 //!   --app <file>       the capture child instead of mdcap-app.exe beside mdcap.exe
 //!   --log <file>       the log instead of %LOCALAPPDATA%\mdcap\log\resident.log
 //!   --instance <name>  a separate resident (its own mutex and window), for tests
-//!   --library <dir>   an isolated recovery library, requires --instance
+//!   --library <dir>   library for a named resident; required when starting one
 //! ```
 //!
 //! A request travels to the running instance as the text of a `WM_COPYDATA` message
@@ -37,7 +37,7 @@ pub struct Options {
     pub log: Option<String>,
     /// `--instance`: a name that keeps a test resident apart from the real one.
     pub instance: Option<String>,
-    /// `--library`: an explicit recovery library for a named test instance.
+    /// `--library`: an explicit capture and recovery library for a named test instance.
     pub library: Option<String>,
     /// `--wait`: use the setup shutdown and process check.
     pub wait: bool,
@@ -82,12 +82,42 @@ pub enum Request {
     Foreground(u32),
     /// Ask whether an automatic editor may open without interrupting capture.
     EditorReady(u32),
+    /// Check capture admission immediately before a UI window is shown or activated.
+    EditorAdmission,
+}
+
+/// The resident's answers to the requests the app executable sends it.
+///
+/// Zero is what a window that does not know a request answers, so it never means "go ahead".
+pub mod reply {
+    /// Done, or permitted.
+    pub const YES: usize = 1;
+    /// A capture or recording is in the way; ask again, or wait for the signal.
+    pub const BUSY: usize = 2;
+    /// The sender is a different build from this resident.
+    pub const VERSION_MISMATCH: usize = 3;
+}
+
+/// What a request's text turned out to be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decoded {
+    /// A request of this build.
+    Request(Request),
+    /// A request the app executable of another build sent.
+    VersionMismatch,
+    /// Not a request.
+    Unknown,
 }
 
 impl Request {
     /// The request as the text of the message: `menu`, `quit-idle`, `capture\t<mode>`,
     /// `status\t<path>`, and the two completion notices.
+    ///
+    /// The requests the app executable sends (`foreground`, `editor-ready`, `editor-admission`)
+    /// end with the build's version token. The ones a second `mdcap.exe` sends stay unversioned,
+    /// so an installer's new copy can still ask an old resident to quit.
     pub fn encode(&self) -> String {
+        let version = mdcap_proto::VERSION;
         match self {
             Request::Menu => String::from("menu"),
             Request::Quit => String::from("quit-idle"),
@@ -95,18 +125,36 @@ impl Request {
             Request::Status(path) => format!("status\t{path}"),
             Request::CompletionLowSpace => String::from("completion-low-space"),
             Request::CompletionFailed => String::from("completion-failed"),
-            Request::Foreground(pid) => format!("foreground\t{pid}"),
-            Request::EditorReady(pid) => format!("editor-ready\t{pid}"),
+            Request::Foreground(pid) => format!("foreground\t{pid}\t{version}"),
+            Request::EditorReady(pid) => format!("editor-ready\t{pid}\t{version}"),
+            Request::EditorAdmission => format!("editor-admission\t{version}"),
         }
     }
 
-    /// Read a request's text; `None` for anything else.
+    /// Read a request's text; `None` for anything else, a request of another build included.
     pub fn decode(text: &str) -> Option<Request> {
+        match Request::decode_checked(text) {
+            Decoded::Request(request) => Some(request),
+            Decoded::VersionMismatch | Decoded::Unknown => None,
+        }
+    }
+
+    /// Read a request's text, telling a request of another build from nonsense.
+    pub fn decode_checked(text: &str) -> Decoded {
         let (word, rest) = match text.split_once('\t') {
             Some((w, r)) => (w, Some(r)),
             None => (text, None),
         };
-        match (word, rest) {
+        // An app request: its fields, then the version token. Earlier builds sent no token.
+        let versioned = |fields: usize, read: &dyn Fn(&[&str]) -> Option<Request>| {
+            let parts: Vec<&str> = rest.map(|r| r.split('\t').collect()).unwrap_or_default();
+            if parts.len() != fields + 1 || parts[fields] != mdcap_proto::VERSION {
+                return Decoded::VersionMismatch;
+            }
+            read(&parts[..fields]).map_or(Decoded::Unknown, Decoded::Request)
+        };
+        let pid = |text: &str| text.parse().ok().filter(|&pid: &u32| pid != 0);
+        let request = match (word, rest) {
             ("menu", None) => Some(Request::Menu),
             // Binaries built before safe shutdown used "quit", which could kill a capture.
             ("quit-idle", None) => Some(Request::Quit),
@@ -114,14 +162,14 @@ impl Request {
             ("status", Some(path)) if !path.is_empty() => Some(Request::Status(String::from(path))),
             ("completion-low-space", None) => Some(Request::CompletionLowSpace),
             ("completion-failed", None) => Some(Request::CompletionFailed),
-            ("editor-ready", Some(pid)) => pid.parse().ok().filter(|&pid| pid != 0).map(Request::EditorReady),
-            ("foreground", Some(pid)) => pid
-                .parse()
-                .ok()
-                .filter(|&pid| pid != 0)
-                .map(Request::Foreground),
+            ("editor-admission", _) => return versioned(0, &|_| Some(Request::EditorAdmission)),
+            ("editor-ready", _) => {
+                return versioned(1, &|f| pid(f[0]).map(Request::EditorReady));
+            }
+            ("foreground", _) => return versioned(1, &|f| pid(f[0]).map(Request::Foreground)),
             _ => None,
-        }
+        };
+        request.map_or(Decoded::Unknown, Decoded::Request)
     }
 }
 
@@ -208,6 +256,9 @@ where
     if options.library.is_some() && options.instance.is_none() {
         return Err("--library requires an isolated --instance".into());
     }
+    if command.is_none() && options.instance.is_some() && options.library.is_none() {
+        return Err("Starting an isolated --instance requires --library".into());
+    }
     if options.wait && (command != Some(Command::Send(Request::Quit)) || options.instance.is_some()) {
         return Err("--wait requires --quit on the default instance".into());
     }
@@ -265,6 +316,15 @@ mod tests {
         assert_eq!(command, Command::Run);
         assert_eq!(options.instance.as_deref(), Some("r14e"));
         assert_eq!(options.library.as_deref(), Some("test library"));
+    }
+
+    #[test]
+    fn named_resident_requires_an_explicit_library_only_at_startup() {
+        assert!(parse(["--instance", "test"]).is_err());
+        assert_eq!(
+            parse(["--instance", "test", "--quit"]).unwrap().0,
+            Command::Send(Request::Quit)
+        );
     }
 
     #[test]
@@ -344,9 +404,17 @@ mod tests {
             Request::CompletionFailed,
             Request::Foreground(4242),
             Request::EditorReady(4242),
+            Request::EditorAdmission,
         ] {
             assert_eq!(Request::decode(&r.encode()), Some(r));
         }
+        // An app request of another build is told apart from nonsense; a pid of zero is nonsense.
+        for other in ["editor-admission", "editor-admission\tv1", "editor-ready\t7", "foreground\t7\tv1"] {
+            assert_eq!(Request::decode_checked(other), Decoded::VersionMismatch, "{other}");
+        }
+        let zero = format!("editor-ready\t0\t{}", mdcap_proto::VERSION);
+        assert_eq!(Request::decode_checked(&zero), Decoded::Unknown);
+        assert_eq!(Request::decode_checked("menu"), Decoded::Request(Request::Menu));
         for bad in [
             "",
             "menu\tx",

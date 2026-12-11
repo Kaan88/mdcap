@@ -36,6 +36,11 @@ function Invoke-R26 {
             Add-BatchRow 'r26' 'manual-playback' REVIEW "Open on this machine in Edge and Windows Media Player: $playbackClip" 0
         } else { Add-BatchRow 'r26' 'manual-playback' SKIPPED 'No published clip' 0 }
     }
+    foreach ($entry in $regression | Where-Object Scope -eq 'main-window-hand') {
+        if (Test-BatchStageSelected 'r26' $entry.Test $Only) {
+            Add-BatchRow 'r26' $entry.Test REVIEW "Perform the $($entry.Test) hand check in $($entry.File) and record the outcome." 0
+        }
+    }
 }
 
 function Invoke-DiskEvidence($Entry, [string]$Mode) {

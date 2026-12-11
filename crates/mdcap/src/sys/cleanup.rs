@@ -4,8 +4,10 @@ use std::path::Path;
 
 use super::child::{Child, Job};
 
-/// Start a cleanup pass only when the resident's slot has been reaped. The
-/// resident retains the child to cancel it before dispatching a standby capture.
+/// Start a cleanup pass only when the resident's slot has been reaped.
+///
+/// Not called by the resident yet; see "Resident cleanup hook" in DESIGN.md. The cleaner
+/// yields to foreground roles by itself, so the resident never has to cancel it for safety.
 pub fn launch(
     slot: &mut Option<Child>,
     app: &Path,

@@ -52,6 +52,7 @@ struct Options {
     standby: bool,
     low_memory: bool,
     precreate_overlay: bool,
+    standby_recording_override: bool,
     inject: Option<Injection>,
 }
 
@@ -187,20 +188,35 @@ fn send_line(line: &str) -> io::Result<()> {
     stdout.flush()
 }
 
+fn with_test_args(args: Vec<OsString>, env: &str) -> Result<Options, String> {
+    let mut opts = parse(
+        test_args(env)?
+            .into_iter()
+            .chain(args.iter().cloned())
+            .collect(),
+    )?;
+    if !opts.no_clipboard || opts.library.is_none() || opts.folder.is_none() {
+        return Err("MDCAP_TEST_ARGS requires --no-clipboard and explicit test directories".into());
+    }
+    if opts.standby {
+        opts.standby_recording_override = parse(args).map_or(true, |cli| {
+            !cli.standby
+                || opts.library != cli.library
+                || opts.recorder_instance != cli.recorder_instance
+                || opts.folder != cli.folder
+                || opts.no_clipboard != cli.no_clipboard
+                || opts.script != cli.script
+        });
+    }
+    Ok(opts)
+}
+
 pub(crate) fn run(args: Vec<OsString>) -> i32 {
     if args == [OsString::from("--selftest")] {
-        return crate::selftest::run();
+        return crate::selftest::run(None);
     }
     let options = match std::env::var("MDCAP_TEST_ARGS") {
-        Ok(env) => test_args(&env).and_then(|prefix| {
-            let opts = parse(prefix.into_iter().chain(args).collect())?;
-            if !opts.no_clipboard || opts.library.is_none() || opts.folder.is_none() {
-                return Err(
-                    "MDCAP_TEST_ARGS requires --no-clipboard and explicit test directories".into(),
-                );
-            }
-            Ok(opts)
-        }),
+        Ok(env) => with_test_args(args, &env),
         Err(std::env::VarError::NotPresent) => parse(args),
         Err(error) => Err(error.to_string()),
     };
@@ -212,6 +228,9 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
         }
     };
     options.low_memory |= std::env::var_os("MDCAP_LOW_MEMORY").as_deref() == Some("1".as_ref());
+    // The library cleaner yields to a capture from its first moment. A standby child idles
+    // for hours and is foreground work only from its capture line on, so it announces there.
+    let foreground = (!options.standby).then(mdcap_library::presence::announce);
     let hidden = if options.precreate_overlay {
         match display_bounds().and_then(|displays| HiddenSurfaces::prepare(&displays)) {
             Ok(windows) => Some(windows),
@@ -254,7 +273,9 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
                 options.after = Some(after);
                 Some(hotkey_qpc)
             }
-            Ok(None | Some(ToChild::Quit)) => {
+            // A cancel with no pick to cancel leaves, like quit: the resident sends it only
+            // after a record line.
+            Ok(None | Some(ToChild::Quit | ToChild::Cancel)) => {
                 drop(warm);
                 warm_start::remove_live_markers();
                 return exit::OK;
@@ -271,20 +292,8 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
     } else {
         None
     };
-    let _activity = match options
-        .library
-        .clone()
-        .map_or_else(mdcap_library::default_root, Ok)
-        .and_then(|root| mdcap_library::retention::protect(&root))
-    {
-        Ok(activity) => activity,
-        Err(error) => {
-            let _ = send(FromChild::Failed {
-                reason: format!("Cannot protect capture library: {error}"),
-            });
-            return exit::FAILED;
-        }
-    };
+    // A standby child reaches this line only with its capture line.
+    let _foreground = foreground.unwrap_or_else(mdcap_library::presence::announce);
     let stored = Mutex::new(None);
     let live_workers = LiveWorkers::default();
     let recovery_root = options.library.clone();
@@ -670,6 +679,10 @@ type ResultBox<T> = Result<T, Box<dyn std::error::Error>>;
 
 struct Pick {
     action: Action,
+    /// Whether the user themselves closed the overlay (Esc, right click, the close button,
+    /// Alt+F4). False for every pick the program made up: a lost overlay or input channel, a
+    /// display change, a quiet or headless capture.
+    user_cancel: bool,
     rect: Option<Rect>,
     rounded: Option<mdcap_model::overlay::Rounded>,
     window: Option<(usize, u32)>,
@@ -711,6 +724,42 @@ impl Drop for Requests<'_> {
     }
 }
 
+/// Whether this action is the user closing the overlay with this input of theirs.
+fn user_cancel(action: Action, event: Event) -> bool {
+    action == Action::Cancel
+        && matches!(
+            event,
+            Event::Right
+                | Event::Up(..)
+                | Event::Key(mdcap_capture::Key::Escape | mdcap_capture::Key::Close)
+        )
+}
+
+/// The pick that stands in when the overlay's side is gone without having picked. It ends
+/// the capture like a cancel but is not the user's: nothing here says they meant to.
+fn lost_pick() -> Pick {
+    Pick {
+        action: Action::Cancel,
+        user_cancel: false,
+        rect: None,
+        rounded: None,
+        window: None,
+        repeat: None,
+        picture: live::PickedPicture::Key,
+    }
+}
+
+/// The line that gives a screenshot the shorter "not used" lifetime, for an explicit cancel
+/// by the user that left no selection and for nothing else.
+fn user_cancel_mark(
+    action: Action,
+    by_user: bool,
+    final_rect: Option<Rect>,
+) -> Option<&'static str> {
+    (by_user && action == Action::Cancel && final_rect.is_none())
+        .then_some(mdcap_library::USER_CANCEL)
+}
+
 fn quiet_pick(rect: Option<Rect>) -> Pick {
     Pick {
         action: if rect.is_some() {
@@ -718,6 +767,7 @@ fn quiet_pick(rect: Option<Rect>) -> Pick {
         } else {
             Action::NoWindow
         },
+        user_cancel: false,
         rect,
         rounded: None,
         window: None,
@@ -780,36 +830,102 @@ struct Frozen {
 
 /// The recording picker hands the accepted take to the independent recorder.
 fn record_library(options: &Options) -> ResultBox<PathBuf> {
-    Ok(options
-        .library
-        .clone()
-        .ok_or("Recording requires an explicit --library path until tray integration is ready")?)
+    if options.standby_recording_override {
+        return Err(
+            "MDCAP_TEST_ARGS cannot override the resident's standby recording arguments".into(),
+        );
+    }
+    match (&options.library, &options.recorder_instance) {
+        (Some(root), Some(_)) => Ok(root.clone()),
+        (None, None) if !options.no_clipboard => Ok(mdcap_library::default_root()?),
+        _ => Err("Isolated recording requires both --library and --recorder-instance".into()),
+    }
+}
+
+#[derive(Clone)]
+struct RecordingOutput(mpsc::Sender<(FromChild, Option<mpsc::SyncSender<()>>)>);
+
+impl RecordingOutput {
+    fn send(&self, message: FromChild) -> io::Result<()> {
+        self.enqueue(message, None)
+    }
+
+    fn enqueue(&self, message: FromChild, flushed: Option<mpsc::SyncSender<()>>) -> io::Result<()> {
+        self.0.send((message, flushed)).map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn publish(&self, message: FromChild, deadline: std::time::Instant) -> io::Result<()> {
+        let (flushed, written) = mpsc::sync_channel(1);
+        self.enqueue(message, Some(flushed))?;
+        written.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
+                mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe.into(),
+            })
+    }
 }
 
 fn recording_output(
     mut write: impl FnMut(FromChild) -> io::Result<()> + Send + 'static,
-) -> (mpsc::Sender<FromChild>, mpsc::Receiver<io::Result<()>>) {
+) -> (RecordingOutput, mpsc::Receiver<io::Result<()>>) {
     let (sender, receiver) = mpsc::channel();
     let (finished, done) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let result = receiver.into_iter().try_for_each(&mut write);
+        let result = receiver.into_iter().try_for_each(|(message, flushed): (_, Option<mpsc::SyncSender<()>>)| {
+            write(message)?;
+            if let Some(flushed) = flushed { let _ = flushed.send(()); }
+            Ok(())
+        });
         let _ = finished.send(result);
     });
-    (sender, done)
+    (RecordingOutput(sender), done)
+}
+
+/// How long the picker waits at its end for the resident to take its last lines. The resident
+/// reads within 50 ms even with its menu open, so only a resident that has stopped reading
+/// altogether runs this out.
+const OUTPUT_DRAIN: Duration = Duration::from_secs(10);
+
+/// Read the resident's lines while the picker runs, and report each cancel request. Ends at
+/// end of input, at `quit`, at a line that is not the resident's, or when nobody listens.
+fn cancel_requests(input: impl io::BufRead, asked: &mpsc::Sender<()>) {
+    for line in input.lines() {
+        match line.as_deref().map(mdcap_proto::ToChild::decode) {
+            Ok(Ok(mdcap_proto::ToChild::Cancel)) => {
+                if asked.send(()).is_err() {
+                    return;
+                }
+            }
+            // A second capture line cannot be served by this child; it is ignored.
+            Ok(Ok(mdcap_proto::ToChild::Shot { .. })) => {}
+            _ => return,
+        }
+    }
 }
 
 fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
     let root = record_library(options)?;
     let (output, written) = recording_output(send);
-    let mut recorder =
-        recorder_client::Client::new(root, options.recorder_instance.clone(), output.clone());
+    let mut recorder = recorder_client::Client::new(
+        root.clone(),
+        options.recorder_instance.clone(),
+        output.clone(),
+    );
+    // The resident can ask a standby picker to cancel. Standard input is read for that only
+    // in standby: a direct start has no resident on the other end.
+    let cancel = options.standby.then(|| {
+        let (asked, requests) = mpsc::channel();
+        thread::spawn(move || cancel_requests(io::stdin().lock(), &asked));
+        requests
+    });
     let outcome = pick::run(
         pick::RunOptions {
             mode: options.mode.clone().unwrap_or(Mode::Record),
-            library: options.library.clone(),
+            library: root,
             light: options.light,
             script: options.script.clone(),
             stamp,
+            cancel,
         },
         &mut recorder,
     );
@@ -830,8 +946,22 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
     };
     drop(recorder);
     drop(output);
-    if let Ok(Err(error)) = written.recv_timeout(Duration::from_secs(2)) {
-        return Err(error.into());
+    match written.recv_timeout(OUTPUT_DRAIN) {
+        Ok(Err(error)) => return Err(error.into()),
+        Ok(Ok(())) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        // The resident has not taken the picker's last lines. Nothing more can be told to it
+        // through the pipe, so leave: the exit is what frees Record again. The recorder, if
+        // it took the Accept, owns its take and the resident already holds its identity.
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!(
+                "record picker: the resident did not read the last lines within {} s \
+                 (the pick {}); exiting",
+                OUTPUT_DRAIN.as_secs(),
+                if result.is_ok() { "had ended normally" } else { "had failed" }
+            );
+            warm_start::remove_live_markers();
+            std::process::exit(mdcap_proto::exit::FAILED);
+        }
     }
     result
 }
@@ -857,8 +987,9 @@ fn take(
     }
     let clock = Clock::new()?;
     let start = stamp.unwrap_or_else(|| clock.now());
+    let open_editor = options.after == Some(After::OpenEditor);
     let mut quiet = options.after == Some(After::Quiet);
-    let mut needs_overlay = !options.headless && (!quiet || *mode == Mode::Select);
+    let mut needs_overlay = !options.headless && (!(quiet || open_editor) || *mode == Mode::Select);
     let profile = std::env::var_os("MDCAP_PROFILE").is_some() && options.script.is_some();
     let begin_keys = clock.now();
     let early =
@@ -1089,7 +1220,7 @@ fn take(
         } else if *mode == Mode::LastRegion {
             aim.wants_last = true;
         }
-        if quiet && *mode == Mode::Window {
+        if (quiet || open_editor) && *mode == Mode::Window {
             aim.pick_window();
         }
         let (done, completed) = mpsc::channel();
@@ -1212,14 +1343,20 @@ fn take(
             let pick = if options.headless {
                 Pick {
                     action: Action::Save,
+                    user_cancel: false,
                     rect: Some(capture.rect),
                     rounded: None,
                     window: None,
                     repeat: None,
                     picture: live::PickedPicture::Key,
                 }
-            } else if quiet && (aim.selection.rect().is_some() || *mode == Mode::Window) {
+            } else if (quiet || open_editor && !needs_overlay)
+                && (aim.selection.rect().is_some() || *mode == Mode::Window)
+            {
                 let mut pick = quiet_pick(aim.selection.rect());
+                if open_editor && pick.rect.is_some() {
+                    pick.action = Action::Edit;
+                }
                 pick.rounded = aim.rounded;
                 pick.window = aim.window;
                 pick.repeat = aim.repeat.clone();
@@ -1270,6 +1407,7 @@ fn take(
                         },
                         scripts,
                         Interaction {
+                            open_editor,
                             completed: &completed,
                             previews: &previews,
                             deliveries: &deliveries,
@@ -1346,17 +1484,13 @@ fn take(
                     id: report.id.clone(),
                     outcome: report.outcome,
                 };
-                if options.after == Some(After::OpenEditor) {
-                    let encoded = done.encode();
-                    let mut stdout = io::stdout().lock();
-                    writeln!(
-                        stdout,
-                        "{}\tUsing the capture toolbar. Open editor is unavailable in M1.",
-                        encoded.trim_end_matches('\n')
-                    )?;
-                    stdout.flush()?;
-                } else {
-                    send(done)?;
+                send(done)?;
+                if report.outcome == Outcome::OpenedInEditor
+                    && !options.standby
+                    && options.script.is_none()
+                    && !options.headless
+                {
+                    open_screenshot(&root, &options, &report.id)?;
                 }
                 if options.script.is_some() {
                     eprintln!("done_before_fade=true");
@@ -1370,9 +1504,16 @@ fn take(
             {
                 drop(live_notice);
                 let draw = draw.get_or_insert_with(|| Draw::new(!options.light));
-                if let Err(error) =
+                let result =
                     quiet_thumbnail(draw, &aim, image, path, options.script.is_some(), clock)
-                {
+                        .and_then(|edit| {
+                            if edit {
+                                open_screenshot(&root, &options, &report.id)
+                            } else {
+                                Ok(())
+                            }
+                        });
+                if let Err(error) = result {
                     eprintln!("Quiet thumbnail: {error}");
                 }
             } else {
@@ -1389,6 +1530,7 @@ fn take(
 }
 
 struct Interaction<'a> {
+    open_editor: bool,
     completed: &'a Receiver<Result<Report, String>>,
     previews: &'a Receiver<hdr::Preview>,
     deliveries: &'a Receiver<(String, Instant)>,
@@ -1414,6 +1556,7 @@ fn interact(
     }: RunTime,
     scripts: Receiver<Result<script::Script, String>>,
     Interaction {
+        open_editor,
         completed,
         previews,
         deliveries,
@@ -1629,6 +1772,7 @@ fn interact(
             hint_until = Some(elapsed.saturating_add(850));
         }
         if let Some(action) = action {
+            let action = confirm_action(open_editor, event, action);
             if action == Action::Colour {
                 if !live.transparent()
                     && let Some(colour) = visible_pixel(overlay, aim, &picture, &live, aim.pointer)
@@ -1655,12 +1799,13 @@ fn interact(
                 "max_active_pump_gap_us={}",
                 max_pump_us.max(clock.us(last_pump, clock.now()))
             ));
-            let action = if quiet && action.uses_selection() {
+            let action = if quiet && action.uses_selection() && action != Action::Edit {
                 Action::Quiet
             } else {
                 action
             };
-            return Ok(picked(action, aim, &live, &outputs));
+            let by_user = user_cancel(action, event);
+            return Ok(picked(action, by_user, aim, &live, &outputs));
         }
         if quiet
             && aim.selection.rect().is_some()
@@ -1669,13 +1814,34 @@ fn interact(
                 Event::Up(..) | Event::Key(mdcap_capture::Key::Window | mdcap_capture::Key::Full)
             ) || scripted && events.as_ref().is_some_and(|e| e.is_empty()))
         {
-            return Ok(picked(Action::Quiet, aim, &live, &outputs));
+            return Ok(picked(Action::Quiet, false, aim, &live, &outputs));
         }
         paint(overlay, aim, draw, quiet, pressed, &picture, &live)?;
     }
 }
 
-fn picked(action: Action, aim: &Aim<'_>, live: &live::LiveAim, outputs: &[Rect]) -> Pick {
+fn confirm_action(open_editor: bool, event: Event, action: Action) -> Action {
+    if open_editor
+        && matches!(event, Event::Key(mdcap_capture::Key::Enter))
+        && action == Action::Copy
+    {
+        Action::Edit
+    } else {
+        action
+    }
+}
+
+fn needs_delivery_pixels(saving: bool, copying: bool, exact: bool) -> bool {
+    saving || copying || exact
+}
+
+fn picked(
+    action: Action,
+    user_cancel: bool,
+    aim: &Aim<'_>,
+    live: &live::LiveAim,
+    outputs: &[Rect],
+) -> Pick {
     let rect = if action.uses_selection() {
         aim.selection.rect()
     } else {
@@ -1691,6 +1857,7 @@ fn picked(action: Action, aim: &Aim<'_>, live: &live::LiveAim, outputs: &[Rect])
     );
     Pick {
         action,
+        user_cancel,
         rect,
         rounded: aim.rounded,
         window: aim.window,
@@ -1894,6 +2061,20 @@ fn show_notice(
     Ok(Some(LiveNotice { window, sprite }))
 }
 
+fn open_screenshot(root: &Path, options: &Options, id: &str) -> ResultBox<()> {
+    let id = mdcap_model::ids::CaptureId::parse(id).ok_or("Invalid screenshot ID")?;
+    let instance = options.recorder_instance.as_deref();
+    if options.standby {
+        return Ok(send(FromChild::Edit { id: id.to_text() })?);
+    }
+    let mut args = mdcap::standby::Role::LibraryEditor(id.to_text(), root.to_path_buf()).args();
+    if let Some(instance) = instance {
+        args.extend(["--instance".into(), instance.into()]);
+    }
+    mdcap::sys::child::start_role(&std::env::current_exe()?, &args)?;
+    Ok(())
+}
+
 fn quiet_thumbnail(
     draw: &mut Draw,
     aim: &Aim<'_>,
@@ -1901,7 +2082,7 @@ fn quiet_thumbnail(
     path: &Path,
     scripted: bool,
     clock: Clock,
-) -> ResultBox<()> {
+) -> ResultBox<bool> {
     use mdcap_model::overlay::{ThumbnailAction, ThumbnailGesture};
     let Some(display) = aim
         .displays
@@ -1909,11 +2090,11 @@ fn quiet_thumbnail(
         .find(|d| d.rect.contains(aim.pointer))
         .or_else(|| aim.displays.first())
     else {
-        return Ok(());
+        return Ok(false);
     };
     let bounds = mdcap_capture::work_area(display.rect);
     let Some(sprite) = draw.thumbnail(bounds, display.dpi, picture) else {
-        return Ok(());
+        return Ok(false);
     };
     let tile = Tile {
         rect: sprite.rect,
@@ -1964,7 +2145,7 @@ fn quiet_thumbnail(
         if let Some(action) = action {
             window.capture_pointer(false);
             match action {
-                ThumbnailAction::Edit => {} // The screenshot editor is still a stub.
+                ThumbnailAction::Edit => return Ok(true),
                 ThumbnailAction::Drag => {
                     let path = path.to_owned();
                     let (finished, wait) = mpsc::channel();
@@ -1983,13 +2164,12 @@ fn quiet_thumbnail(
                         }
                         next_event(Some(30))?;
                     }
-                    return Ok(());
+                    return Ok(false);
                 }
             }
-            break;
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn event_closed(event: Event) -> bool {
@@ -2765,17 +2945,7 @@ fn write_shot(
             Ok(request) => next = Some(request),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                break (
-                    Pick {
-                        action: Action::Cancel,
-                        rect: None,
-                        rounded: None,
-                        window: None,
-                        repeat: None,
-                        picture: live::PickedPicture::Key,
-                    },
-                    Instant::now(),
-                );
+                break (lost_pick(), Instant::now());
             }
         }
     };
@@ -2887,9 +3057,26 @@ fn write_shot(
             "{information} held={held_kind} {held_source} durable_ms={durable_ms} gpu_frame_ms={gpu_frame_ms:?} gpu_frame_us={gpu_frame_us:?} gpu_after_store_us={started:?} confirm_to_decision_ms={}",
             confirmed.elapsed().as_millis()
         );
+        if let Some(rounded) = rounded {
+            let r = rounded.frame;
+            provenance_update.push(format!(
+                "selection_rounding={},{},{},{},{}",
+                r.x, r.y, r.w, r.h, rounded.radius
+            ));
+        } else {
+            provenance_update.push("selection_rounding=none".into());
+        }
+        if let Some(pieces) = repeat {
+            let coverage = pieces
+                .iter()
+                .map(|r| format!("{},{},{},{}", r.x, r.y, r.w, r.h))
+                .collect::<Vec<_>>()
+                .join(";");
+            provenance_update.push(format!("selection_coverage={coverage}"));
+        }
         let copying = matches!(pick.action, Action::Copy | Action::Quiet) && !options.no_clipboard;
         let copying_file = pick.action == Action::CopyFile && !options.no_clipboard;
-        if saving || copying || exact.is_some() {
+        if needs_delivery_pixels(saving, copying, exact.is_some()) {
             fields.width = rect.w as u32;
             fields.height = rect.h as u32;
             let fallback;
@@ -3073,12 +3260,16 @@ fn write_shot(
                     " delivery_us={notified:?} enhancement_start_us={} ",
                     confirmed.elapsed().as_micros()
                 );
-                picture_source.push_str(&hdr::publish(
-                    stored,
-                    &png,
-                    exact,
-                    confirmed_picture.is_some(),
-                ));
+                let publication = hdr::publish(stored, &png, exact, confirmed_picture.is_some());
+                if confirmed_picture.is_none() {
+                    let asset = if publication.exact {
+                        "exact.png"
+                    } else {
+                        "unavailable"
+                    };
+                    provenance_update.push(format!("picture_file={asset}"));
+                }
+                picture_source.push_str(&publication.detail);
                 if options.script.is_some() && stored.directory.join("exact.png").is_file() {
                     mdcap_library::verify_image(&stored.directory.join("exact.png"), picture)?;
                 }
@@ -3086,9 +3277,11 @@ fn write_shot(
         }
     }
     if outcome != Outcome::Discarded {
-        if pick.action == Action::Cancel && pick.rect.is_none() {
-            provenance_update.push(mdcap_model::journal::EXPLICIT_UNUSED.into());
+        if final_rect.is_some() && failure.is_none() && pick.action == Action::Edit {
+            outcome = Outcome::OpenedInEditor;
         }
+        provenance_update
+            .extend(user_cancel_mark(pick.action, pick.user_cancel, final_rect).map(String::from));
         mdcap_library::finish(
             root,
             stored,
@@ -3163,6 +3356,31 @@ fn remove_uncommitted_exact(directory: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_editor_confirms_with_enter_and_reserves_clipboard_for_explicit_copy() {
+        use mdcap_capture::Key;
+        assert_eq!(
+            confirm_action(true, Event::Key(Key::Enter), Action::Copy),
+            Action::Edit
+        );
+        assert_eq!(
+            confirm_action(true, Event::Key(Key::Copy), Action::Copy),
+            Action::Copy
+        );
+        assert_eq!(
+            confirm_action(false, Event::Key(Key::Enter), Action::Copy),
+            Action::Copy
+        );
+    }
+
+    #[test]
+    fn gdi_edit_without_delivery_skips_the_png_pipeline() {
+        assert!(!needs_delivery_pixels(false, false, false));
+        assert!(needs_delivery_pixels(true, false, false));
+        assert!(needs_delivery_pixels(false, true, false));
+        assert!(needs_delivery_pixels(false, false, true));
+    }
 
     fn dummy_held_lease() -> HeldLease {
         let (read, _) = mpsc::channel();
@@ -3507,6 +3725,65 @@ mod tests {
     }
 
     #[test]
+    fn cancel_lines_from_the_resident_are_reported_until_input_ends() {
+        let cancel = mdcap_proto::ToChild::Cancel.encode();
+        let shot = mdcap_proto::ToChild::Shot {
+            mode: Mode::Record,
+            after: After::AsSetting,
+            hotkey_qpc: 1,
+        }
+        .encode();
+        let (asked, requests) = mpsc::channel();
+        cancel_requests(io::Cursor::new(format!("{cancel}{shot}{cancel}")), &asked);
+        assert_eq!(requests.try_iter().count(), 2);
+        // Quit, a line of another build, or nonsense ends the reading without a cancel.
+        for other in [
+            mdcap_proto::ToChild::Quit.encode(),
+            String::from("v1\tcancel\n"),
+            String::from("cancel\n"),
+        ] {
+            cancel_requests(io::Cursor::new(format!("{other}{cancel}")), &asked);
+            assert_eq!(requests.try_iter().count(), 0, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_published_line_is_confirmed_only_once_written_and_a_blocked_reader_times_it_out() {
+        let (release, blocked) = mpsc::channel::<()>();
+        let (sender, done) = recording_output(move |message| {
+            if matches!(message, FromChild::Visible { .. }) {
+                // A reader that holds the pipe open without draining it.
+                let _ = blocked.recv();
+            }
+            Ok(())
+        });
+        let line = FromChild::Diagnostic {
+            detail: "accepting".into(),
+        };
+        // An unblocked writer confirms at once.
+        sender
+            .publish(line.clone(), std::time::Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        // Behind a blocked write the confirmation never comes: the caller gets its deadline
+        // back and has not been held past it.
+        sender
+            .send(FromChild::Visible {
+                pixels_ms: 1,
+                visible_ms: 2,
+            })
+            .unwrap();
+        let started = std::time::Instant::now();
+        let error = sender
+            .publish(line, started + Duration::from_millis(80))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        release.send(()).unwrap();
+        drop(sender);
+        done.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+    }
+
+    #[test]
     fn live_worker_shutdown_is_bounded_and_joins_after_the_worker_releases() {
         let (release, wait) = mpsc::channel();
         let (entered, running) = mpsc::channel();
@@ -3719,6 +3996,51 @@ mod tests {
     }
 
     #[test]
+    fn only_the_users_own_cancel_marks_a_capture_as_cancelled() {
+        use mdcap_capture::{Key, Modifiers};
+        use mdcap_model::geom::Pt;
+        let at = Pt::new(1, 1);
+        let mark = |pick: &Pick| user_cancel_mark(pick.action, pick.user_cancel, None);
+        let cancel = |by_user: bool| Pick {
+            user_cancel: by_user,
+            ..lost_pick()
+        };
+        // The inputs with which a user closes the overlay.
+        for event in [
+            Event::Key(Key::Escape),
+            Event::Key(Key::Close),
+            Event::Right,
+            Event::Up(at, Modifiers::default()),
+        ] {
+            assert!(user_cancel(Action::Cancel, event), "{event:?}");
+            let pick = cancel(user_cancel(Action::Cancel, event));
+            assert_eq!(mark(&pick), Some(mdcap_library::USER_CANCEL));
+        }
+        // What is not the user: the overlay closing under them, a wake, a timer.
+        for event in [Event::Close, Event::Wake] {
+            assert!(!user_cancel(Action::Cancel, event), "{event:?}");
+        }
+        // The same inputs when they did something else than cancel.
+        for action in [
+            Action::Copy,
+            Action::Discard,
+            Action::DisplaysChanged,
+            Action::NoWindow,
+        ] {
+            assert!(!user_cancel(action, Event::Key(Key::Escape)), "{action:?}");
+        }
+        // The pick made up when the overlay or its input channel is lost ends the capture
+        // like a cancel and carries no mark; nor do the quiet and missed picks.
+        assert_eq!(lost_pick().action, Action::Cancel);
+        assert_eq!(mark(&lost_pick()), None);
+        assert_eq!(mark(&quiet_pick(None)), None);
+        assert_eq!(mark(&quiet_pick(Some(Rect::new(0, 0, 1, 1)))), None);
+        // A cancel that still left a selection to deliver is a use, not a cancel.
+        let left = Some(Rect::new(0, 0, 1, 1));
+        assert_eq!(user_cancel_mark(Action::Cancel, true, left), None);
+    }
+
+    #[test]
     fn a_quiet_window_miss_uses_the_explicit_failure_action() {
         let missed = quiet_pick(None);
         assert_eq!(missed.action, Action::NoWindow);
@@ -3777,9 +4099,43 @@ mod tests {
     }
 
     #[test]
-    fn recording_without_an_explicit_library_stops_before_capture() {
-        let error = record_library(&Options::default()).unwrap_err();
-        assert!(error.to_string().contains("explicit --library"));
+    fn production_recording_uses_the_per_user_library() {
+        let options = parse(vec!["--standby".into()]).unwrap();
+        assert_eq!(
+            record_library(&options).unwrap(),
+            mdcap_library::default_root().unwrap()
+        );
+    }
+
+    #[test]
+    fn standby_test_environment_cannot_change_the_recording_identity() {
+        let flags = "--no-clipboard --library test --folder exports --recorder-instance named";
+        let options = with_test_args(vec!["--standby".into()], flags).unwrap();
+        assert_eq!(options.library.as_deref(), Some(Path::new("test")));
+        assert!(record_library(&options).is_err());
+
+        let cli = "--standby --no-clipboard --library resident --folder resident-exports --recorder-instance resident";
+        let options = with_test_args(test_args(cli).unwrap(), flags).unwrap();
+        assert_eq!(record_library(&options).unwrap(), Path::new("resident"));
+        assert_eq!(options.recorder_instance.as_deref(), Some("resident"));
+    }
+
+    #[test]
+    fn isolated_recording_requires_a_library_and_recorder_instance() {
+        let mut options = Options {
+            no_clipboard: true,
+            ..Options::default()
+        };
+        assert!(record_library(&options).is_err());
+        options.library = Some(PathBuf::from("test library"));
+        assert!(record_library(&options).is_err());
+        options.recorder_instance = Some("isolated".into());
+        assert_eq!(
+            record_library(&options).unwrap(),
+            PathBuf::from("test library")
+        );
+        options.library = None;
+        assert!(record_library(&options).is_err());
     }
 
     #[test]

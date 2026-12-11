@@ -8,7 +8,7 @@ the [markdown-shared-rs](https://github.com/Kaan88/markdown-shared-rs) toolkit (
 this document adds beyond those choices were accepted as a whole on 2026-12-04; what was not
 selected is under [Future, maybe](#future-maybe) and is not designed here.
 
-**Status: draft 3, 2026-12-04, brought up to date with M1. The spikes have been run, and M1 is
+**M1 snapshot, draft 3, 2026-12-04. The spikes have been run, and M1 is
 built and works end to end:** the tray program `mdcap.exe` (icon, native menu, hotkeys, the
 standby child) and the `mdcap-app shot` capture child (GDI copy on the key, frozen overlay,
 rectangle, window with rounded corners and full screen, the loupe with `C` to copy the colour,
@@ -17,14 +17,26 @@ the toolbar with icon buttons for copy, save and close, `Shift+Esc` discard, las
 journal, the clipboard, the folder copy, the notice), with the durability order, the GPU step
 and the picture rebuild described below. **Not built yet:** every annotation tool, size
 presets, freeform, scrolling, "window alone", the pointer layer, Save as, pin, text
-recognition, Record, the main window and screenshot editor (the thumbnail click remains a stub).
-The recording editor plays with sound (the output device's clock leads the picture), seeks and trims one kept range (`cuts.txt`); export is not built yet. Unbuilt keys and menu items say
+recognition, the main library window and screenshot editor (the thumbnail click remains a stub).
+Tray **Record** and the configured recording hotkeys open the standby recording picker for
+region, window and display targets. Stop from the controls, tray or recording key publishes to
+the per-user library. Completion copies the clip to Videos and opens it in the trim editor.
+The recording editor plays with sound (the output device's clock leads the picture), seeks,
+saves one kept range (`cuts.txt`) and exports MP4. The default-instance route has a laptop
+acceptance stage in [Live batch](docs/live-batch.md#product-recording-route).
+Unbuilt keys and menu items say
 "not built yet". The pure crates are listed under
 [Crates](#crates). Statements about how Windows behaves that the
 spikes measured on the owner's PC say so and give the number; the others are still from
 documentation and experience. The spikes' results and what is left of them are under
 [Spikes](#spikes-what-must-be-proved-first). Pictures of the screens are in `mockups/out/`
 (drawn with the toolkit; stills, nothing takes input).
+
+**Main window status.** The tray opens one window per library and instance. The recent strip
+opens screenshots and recordings. The screenshot viewer supports zoom, pan, fit, Copy and Save
+As PNG, and opens from the quiet thumbnail and capture Edit actions. The recording pane plays
+with sound, seeks, saves one kept range (`cuts.txt`), and exports MP4. Annotation objects remain
+pending.
 
 **What the spikes changed.** The decisions below were taken on 2026-12-04 from the spike
 measurements; each is the owner's to overturn, and each says what it costs where it is described.
@@ -501,7 +513,7 @@ keeping a reference in view.
 1. `Win+Shift+R`: the same frozen overlay, in recording colours. Select a region, click a window
    (the recording then follows that window, even when it moves or is covered) or press `F` for a
    display.
-2. A bar under the selection: sound (off or system), frame rate (30, 60, 120,
+2. A bar under the selection: sound (off, system or application), frame rate (30, 60, 120,
    display), pointer on or off, and **Record**. V1 records H.264. Codec choices come after v1.
    The last choices are kept.
    `Enter` starts.
@@ -535,8 +547,10 @@ keeping a reference in view.
    Stop and Discard can interrupt checkpoint preparation. WGC holds its frame pool
    (about 190 MiB for three 4K FP16 buffers) and any visible capture border.
    **Discard** asks once.
-5. The tray icon is red with the time while recording.
-   If system sound is lost, the capture-excluded bar shows the warning. The tray reports it
+5. The tray icon is red with the time while recording. It stays red, with "recording status
+   unknown", for as long as the take may be alive, including after the tray was restarted or
+   lost contact with the recorder; the key and the tray item are then Stop for that take.
+   If requested sound is lost, the capture-excluded bar shows the warning. The tray reports it
    after capture admission closes.
 
 ### What is recorded
@@ -593,9 +607,39 @@ keeping a reference in view.
   decoders, which for these two come from the Windows AV1 and HEVC Video Extensions (Store
   packages; installed on the owner's PC, where both decoded fully). mdcap checks for them and says
   so when one is missing (rule 5); H.264 needs nothing extra.
-- **Sound:** the system's mix through WASAPI loopback in v1. Post-v1 adds one application's sound
-  (the recorded window's process and its children) through the per-process loopback Windows
-  offers since build 20348 (Microsoft's documentation also gives 20438 in one place; not tested). AAC in the MP4. A
+- **Sound:** WASAPI loopback captures the system mix or one application's process tree.
+  Application sound follows the selected window's process by default. The recorder also accepts
+  an explicit application selection by PID, creation time and executable path.
+  For a region, the application is the owner of the frontmost window that shows at the
+  region's centre when capture starts. The rule looks at that one point, front to back. A
+  window counts when it is shown, whether or not it accepts input (a window disabled by its
+  own modal dialog counts). A window with a window region counts only if the region contains
+  the point. Overlays that pass input through and fully transparent windows are looked
+  through. Where Windows cannot say whether a per-pixel-transparent window is solid at the
+  point, its own hit test decides, and if that does not confirm the window the choice ends
+  with no application: the window behind is never taken on a guess. Two kinds of window
+  cannot be decided at all and also end the choice: a topmost window composed without a
+  redirection surface (DirectComposition overlays, which take hits where they are
+  see-through; an always-on-top application window built the same way, such as a
+  browser's picture-in-picture, counts as its application's when it has a caption, can be
+  activated, is not a tool or layered window and the point is in its client area) and a packaged app's frame whose content process cannot be found. A window
+  of the shell process (the desktop, the taskbars and, usually, Explorer windows) means no
+  application either: most programs are started by the shell, so its process tree is not
+  one application. The choice runs on one lookup thread shared by all takes and has
+  500 ms; no application, or no answer in time, records silence with the reason. The
+  recording bar shows the chosen name. Application sound
+  uses the Windows process loopback API and follows the selected process: the sound of its
+  process tree is recorded up to the instant that process exits, and a child process that
+  outlives it is not recorded afterwards. Nothing about the application can end, shorten or
+  shift the audio track. If capture is unavailable, the process exits, or its packets cannot
+  be placed, the track continues as silence on the recording's clock to the final video
+  boundary and the bar and tray show the reason. While the process runs, a capture error
+  or a slow activation is retried (after 250 ms, doubling to 5 s); the bar says so and,
+  once sound is back, that it was interrupted. Only the exit is final. A change of the
+  default output device is such a case if Windows invalidates the capture; the application
+  itself keeps playing on the device it opened. Whether Windows does invalidate it is not
+  yet measured (live batch). Closing the recorded window
+  still follows the video target's Stop path. AAC in the MP4. A
   sound level mark on the bar shows that sound is arriving. Measured in S5 with two test tones:
   per-application loopback kept the other program's tone 76 dB down. Click timing varied by 0.3 to
   0.6 ms within a run; the fixed offset between the loopback stamps and the render clock was
@@ -622,6 +666,21 @@ keeping a reference in view.
   five-minute run on this PC's device (Sound BlasterX G6) drifted +0.016 ppm against QPC. Still
   unexplained: a 384-frame hole in the device position when a tone starts, and one step in the
   clock offset.
+- **Placing application sound.** Process loopback delivers 48 kHz stereo with QPC stamps and
+  no usable device positions, so it has its own, simpler model: a sample-position clock.
+  Output sample `k` is due at `gate + k / 48,000` on the recording's active timeline (a pause
+  moves the origin). Packets follow one another by frame count. A packet's stamp only gives
+  an error against that count. Errors within 10 ms are jitter or drift and are removed by
+  steering the resampler by at most 500 ppm, so one odd stamp never inserts or removes
+  sound. A shift (silence for a hole, a trim for an overlap) needs three stamped packets in a
+  row beyond 10 ms with the same sign, and the packets wait until it is decided, so sound
+  after a real hole is never written early. Stale stamps inside running sound take the same
+  vote. Independently of all packets, silence is written
+  up to the position the clock passed one delivery window (at least 200 ms) ago; a pause or
+  stop waits that same time for sound stamped before it. Stale,
+  overlapping and unstamped packets therefore cannot hold the track back: it always has the
+  recording's duration. If for a second more sound is dropped than placed, the recording
+  says that the application's sound is incomplete.
 - **Audio endpoint changes:** the recorder follows the Windows default render endpoint for
   the Console role, the same role used for initial capture. A dedicated MTA thread owns
   the loopback stream and its MMDevice and WASAPI session notification registrations.
@@ -725,28 +784,68 @@ The original recording stays in the library; an export is a new file.
   when its pixels are verified equal.
 - **Limits:** age (default 90 days) and total size (default 20 GB), whichever is reached first;
   cleaned oldest first, when the tool is idle. Starred captures are never cleaned. The shorter
-  one-day lifetime applies after an explicit cancel is durable in the journal. The limits and "clean now" are in Settings, with the
-  library's present size.
-- **Cleanup worker:** `mdcap-app clean [--library DIR]` loads the same retention settings as the
-  app. Each pass protects the five newest live IDs, the configured minimum age, starred captures,
-  unfinished recordings and captures with unsettled recovery offers or export work. Below the recorder's
-  start guard (1.5 GiB), the pass can apply an earlier size limit based on the free-space shortfall.
-  It uses the same eligibility checks for that work. The role gives a busy settings store up to
-  one second, then checks a five-second deadline between library operations and attempts up to 32
-  deletions. An outstanding filesystem call may finish after that deadline. A busy or invalid
-  settings store leaves the library alone and returns a diagnostic. Journal validation and the
-  date-tree inventory checkpoint their progress against the unchanged journal generation. A pass
-  measures allocation by file identity. It defers size cleanup if measurements span invocations.
-  Age uses the later of the journaled timestamp and the time encoded in the capture ID. The
-  library's `retention-clock` checkpoint compares wall time with elapsed system time. The first
-  pass and unexplained clock discontinuities defer age cleanup. After verifying the system clock,
-  a user can clear that checkpoint and let a pass establish a new baseline.
-- **Crash recovery:** retention flushes a `deleted` journal record with the directory identities
-  and a manifest of allowed member names and file identities before unlinking anything. It flushes
-  the parent before appending completion. Replay verifies the same directories and members, tolerates
-  missing members and reports replacements or unexpected files. Cleanup verifies the complete journal
-  first and reports that the library needs repair if any line or header is unverifiable. Repair
-  preserves valid intents, so replay can resume after repair. Exports are independent of retention.
+  one-day lifetime applies only to a screenshot the user cancelled themselves (Esc, right click,
+  the close button, Alt+F4): the overlay's pick carries where the cancel came from, and only a
+  user's own cancel writes `cancel=user` into the final `used` record and `meta.txt`. An overlay
+  or input channel that was lost, a crash and a recovery write no such line and the capture
+  lives as long as any other. The limits and "clean now" are in Settings, with the library's
+  present size.
+- **Cleanup worker:** `mdcap-app clean [--library DIR]`, the only code that deletes captures
+  the user did not ask to delete. Its one rule: **when anything is uncertain, the pass deletes
+  nothing more and says why.** A pass keeps no state from an earlier pass (no checkpoint, no
+  cache); it reads the whole journal and lists the whole library each time, and a library that
+  cannot be read within the pass's budget (60 s, at background priority) is not cleaned.
+  - *The whole pass is refused* when: a journal line is damaged, the header is missing or not
+    this version's, a record is of an unknown kind, an id is created twice, or the journal is
+    not one plain single-name file; the pending deletion intent cannot be read; any directory
+    under the library cannot be listed completely or is a link (it could hide a second folder
+    of a capture); the settings file gives any warning, holds an unknown or repeated name, or
+    is not this version's (a misspelt limit would otherwise become its default; a missing file
+    means the defaults); or the clock is not trusted. A refusal applies to age, size and
+    low-disk deletions and to finishing a pending deletion alike.
+  - *The clock* is trusted only while the wall clock agrees (within five minutes) with a
+    baseline in the library's `retention-clock` plus the system's elapsed time, and that
+    baseline has held for ten minutes within one run of the system. The first pass, a restart
+    and a stepped clock each record a new baseline and delete nothing. A clock behind the
+    newest capture or behind the last trusted time, or more than thirty days past it across a
+    restart, is refused without replacing the baseline, so repeating the pass cannot ratify
+    it; a person checks the clock and deletes `retention-clock`.
+  - *Protected:* the five newest captures, starred captures, captures younger than the minimum
+    age, unfinished recordings, recordings that still owe their export, and every capture
+    something in `tmp` is named for (being written, recording, recovery offer, export,
+    discard). Their files are never opened.
+  - *Ownership:* a folder is deleted only when it is the single directory in the whole library
+    named for the capture's id, at `YYYY\MM\DD\HHMMSS-<id>`; its `meta.txt` states the same
+    id, kind and time as the journal's checksummed `created` record and the same rectangle (for
+    a screenshot the `region=` committed in that record, so a capture from before that field
+    is never cleaned automatically); and every entry in it is a plain single-name file with
+    exactly a name mdcap's writers use for that kind. Otherwise the capture is kept and named
+    in the report, and the pass goes on with the others.
+  - *Size* is the allocated bytes of each distinct file identity. *Low disk* (below the
+    recorder's start guard, 1.5 GiB) deletes further eligible captures oldest first only when
+    a size limit is set, and asks for the free space again before each one.
+  - Every candidate is read again from disk and verified immediately before its deletion; a
+    pass deletes at most 64 captures.
+- **A deletion and its crash recovery:** the worker writes `retention-intent` (the directory
+  identities and, per member, the file identity, size, creation, last-write and change time)
+  and flushes it; appends the journal's `deleted` record under the shared journal lock, only
+  if the journal is still exactly the file that was verified, and flushes it; opens the folder
+  and each member still there, denying writers, and compares every one with the intent before
+  the first unlink; unlinks through those handles; flushes the parent; removes the intent. A
+  process killed anywhere leaves either an intent the journal never committed, which the next
+  pass drops (nothing was unlinked), or a committed one, which the next pass finishes with the
+  same comparison: missing members are tolerated, and a new, replaced or rewritten member
+  stops every further deletion until a person has looked. The two state files are published
+  by renaming a fresh temporary file over a name that is absent or a plain single-name file.
+- **Foreground work never waits for cleanup.** No role takes a lock, a lease or a file
+  operation on the cleaner's behalf. Every role but the cleaner creates one named event
+  (`mdcap_library::presence`) and holds it until its process ends; a standby screenshot child
+  creates it when its capture line arrives. The cleaner asks whether the event exists before
+  every operation and ends the pass when it does. It opens what it shares with other roles
+  (the library's directories, the journal) with full sharing and reads other captures by
+  attributes only; it holds the shared journal lock, taken with a try-lock, for one unflushed
+  append; it reads the settings without the settings lock. Exports are independent of
+  retention.
 
 ### The folder copy
 
@@ -906,6 +1005,57 @@ picture can be had as well.
 
 ### Main window
 
+The first slice ships the recent strip, screenshot viewer and recording trim pane. The library
+starts on the newest capture or an empty state. Open preserves the active selection in a running
+window. Explicit capture IDs select their row after a pending trim save succeeds. The screenshot
+viewer reads the committed SDR image or crops the durable original using the saved selection.
+Copy and Save As require a confirmed selection with current journal and geometry records.
+A capture's `created` record carries the original's whole rectangle (`region=x,y,w,h`, origin
+included) under the journal checksum. The viewer crops by that rectangle, refuses a `meta.txt`
+that disagrees with it, and checks it again immediately before each output. Whether a picture
+may be output is a state the viewer shows: a view-only picture has Copy and Save As disabled
+and the reason in its status line. View-only are an unused original (the whole desktop of a
+capture that was never confirmed, including a crash-recovered one), a crop taken by an earlier
+mdcap version whose desktop origin or corner geometry is not in the journal (decision of
+2026-12-11: these stay view-only; the status line says so and, when the journal's flat copy
+still exists, that the copy in its folder is unaffected), and a capture whose own `used` or
+`deleted` record is the damaged journal line. Nothing else in a damaged journal locks a capture:
+a line with no readable id, and a torn `starred`, `annotated`, `exported` or `finished` record,
+cannot change pixels, and a selection record lost without a trace is caught because the
+capture's `meta.txt` must agree with the journal's selection. The partial-history warning stays
+for the whole library, with **Repair library** beside "Recent". Repair is an explicit action,
+not a background compaction: it rewrites the user's journal, so it runs only when asked. Under
+the journal lock it removes exactly the unreadable lines (every other line is kept byte for
+byte, deleted ids included), checks that the result replays to the same captures, writes and
+verifies `journal-damaged-<time>.txt` as a copy of the journal as it was, and only then replaces
+`journal.txt` by an atomic rename.
+Save As asks before replacing a file, keeps the chosen name (a name that does not end in `.png`
+is refused), and stages its temporary file inside the library when the destination is on the
+same volume; a killed save on another volume is cleaned up at the next window start by the
+temporary file's recorded identity. Coming to the front re-reads the library only when the
+journal's length, time or file identity changed.
+At most two screenshot decodes run at once, counting thumbnails; an abandoned load stops
+between rows, and a load whose history entry was superseded is repeated from the current entry
+instead of being shown.
+One window serves a library and instance, found by the library directory's identity (its
+case-preserving canonical path on a volume without file ids). Launches and the window, and the
+window and the resident, must be the same build: a mismatch shows "mdcap was updated; restart
+it" instead of waiting. The window waits while the resident reports a capture (asking eight
+times a second for the first two seconds, then once a second), and at most five seconds for a
+resident that does not answer. The endpoint name is a fixed FNV-1a hash, the same in every
+build. A killed window's `main-window-<pid>.txt` is removed by the next window that starts.
+Its image-space transform is shared by the raster and future annotation objects. The grid, settings,
+annotation objects and crop-edit controls below describe later work. A repair stages its
+temporary files in the library's `tmp` directory (dead ones there are removed by file identity
+once a minute old), reuses the backup of an earlier failed attempt on the same journal, and
+never brings a capture back: a damaged deletion record is written again and the title bar says
+the capture stays deleted. Nor does it ever decide that a capture is not starred: a damaged
+`starred` record is read as a star (a star is what protects a capture from cleaning), the repair
+writes that star out, and the title bar says which captures are kept starred. Such a capture is still listed until then, so the repair first asks,
+naming the captures, and writes nothing without a yes; until the user agrees their files stay,
+because the library's cleaning removes only what the journal says is gone. The recorder's identity
+block is readable by the same user only and writable by nobody else.
+
 ```
 +--------------------------------------------------------------+
 | mdcap   [tools ........................]   [text][pin][save][copy] |
@@ -958,7 +1108,11 @@ about 2.5 MiB private with the icon registered, and 0 ms of processor time over 
 | `mdcap-app shot` | For one capture, then exits | The screen copy, the overlay, annotating in place, copy and save, the GPU step and the rebuild |
 | `mdcap-app ui` | Only while the main window is open | The main window: library, editor, trim, settings |
 | `mdcap-app record` | For one recording | Capture session, encoder, sound, muxer. Separate so that the interface dying cannot end a recording, and a driver fault in the encoder cannot take the resident program with it |
-| `mdcap-app codec` | On demand, exits when idle | WebP, AVIF and JPEG XL encoders, animated WebP, and recognition when wired to the overlay and editor. The only place third-party encoder code runs |
+| `mdcap-app codec` | On demand, exits after each job | WebP, lossy AVIF and JPEG XL encoders, animated WebP, later a recognition model |
+
+Codec jobs process the user's captures. The helper boundary provides crash and resource isolation.
+The helper runs with the calling user's access to files, environment and network. PNG and JPEG
+encode in the calling process.
 
 **The standby child.** Decision of 2026-12-04, from S1. The resident keeps one `mdcap-app shot`
 started and asleep on an event, with no window, device or bitmap yet; measured at about 1.5 MiB
@@ -977,6 +1131,60 @@ single process for all pins, started with the first pin and gone with the last (
 They talk over named pipes with a small framed protocol and shared memory for pixels, as the
 toolkit's `mdshared-md-engine` and its proto crate do. Every request has a time limit; a helper
 that does not answer is ended and started again.
+
+**One build, one protocol.** Decision of 2026-12-11: mixed versions are not supported. The two
+executables are installed and updated together (the installer holds a lock), so no role carries
+code for an older or newer peer. Every line between the resident, the capture helper and the
+recorder starts with one version token (`mdcap_proto::VERSION`: the wire revision, the package
+version and, in a release build, the commit the release script passes as `MDCAP_BUILD_ID`), and
+the window requests the app executable sends the resident end with it. A role that meets another
+build refuses the line and the user is told "mdcap was updated; restart it": by a tray notice
+from the resident (once per run), as the picker's failure, or in the main window's title bar.
+Nothing waits on a peer of another build: Record stays available (the capture helper is retried
+on the next key), a main window that cannot ask the resident is shown anyway, and a recorder of
+another build is left alone until it exits. The requests a second `mdcap.exe` sends (`--quit`,
+`--capture`, the menu) are not versioned, so a new copy can still ask an old resident to quit.
+
+**The outstanding take.** The resident keeps one value, `mdcap::take::Take`, for whatever recording
+may be alive, and every decision about the Record key, the tray's Record or Stop item and an
+editor that wants to open is made from it:
+
+| State | Meaning | Left by |
+|---|---|---|
+| `Idle` | Nothing is outstanding | A press that may start; a snapshot showing a take |
+| `Probing` | A press found a recorder process the resident has no snapshot of | The recorder's answer (the press becomes Stop or Start), or six seconds (a notice) |
+| `Picking` | The resident's picker is open; the recorder holds nothing durable for it | The picker's "accepting" line or a snapshot of its take; the picker ending |
+| `Live` | A take is, or may be, alive in a known recorder process | The take's terminal snapshot, a newer snapshot without it, or the recorder process ending |
+
+Record starts only from `Idle`, with no capture pending, and with either a current snapshot that
+shows the recorder at rest or no recorder process. Losing contact with the recorder does not leave
+`Live`: the tray stays red with "recording status unknown", the key and the menu still offer Stop
+for that take, and the resident asks the watcher to find the recorder again every five seconds and
+probes the recorder process every second. A Stop is addressed to its take (the key to the
+attempt, the menu to the exact selection it displayed) and handed to the watcher, which delivers
+it, proves it obsolete from a snapshot, or reports failure; a Stop pressed before the take can be
+named waits inside `Picking` or `Live`, cannot outlive that state, and becomes a notice after
+twelve seconds. A second press while the picker is open and has not armed also tells the picker to
+cancel, as Escape would (a `cancel` line on its standard input), so that press does not end in a
+notice with nothing recording. A Stop for a take whose recorder process was replaced by a newer
+one is obsolete at once. If a known recorder process stays alive without answering a Stop or a
+question, `Live` is marked unresponsive, the notice says so, and only then the tray menu offers
+**End recording**: after a confirmation the resident ends that process by its verified identity
+(process id, creation time and the configured app executable, checked on the handle it
+terminates), runs recording recovery once the process is gone (after a recovery run already under
+way has ended), and offers the recovered clip. The process is the one the watcher connected to in
+the attachment episode that went unanswered, or, when the pipe did not accept at all, the one the
+recorder publishes in a named shared-memory block beside its singleton (it disappears with the
+recorder, so it is never stale). A recorder is marked unresponsive only when the watcher has used
+up its whole retry budget, never because it is slow, and only if the exit probe still finds its
+process alive five seconds after it went silent: a recorder closes its pipe before it has left,
+so one that is merely exiting ends the take without any notice. With no process that can be verified, the
+notice says how to end the recorder in Task Manager instead. Editors that wait for the desktop
+are queued, not replaced, and started one at a time. An editor may open exactly when Record would
+start and the resident has no message box of its own open: a main window that came to the front
+then would cover a question the user has not answered, so it waits until the box is closed. The model reads no clock and
+does no I/O; it is tested against a simulated recorder whose snapshots and picker lines arrive
+late, reordered across the two channels, or never.
 
 ### Crates
 
@@ -1256,22 +1464,24 @@ the resident or the standby child used any processor time or grew.
 
 ### Resident cleanup hook
 
-Use `mdcap::sys::cleanup::launch(&mut slot, app, job, library)` on the resident thread once after
-startup recovery leaves the library idle and after a screenshot or recorder/completion chain
-finishes. The helper starts a detached, below-normal-priority child in the resident's single
-`Option<Child>` slot, using the resident's job and restricted pipe handles. Reap it on process
-exit, read its bounded diagnostic stream and clear the slot. Cancel it before dispatching a new
-capture to a standby `shot`. This works even if the worker exits between its journal intent and
-completion. A refused low-disk recording start can use the same idle hook after the recorder
-exits. The helper is ready for the resident event handlers to call.
+**Not wired yet.** The cleaner runs only when `mdcap-app clean` is started by hand. The
+launcher is ready: `mdcap::sys::cleanup::launch(&mut slot, app, job, library)` starts the role
+as a below-normal-priority child in the resident's single `Option<Child>` slot, in the
+resident's job, with restricted pipe handles; the resident reaps it on process exit, reads its
+few bounded lines and clears the slot. The intended calls, from events the resident already
+has and without an idle wakeup or linking the resident to the library:
 
-The editor/main window, recorder, screenshot, recovery and completion roles hold
-cross-process shared activity leases for their parsed library. The standby screenshot role
-acquires its lease on capture dispatch and holds it through its library writes. A live
-per-recording marker also prevents a pass for that library. The worker probes activity while
-scanning and acquires exclusive access only during each deletion transaction. It yields if
-activity or a journal write intervenes. Launch from the existing events, without adding an
-idle wakeup or linking the resident to the library.
+- once after startup recovery has left the library idle (this pass records the clock baseline
+  after a restart and deletes nothing);
+- after a screenshot or a recorder and completion chain has finished (a later pass in the same
+  run of the system is the one that deletes);
+- after a low-disk recording start was refused and the recorder has exited.
+
+Nothing the resident does is needed for safety. The cleaner yields by itself to every
+foreground role, including a standby child from its capture line on, so the resident need not
+cancel it before dispatching a capture; killing it at any point is also safe, because a
+deletion in progress is finished or dropped by the next pass. The pins process, once built,
+announces itself like every role and so holds cleanup back while pins exist.
 
 ## Budgets
 
@@ -1473,7 +1683,7 @@ All five were run on 2026-12-04; their reports are `spikes\s1-overlay\REPORT.md`
 |---|---|---|
 | M0 | The five spikes. **Done** apart from the hand checks listed in the Status column under [Spikes](#spikes-what-must-be-proved-first) | Deciding what stays in the design |
 | M1 | First, as its first proof: the HDR-original check behind the overlay (a float frame arrives on a still desktop, the overlay stays out of it, and what it costs). Then: the lean resident `mdcap.exe` with the standby `shot` child, tray with the native menu, hotkeys, the GDI-first frozen overlay, rectangle, window and full screen, copy and save, the library's journal, pictures on the clipboard, the notice pill. Built in M1 ahead of plan: the folder copy, the loupe, rounded window corners, `Shift+Esc`, last region, the quiet thumbnail and live mode | Daily screenshots instead of Snipping Tool |
-| M2 | Annotation on the overlay (baseline tools), the main window with strip and editor, re-editing, the folder copy, drag out, copy as file, path and link | Bug reports with arrows |
+| M2 | Main window, recent strip, screenshot viewer and recording trim/export are implemented. Baseline annotation, object re-editing and the remaining sharing actions follow. | Bug reports with arrows |
 | M3 | Recording of regions, windows and screens in H.264, with system sound, the bar, crash-safe files, and start/end trim and MP4 export. AV1 and HEVC are post-v1. | Bug clips |
 | M4 | Elements, freeform, presets, delay, pins, the pointer layer; redaction, steps, callouts, spotlight, magnifier, measure | The full overlay |
 | M5 | The helper: WebP, AVIF, JPEG XL, animated WebP. Text recognition, QR, sensitive text. HDR originals and HDR export. Scrolling capture | Everything decided so far |
@@ -1537,8 +1747,11 @@ Numbered so answers can refer to them. Each has the answer the design assumes un
 10. **Installer.** Assumed: a per-user installer and a portable zip, the toolkit's updater against
     GitHub releases.
 11. **Snipping Tool itself.** Assumed: left installed, its keys taken; an option restores them.
-12. **Sound in a region recording with "one application".** Which application: assumed, the one
-    owning most of the region when recording starts, shown on the bar and changeable there.
+12. **Sound in a region recording with "one application".** Decided: the owner of the window
+    under the region's centre when recording starts, shown on the bar (rule under "What is
+    recorded"). "Most of the region" was dropped: it needs the visible area of every window,
+    which Windows does not give for shaped and transparent windows. Changing it on the bar
+    comes with the application picker.
 13. **Pins across restarts.** Assumed: off.
 14. **Emoji or picture stickers** as an annotation. Assumed: no.
 15. **Copy as table** from recognised text. Assumed: later.

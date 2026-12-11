@@ -69,7 +69,11 @@ pub(super) struct Worker {
 }
 
 enum Input {
-    Effect(Selection, Effect),
+    Effect(
+        Selection,
+        Effect,
+        Option<mdcap_model::recording::ApplicationIdentity>,
+    ),
     Window(Selection, window::Notification),
     #[cfg(test)]
     FixtureWindow(Selection, Result<(), Reason>, bool),
@@ -153,6 +157,7 @@ impl Worker {
                     fixture_window: Ok(()),
                     window_canvas: None,
                     options: None,
+                    application: None,
                     admitted: false,
                     closed: None,
                     drops: RecordingDrops::default(),
@@ -169,6 +174,24 @@ impl Worker {
             thread: Some(thread),
             done,
         })
+    }
+
+    fn dispatch_with_application(
+        &self,
+        selection: Selection,
+        effect: Effect,
+        application: Option<mdcap_model::recording::ApplicationIdentity>,
+    ) -> Dispatch {
+        if self
+            .inputs
+            .send(Input::Effect(selection, effect, application))
+            .is_ok()
+        {
+            Dispatch::Pending
+        } else {
+            let reason = diagnostic("recording worker", "The worker has exited");
+            Dispatch::Done(Some(fail::effect_failure(effect, reason)))
+        }
     }
 
     #[cfg(test)]
@@ -236,12 +259,16 @@ fn fingerprintless_display_requires_unambiguous_bounds() {
 
 impl Effects for Worker {
     fn dispatch(&mut self, selection: Selection, effect: Effect) -> Dispatch {
-        if self.inputs.send(Input::Effect(selection, effect)).is_ok() {
-            Dispatch::Pending
-        } else {
-            let reason = diagnostic("recording worker", "The worker has exited");
-            Dispatch::Done(Some(fail::effect_failure(effect, reason)))
-        }
+        self.dispatch_with_application(selection, effect, None)
+    }
+
+    fn reserve_application(
+        &mut self,
+        selection: Selection,
+        effect: Effect,
+        application: &mdcap_model::recording::ApplicationIdentity,
+    ) -> Dispatch {
+        self.dispatch_with_application(selection, effect, Some(application.clone()))
     }
 
     fn validate(&self, command: &Command, status: &Status) -> Result<(), ControlError> {
@@ -268,6 +295,7 @@ struct Session {
     fixture_window: Result<(), Reason>,
     window_canvas: Option<(u32, u32)>,
     options: Option<Options>,
+    application: Option<mdcap_model::recording::ApplicationIdentity>,
     admitted: bool,
     closed: Option<CloseReport>,
     drops: RecordingDrops,
@@ -306,7 +334,10 @@ impl Session {
                     .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
             };
             match input {
-                Ok(Input::Effect(selection, effect)) => {
+                Ok(Input::Effect(selection, effect, application)) => {
+                    if matches!(effect, Effect::Reserve { .. }) {
+                        self.application = application;
+                    }
                     let mut notify = |event| send(&updates, selection, Some(event), false);
                     let result = guard(|| self.effect(selection, effect, &wake, &mut notify));
                     let event = match result {
@@ -680,6 +711,27 @@ impl Session {
             return Ok(());
         }
         let options = self.options.expect("accepted options");
+        // Nothing about the sound's target is resolved here: the capture verifies or
+        // chooses its process off this worker and reports the name and any reason.
+        use mdcap_model::recording::Sound;
+        let sound = match options.sound {
+            Sound::Off => None,
+            Sound::System => Some(audio::SoundSource::System),
+            Sound::Application(process) => Some(audio::SoundSource::Application {
+                process,
+                executable: self
+                    .application
+                    .as_ref()
+                    .filter(|application| application.process == process)
+                    .map(|application| application.executable.clone()),
+            }),
+            Sound::RegionApplication => {
+                let bounds = target.bounds;
+                Some(audio::SoundSource::Choose(Box::new(move || {
+                    region_application(bounds)
+                })))
+            }
+        };
         let prepared_window = match (&target.source, self.prepared_window.take()) {
             (PreparedSource::Window(_), Some(source)) => Some(source?),
             (PreparedSource::Window(window), None) => {
@@ -688,8 +740,14 @@ impl Session {
             }
             (PreparedSource::Display { .. }, _) => None,
         };
-        let mut pipeline =
-            Pipeline::prepare(target, options, recording, &self.hooks, prepared_window)?;
+        let mut pipeline = Pipeline::prepare(
+            target,
+            options,
+            sound,
+            recording,
+            &self.hooks,
+            prepared_window,
+        )?;
         if matches!(target.source, PreparedSource::Window(_)) {
             pipeline.set_paused_waker(pipeline_waker(wake.clone(), selection));
             pipeline.report_audio_warning(notify);
@@ -779,6 +837,21 @@ enum PreparedSource {
         capture: mdcap_media::Target,
     },
     Window(window::WindowTarget),
+}
+
+/// The application recorded with a region: the owner of the window under the region's
+/// centre (DESIGN.md, "What is recorded"). Runs on the capture's choice thread.
+fn region_application(
+    bounds: Rect,
+) -> Result<mdcap_model::recording::ApplicationIdentity, String> {
+    // Read before the desktop is looked at: a process created later only reuses a PID.
+    let snapshot = mdcap_audio::system_time();
+    let (window, pid) = mdcap_capture::recording_region_owner(bounds)?;
+    // The process handle is open while the window is asked again for its owner.
+    mdcap_audio::bind_application(pid, snapshot, || {
+        mdcap_capture::window_process_created(window, pid).is_some()
+    })
+    .map_err(|error| error.to_string())
 }
 
 impl PreparedTarget {

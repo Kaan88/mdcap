@@ -1,8 +1,14 @@
-//! The recording editor. Indexing and preview decoding run off the window thread.
+//! The library window and recording editor. Media loads and preview decoding run off the window thread.
 #[path = "ui/export.rs"]
 mod export;
+#[path = "ui/library.rs"]
+#[allow(unsafe_code)]
+mod library;
 #[path = "ui/playback.rs"]
 mod playback;
+#[path = "ui/reuse.rs"]
+#[allow(unsafe_code)]
+mod reuse;
 #[path = "ui/sound.rs"]
 mod sound;
 #[path = "ui/strip.rs"]
@@ -48,6 +54,77 @@ use trim::{Cuts, Frames, Handle, Range, Saver, Snapshot, Trim};
 thread_local! {
     static EDITOR_WORKERS: RefCell<Vec<JoinHandle<()>>> = const { RefCell::new(Vec::new()) };
     static SOUND_SHUTDOWN: RefCell<Option<(Receiver<()>, Instant)>> = const { RefCell::new(None) };
+}
+
+/// One line naming a capture for the repair's question.
+fn capture_line(capture: &mdcap_model::journal::Capture) -> String {
+    let kind = match capture.kind {
+        CaptureKind::Recording => "Recording",
+        _ => "Screenshot",
+    };
+    let name = [capture.title.trim(), capture.app.trim()]
+        .into_iter()
+        .find(|text| !text.is_empty())
+        .map_or_else(|| capture.id.to_text(), String::from);
+    format!("{kind}, {} x {}: {name}", capture.width, capture.height)
+}
+
+/// The question a repair asks before it keeps captures deleted.
+fn keep_deleted_question(deleted: &[mdcap_model::journal::Capture]) -> String {
+    const SHOWN: usize = 8;
+    let mut text = String::from(
+        "The damaged part of the library's journal includes the deletion of these captures, \
+         which the library still lists:\n\n",
+    );
+    for capture in deleted.iter().take(SHOWN) {
+        text.push_str("  ");
+        text.push_str(&capture_line(capture));
+        text.push('\n');
+    }
+    if deleted.len() > SHOWN {
+        text.push_str(&format!("  and {} more\n", deleted.len() - SHOWN));
+    }
+    text.push_str(
+        "\nRepairing completes their deletion: they leave the library. Without the repair \
+         nothing changes and they stay listed.\n\nRepair the library and delete them?",
+    );
+    text
+}
+
+/// Ask the user whether the repair may keep these captures deleted. Declined without asking
+/// when the window runs in the background (tests, scripted runs): nobody is there to agree.
+fn ask_keep_deleted(deleted: &[mdcap_model::journal::Capture]) -> bool {
+    let background = std::env::var(mdshared_ui::host::BACKGROUND_ENV).is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    if background {
+        return false;
+    }
+    reuse::ask_yes_no(&keep_deleted_question(deleted))
+}
+
+/// The Repair library action. One click repairs when nothing the user can see would change.
+/// If the repair would keep captures deleted that the library still lists, `ask` is shown
+/// them first, and only a yes lets the repair write anything.
+fn repair_with_consent(
+    root: &Path,
+    ask: impl FnOnce(&[mdcap_model::journal::Capture]) -> bool,
+) -> io::Result<mdcap_library::Repair> {
+    match mdcap_library::repair_journal(root, &[])? {
+        mdcap_library::Repair::Confirm { deleted } => {
+            if !ask(&deleted) {
+                return Ok(mdcap_library::Repair::Confirm { deleted });
+            }
+            let ids: Vec<_> = deleted.iter().map(|capture| capture.id).collect();
+            // If the journal changed while the question was open, this asks again by
+            // returning `Confirm`, and nothing is written.
+            mdcap_library::repair_journal(root, &ids)
+        }
+        done => Ok(done),
+    }
 }
 
 fn track_worker(worker: JoinHandle<()>) {
@@ -122,7 +199,8 @@ enum State {
     Loading { slow: bool },
     Ready(Clip),
     Unfinished,
-    Screenshot,
+    Empty,
+    Screenshot(Box<library::Viewer>),
     Error(String),
     DecoderMissing(Clip, String),
 }
@@ -136,8 +214,38 @@ impl State {
         false
     }
 }
+/// What a load produced, with the history entry it read.
+///
+/// The entry is the load's revision tag. When the window's snapshot holds a different entry
+/// for the same capture by the time the result arrives, the result describes a superseded
+/// state (a screenshot still being aimed, say) and is loaded again from the current entry
+/// instead of being shown, whether it is a picture or an error.
+struct Loaded {
+    state: State,
+    /// The snapshot entry the load was given, or the one it looked up itself.
+    entry: Option<mdcap_library::HistoryEntry>,
+}
+
 enum Msg {
-    Loaded(Box<State>),
+    /// The inbox has accepted requests to serve.
+    Open,
+    History(io::Result<mdcap_library::History>),
+    /// The Repair library action finished.
+    Repaired(Result<mdcap_library::Repair, String>),
+    /// A thumbnail batch's report: its id and the jobs it finished.
+    Thumbnails(
+        u64,
+        Vec<(
+            mdcap_library::HistoryEntry,
+            Option<mdshared_text::image::Image>,
+        )>,
+    ),
+    Item(u64, Box<Msg>),
+    ScreenshotOutput {
+        result: Result<String, String>,
+        stale: bool,
+    },
+    Loaded(Box<Loaded>),
     Preview(Reply),
     Thumb(Reply),
     ThumbStopped,
@@ -214,7 +322,29 @@ impl SaveProgress {
     }
 }
 struct Shell {
-    id: CaptureId,
+    id: Option<CaptureId>,
+    next_item: Option<CaptureId>,
+    generation: u64,
+    history: library::History,
+    pointer: (f32, f32),
+    endpoint_name: Option<String>,
+    endpoint: Option<reuse::Endpoint>,
+    /// Open requests accepted from later launches, shared with the endpoint's window.
+    inbox: reuse::Inbox,
+    instance: Option<String>,
+    selection_status: Option<reuse::SelectionStatus>,
+    /// The history entry the shown state was loaded from; `None` while nothing is loaded.
+    shown_from: Option<mdcap_library::HistoryEntry>,
+    /// The resident is another build: the window says so instead of waiting for it.
+    restart_notice: bool,
+    /// Since when the resident has existed without answering the admission question.
+    unanswered_since: Option<Instant>,
+    /// Since when the window has been kept hidden; sets how often the resident is asked.
+    deferred_since: Option<Instant>,
+    /// The Repair library action is running.
+    repairing: bool,
+    screenshot_output: bool,
+    output_error: Option<String>,
     root: io::Result<PathBuf>,
     state: State,
     pal: Palette,
@@ -290,15 +420,59 @@ fn read_movie<R: Read + Seek>(file: &mut R) -> io::Result<(Movie, Option<Fragmen
         Err(e) => Err(e),
     }
 }
+#[cfg(test)]
 fn load(root: &Path, id: CaptureId, cancel: Arc<AtomicBool>) -> State {
-    let result = (|| -> io::Result<State> {
+    load_entry(root, id, None, cancel).state
+}
+
+/// Load one capture for the pane. `entry` is the window's snapshot entry when it has one;
+/// without it the capture is looked up in the library. The entry that was read comes back
+/// with the state.
+fn load_entry(
+    root: &Path,
+    id: CaptureId,
+    entry: Option<mdcap_library::HistoryEntry>,
+    cancel: Arc<AtomicBool>,
+) -> Loaded {
+    let mut read = entry.clone();
+    let state = load_state(root, id, entry, cancel, &mut read)
+        .unwrap_or_else(|e| State::Error(format!("Cannot read this recording: {e}")));
+    Loaded { state, entry: read }
+}
+
+fn load_state(
+    root: &Path,
+    id: CaptureId,
+    entry: Option<mdcap_library::HistoryEntry>,
+    cancel: Arc<AtomicBool>,
+    read: &mut Option<mdcap_library::HistoryEntry>,
+) -> io::Result<State> {
+    {
         check_load(&cancel)?;
-        let Some(capture) = mdcap_library::capture_by_id(root, id)? else {
-            return Ok(State::Error("Recording not found in the library.".into()));
+        let entry = match entry {
+            Some(entry) => Some(entry),
+            None => mdcap_library::history_entry(root, id, || check_load(&cancel))?,
         };
+        let Some(entry) = entry else {
+            return Ok(State::Error("Capture not found in the library.".into()));
+        };
+        *read = Some(entry.clone());
         check_load(&cancel)?;
+        let capture = &entry.capture;
         if capture.kind == CaptureKind::Screenshot {
-            return Ok(State::Screenshot);
+            // A superseded load gives up here or between rows, so at most the gate's number
+            // of decodes hold pixels at once.
+            let Some(_permit) = library::DECODE_GATE.acquire(&cancel) else {
+                return Err(io::Error::other("Indexing cancelled"));
+            };
+            return Ok(
+                match mdcap_library::load_screenshot(&entry, &|| check_load(&cancel)) {
+                    Ok((image, source)) => {
+                        State::Screenshot(Box::new(library::Viewer::new(image, source)))
+                    }
+                    Err(error) => State::Error(format!("Screenshot unavailable: {error}")),
+                },
+            );
         }
         if capture.kind != CaptureKind::Recording {
             return Ok(State::Error("This capture is not a recording.".into()));
@@ -312,9 +486,7 @@ fn load(root: &Path, id: CaptureId, cancel: Arc<AtomicBool>) -> State {
             };
             Ok(state)
         };
-        let Some(path) =
-            mdcap_library::recording_clip_path(root, &capture, || check_load(&cancel))?
-        else {
+        let Some(path) = mdcap_library::recording_clip_for_entry(root, &entry)? else {
             return missing();
         };
         let file = match File::open(&path) {
@@ -395,12 +567,12 @@ fn load(root: &Path, id: CaptureId, cancel: Arc<AtomicBool>) -> State {
             boundaries,
             export_name,
         }))
-    })();
-    result.unwrap_or_else(|e| State::Error(format!("Cannot read this recording: {e}")))
+    }
 }
 
 const TICKS_PER_SECOND: f64 = 10_000_000.;
 const PRESENT: &str = "present video";
+const SHOW_WHEN_ADMITTED: &str = "show when capture is idle";
 const OPEN_DEADLINE: &str = "open recording deadline";
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const SAVE_DEADLINE: &str = "close after saving trim";
@@ -1100,11 +1272,32 @@ impl State {
 }
 
 impl Shell {
-    fn new(id: CaptureId, root: io::Result<PathBuf>, pal: Palette) -> Self {
+    fn new(id: impl Into<Option<CaptureId>>, root: io::Result<PathBuf>, pal: Palette) -> Self {
+        let id = id.into();
         Self {
             id,
+            next_item: None,
+            generation: 0,
+            history: library::History::default(),
+            pointer: (0., 0.),
+            endpoint_name: None,
+            endpoint: None,
+            inbox: reuse::Inbox::default(),
+            instance: None,
+            selection_status: None,
+            shown_from: None,
+            restart_notice: false,
+            unanswered_since: None,
+            deferred_since: None,
+            repairing: false,
+            screenshot_output: false,
+            output_error: None,
             root,
-            state: State::Loading { slow: false },
+            state: if id.is_some() {
+                State::Loading { slow: false }
+            } else {
+                State::Empty
+            },
             pal,
             hover: None,
             pressed: None,
@@ -1269,22 +1462,22 @@ impl Shell {
         let aspect = track
             .filter(|track| track.height > 0)
             .map_or(16. / 9., |track| track.width as f32 / track.height as f32);
+        let proxy = self.item_sender(cx);
+        let stopped = self.item_sender(cx);
         self.thumbs.advance(
             (strip_rect(w, h).w, aspect, cx.scale()),
             clip.duration,
             &clip.keys,
             || {
-                let proxy = cx.proxy();
-                let stopped = cx.proxy();
                 Worker::start_indexed(
                     clip.path.clone(),
                     Arc::clone(&clip.movie),
                     Arc::clone(&clip.keys),
                     move |reply| {
-                        proxy.send(Msg::Thumb(reply));
+                        proxy(Msg::Thumb(reply));
                     },
                     move || {
-                        stopped.send(Msg::ThumbStopped);
+                        stopped(Msg::ThumbStopped);
                     },
                 )
             },
@@ -1300,12 +1493,12 @@ impl Shell {
             if self.saver.is_none() {
                 let clip = self.state.clip().expect("an edited recording");
                 let dir = clip.path.parent().expect("recording folder").to_owned();
-                let proxy = cx.proxy();
+                let proxy = self.item_sender(cx);
                 self.saver = Some(Saver::start(
                     dir,
                     clip.cuts.clone(),
                     move |edit, result| {
-                        proxy.send(Msg::Saved(edit, result));
+                        proxy(Msg::Saved(edit, result));
                     },
                 )?);
             }
@@ -1331,6 +1524,9 @@ impl Shell {
     }
 
     fn allows_close(&mut self) -> bool {
+        if self.screenshot_output {
+            return false;
+        }
         if self.exporting.is_some() {
             self.export_note = Some("Export in progress. Wait for it to finish before closing.".into());
             false
@@ -1344,6 +1540,7 @@ impl Shell {
             cx.request_redraw_all();
             return;
         }
+        self.next_item = None;
         let was_waiting = self.closing.waiting_for_save(&self.save);
         self.pause_for_close(cx.now(), force_trim);
         cx.cancel_timer(PRESENT);
@@ -1375,10 +1572,21 @@ impl Shell {
     }
 
     fn close(&mut self, cx: &mut Cx<'_, Msg>) {
+        // From here later launches are refused and take over once this process is gone. A
+        // request accepted before this point is served instead of being lost with the window.
+        let accepted = self.inbox.close();
+        if !accepted.is_empty() {
+            self.serve_opens(cx, accepted);
+            return;
+        }
         self.retire_sound();
         self.transport.worker = None;
         self.thumbs.cancel();
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(batch) = &self.history.batch {
+            batch.cancel.store(true, Ordering::Relaxed);
+        }
+        self.endpoint.take();
         cx.hide_window();
         cx.exit();
     }
@@ -1561,10 +1769,28 @@ fn previous_playable_frame(frames: &Frames, at: i64, skipped: Option<(i64, i64)>
     Some(previous)
 }
 
-fn guarded_load(f: impl FnOnce() -> State) -> State {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
-        State::Error("The recording could not be opened because the indexing worker failed.".into())
+/// Run a load, turning a panic into an error for the entry the load was given.
+///
+/// The error carries `entry`, the load's revision tag. A result without it would look
+/// superseded to the window, which would load again, panic again and never stop.
+fn guarded_load(
+    entry: Option<mdcap_library::HistoryEntry>,
+    f: impl FnOnce() -> Loaded,
+) -> Loaded {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Loaded {
+        state: State::Error("The capture could not be opened because its loader failed.".into()),
+        entry,
     })
+}
+
+/// Run a Copy or Save As job, turning a panic into its failure. The window always gets a
+/// result, so its output state cannot stay busy for good.
+fn guarded_output(
+    what: &str,
+    f: impl FnOnce() -> (Result<String, String>, bool),
+) -> (Result<String, String>, bool) {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| (Err(format!("{what} failed unexpectedly")), false))
 }
 fn guarded_export<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
@@ -1624,7 +1850,7 @@ impl Shell {
         self.export_progress = 0;
         self.clear_export_result();
         self.export_range = Some(range);
-        let proxy = cx.proxy();
+        let proxy = self.item_sender(cx);
         std::thread::spawn(move || {
             let result = guarded_export(|| {
                 mdcap_library::recordings_folder().and_then(|folder| {
@@ -1639,12 +1865,12 @@ impl Shell {
                         resolved,
                         &cancel,
                         |p| {
-                            proxy.send(Msg::ExportProgress(p));
+                            proxy(Msg::ExportProgress(p));
                         },
                     )
                 })
             });
-            proxy.send(Msg::Exported(result.map_err(|e| e.to_string())));
+            proxy(Msg::Exported(result.map_err(|e| e.to_string())));
         });
         cx.request_redraw_all();
     }
@@ -1664,6 +1890,12 @@ impl Shell {
                 cx.request_redraw_all();
             }
             Event::PointerMove { x, y } => {
+                self.pointer = (x, y);
+                if let State::Screenshot(viewer) = &mut self.state
+                    && viewer.pan(library::Viewer::canvas(w, h), (x, y))
+                {
+                    cx.request_redraw_all();
+                }
                 if ready && self.grab.is_some() {
                     self.drag_handle(cx, strip_rect(w, h), x);
                 } else if ready && self.transport.slider.drag(timeline, x, y) {
@@ -1701,6 +1933,27 @@ impl Shell {
                     }
                 } else if self.closing.requested {
                     // Keep the close controls available while save and export finish.
+                } else if self.history.damaged != 0
+                    && library::History::repair_button().contains(x, y)
+                {
+                    self.repair_library(cx);
+                    cx.request_redraw_all();
+                } else if let Some(id) = self.history.hit(h, x, y) {
+                    self.select(cx, id);
+                } else if matches!(self.state, State::Screenshot(_)) {
+                    let canvas = library::Viewer::canvas(w, h);
+                    if let Some(tool) = library::Viewer::hit(w, x, y) {
+                        self.screenshot_tool(cx, tool, (canvas.cx(), canvas.cy()));
+                    } else if let State::Screenshot(viewer) = &mut self.state
+                        && canvas.contains(x, y)
+                    {
+                        if clicks == 2 {
+                            viewer.fit();
+                            cx.request_redraw_all();
+                        } else {
+                            viewer.drag(Some((x, y)));
+                        }
+                    }
                 } else if ready && export_rect(w).contains(x, y) {
                     self.export(cx);
                 } else if ready
@@ -1708,6 +1961,7 @@ impl Shell {
                     && self.save_error.is_none()
                     && self.note.is_none()
                     && self.exporting.is_none()
+                    && x >= library::WIDTH
                     && y >= h - 30.
                 {
                     let folder = self.export_folder.clone().unwrap();
@@ -1722,7 +1976,7 @@ impl Shell {
                 } else if ready && self.transport.duration > 0 && timeline.contains(x, y) {
                     self.transport.slider.press(timeline, x, y);
                     self.transport.seek_thumb(cx);
-                } else if ready && self.transport.duration > 0 {
+                } else if ready && self.transport.duration > 0 && self.trim_gestures_allowed() {
                     self.press_strip(cx, strip_rect(w, h), timeline, x, y);
                 }
             }
@@ -1741,6 +1995,8 @@ impl Shell {
                         }
                     }
                     cx.request_redraw_all();
+                } else if let State::Screenshot(viewer) = &mut self.state {
+                    viewer.drag(None);
                 } else if std::mem::take(&mut self.transport.play_pressed) && ready {
                     if play.contains(x, y) {
                         self.transport.toggle(cx);
@@ -1748,6 +2004,7 @@ impl Shell {
                     cx.request_redraw_all();
                 } else if self.grab.is_some() {
                     self.release_handle(cx);
+                    self.switch_if_saved(cx);
                 } else if self.transport.slider.release() {
                     if let Some(target) = self.transport.pending_seek.take() {
                         self.transport.seek(cx, target);
@@ -1756,6 +2013,54 @@ impl Shell {
                     }
                     cx.request_redraw_all();
                 }
+            }
+            Event::Wheel { dy, .. } if dy != 0. && !self.closing.requested => {
+                let (x, y) = self.pointer;
+                if x < library::WIDTH && y >= library::TOP {
+                    self.history.scroll(h, if dy > 0. { -1 } else { 1 });
+                    cx.request_redraw_all();
+                } else if let State::Screenshot(viewer) = &mut self.state {
+                    let canvas = library::Viewer::canvas(w, h);
+                    if canvas.contains(x, y) {
+                        viewer.zoom(canvas, (x, y), if dy > 0. { 1.25 } else { 0.8 });
+                        cx.request_redraw_all();
+                    }
+                }
+            }
+            Event::Key(k)
+                if !k.mods.ctrl
+                    && !k.mods.alt
+                    && !k.mods.shift
+                    && matches!(k.name, Some(KeyName::Up | KeyName::Down)) =>
+            {
+                let current = self
+                    .history
+                    .entries
+                    .iter()
+                    .position(|entry| Some(entry.capture.id) == self.id);
+                let index = match (current, k.name) {
+                    (Some(index), Some(KeyName::Up)) => index.saturating_sub(1),
+                    (Some(index), _) => index + 1,
+                    (None, _) => 0,
+                };
+                if let Some(entry) = self.history.entries.get(index) {
+                    self.select(cx, entry.capture.id);
+                }
+            }
+            Event::Key(k)
+                if k.mods.ctrl
+                    && !k.mods.alt
+                    && !k.repeat
+                    && matches!(self.state, State::Screenshot(_))
+                    && matches!(k.name, Some(KeyName::Char('c' | 's' | '0'))) =>
+            {
+                let tool = match k.name {
+                    Some(KeyName::Char('c')) => library::Tool::Copy,
+                    Some(KeyName::Char('s')) => library::Tool::Save,
+                    _ => library::Tool::Fit,
+                };
+                let canvas = library::Viewer::canvas(w, h);
+                self.screenshot_tool(cx, tool, (canvas.cx(), canvas.cy()));
             }
             Event::CloseRequested => self.request_close(cx),
             Event::Key(k)
@@ -1787,7 +2092,12 @@ impl Shell {
             {
                 self.transport.toggle(cx)
             }
-            Event::Key(k) if ready && !self.closing.requested && !k.mods.alt => {
+            Event::Key(k)
+                if ready
+                    && !self.closing.requested
+                    && !k.mods.alt
+                    && self.trim_gestures_allowed() =>
+            {
                 let plain = !k.mods.ctrl && !k.mods.shift;
                 // A handle in hand is not disturbed by the keyboard.
                 let free = self.grab.is_none();
@@ -1810,7 +2120,11 @@ impl Shell {
                 button: Button::Left,
             } => {
                 self.pressed = None;
+                if let State::Screenshot(viewer) = &mut self.state {
+                    viewer.drag(None);
+                }
                 self.release_handle(cx);
+                self.switch_if_saved(cx);
                 self.transport.play_pressed = false;
                 if self.transport.slider.release() {
                     self.transport.start_clock(cx);
@@ -1821,12 +2135,318 @@ impl Shell {
         }
     }
 }
-impl App for Shell {
-    type Message = Msg;
-    fn start(&mut self, cx: &mut Cx<'_, Msg>) {
-        cx.set_backdrop(Backdrop::Acrylic, &self.pal);
+impl Shell {
+    fn item_sender(&self, cx: &Cx<'_, Msg>) -> impl Fn(Msg) + use<> {
+        let generation = self.generation;
         let proxy = cx.proxy();
-        let id = self.id;
+        move |message| {
+            proxy.send(Msg::Item(generation, Box::new(message)));
+        }
+    }
+
+    fn refresh_history(&mut self, cx: &Cx<'_, Msg>) {
+        if self.history.reading {
+            self.history.refresh_requested = true;
+            return;
+        }
+        self.history.reading = true;
+        let proxy = cx.proxy();
+        let root = self
+            .root
+            .as_ref()
+            .map(Clone::clone)
+            .map_err(ToString::to_string);
+        track_worker(std::thread::spawn(move || {
+            let result = root
+                .map_err(io::Error::other)
+                .and_then(|root| mdcap_library::history(&root));
+            proxy.send(Msg::History(result));
+        }));
+    }
+
+    fn visible_thumbnails(&mut self, cx: &Cx<'_, Msg>) {
+        let Some((batch, cancel, jobs)) = self.history.next_batch(cx.size().1) else {
+            return;
+        };
+        /// Sends the batch's report when the worker ends, however it ends, so the window
+        /// always learns that the batch is over.
+        struct Report {
+            proxy: mdshared_ui::host::Proxy<Msg>,
+            batch: u64,
+            results: Vec<(
+                mdcap_library::HistoryEntry,
+                Option<mdshared_text::image::Image>,
+            )>,
+        }
+        impl Drop for Report {
+            fn drop(&mut self) {
+                let results = std::mem::take(&mut self.results);
+                self.proxy.send(Msg::Thumbnails(self.batch, results));
+            }
+        }
+        let report = Report {
+            proxy: cx.proxy(),
+            batch,
+            results: Vec::new(),
+        };
+        track_worker(std::thread::spawn(move || {
+            // The whole report moves into the worker: it is sent when the worker ends.
+            let mut report = report;
+            report.results = library::thumbnails(jobs, &cancel, |entry| {
+                library::thumbnail(entry, &library::DECODE_GATE, &cancel)
+            });
+        }));
+    }
+
+    fn trim_gestures_allowed(&self) -> bool {
+        self.next_item.is_none()
+    }
+
+    fn queue_selection(&mut self, id: CaptureId) -> bool {
+        if self.closing.requested {
+            return false;
+        }
+        if self.id == Some(id) && !matches!(self.state, State::Error(_) | State::Unfinished) {
+            self.next_item = None;
+            return false;
+        }
+        self.next_item = Some(id);
+        true
+    }
+
+    fn select(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
+        if !self.queue_selection(id) {
+            return;
+        }
+        self.release_handle(cx);
+        if self.exporting.is_some() {
+            self.export_note = Some("Switching captures after export finishes.".into());
+        }
+        if self.save.status == SaveStatus::Failed {
+            self.save_trim(cx);
+        }
+        self.switch_if_saved(cx);
+        cx.request_redraw_all();
+    }
+
+    fn take_ready_selection(&mut self) -> Option<CaptureId> {
+        if self.grab.is_some()
+            || self.save.status != SaveStatus::Saved
+            || self.screenshot_output
+            || self.closing.requested
+            || self.exporting.is_some()
+        {
+            return None;
+        }
+        self.next_item.take()
+    }
+
+    fn switch_if_saved(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(id) = self.take_ready_selection() else {
+            return;
+        };
+        self.retire_sound();
+        self.thumbs.cancel();
+        for timer in [PRESENT, OPEN_DEADLINE, SAVE_DEADLINE] {
+            cx.cancel_timer(timer);
+        }
+        self.transport = Transport::default();
+        self.thumbs = strip::Thumbs::default();
+        self.saver = None;
+        self.save = SaveProgress::default();
+        self.save_error = None;
+        self.note = None;
+        self.clear_export_result();
+        self.id = Some(id);
+        cx.set_title("mdcap");
+        self.history.reveal(cx.size().1, id);
+        self.visible_thumbnails(cx);
+        self.reload(cx, id);
+    }
+
+    fn reload(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
+        self.publish_selection(None);
+        self.cancel.store(true, Ordering::Relaxed);
+        self.generation += 1;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.state = State::Loading { slow: false };
+        self.start_load(cx, id);
+    }
+
+    fn publish_selection(&mut self, id: Option<CaptureId>) {
+        if let Some(status) = &mut self.selection_status
+            && let Err(error) = status.publish(id)
+        {
+            eprintln!("Cannot publish the main window selection: {error}");
+        }
+    }
+
+    /// The window's next step for the resident's answer at `now`. It keeps how long the
+    /// resident has gone unanswered and remembers a version mismatch for the notice.
+    fn admission_gate(
+        &mut self,
+        admission: reuse::Admission,
+        now: Instant,
+        hidden: bool,
+        background: bool,
+    ) -> reuse::Show {
+        let unanswered_for = if admission == reuse::Admission::Unanswered {
+            now.saturating_duration_since(*self.unanswered_since.get_or_insert(now))
+        } else {
+            self.unanswered_since = None;
+            Duration::ZERO
+        };
+        let gate = reuse::gate(admission, unanswered_for, hidden, background);
+        self.restart_notice |= gate.restart_notice;
+        if gate.show == reuse::Show::Defer {
+            self.deferred_since.get_or_insert(now);
+        } else {
+            self.deferred_since = None;
+        }
+        gate.show
+    }
+
+    /// When a deferred window asks the resident again.
+    fn next_admission_check(&self, admission: reuse::Admission, now: Instant) -> Instant {
+        let deferred_for = self
+            .deferred_since
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        now + reuse::defer_delay(admission, deferred_for)
+    }
+
+    /// Start the Repair library action: remove the journal's unreadable lines, keeping a
+    /// copy of the journal as it was. It is an explicit action because it rewrites the
+    /// user's journal; nothing does that unasked.
+    fn repair_library(&mut self, cx: &Cx<'_, Msg>) {
+        if self.repairing || self.history.damaged == 0 {
+            return;
+        }
+        let Ok(root) = self.root.as_ref().cloned() else {
+            return;
+        };
+        self.repairing = true;
+        self.history.error = Some("Repairing the library\u{2026}".into());
+        let proxy = cx.proxy();
+        track_worker(std::thread::spawn(move || {
+            let result =
+                std::panic::catch_unwind(|| repair_with_consent(&root, ask_keep_deleted))
+                    .unwrap_or_else(|_| Err(io::Error::other("the repair failed unexpectedly")))
+                    .map_err(|error| error.to_string());
+            proxy.send(Msg::Repaired(result));
+        }));
+    }
+
+    /// What the title bar says after a repair.
+    fn repair_note(result: &Result<mdcap_library::Repair, String>) -> Option<String> {
+        match result {
+            Ok(mdcap_library::Repair::Clean) => None,
+            Ok(mdcap_library::Repair::Confirm { deleted }) => Some(format!(
+                "The library was not repaired: the repair would delete {} and was not \
+                 confirmed. Nothing was changed.",
+                match deleted.len() {
+                    1 => String::from("1 capture"),
+                    n => format!("{n} captures"),
+                }
+            )),
+            Ok(mdcap_library::Repair::Repaired {
+                backup,
+                dropped,
+                kept_deleted,
+                kept_starred,
+            }) => {
+                // A damaged star is never read as "not starred": say that it was kept.
+                let starred = match kept_starred.len() {
+                    0 => String::new(),
+                    1 => String::from(" 1 capture whose star was damaged is kept starred."),
+                    n => format!(" {n} captures whose star was damaged are kept starred."),
+                };
+                // A damaged deletion is never undone by a repair: say that it was kept.
+                let deleted = match kept_deleted.len() {
+                    0 => String::new(),
+                    1 => String::from(" 1 capture whose deletion was damaged stays deleted."),
+                    n => format!(" {n} captures whose deletion was damaged stay deleted."),
+                };
+                Some(format!(
+                    "Library repaired: {dropped} damaged journal records removed.{deleted}{starred} \
+                     The journal as it was is kept as {}.",
+                    backup.file_name().unwrap_or_default().to_string_lossy()
+                ))
+            }
+            Err(error) => Some(format!("The library was not changed: {error}")),
+        }
+    }
+
+    fn show_when_admitted(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.closing.requested {
+            return;
+        }
+        let admission = reuse::admission(self.instance.as_deref());
+        let noticed = self.restart_notice;
+        match self.admission_gate(admission, cx.now(), cx.hidden(), cx.background()) {
+            reuse::Show::Defer => cx.timer_at(
+                SHOW_WHEN_ADMITTED,
+                self.next_admission_check(admission, cx.now()),
+            ),
+            reuse::Show::Reveal => cx.show_window(),
+            reuse::Show::Activate => reuse::activate(cx.window()),
+            reuse::Show::Stay => {}
+        }
+        if noticed != self.restart_notice {
+            cx.request_redraw_all();
+        }
+    }
+
+    /// The snapshot's entry for the selected capture.
+    fn current_entry(&self) -> Option<&mdcap_library::HistoryEntry> {
+        let id = self.id?;
+        self.history
+            .entries
+            .iter()
+            .find(|entry| entry.capture.id == id)
+    }
+
+    /// Whether a load that read `entry` is out of date: the snapshot now holds a different
+    /// entry for the selected capture.
+    fn superseded(&self, entry: Option<&mdcap_library::HistoryEntry>) -> bool {
+        self.history.has_snapshot
+            && self
+                .current_entry()
+                .is_some_and(|current| Some(current) != entry)
+    }
+
+    /// Bring the pane in line with a new snapshot or a finished output. A shown screenshot
+    /// whose journal state changed, and an error that was produced from an older entry, are
+    /// loaded again from the current entry. That load reads exactly the current entry, so it
+    /// is not repeated until the entry changes again.
+    fn reconcile_screenshot(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.screenshot_output || !self.history.has_snapshot {
+            return;
+        }
+        let Some(id) = self.id else { return };
+        let reload = match (&self.state, self.current_entry()) {
+            (State::Screenshot(_), None) => {
+                self.publish_selection(None);
+                self.shown_from = None;
+                self.state = State::Error("The screenshot was removed from the library.".into());
+                false
+            }
+            (State::Screenshot(viewer), Some(entry)) => !viewer.source.matches(entry),
+            (State::Error(_), Some(entry)) => {
+                entry.capture.kind == CaptureKind::Screenshot
+                    && self.shown_from.as_ref() != Some(entry)
+            }
+            _ => false,
+        };
+        if reload {
+            self.reload(cx, id);
+        }
+    }
+
+    fn start_load(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
+        self.shown_from = None;
+        let entry = self.current_entry().cloned();
+        let given = entry.clone();
+        let proxy = self.item_sender(cx);
         let root = self
             .root
             .as_ref()
@@ -1836,27 +2456,287 @@ impl App for Shell {
         // The worker owns only read-only inputs. Detach it so that stalled I/O cannot
         // keep the editor alive after close.
         let started = std::thread::Builder::new()
-            .name("recording index".into())
+            .name("capture open".into())
             .spawn(move || {
-                let state = guarded_load(|| match root {
-                    Ok(root) => load(&root, id, cancel),
-                    Err(e) => State::Error(format!("Cannot open the library: {e}")),
+                let loaded = guarded_load(given, || match root {
+                    Ok(root) => load_entry(&root, id, entry, cancel),
+                    Err(e) => Loaded {
+                        state: State::Error(format!("Cannot open the library: {e}")),
+                        entry: None,
+                    },
                 });
-                proxy.send(Msg::Loaded(Box::new(state)));
+                proxy(Msg::Loaded(Box::new(loaded)));
             });
         match started {
             Ok(worker) => {
                 track_worker(worker);
                 cx.timer_at(OPEN_DEADLINE, Instant::now() + OPEN_TIMEOUT);
             }
-            Err(e) => self.state = State::Error(format!("Cannot start recording indexing: {e}")),
+            Err(e) => self.state = State::Error(format!("Cannot start opening capture: {e}")),
         }
     }
+
+    /// Serve the open requests the inbox accepted: the latest named capture is selected and
+    /// the window comes up when capture allows.
+    fn serve_opens(&mut self, cx: &mut Cx<'_, Msg>, requests: Vec<Option<CaptureId>>) {
+        if requests.is_empty() || self.endpoint.is_none() {
+            return;
+        }
+        self.closing = CloseProgress::default();
+        cx.cancel_timer(SAVE_DEADLINE);
+        self.refresh_history(cx);
+        if let Some(id) = requests.into_iter().flatten().next_back() {
+            self.select(cx, id);
+        }
+        self.show_when_admitted(cx);
+    }
+
+    fn record_screenshot_output(&mut self, result: &Result<String, String>) {
+        self.screenshot_output = false;
+        self.output_error = result.as_ref().err().cloned();
+    }
+
+    fn screenshot_tool(&mut self, cx: &mut Cx<'_, Msg>, tool: library::Tool, at: (f32, f32)) {
+        use library::Tool;
+        let State::Screenshot(viewer) = &mut self.state else {
+            return;
+        };
+        let (w, h) = cx.size();
+        match tool {
+            Tool::Fit => viewer.fit(),
+            Tool::ZoomIn | Tool::ZoomOut => {
+                viewer.zoom(
+                    library::Viewer::canvas(w, h),
+                    at,
+                    if matches!(tool, Tool::ZoomIn) {
+                        1.25
+                    } else {
+                        0.8
+                    },
+                );
+            }
+            Tool::Copy | Tool::Save => {
+                // A view-only picture has no output: the buttons are drawn disabled and the
+                // reason is in the status line, so nothing is attempted.
+                if self.screenshot_output
+                    || matches!(viewer.output(), mdcap_library::Output::ViewOnly(_))
+                {
+                    return;
+                }
+                let image = Arc::clone(&viewer.image);
+                let source = viewer.source.clone();
+                let Ok(root) = self.root.as_ref().cloned() else {
+                    return;
+                };
+                let job = if matches!(tool, Tool::Save) {
+                    let Some((parent, id)) = reuse::hwnd(cx.window()).zip(self.id) else {
+                        return;
+                    };
+                    match library::choose_path(parent, id) {
+                        Ok(Some(chosen)) => Some(chosen),
+                        Ok(None) => return,
+                        Err(error) => {
+                            viewer.note = error.to_string();
+                            cx.request_redraw_all();
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                viewer.note = if job.is_some() {
+                    "Saving…"
+                } else {
+                    "Copying…"
+                }
+                .into();
+                self.screenshot_output = true;
+                self.output_error = None;
+                let proxy = self.item_sender(cx);
+                track_worker(std::thread::spawn(move || {
+                    let what = if job.is_some() { "Save" } else { "Copy" };
+                    let (result, stale) = guarded_output(what, move || {
+                        let verified = mdcap_library::verify_screenshot_output(&root, &source);
+                        let stale = verified.is_err();
+                        let result = verified
+                        .map_err(|error| match &job {
+                            Some((path, _)) => {
+                                format!("Save failed for {}: {error}", path.display())
+                            }
+                            None => format!("Copy failed: {error}"),
+                        })
+                        .and_then(|()| match job {
+                            Some((path, replace)) => library::save(&image, &path, &root, replace)
+                                .map(|()| {
+                                    format!(
+                                        "Saved {}",
+                                        path.file_name().unwrap_or_default().to_string_lossy()
+                                    )
+                                })
+                                .map_err(|error| {
+                                    format!("Save failed for {}: {error}", path.display())
+                                }),
+                            None => library::copy(&image)
+                                .map(|()| "Copied".into())
+                                .map_err(|error| format!("Copy failed: {error}")),
+                        });
+                        (result, stale)
+                    });
+                    proxy(Msg::ScreenshotOutput { result, stale });
+                }));
+            }
+        }
+        cx.request_redraw_all();
+    }
+}
+
+impl App for Shell {
+    type Message = Msg;
+    fn start(&mut self, cx: &mut Cx<'_, Msg>) {
+        cx.set_backdrop(Backdrop::Acrylic, &self.pal);
+        if let Some(name) = self.endpoint_name.take() {
+            match reuse::Endpoint::new(&name, cx.proxy(), self.inbox.clone()) {
+                Ok(endpoint) => self.endpoint = Some(endpoint),
+                Err(error) => {
+                    eprintln!("Cannot receive Open requests: {error}");
+                    cx.exit();
+                    return;
+                }
+            }
+        }
+        self.publish_selection(None);
+        if let Ok(root) = self.root.as_ref().cloned() {
+            // What a killed window or a killed Save As left behind, removed by identity.
+            track_worker(std::thread::spawn(move || {
+                reuse::sweep_stale_status(&root);
+                if let Err(error) = mdcap_library::sweep_save_as(&root) {
+                    eprintln!("Cannot sweep Save As leftovers: {error}");
+                }
+            }));
+        }
+        self.refresh_history(cx);
+        if let Some(id) = self.id {
+            self.start_load(cx, id);
+        } else {
+            self.state = State::Loading { slow: false };
+        }
+        // App::start returns directly to the host's first reveal. Check after
+        // preparing the window and starting the load workers.
+        if self.endpoint.is_some() {
+            let admission = reuse::admission(self.instance.as_deref());
+            let show = self.admission_gate(admission, cx.now(), true, cx.background());
+            if show == reuse::Show::Defer {
+                cx.hide_window();
+                cx.timer_at(
+                    SHOW_WHEN_ADMITTED,
+                    self.next_admission_check(admission, cx.now()),
+                );
+            }
+        }
+    }
+
     fn message(&mut self, cx: &mut Cx<'_, Msg>, msg: Msg) {
+        let msg = match msg {
+            Msg::Item(generation, msg) if generation == self.generation => *msg,
+            Msg::Item(..) => return,
+            msg => msg,
+        };
         let state = match msg {
-            Msg::Loaded(state) if matches!(self.state, State::Loading { .. }) => {
+            Msg::Open => {
+                let requests = self.inbox.take();
+                self.serve_opens(cx, requests);
+                return;
+            }
+            Msg::History(result) => {
+                self.history.reading = false;
+                if std::mem::take(&mut self.history.refresh_requested) {
+                    self.refresh_history(cx);
+                }
+                match result {
+                    Ok(history) => {
+                        self.history.replace(history.entries);
+                        self.history.stamp = history.stamp;
+                        self.history.damaged = history.damaged;
+                        if history.damaged != 0 && !self.repairing {
+                            self.history.error = Some(format!(
+                                "Library partially read. {} damaged journal records. Repair \
+                                 library removes them and keeps a copy of the journal.",
+                                history.damaged
+                            ));
+                        } else if history.damaged == 0
+                            && self
+                                .history
+                                .error
+                                .as_ref()
+                                .is_some_and(|error| !error.starts_with("Library repaired"))
+                        {
+                            self.history.error = None;
+                        }
+                        if let Some(id) = self.id {
+                            self.history.reveal(cx.size().1, id);
+                            self.reconcile_screenshot(cx);
+                        } else if let Some(first) = self.history.entries.first() {
+                            self.select(cx, first.capture.id);
+                        } else if let Some(error) = &self.history.error {
+                            self.state = State::Error(error.clone());
+                        } else {
+                            self.state = State::Empty;
+                        }
+                        self.visible_thumbnails(cx);
+                    }
+                    Err(error) if self.id.is_none() => {
+                        self.state = State::Error(format!("Cannot read the library: {error}"))
+                    }
+                    Err(error) => self.history.error = Some(format!("Cannot refresh: {error}")),
+                }
+                cx.request_redraw_all();
+                return;
+            }
+            Msg::Repaired(result) => {
+                self.repairing = false;
+                self.history.error = Self::repair_note(&result);
+                // The journal file was replaced: read it again whatever the stamp says.
+                self.refresh_history(cx);
+                cx.request_redraw_all();
+                return;
+            }
+            Msg::Thumbnails(batch, thumbnails) => {
+                if self.history.finish_batch(batch, thumbnails) {
+                    self.visible_thumbnails(cx);
+                    cx.request_redraw_all();
+                }
+                return;
+            }
+            Msg::ScreenshotOutput { result, stale } => {
+                self.record_screenshot_output(&result);
+                if stale {
+                    // The capture is no longer what was loaded. The refusal stays in the
+                    // title bar, and one fresh load decides what the capture is now: another
+                    // picture, a view-only one, or an error. It is not repeated.
+                    self.refresh_history(cx);
+                    if let Some(id) = self.id.filter(|_| matches!(self.state, State::Screenshot(_)))
+                    {
+                        self.reload(cx, id);
+                    }
+                } else if let State::Screenshot(viewer) = &mut self.state {
+                    viewer.note = result.unwrap_or_else(|error| error);
+                }
+                cx.request_redraw_all();
+                self.switch_if_saved(cx);
+                self.reconcile_screenshot(cx);
+                return;
+            }
+            Msg::Item(..) => return,
+            Msg::Loaded(loaded) if matches!(self.state, State::Loading { .. }) => {
+                if let Some(id) = self.id.filter(|_| self.superseded(loaded.entry.as_ref())) {
+                    // The result describes an entry the snapshot has moved past: load the
+                    // current one instead of showing it, picture or error alike.
+                    self.reload(cx, id);
+                    return;
+                }
                 cx.cancel_timer(OPEN_DEADLINE);
-                *state
+                self.shown_from = loaded.entry;
+                loaded.state
             }
             Msg::Loaded(_) => return,
             Msg::Preview(reply) => {
@@ -1902,6 +2782,7 @@ impl App for Shell {
                     }
                 }
                 self.finish_close_if_ready(cx);
+                self.switch_if_saved(cx);
                 cx.request_redraw_all();
                 return;
             }
@@ -1916,6 +2797,7 @@ impl App for Shell {
                     .take()
                     .is_some_and(|c| c.load(Ordering::Relaxed));
                 if self.export_range.take().is_none() {
+                    self.switch_if_saved(cx);
                     cx.request_redraw_all();
                     return;
                 }
@@ -1930,16 +2812,21 @@ impl App for Shell {
                     Err(_) if cancelled => self.export_note = Some("Export cancelled.".into()),
                     Err(e) => self.export_note = Some(format!("Export failed: {e}")),
                 }
+                self.switch_if_saved(cx);
                 cx.request_redraw_all();
                 return;
             }
         };
-        if matches!(state, State::Screenshot) {
-            eprintln!("screenshot editor not built yet");
-            self.request_close(cx);
-            return;
-        }
         self.state = state;
+        if matches!(
+            self.state,
+            State::Ready(_) | State::Screenshot(_) | State::DecoderMissing(..)
+        ) {
+            self.publish_selection(self.id);
+        }
+        if matches!(self.state, State::Screenshot(_)) {
+            cx.set_title("Screenshot - mdcap");
+        }
         if let State::Ready(clip) = &self.state {
             cx.set_title(&format!("{} - mdcap", clip.title));
             self.transport.duration = clip.duration;
@@ -1967,24 +2854,24 @@ impl App for Shell {
             let State::Ready(clip) = &self.state else {
                 return;
             };
-            let proxy = cx.proxy();
+            let proxy = self.item_sender(cx);
             match Worker::start_indexed(
                 clip.path.clone(),
                 Arc::clone(&clip.movie),
                 Arc::clone(&clip.keys),
                 move |reply| {
-                    proxy.send(Msg::Preview(reply));
+                    proxy(Msg::Preview(reply));
                 },
                 || {},
             ) {
                 Ok(worker) => {
                     self.transport.worker = Some(worker);
-                    let proxy = cx.proxy();
+                    let proxy = self.item_sender(cx);
                     match Sound::start(
                         clip.path.clone(),
                         Arc::clone(&clip.movie),
                         move |generation, result| {
-                            proxy.send(Msg::SoundStatus(generation, result));
+                            proxy(Msg::SoundStatus(generation, result));
                         },
                     ) {
                         Ok(sound) => self.transport.sound = sound,
@@ -2008,6 +2895,9 @@ impl App for Shell {
             self.transport.refresh(cx);
             self.kick_thumbs(cx);
         }
+        if name == SHOW_WHEN_ADMITTED {
+            self.show_when_admitted(cx);
+        }
         if name == OPEN_DEADLINE && self.state.note_slow_open() {
             cx.request_redraw_all();
         }
@@ -2019,7 +2909,19 @@ impl App for Shell {
         }
     }
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        // Coming to the front re-reads the library only when the journal changed since the
+        // snapshot: one stat instead of a replay and a walk of every capture directory.
+        if matches!(event, Event::Focus(true))
+            && !self.closing.requested
+            && !self.root.as_ref().is_ok_and(|root| {
+                self.history
+                    .unchanged(mdcap_library::journal_stamp(root))
+            })
+        {
+            self.refresh_history(cx);
+        }
         self.on_event(cx, event);
+        self.visible_thumbnails(cx);
         // Playing may have stopped: the strip's tiles go on.
         self.kick_thumbs(cx);
     }
@@ -2030,6 +2932,25 @@ impl App for Shell {
         let title = Rect::new(0., 0., w, chrome::TITLE_H);
         p.fill(title, pal.title);
         cx.frost(p, title);
+        let restart = self
+            .restart_notice
+            .then(|| mdcap_proto::RESTART_NOTICE.to_string());
+        if let Some(status) = self
+            .output_error
+            .as_ref()
+            .or(restart.as_ref())
+            .or(self.history.error.as_ref())
+        {
+            p.text(
+                Face::Ui,
+                12.,
+                100.,
+                title.cy(),
+                status,
+                pal.warn,
+                (w - 250.).max(0.),
+            );
+        }
         p.text(
             Face::Semibold,
             13.,
@@ -2058,26 +2979,39 @@ impl App for Shell {
         cx.set_maximize_button(Some(max));
         let row = Rect::new(0., chrome::TITLE_H, w, 44.);
         p.fill(row, pal.bar);
-        p.text(
-            Face::Semibold,
-            13.,
-            20.,
-            row.cy(),
-            "Recording",
-            pal.text,
-            120.,
-        );
-        p.text(
-            Face::Ui,
-            12.,
-            125.,
-            row.cy(),
-            self.state
-                .clip()
-                .map_or("Recording", |clip| clip.title.as_str()),
-            pal.muted,
-            w - 140.,
-        );
+        cx.frost(p, row);
+        p.text(Face::Semibold, 13., 16., row.cy(), "Recent", pal.text, 120.);
+        self.history.draw(p, &pal, h, self.id);
+        if self.history.damaged != 0 {
+            let button = library::History::repair_button();
+            p.rbox(button, 4., pal.field);
+            p.text_center(
+                Face::Ui,
+                11.,
+                button,
+                if self.repairing {
+                    "Repairing\u{2026}"
+                } else {
+                    "Repair library"
+                },
+                pal.warn,
+            );
+        }
+        if let State::Screenshot(viewer) = &self.state {
+            viewer.draw(p, &pal, w, h);
+            return;
+        }
+        if let Some(clip) = self.state.clip() {
+            p.text(
+                Face::Ui,
+                13.,
+                library::WIDTH + 24.,
+                row.cy(),
+                &clip.title,
+                pal.text,
+                (w - library::WIDTH - 152.).max(0.),
+            );
+        }
         if matches!(self.state, State::Ready(_)) {
             let export = export_rect(w);
             p.frame(export, 6., pal.bar, pal.line);
@@ -2093,7 +3027,11 @@ impl App for Shell {
                 pal.text,
             );
         }
-        let preview = preview_rect(w, h);
+        let preview = if self.state.clip().is_some() {
+            preview_rect(w, h)
+        } else {
+            library::Viewer::canvas(w, h).inset(12.)
+        };
         draw_preview(
             p,
             &pal,
@@ -2304,6 +3242,8 @@ impl Shell {
     fn footer_status(&self) -> Option<String> {
         if let Some(error) = &self.save_error {
             Some(error.clone())
+        } else if self.next_item.is_some() && self.save.status == SaveStatus::Saving {
+            Some("Saving trim before switching…".into())
         } else if self.closing.waiting_for_save(&self.save) {
             Some("Saving trim before closing…".into())
         } else if let Some(cancel) = &self.exporting {
@@ -2354,8 +3294,13 @@ impl Shell {
 fn transport_rects(w: f32, h: f32) -> (Rect, Rect, Rect) {
     let y = h - 63.;
     (
-        Rect::new(24., y, 66., 34.),
-        Rect::new(105., y, (w - 286.).max(0.), 34.),
+        Rect::new(library::WIDTH + 24., y, 66., 34.),
+        Rect::new(
+            library::WIDTH + 105.,
+            y,
+            (w - library::WIDTH - 286.).max(0.),
+            34.,
+        ),
         Rect::new(w - 168., y, 144., 34.),
     )
 }
@@ -2363,9 +3308,9 @@ fn transport_rects(w: f32, h: f32) -> (Rect, Rect, Rect) {
 fn preview_rect(w: f32, h: f32) -> Rect {
     let top = chrome::TITLE_H + 44.;
     Rect::new(
-        24.,
+        library::WIDTH + 24.,
         top + 24.,
-        (w - 48.).max(0.),
+        (w - library::WIDTH - 48.).max(0.),
         (h - top - BOTTOM).max(0.),
     )
 }
@@ -2390,14 +3335,18 @@ fn draw_preview(
     }
     p.fill(preview, pal.page);
     let (message, detail) = match state {
-        State::Loading { slow: false } => ("Opening recording".to_string(), String::new()),
-        State::Loading { slow: true } => ("Still opening recording…".to_string(), String::new()),
+        State::Loading { slow: false } => ("Opening capture".to_string(), String::new()),
+        State::Loading { slow: true } => ("Still opening capture…".to_string(), String::new()),
         State::Unfinished => (
             "Recording unavailable".to_string(),
             "This recording is still being recorded or waiting for recovery.".to_string(),
         ),
-        State::Screenshot => ("Screenshot editor not built yet".to_string(), String::new()),
-        State::Error(e) => ("Recording unavailable".to_string(), e.clone()),
+        State::Empty => (
+            "No captures yet".to_string(),
+            "Take a screenshot to start your library.".into(),
+        ),
+        State::Screenshot(_) => return,
+        State::Error(e) => ("Capture unavailable".to_string(), e.clone()),
         State::DecoderMissing(_, e) => ("Playback unavailable".to_string(), e.clone()),
         State::Ready(_) => ("Loading preview".to_string(), String::new()),
     };
@@ -2448,47 +3397,51 @@ impl Drop for Shell {
             cancel.store(true, Ordering::Relaxed);
         }
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(batch) = &self.history.batch {
+            batch.cancel.store(true, Ordering::Relaxed);
+        }
     }
 }
-fn open_args(args: &[OsString]) -> Option<(CaptureId, Option<PathBuf>, Option<&str>)> {
-    let (flag, id, library, instance) = match args {
-        [flag, id] => (flag, id, None, None),
-        [flag, id, option, dir] if option == "--library" => (flag, id, Some(PathBuf::from(dir)), None),
-        [flag, id, option, dir, named, instance] if option == "--library" && named == "--instance" => {
-            let instance = instance.to_str().filter(|name| mdcap::args::valid_instance(name))?;
-            (flag, id, Some(PathBuf::from(dir)), Some(instance))
-        }
-        _ => return None,
+pub fn run(args: Vec<OsString>) -> i32 {
+    let Some(open) = reuse::Open::parse(&args) else {
+        return mdcap_proto::exit::BAD_ARGUMENTS;
     };
-    if flag != "--open" {
-        return None;
-    }
-    Some((CaptureId::parse(id.to_str()?)?, library, instance))
-}
-pub fn run(args: Vec<OsString>) -> ! {
-    let Some((id, library, instance)) = open_args(&args) else {
-        exit(mdcap_proto::exit::BAD_ARGUMENTS);
-    };
-    let root = library.map_or_else(mdcap_library::default_root, Ok);
-    let _activity = match root
-        .as_ref()
-        .ok()
-        .map(|root| mdcap_library::retention::protect(root))
-    {
-        Some(Ok(activity)) => Some(activity),
-        Some(Err(error)) => {
-            eprintln!("Cannot protect editor library: {error}");
-            exit(mdcap_proto::exit::FAILED);
-        }
-        None => None,
+    let root = open
+        .library
+        .map_or_else(mdcap_library::default_root, Ok)
+        .and_then(|root| {
+            std::fs::create_dir_all(&root)?;
+            root.canonicalize()
+        });
+    let launch = match &root {
+        Ok(root) => match reuse::rendezvous(root, open.instance, open.id) {
+            Ok(reuse::Launch::Forwarded) => return mdcap_proto::exit::OK,
+            Ok(launch) => Some(launch),
+            Err(error) => {
+                reuse::notify(&error);
+                return mdcap_proto::exit::FAILED;
+            }
+        },
+        Err(_) => None,
     };
     let dark = platform::system_is_dark();
-    let shell = Shell::new(id, root, if dark { DARK } else { LIGHT });
-    let title = instance.map_or_else(|| "mdcap".into(), |name| format!("mdcap ({name})"));
-    let status = match host::run(
+    let mut shell = Shell::new(open.id, root, if dark { DARK } else { LIGHT });
+    shell.instance = open.instance.map(str::to_owned);
+    if let Some(reuse::Launch::Host { name, .. }) = &launch {
+        shell.endpoint_name = Some(name.clone());
+        shell.selection_status = shell
+            .root
+            .as_ref()
+            .ok()
+            .and_then(|root| reuse::SelectionStatus::new(root).ok());
+    }
+    let title = open
+        .instance
+        .map_or_else(|| "mdcap".into(), |name| format!("mdcap ({name})"));
+    match host::run(
         Config::new(&title)
-            .size(1000., 700.)
-            .min_size(480., 320.)
+            .size(1120., 740.)
+            .min_size(560., 360.)
             .dark(dark)
             .background_from_env(),
         shell,
@@ -2498,13 +3451,148 @@ pub fn run(args: Vec<OsString>) -> ! {
             eprintln!("Window: {e}");
             mdcap_proto::exit::FAILED
         }
-    };
-    exit(status)
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_switch_blocks_new_trim_gestures_and_waits_for_the_active_drag_save() {
+        let current = CaptureId::new(2, 0);
+        let next = CaptureId::new(3, 0);
+        let mut shell = Shell::new(current, Ok(PathBuf::new()), LIGHT);
+        shell.save.status = SaveStatus::Saving;
+        shell.save.edit = 1;
+        assert!(shell.queue_selection(next));
+        assert!(!shell.trim_gestures_allowed());
+        shell.grab = Some(HandleGrab {
+            handle: Handle::Start,
+            pointer: 0.,
+            edge: 0,
+        });
+        assert!(shell.save.acknowledge(1, &Ok(())));
+        assert_eq!(shell.take_ready_selection(), None);
+        shell.grab = None;
+        shell.save.status = SaveStatus::Saving;
+        shell.save.edit = 2;
+        assert_eq!(shell.take_ready_selection(), None);
+        assert!(!shell.save.acknowledge(1, &Ok(())));
+        assert!(shell.save.acknowledge(2, &Ok(())));
+        assert_eq!(shell.take_ready_selection(), Some(next));
+    }
+
+    #[test]
+    fn a_later_open_replaces_the_pending_id_while_export_and_trim_are_busy() {
+        let mut shell = Shell::new(CaptureId::new(2, 0), Ok(PathBuf::new()), LIGHT);
+        let first = CaptureId::new(3, 0);
+        let latest = CaptureId::new(4, 0);
+        shell.exporting = Some(Arc::new(AtomicBool::new(false)));
+        assert!(shell.queue_selection(first));
+        assert!(shell.queue_selection(latest));
+        assert_eq!(shell.take_ready_selection(), None);
+        shell.exporting = None;
+        shell.save.status = SaveStatus::Saving;
+        assert_eq!(shell.take_ready_selection(), None);
+        shell.save.status = SaveStatus::Saved;
+        assert_eq!(shell.take_ready_selection(), Some(latest));
+    }
+
+    #[test]
+    fn screenshot_save_failure_survives_a_queued_switch() {
+        let mut shell = Shell::new(CaptureId::new(2, 0), Ok(PathBuf::new()), LIGHT);
+        shell.screenshot_output = true;
+        let next = CaptureId::new(4, 0);
+        shell.queue_selection(next);
+        assert_eq!(shell.take_ready_selection(), None);
+        let error = "Save failed for existing.png: file exists";
+        shell.record_screenshot_output(&Err(error.into()));
+        assert_eq!(shell.take_ready_selection(), Some(next));
+        shell.clear_export_result();
+        assert_eq!(shell.output_error.as_deref(), Some(error));
+    }
+
+    fn history_entry(id: CaptureId, used: bool) -> mdcap_library::HistoryEntry {
+        let mut capture = mdcap_model::journal::Capture::new(id, 1, CaptureKind::Screenshot);
+        capture.used = used;
+        mdcap_library::HistoryEntry {
+            capture,
+            directory: None,
+            journal_uncertain: false,
+        }
+    }
+
+    #[test]
+    fn a_load_result_from_a_superseded_entry_is_never_shown() {
+        let id = CaptureId::new(2, 0);
+        let mut shell = Shell::new(id, Ok(PathBuf::new()), LIGHT);
+        let aiming = history_entry(id, false);
+        let confirmed = history_entry(id, true);
+        // Before any snapshot there is nothing to compare with: the result stands.
+        assert!(!shell.superseded(Some(&aiming)));
+        assert!(!shell.superseded(None));
+        // Edit opened the capture while it was being aimed; the snapshot then learns the
+        // confirmed entry while that load still runs.
+        shell.history.replace(vec![confirmed.clone()]);
+        assert!(shell.superseded(Some(&aiming)));
+        // A load that looked the capture up itself and found nothing is just as stale.
+        assert!(shell.superseded(None));
+        // The reload reads the current entry, so its result, error or not, is shown.
+        assert!(!shell.superseded(Some(&confirmed)));
+        // A capture the snapshot does not list has no newer entry to prefer.
+        shell.history.replace(Vec::new());
+        assert!(!shell.superseded(Some(&aiming)));
+    }
+
+    #[test]
+    fn a_silent_resident_delays_the_window_for_a_bounded_time_only() {
+        use reuse::{Admission, Show};
+        let mut shell = Shell::new(None, Ok(PathBuf::new()), LIGHT);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(shell.admission_gate(Admission::Unanswered, at(0), true, false), Show::Defer);
+        assert_eq!(
+            shell.admission_gate(Admission::Unanswered, at(4_000), true, false),
+            Show::Defer
+        );
+        // An answer in between starts the count again.
+        assert_eq!(shell.admission_gate(Admission::Busy, at(4_500), true, false), Show::Defer);
+        assert_eq!(
+            shell.admission_gate(Admission::Unanswered, at(5_500), true, false),
+            Show::Defer
+        );
+        assert_eq!(
+            shell.admission_gate(Admission::Unanswered, at(10_400), true, false),
+            Show::Defer
+        );
+        assert_eq!(
+            shell.admission_gate(Admission::Unanswered, at(10_500), true, false),
+            Show::Reveal
+        );
+        assert!(!shell.restart_notice);
+        // A resident that says a capture is active is believed for as long as it says so.
+        assert_eq!(
+            shell.admission_gate(Admission::Busy, at(3_600_000), true, false),
+            Show::Defer
+        );
+    }
+
+    #[test]
+    fn a_resident_of_another_build_shows_the_window_with_the_restart_notice() {
+        use reuse::{Admission, Show};
+        let mut shell = Shell::new(None, Ok(PathBuf::new()), LIGHT);
+        let now = Instant::now();
+        assert_eq!(
+            shell.admission_gate(Admission::VersionMismatch, now, true, false),
+            Show::Reveal
+        );
+        assert!(shell.restart_notice);
+        // The notice stays for the life of the window.
+        assert_eq!(shell.admission_gate(Admission::Admit, now, false, false), Show::Activate);
+        assert!(shell.restart_notice);
+    }
+
     fn editor_playing_sound(now: Instant) -> Shell {
         let mut shell = Shell::new(CaptureId::new(0, 0), Ok(PathBuf::new()), LIGHT);
         let transport = &mut shell.transport;
@@ -4187,6 +5275,35 @@ pub(crate) mod tests {
             ));
         }
     }
+    #[test]
+    fn a_selection_uses_its_resolved_recording_entry_without_replaying_the_journal() {
+        let fixture = Fixture::new();
+        let id = CaptureId::new(12, 0);
+        fixture.add(
+            id,
+            include_bytes!("../../mdcap-mux/tests/fixtures/no-pause-56930bc.progressive.mp4"),
+        );
+        let entry = mdcap_library::history(&fixture.0)
+            .unwrap()
+            .entries
+            .remove(0);
+        std::fs::remove_file(fixture.0.join("journal.txt")).unwrap();
+        assert!(matches!(
+            load_entry(
+                &fixture.0,
+                id,
+                Some(entry),
+                Arc::new(AtomicBool::new(false))
+            )
+            .state,
+            State::Ready(_)
+        ));
+        assert!(matches!(
+            load(&fixture.0, id, Arc::new(AtomicBool::new(false))),
+            State::Error(_)
+        ));
+    }
+
     fn ready(f: &Fixture, id: CaptureId) -> Clip {
         match load(&f.0, id, Arc::new(AtomicBool::new(false))) {
             State::Ready(clip) => clip,
@@ -4465,28 +5582,6 @@ pub(crate) mod tests {
         ));
     }
     #[test]
-    fn open_accepts_an_explicit_library() {
-        let id = CaptureId::new(42, 0);
-        let args = [
-            "--open".into(),
-            id.to_string().into(),
-            "--library".into(),
-            "custom library".into(),
-        ];
-        assert_eq!(
-            open_args(&args),
-            Some((id, Some(PathBuf::from("custom library")), None))
-        );
-        assert_eq!(open_args(&args[..2]), Some((id, None, None)));
-        let named = [args.as_slice(), &["--instance".into(), "live-editor".into()]].concat();
-        assert_eq!(
-            open_args(&named),
-            Some((id, Some(PathBuf::from("custom library")), Some("live-editor")))
-        );
-        assert!(open_args(&[&args[..2], &named[4..]].concat()).is_none());
-        assert_eq!(open_args(&args[..3]), None);
-    }
-    #[test]
     fn unverified_clip_with_part_waits_for_recovery() {
         let f = Fixture::new();
         let id = CaptureId::new(42, 0);
@@ -4608,7 +5703,7 @@ pub(crate) mod tests {
         assert!(mdcap_library::recording_clip(&f.0, shot).unwrap().is_none());
         assert!(matches!(
             load(&f.0, shot, Arc::new(AtomicBool::new(false))),
-            State::Screenshot
+            State::Error(_)
         ));
         let recording = CaptureId::new(41, 0);
         f.add(recording, b"");
@@ -4663,11 +5758,202 @@ pub(crate) mod tests {
         assert!(cancel.load(Ordering::Relaxed));
     }
     #[test]
-    fn worker_panic_becomes_error() {
-        assert!(matches!(
-            guarded_load(|| panic!("test panic")),
-            State::Error(_)
+    fn a_loader_panic_is_an_error_for_its_entry_and_is_not_loaded_again() {
+        let id = CaptureId::new(2, 0);
+        let mut shell = Shell::new(id, Ok(PathBuf::new()), LIGHT);
+        let entry = history_entry(id, true);
+        shell.history.replace(vec![entry.clone()]);
+        let loaded = guarded_load(Some(entry), || panic!("test panic"));
+        assert!(matches!(loaded.state, State::Error(_)));
+        // The window sees the error as the answer for the current entry. Without the entry
+        // it would look superseded and be loaded again, forever.
+        assert!(!shell.superseded(loaded.entry.as_ref()));
+        assert!(shell.superseded(None));
+    }
+
+    #[test]
+    fn an_output_worker_panic_ends_the_output_with_a_failure() {
+        let mut shell = Shell::new(CaptureId::new(2, 0), Ok(PathBuf::new()), LIGHT);
+        shell.screenshot_output = true;
+        let (result, stale) = guarded_output("Save", || panic!("test panic"));
+        assert!(!stale);
+        assert_eq!(result.as_ref().unwrap_err(), "Save failed unexpectedly");
+        shell.record_screenshot_output(&result);
+        assert!(!shell.screenshot_output);
+        assert_eq!(shell.output_error.as_deref(), Some("Save failed unexpectedly"));
+    }
+
+    #[test]
+    fn a_window_hidden_by_a_recording_asks_once_a_second_after_the_first_two() {
+        use reuse::{Admission, Show};
+        let mut shell = Shell::new(None, Ok(PathBuf::new()), LIGHT);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut asked = 0;
+        let mut now = at(0);
+        // One minute of recording.
+        while now < at(60_000) {
+            assert_eq!(shell.admission_gate(Admission::Busy, now, true, false), Show::Defer);
+            asked += 1;
+            now = shell.next_admission_check(Admission::Busy, now);
+        }
+        assert!(asked <= 16 + 59, "asked {asked} times in a minute");
+        // The recording ends: the window comes up at the next question, and a later
+        // deferral starts quick again.
+        assert_eq!(shell.admission_gate(Admission::Admit, now, true, false), Show::Reveal);
+        assert_eq!(shell.admission_gate(Admission::Busy, now, true, false), Show::Defer);
+        assert_eq!(
+            shell.next_admission_check(Admission::Busy, now),
+            now + Duration::from_millis(125)
+        );
+    }
+
+    fn capture(n: u64, title: &str) -> mdcap_model::journal::Capture {
+        let mut capture = mdcap_model::journal::Capture::new(
+            CaptureId::new(n, 0),
+            n,
+            CaptureKind::Screenshot,
+        );
+        capture.title = title.into();
+        capture.width = 3;
+        capture.height = 2;
+        capture
+    }
+
+    #[test]
+    fn a_repair_that_would_delete_a_listed_capture_asks_first_and_one_that_would_not_does_not() {
+        use mdcap_library::Repair;
+        use mdcap_model::journal::{self, Record};
+        let library = |tag: &str, torn_deletion: bool| {
+            let root = std::env::temp_dir().join(format!(
+                "mdcap-repair-consent-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let created = |n: u64| {
+                journal::encode(&Record::Created {
+                    id: CaptureId::new(n, 0),
+                    time_ms: n,
+                    kind: CaptureKind::Screenshot,
+                    width: 3,
+                    height: 2,
+                    app: String::new(),
+                    title: format!("shot {n}"),
+                    taken: "gdi-sdr".into(),
+                    extra: vec![],
+                })
+            };
+            let damage = if torn_deletion {
+                format!("deleted\t{}\t\n", CaptureId::new(1, 0).to_text())
+            } else {
+                String::from("garbage\n")
+            };
+            let text = format!("{}{}{}{damage}", journal::header(), created(1), created(2));
+            std::fs::write(root.join("journal.txt"), &text).unwrap();
+            (root, text)
+        };
+        // Ordinary damage: one click, nobody is asked.
+        let (root, _) = library("plain", false);
+        let done = repair_with_consent(&root, |_| panic!("asked without need")).unwrap();
+        assert!(matches!(done, Repair::Repaired { dropped: 1, .. }));
+        // A damaged deletion: the user is shown the capture. No leaves everything as it was.
+        let (root, text) = library("declined", true);
+        let mut shown = Vec::new();
+        let declined = repair_with_consent(&root, |deleted| {
+            shown = deleted.to_vec();
+            false
+        })
+        .unwrap();
+        assert!(matches!(declined, Repair::Confirm { .. }));
+        assert_eq!(shown.len(), 1);
+        assert_eq!(capture_line(&shown[0]), "Screenshot, 3 x 2: shot 1");
+        assert_eq!(std::fs::read_to_string(root.join("journal.txt")).unwrap(), text);
+        // Yes repairs and keeps it deleted.
+        let agreed = repair_with_consent(&root, |_| true).unwrap();
+        let Repair::Repaired { kept_deleted, .. } = agreed else {
+            panic!("the confirmed repair did not run");
+        };
+        assert_eq!(kept_deleted, [CaptureId::new(1, 0)]);
+        // The Repair action on a library whose star record is damaged: one click, and the
+        // capture is still starred afterwards, which the title bar says.
+        let root = std::env::temp_dir().join(format!(
+            "mdcap-repair-consent-star-{}",
+            std::process::id()
         ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let created = journal::encode(&Record::Created {
+            id: CaptureId::new(1, 0),
+            time_ms: 1,
+            kind: CaptureKind::Screenshot,
+            width: 3,
+            height: 2,
+            app: String::new(),
+            title: String::from("starred shot"),
+            taken: "gdi-sdr".into(),
+            extra: vec![],
+        });
+        std::fs::write(
+            root.join("journal.txt"),
+            format!(
+                "{}{created}starred\t{}\ttrue\t00\n",
+                journal::header(),
+                CaptureId::new(1, 0).to_text()
+            ),
+        )
+        .unwrap();
+        let done = repair_with_consent(&root, |_| panic!("a star needs no question"));
+        let note = Shell::repair_note(&done.as_ref().map(Clone::clone).map_err(|e| e.to_string()));
+        let Ok(Repair::Repaired { kept_starred, .. }) = done else {
+            panic!("the repair did not run");
+        };
+        assert_eq!(kept_starred, [CaptureId::new(1, 0)]);
+        assert!(
+            note.unwrap()
+                .contains("1 capture whose star was damaged is kept starred.")
+        );
+        let after = journal::replay(&std::fs::read_to_string(root.join("journal.txt")).unwrap());
+        assert_eq!(after.damaged, 0);
+        assert!(after.captures[0].starred, "Repair left a damaged star unstarred");
+        // The question lists what it is about and says what No means.
+        let many: Vec<_> = (1..=11).map(|n| capture(n, "")).collect();
+        let question = keep_deleted_question(&many);
+        assert!(question.contains("and 3 more"));
+        assert!(question.contains(&CaptureId::new(1, 0).to_text()));
+        assert!(question.contains("Without the repair nothing changes"));
+    }
+
+    #[test]
+    fn the_repair_result_is_told_in_the_title_bar() {
+        use mdcap_library::Repair;
+        assert_eq!(Shell::repair_note(&Ok(Repair::Clean)), None);
+        let note = Shell::repair_note(&Ok(Repair::Repaired {
+            backup: PathBuf::from("C:\\lib\\journal-damaged-7.txt"),
+            dropped: 2,
+            kept_deleted: vec![],
+            kept_starred: vec![],
+        }))
+        .unwrap();
+        assert!(!note.contains("deleted") && !note.contains("starred"));
+        let kept = Shell::repair_note(&Ok(Repair::Repaired {
+            backup: PathBuf::from("C:\\lib\\journal-damaged-7.txt"),
+            dropped: 2,
+            kept_deleted: vec![CaptureId::new(1, 0)],
+            kept_starred: vec![CaptureId::new(2, 0), CaptureId::new(3, 0)],
+        }))
+        .unwrap();
+        assert!(kept.contains("2 captures whose star was damaged are kept starred."));
+        assert!(kept.contains("1 capture whose deletion was damaged stays deleted."));
+        assert!(note.starts_with("Library repaired: 2 damaged journal records removed."));
+        assert!(note.contains("journal-damaged-7.txt") && !note.contains("C:\\lib"));
+        let declined = Shell::repair_note(&Ok(Repair::Confirm {
+            deleted: vec![capture(1, "a.png"), capture(2, "b.png")],
+        }))
+        .unwrap();
+        assert!(declined.contains("would delete 2 captures") && declined.contains("Nothing was changed"));
+        let note = Shell::repair_note(&Err("locked".into())).unwrap();
+        assert_eq!(note, "The library was not changed: locked");
     }
     #[test]
     fn non_format_io_error_is_not_retried_as_fragmented() {

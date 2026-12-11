@@ -10,6 +10,7 @@
 use mdcap_model::keytable::{After, Mode};
 
 use crate::keys::RowState;
+use crate::take::RecordAction;
 
 /// What a menu item asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +29,8 @@ pub enum Command {
     StopRecording,
     /// Pause or resume the current recording.
     ToggleRecording,
+    /// End a recorder process that is alive but does not answer.
+    EndRecording,
     /// Open the main window (not built yet; the item is disabled).
     Open,
     /// Let go of every hotkey, or take them again.
@@ -51,6 +54,7 @@ impl Command {
             Command::Record => 104,
             Command::StopRecording => 110,
             Command::ToggleRecording => 111,
+            Command::EndRecording => 112,
             Command::Open => 105,
             Command::PauseHotkeys => 106,
             Command::TakeWindowsKeys => 107,
@@ -70,6 +74,7 @@ impl Command {
             Command::Record,
             Command::StopRecording,
             Command::ToggleRecording,
+            Command::EndRecording,
             Command::Open,
             Command::PauseHotkeys,
             Command::TakeWindowsKeys,
@@ -88,9 +93,7 @@ impl Command {
             Command::CaptureWindow => Some((Mode::Window, After::AsSetting)),
             Command::CaptureScreen => Some((Mode::Display, After::AsSetting)),
             Command::CaptureDelayed => Some((Mode::SelectAfterDelay(5), After::AsSetting)),
-            Command::Record if crate::recording::RECORD_START_ENABLED => {
-                Some((Mode::Record, After::AsSetting))
-            }
+            Command::Record => Some((Mode::Record, After::AsSetting)),
             _ => None,
         }
     }
@@ -128,8 +131,7 @@ pub const RECOVERED_MENU_BASE: u32 = 0x7000;
 /// What the menu depends on.
 pub struct MenuState<'a> {
     pub recording_toggle: Option<mdcap_proto::recording::DesiredState>,
-    /// An active recording can be stopped even when starting recordings is disabled.
-    pub recording_can_stop: bool,
+    pub recording_action: RecordAction,
     /// The rows with their registration.
     pub rows: &'a [RowState],
     /// Whether "Pause hotkeys" is on.
@@ -190,19 +192,19 @@ pub fn build(state: &MenuState<'_>) -> Vec<Item> {
             false,
         ),
         Item::Separator,
-        entry(
-            if state.recording_can_stop { Command::StopRecording } else { Command::Record },
-            if state.recording_can_stop {
-                "Stop recording"
-            } else if crate::recording::RECORD_START_ENABLED {
-                "Record"
-            } else {
-                "Record\tnot built yet"
-            },
-            state.recording_can_stop || crate::recording::RECORD_START_ENABLED,
-            false,
-        ),
-        entry(Command::Open, "Open mdcap\tnot built yet", false, false),
+        match state.recording_action {
+            // One decision for the key and the menu: Stop whenever a take is outstanding and
+            // can still be stopped, Record only when a press would start (or ask an unknown
+            // recorder first), and a disabled item while a take finishes.
+            action if action.offers_stop() => {
+                entry(Command::StopRecording, "Stop recording", true, false)
+            }
+            RecordAction::Start | RecordAction::Probe => {
+                entry(Command::Record, "Record", true, false)
+            }
+            _ => entry(Command::Record, "Record", false, false),
+        },
+        entry(Command::Open, "Open mdcap", true, false),
         Item::Separator,
         entry(Command::PauseHotkeys, "Pause hotkeys", true, state.paused),
         Item::Sub {
@@ -235,13 +237,68 @@ pub fn build(state: &MenuState<'_>) -> Vec<Item> {
     items
 }
 
+/// Add "End recording" under the Record or Stop item. The caller adds it only while the take
+/// model holds a known recorder process that does not answer ([`crate::take::Take::end_offer`]).
+pub fn offer_end_recording(items: &mut Vec<Item>) {
+    let at = items
+        .iter()
+        .position(|item| {
+            matches!(item, Item::Entry { id, .. }
+                if *id == Command::Record.id() || *id == Command::StopRecording.id())
+        })
+        .map_or(0, |at| at + 1);
+    items.insert(
+        at,
+        Item::Entry {
+            id: Command::EndRecording.id(),
+            text: String::from("End recording (not responding)\u{2026}"),
+            enabled: true,
+            checked: false,
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
+    fn stop_recording() -> RecordAction {
+        use crate::take::{StopOrder, StopTarget, TakeKey};
+        use mdcap_proto::recording::{AttemptId, Selection, SessionToken};
+        RecordAction::Stop {
+            order: StopOrder {
+                target: StopTarget::Attempt(TakeKey {
+                    session: SessionToken(1),
+                    attempt: AttemptId(1),
+                }),
+                floor: 0,
+                process: None,
+            },
+            shown: Some(Selection {
+                attempt: AttemptId(1),
+                generation: 1,
+            }),
+        }
+    }
     use super::*;
     #[test]
     fn recording_toggle_is_labelled_for_the_requested_state() {
-        for (desired, expected) in [(mdcap_proto::recording::DesiredState::Paused, "Pause recording"), (mdcap_proto::recording::DesiredState::Running, "Resume recording")] {
-            let items = build(&MenuState { recording_toggle: Some(desired), recording_can_stop: true, rows: &[], paused: false, windows_keys_taken: false, standby: "ready" });
+        for (desired, expected) in [
+            (
+                mdcap_proto::recording::DesiredState::Paused,
+                "Pause recording",
+            ),
+            (
+                mdcap_proto::recording::DesiredState::Running,
+                "Resume recording",
+            ),
+        ] {
+            let items = build(&MenuState {
+                recording_toggle: Some(desired),
+                recording_action: stop_recording(),
+                rows: &[],
+                paused: false,
+                windows_keys_taken: false,
+                standby: "ready",
+            });
             assert!(items.iter().any(|item| matches!(item, Item::Entry { id, text, enabled: true, .. } if *id == Command::ToggleRecording.id() && text == expected)));
         }
     }
@@ -296,10 +353,10 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_has_the_designs_order_with_record_and_open_disabled() {
+    fn the_menu_has_the_designs_order_with_record_enabled() {
         let (rows, _) = plan(&KeyTable::defaults());
         let items = build(&MenuState { recording_toggle: None,
-            recording_can_stop: false,
+            recording_action: RecordAction::Start,
             rows: &rows,
             paused: false,
             windows_keys_taken: false,
@@ -311,11 +368,15 @@ mod tests {
         );
         assert!(matches!(
             find(&items, Command::Record),
-            Item::Entry { enabled: false, .. }
+            Item::Entry { text, enabled: true, .. } if text == "Record"
         ));
+        assert_eq!(
+            Command::Record.capture(After::Quiet),
+            Some((Mode::Record, After::AsSetting))
+        );
         assert!(matches!(
             find(&items, Command::Open),
-            Item::Entry { enabled: false, .. }
+            Item::Entry { enabled: true, .. }
         ));
         assert!(matches!(
             find(&items, Command::PauseHotkeys),
@@ -324,9 +385,9 @@ mod tests {
     }
 
     #[test]
-    fn active_recording_exposes_stop_when_start_is_disabled() {
+    fn active_recording_exposes_stop() {
         let items = build(&MenuState { recording_toggle: None,
-            recording_can_stop: true,
+            recording_action: stop_recording(),
             rows: &[],
             paused: false,
             windows_keys_taken: false,
@@ -336,17 +397,54 @@ mod tests {
             matches!(find(&items, Command::StopRecording), Item::Entry { text, enabled: true, .. } if text == "Stop recording")
         );
     }
+
+    #[test]
+    fn finalizing_recording_disables_record_in_the_menu() {
+        use mdcap_proto::recording::{Phase, SessionToken};
+        let mut view = crate::recording::RecordingView::default();
+        let mut status = mdcap_model::recording::Recorder::new(SessionToken(1))
+            .status()
+            .clone();
+        status.phase = Phase::Finalizing;
+        view.update(status, 0);
+        let items = build(&MenuState {
+            recording_toggle: None,
+            recording_action: view.action(crate::recording::Edge {
+                standby_busy: false,
+                connecting: false,
+                recorder_exists: true,
+            }),
+            rows: &[],
+            paused: false,
+            windows_keys_taken: false,
+            standby: "ready",
+        });
+        assert!(matches!(
+            find(&items, Command::Record),
+            Item::Entry { enabled: false, .. }
+        ));
+    }
     #[test]
     fn stop_menu_intent_has_a_distinct_id() {
-        let items = build(&MenuState { recording_toggle: None, recording_can_stop: true, rows: &[], paused: false, windows_keys_taken: false, standby: "ready" });
-        let stop = items.iter().find(|item| matches!(item, Item::Entry { text, .. } if text == "Stop recording")).unwrap();
+        let items = build(&MenuState {
+            recording_toggle: None,
+            recording_action: stop_recording(),
+            rows: &[],
+            paused: false,
+            windows_keys_taken: false,
+            standby: "ready",
+        });
+        let stop = items
+            .iter()
+            .find(|item| matches!(item, Item::Entry { text, .. } if text == "Stop recording"))
+            .unwrap();
         assert!(matches!(stop, Item::Entry { id, .. } if *id != Command::Record.id()));
     }
 
     #[test]
     fn pause_is_checked_and_the_windows_keys_item_turns_into_give_back() {
         let items = build(&MenuState { recording_toggle: None,
-            recording_can_stop: false,
+            recording_action: RecordAction::Start,
             rows: &[],
             paused: true,
             windows_keys_taken: true,
@@ -367,7 +465,7 @@ mod tests {
         rows[0].held = Held::Yes;
         rows[1].held = Held::Refused(String::from("taken"));
         let items = build(&MenuState { recording_toggle: None,
-            recording_can_stop: false,
+            recording_action: RecordAction::Start,
             rows: &rows,
             paused: false,
             windows_keys_taken: false,
@@ -401,7 +499,7 @@ mod tests {
         let cap = (RECOVERED_MENU_BASE - ROW_ID_BASE) as usize;
         let rows = vec![defaults[0].clone(); cap + 1];
         let items = build(&MenuState { recording_toggle: None,
-            recording_can_stop: false,
+            recording_action: RecordAction::Start,
             rows: &rows,
             paused: false,
             windows_keys_taken: false,
@@ -427,7 +525,7 @@ mod tests {
     #[test]
     fn an_empty_table_says_so_in_the_keys_submenu() {
         let items = build(&MenuState { recording_toggle: None,
-            recording_can_stop: false,
+            recording_action: RecordAction::Start,
             rows: &[],
             paused: false,
             windows_keys_taken: false,
@@ -441,5 +539,71 @@ mod tests {
         assert!(
             matches!(&keys[0], Item::Entry { text, enabled: false, .. } if text == "No keys in the table")
         );
+    }
+
+    #[test]
+    fn the_record_item_follows_the_one_record_decision() {
+        let item = |action| {
+            let items = build(&MenuState {
+                recording_toggle: None,
+                recording_action: action,
+                rows: &[],
+                paused: false,
+                windows_keys_taken: false,
+                standby: "ready",
+            });
+            items
+                .into_iter()
+                .find_map(|item| match item {
+                    Item::Entry { id, text, enabled, .. }
+                        if id == Command::Record.id() || id == Command::StopRecording.id() =>
+                    {
+                        Some((text, enabled))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(item(RecordAction::Start), ("Record".into(), true));
+        assert_eq!(item(RecordAction::Probe), ("Record".into(), true));
+        assert_eq!(item(RecordAction::Wait), ("Record".into(), false));
+        // A take that cannot be named yet, or seen right now, still offers Stop.
+        assert_eq!(item(RecordAction::StopLater), ("Stop recording".into(), true));
+        assert_eq!(item(stop_recording()), ("Stop recording".into(), true));
+    }
+
+    #[test]
+    fn end_recording_is_absent_from_every_built_menu_and_sits_under_the_record_item_when_offered() {
+        for action in [
+            RecordAction::Start,
+            RecordAction::Probe,
+            RecordAction::Wait,
+            RecordAction::StopLater,
+            stop_recording(),
+        ] {
+            let mut items = build(&MenuState {
+                recording_toggle: None,
+                recording_action: action,
+                rows: &[],
+                paused: false,
+                windows_keys_taken: false,
+                standby: "ready",
+            });
+            let end = |items: &[Item]| {
+                items.iter().position(
+                    |item| matches!(item, Item::Entry { id, .. } if *id == Command::EndRecording.id()),
+                )
+            };
+            assert_eq!(end(&items), None, "{action:?}");
+            offer_end_recording(&mut items);
+            let at = end(&items).unwrap();
+            assert!(matches!(
+                &items[at - 1],
+                Item::Entry { id, .. }
+                    if *id == Command::Record.id() || *id == Command::StopRecording.id()
+            ));
+        }
+        assert_eq!(Command::from_id(112), Some(Command::EndRecording));
+        assert_eq!(Command::EndRecording.capture(After::AsSetting), None);
     }
 }

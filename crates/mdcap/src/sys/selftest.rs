@@ -179,13 +179,17 @@ pub fn run() -> i32 {
     println!("selftest: folder {}", dir.display());
     let menu = std::env::var("MDCAP_SELFTEST_MENU").is_ok_and(|v| v == "1");
     let mut resident = match Command::new(&exe)
-        .args(["--instance", &run.instance, "--keys"])
+        .args(["--instance", &run.instance, "--library"])
+        .arg(dir.join("library"))
+        .arg("--keys")
         .arg(&keys)
         .arg("--app")
         .arg(&fake)
         .arg("--log")
         .arg(&run.log)
         .env("MDCAP_FAKE_CONTROL", &run.control)
+        .env("MDCAP_FAKE_LIBRARY", dir.join("library"))
+        .env("MDCAP_FAKE_INSTANCE", &run.instance)
         .env("MDCAP_FAKE_ROLES", dir.join("roles.txt"))
         .env("MDCAP_MENU_CLOSE_MS", if menu { "250" } else { "" })
         .spawn()
@@ -371,7 +375,10 @@ fn steps(run: &mut Run, menu: bool) -> Vec<Owned> {
     std::thread::sleep(Duration::from_millis(500));
     let roles = std::fs::read_to_string(run.dir.join("roles.txt")).unwrap_or_default();
     run.check(
-        roles.lines().any(|l| l.starts_with("ui --open fake-")) && roles.lines().any(|l| l.starts_with("pin --add fake-")),
+        roles.lines().any(|line| {
+            matches!(line.split_whitespace().collect::<Vec<_>>().as_slice(),
+                ["ui", "--open", id, "--instance", name] if id.starts_with("fake-") && *name == run.instance)
+        }) && roles.lines().any(|l| l.starts_with("pin --add fake-")),
         &format!("the editor and pin roles were started with their arguments: {:?}", roles.lines().collect::<Vec<_>>()),
     );
     run.check(run.log_text().contains("role: started ui --open"), "the role start was logged");
