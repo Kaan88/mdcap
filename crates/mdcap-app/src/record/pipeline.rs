@@ -1,7 +1,7 @@
 //! Capture, pacing, encoding and durable fragment submission on the media worker.
 
 use super::*;
-use audio::{Audio, AudioSetup, Reorder, SoundLoss};
+use audio::{Audio, AudioSetup, Reorder, SoundLoss, SoundSource};
 use display::{Change, DisplayWatch};
 use mdcap_capture::Clock;
 use mdcap_media::{
@@ -11,7 +11,7 @@ use mdcap_media::{
 };
 use mdcap_model::{
     pacing::{Ceiling, Decision, Emit, HNS_PER_SEC, Pacer},
-    recording::{Codec as RecordingCodec, FrameRate, Sound},
+    recording::{Codec as RecordingCodec, FrameRate},
 };
 use mdcap_mux::{
     entry::{Colour, ColourBoxes},
@@ -95,6 +95,8 @@ pub(super) struct Pipeline {
     audio: Option<Audio>,
     audio_progress: Instant,
     sound_lost: SoundLoss,
+    /// The application name last sent to the bar.
+    sound_application: Option<String>,
     reorder: Reorder,
     clock: Clock,
     segment: Option<Segment>,
@@ -139,14 +141,16 @@ impl Pipeline {
     pub(super) fn prepare(
         target: &PreparedTarget,
         options: Options,
+        sound: Option<SoundSource>,
         recording: &StartedRecording,
         hooks: &fail::Hooks,
         prepared_window: Option<WindowSource>,
     ) -> Result<Self, Reason> {
         let clock = Clock::new().map_err(|e| diagnostic("QPC", e))?;
-        let audio_setup = (options.sound == Sound::System).then(|| {
+        let audio_setup = sound.map(|source| {
             AudioSetup::begin(
                 clock,
+                source,
                 #[cfg(test)]
                 hooks.has_fault(fail::InjectedFault::FinalAudioFailure),
             )
@@ -309,6 +313,7 @@ impl Pipeline {
             audio,
             audio_progress: Instant::now(),
             sound_lost: SoundLoss::new(sound_lost),
+            sound_application: None,
             reorder: Reorder::default(),
             clock,
             segment: None,
@@ -735,9 +740,7 @@ impl CapturePipeline for Pipeline {
                 }
                 Err(reason) => self.lose_sound(reason),
             }
-            if audio.device_changed() {
-                self.sound_lost.device_changed(audio.opened());
-            }
+            audio.report_capture_loss(&mut self.sound_lost);
         }
         self.report_audio_warning(notify);
         self.flush_reorder()?;
@@ -1079,15 +1082,23 @@ impl Pipeline {
     }
 
     pub(super) fn report_audio_warning(&mut self, notify: &mut dyn FnMut(WorkerEvent)) {
-        if let Some(audio) = &self.audio
-            && audio.device_changed()
-        {
-            self.sound_lost.device_changed(audio.opened());
+        use mdcap_model::recording::DEVICE_SOUND_WARNING;
+        use mdcap_proto::recording::application_sound_notice;
+        if let Some(audio) = &self.audio {
+            audio.report_capture_loss(&mut self.sound_lost);
+            // The capture verifies its process off this thread: the name follows.
+            if let Some(name) = audio.application_name()
+                && self.sound_application.as_ref() != Some(&name)
+            {
+                self.sound_application = Some(name.clone());
+                notify(WorkerEvent::SoundApplication(name));
+            }
         }
         if let Some(reason) = self.sound_lost.report() {
             let detail = match reason {
                 Reason::Diagnostic { detail, .. }
-                    if detail == mdcap_model::recording::DEVICE_SOUND_WARNING =>
+                    if detail == DEVICE_SOUND_WARNING
+                        || application_sound_notice(&detail).is_some() =>
                 {
                     detail
                 }

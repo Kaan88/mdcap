@@ -19,3 +19,13 @@ mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "d
 # System interfaces only, at the version the toolkit locks. Features are named by each crate.
 windows = "=0.62.2"
 windows-core = "=0.62.2"
+
+# Wide codec regression fixtures exercise the production job's wall and CPU limits.
+[profile.test.package.rav1e]
+opt-level = 3
+
+[profile.test.package.ravif]
+opt-level = 3
+
+[profile.test.package.jixel]
+opt-level = 2

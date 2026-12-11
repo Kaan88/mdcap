@@ -33,6 +33,30 @@ it finds mdcap processes. It does not stop or restart the owner's instance.
   the selection in `r17-endpoint.json`. An unavailable or unverified pair
   skips the laptop switch. Any stage can emit `REVIEW: ` at the start of a
   stdout line to flag qualified evidence.
+- [ ] For M3 application sound, use an audible hardware Console endpoint and
+  FFmpeg. `audio::live_m3_application_loopback_isolation_sync_and_exit` runs
+  three times in regression. It verifies that the system mix contains the
+  selected descendant's 250 Hz tone and the unrelated 1,000 Hz interferer in
+  the same click-relative interval examined in the saved track. It checks at
+  least 35 dB of rejection and R15's ±20 ms post-resume A/V limit. The selected
+  root then exits while its renderer keeps playing a 400 Hz tone for 1.5 s: the
+  clip must contain that tone before the exit and be quiet for a measured
+  interval from 50 ms after it, while the system mix still contains the tone in
+  that same interval, and AAC must cover the take through the video boundary. A
+  cutoff more than about 50 ms early or late fails. Its ignored
+  `audio::live_application_tone_helper` runs only as a child of that test.
+  `audio::live_m3_region_sound_follows_the_window_under_the_centre` runs three
+  times: two helper processes each show a window in the region and play a tone.
+  The take must show the name of the one under the region's centre, raise no
+  sound warning, contain its 250 Hz tone to the final video boundary and reject
+  the 1,000 Hz tone of the decoy, whose window is in front but off-centre.
+  `audio::live_m3_application_sound_continues_across_a_default_render_change`
+  needs two render endpoints and prints `SKIP:` (recorded as SKIPPED) on a machine
+  with one: the application's tone must still be in the clip
+  after the Console default moves. It prints `REVIEW:` if process loopback had to
+  be reactivated; note the result in DESIGN.md. In `mdcap-capture`,
+  `desktop::region_owner_tests::live_surfaces_of_real_windows_follow_the_centre_rule`
+  briefly shows six small topmost windows and checks the centre rule on them.
 - [ ] On the reference PC, turn HDR on for the HDR display smoke and future
   GPU-held work. Confirm 3440 × 1440 at 143 Hz before interpreting the
   native recording evidence against DESIGN. On the laptop the run is
@@ -71,7 +95,7 @@ leaves the 30-minute take off.
 | Stage | Estimate | Evidence |
 |---|---:|---|
 | release build | 20 min local cold, 15 min laptop cold | One locked workspace release build before live stages, with a 90-minute limit. Individual Cargo test targets may still need their release harness compiled. |
-| regression | 32 min | The ordinary workspace suite runs first because it still includes native D3D11 tests. The exact ignored assertions come from `scripts/live-batch-tests.csv`. The three warm duplication tests run later in `gpu-held`. Recorder flash-and-click, R16 pause-with-playback, R16b minimize, R17 endpoint change and live controls repeat three times. Some tests also repeat takes internally. |
+| regression | 32 min | The ordinary workspace suite runs first because it still includes native D3D11 tests. The exact ignored inventory follows `git grep -n -A4 '#\[ignore' main -- crates/` at `999b27e`, plus the HDR WGC conversion check moved out of the ordinary suite. Up to 48 exact assertions run here, and the three warm duplication tests run later in `gpu-held`. Recorder flash-and-click, R16 pause-with-playback, R16b minimize, R17 endpoint change, M3 application loopback and live controls repeat three times. The codec rows (`live_codec_*`) come from `scripts/live-batch-tests.csv`. Some tests also repeat takes internally. |
 | r26 | 32 min | Native ten-minute recording, four crash points and recovery replay, recovered trim editor, window target, reference-PC HDR smoke, start-gate refusal and three mid-take disk-pressure cases, ten-minute idle and full media verification. |
 | r26 / long-take | Optional, 30 min plus publish and decode | Thirty-minute display take with private-byte and handle-count trends. |
 | gpu-held | 37 min | Reference PC only. Uncovered desktop A and B, BitBlt determinism, arm D at 2/60/600 seconds with the screen on and after display-off, AcquireOnly A and B on the same desktop, then three exact warm duplication tests. |

@@ -1,6 +1,6 @@
 # Recorder plan, first version
 
-Current recorder: hardware H.264, AV1 and HEVC over WGC for displays, regions and windows. Display and region takes can keep HDR in 10-bit AV1 or HEVC. Whole-system sound, crash recovery, and codec-preserving MP4 trim export use the shared recording timeline. See [the codec and HDR implementation](#av1-hevc-and-hdr10-recording).
+Current recorder: hardware H.264, AV1 and HEVC over WGC for displays, regions and windows. Display and region takes can keep HDR in 10-bit AV1 or HEVC. Whole-system and application sound, crash recovery, and codec-preserving MP4 trim export use the shared recording timeline. See [the codec and HDR implementation](#av1-hevc-and-hdr10-recording).
 
 Done: step 0 (measurements; S6 report: WGC provisional for display/region, firm for windows), step 1 (state machine `mdcap-model/recording.rs`, protocol `mdcap-proto/recording.rs`), step 3a (muxer `mdcap-mux`: pause/checkpoint contract in its NOTES.md, `sink::FragmentFile`, scan, progressive rewrite, keyframe cut).
 
@@ -14,7 +14,7 @@ Streaming rule for the whole plan: no step may use `Rewrite::assemble` or `scan(
 
 ## Slim first version
 
-The first version shipped H.264. The recorder now also supports AV1 and HEVC. MP4 trim export starts at a preceding key frame and ends on a decode-safe frame boundary. Middle cuts, other export formats and per-app sound remain deferred.
+The first version shipped H.264. The recorder now also supports AV1 and HEVC. MP4 trim export starts at a preceding key frame and ends on a decode-safe frame boundary. Middle cuts and other export formats remain deferred.
 
 ## Steps
 
@@ -198,6 +198,104 @@ offset less the render-clock and WGC reference offset.
 The +17.636 ms take logged one coalesced capture. Native AAC and loopback setup
 took 14 to 35 ms across the two batches on this endpoint.
 
+### Application sound (M3)
+
+Process loopback requests the selected process tree with event-driven WASAPI.
+The virtual endpoint uses stereo 48 kHz PCM and can return zero device positions.
+The recording uses the same gate, AAC encoder, pause cut and active timeline as
+system loopback, but its own worker and placement. It never broadens capture to
+the system mix. See the [Microsoft process loopback sample](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/).
+
+Three parts, each with one job:
+
+- `mdcap_dsp::SampleTimeline` places packets (rules in DESIGN.md, "Placing
+  application sound"): contiguous by frame count, a shift only after three
+  stamped packets agree, drift slewed, and a floor of silence driven by the
+  clock alone. Stale stamps inside running sound take the same three-packet vote;
+  an overlap is trimmed from its first stamped packet. A stampless packet follows
+  running sound; with no running sound it is dropped. The recorder's track tallies
+  placed against dropped frames each second (stale, overlapping, stampless, or
+  stamped before the gate long after it) and raises the "no usable timestamps"
+  reason when dropped frames dominate. A boundary waits `max(window, 200 ms)`,
+  the same lag idle silence keeps.
+- `mdcap_audio::ApplicationLoopback` owns the native capture. Its state is
+  `Opening`, `Capturing`, `Interrupted(reason)` or `Silent(reason)`; `Silent` is
+  terminal and is reached by the target's exit, a process that is not the
+  selected one, or no application for a region. While the target runs, an
+  activation error or timeout, a failed `Initialize` or `Start` and an error on
+  the running stream are retried after 250 ms, doubling to 5 s and starting over
+  only once a stream has run for a second and longer than the current pause; the state is `Interrupted` meanwhile and the status
+  counts the interruptions. Starting
+  cannot fail: if the event or thread cannot be created the capture is a silent
+  source with the reason. The ring stays open until Stop. Every packet passes
+  the exit gate before it is published: sound stamped before the root process's
+  exit time is kept, a packet that straddles it is clipped, and nothing after
+  it is published, so a child that survives the root is not recorded. The exit
+  time is `GetProcessTimes` mapped to QPC, at most 250 ms before the observation
+  and never before the last QPC reading at which the process was seen running,
+  so a system clock step cannot cut recorded sound. Region choices run on one
+  lookup thread for the process: a hung lookup holds that thread only, and
+  choices queued behind it time out and are skipped.
+- The recorder's application worker (`record/audio/application.rs`) fails only
+  with the AAC encoder. A ring that closes before Stop (the supervisor ended) is
+  reported as unavailable and the worker keeps writing silence by its own clock
+  through pause, resume and stop.
+
+The warning on the bar and in the tray is a function of that state, read at any
+time: a terminal reason always wins and is reported before the gate too;
+`Opening` at the gate is "still opening"; `Interrupted` shows its retry reason;
+`Capturing` after an interruption is "was interrupted"; `Capturing` that was not
+ready at the gate is "started late"; `Opening` at Stop is "unavailable". A final
+drain that times out in either the worker or the supervisor is reported.
+
+Process identity: a PID read from a window or an audio session is bound with
+`mdcap_audio::bind_application`. It opens the process first, holds the handle
+while the owner is asked again, and refuses a process created after the lookup
+began (`mdcap_audio::system_time` read before it). Capture verifies creation
+time and executable on a handle it keeps until the end.
+
+Picker integration:
+
+- Call `mdcap_audio::application_sound_candidates()` off the UI thread for a
+  snapshot of identifiable processes with non-expired sessions on active render
+  endpoints. A quiet application may still have a session. The snapshot
+  deduplicates PIDs across endpoints.
+- For a window's owner, call `mdcap_audio::application_identity(pid)` and check
+  that the returned PID and creation time still match the window selection.
+  A window owner can have no session of its own and still render through a child.
+- When an explicit selection is available at Arm, send
+  `Command::ArmApplication { attempt, monitor, application }`, then
+  `Command::Accept` with `Options.sound = Sound::Application(application.process)`.
+  If the choice is made or changed after Arm, send `Command::AcceptApplication`
+  with the current selection, the same sound option and the executable path from
+  the hook. These are v1 wire commands `arm-application` and `accept-application`.
+  The ordinary Accept form can also follow the selected window's exact process
+  identity, in which case the recorder queries its executable from the process handle.
+  Process choices are scoped to a take.
+- For automatic region sound, send `Sound::RegionApplication` with ordinary `Accept`.
+  The capture chooses the owner of the window under the region's centre
+  (`mdcap_capture::recording_region_owner`, rule in DESIGN.md) on the lookup
+  thread within 500 ms. The shell's windows and windows that cannot be decided
+  give a reason instead of an owner. Media start and worker commands do not wait for it. The
+  executable's name arrives in `Status.sound_application` for the recording bar,
+  for explicit and window selections too. A picker bar can override automatic
+  selection before Accept with `application_sound_candidates()` and
+  `AcceptApplication`. No owner, or no answer in time, is a silent AAC track with
+  the unavailable reason.
+- `Status.sound_warning` carries the opening, late start, unavailable (also
+  while retrying), interrupted, exited and no-usable-timestamps reasons. The recorder keeps AAC on the video timeline
+  throughout.
+- Tray hook (not wired on this branch: `crates/mdcap/src/recording.rs` is being
+  restructured on `product-route`). Replace the body of that file's
+  `sound_notice(detail)` with `mdcap_proto::recording::sound_notice(detail)`: its
+  `text` is the headline and `detail` the log text. It returns the application
+  wording for application reasons ("The selected application exited. Its audio is
+  silent.", "Application audio is unavailable. Its track is silent.", and the
+  opening, late and incomplete lines) and the existing system wording otherwise,
+  so the tray stops saying "System sound is missing" for an application take.
+  Tests for every reason are in `mdcap-proto/src/recording_tests.rs`; add a
+  `RecordingView` test with a finalizing application status when wiring it.
+
 ### Aiming and live controls
 
 | # | Goal | Touches | Deps | Test | Risk |
@@ -247,7 +345,6 @@ Critical path: R1, R2, R3a, R5, R7, R8, R14b, R14c, R14d, R15, R16, R26 (with R5
 v1 omits these items that DESIGN.md or FEATURES.md list for M3; each needs the owner's acceptance:
 - Codec and Keep HDR controls in the picker and settings UI.
 - Middle cuts, exact (re-encoded) export, single-frame export and animated WebP (v1: one kept range, keyframe export).
-- Per-application sound (v1: whole system mix; `Sound::Application` rejected).
 
 ## Later (deferred)
 
@@ -319,7 +416,7 @@ MF decode path. Current trim export copies compressed samples and retains their 
 The H.264 export choice must route to a transcoder with a source decoder. When no source
 decoder is available, keep that export disabled until the extension or another decoder is
 available. Codec-preserving trim export can still copy indexed packets.
-- Per-app sound (process loopback), app picker, browser isolation check.
+- Application sound picker UI and browser isolation check.
 - Preserve the AAC priming packet with edit-list timing across recording, recovery, rewrite,
   trim, export and editor playback.
 - Multi-range trim, exact export, exact audio splices, single-frame export, animated WebP.

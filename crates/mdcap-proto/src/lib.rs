@@ -49,6 +49,7 @@ use std::str::FromStr;
 
 use mdcap_model::keytable::{After, Mode};
 
+pub mod codec;
 pub mod recording;
 pub mod recovery;
 

@@ -77,6 +77,15 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 pub(crate) trait Effects {
     fn dispatch(&mut self, selection: Selection, effect: Effect) -> Dispatch;
 
+    fn reserve_application(
+        &mut self,
+        selection: Selection,
+        effect: Effect,
+        _: &mdcap_model::recording::ApplicationIdentity,
+    ) -> Dispatch {
+        self.dispatch(selection, effect)
+    }
+
     fn validate(&self, _: &Command, _: &Status) -> Result<(), ControlError> {
         Ok(())
     }
@@ -292,7 +301,10 @@ impl<W: Effects> Host<W> {
             && matches!(&response, FromRecorder::Reply(reply) if reply.result.is_ok())
         {
             if self.stop_on_picker_loss
-                && matches!(request.command, Command::Accept { .. })
+                && matches!(
+                    request.command,
+                    Command::Accept { .. } | Command::AcceptApplication { .. }
+                )
                 && self
                     .picker
                     .as_ref()
@@ -308,7 +320,11 @@ impl<W: Effects> Host<W> {
                 }
             } else if matches!(
                 request.command,
-                Command::Arm { .. } | Command::Retarget { .. } | Command::Accept { .. }
+                Command::Arm { .. }
+                    | Command::ArmApplication { .. }
+                    | Command::Retarget { .. }
+                    | Command::Accept { .. }
+                    | Command::AcceptApplication { .. }
             ) && self.watchers.remove(&client)
             {
                 self.alone_since = None;
@@ -422,7 +438,14 @@ impl<W: Effects> Host<W> {
                 self.exit = true;
                 break;
             }
-            match self.worker.dispatch(selection, next) {
+            let dispatch = match (next, self.recorder.application()) {
+                (Effect::Reserve { .. }, Some(application)) => {
+                    self.worker
+                        .reserve_application(selection, next, application)
+                }
+                _ => self.worker.dispatch(selection, next),
+            };
+            match dispatch {
                 Dispatch::Pending => self.pending += 1,
                 Dispatch::Done(event) => {
                     effect = event.and_then(|event| self.apply_worker_event(selection, event));

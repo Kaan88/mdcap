@@ -134,7 +134,10 @@ impl RecordingSettings {
         self.sound = match options.sound {
             recording::Sound::Off => RecordingSound::Off,
             recording::Sound::System => RecordingSound::System,
-            recording::Sound::Application(_) => RecordingSound::Application,
+            // Either way the choice was "one application"; which one is never stored.
+            recording::Sound::Application(_) | recording::Sound::RegionApplication => {
+                RecordingSound::Application
+            }
         };
     }
 }
