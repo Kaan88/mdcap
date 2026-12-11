@@ -1,4 +1,5 @@
 "File","Crate","Target","Test","Repeat","Tools","Endpoints","Exclude","Scope"
+"crates/mdcap-app/src/shot.rs","mdcap-app","--bin mdcap-app","shot::tests::live_own_window_control_rectangles","1","","0","","laptop"
 "crates/mdcap-app/src/selftest.rs","mdcap-app","--bin mdcap-app","record_picker","1","","0","","product-record"
 "crates/mdcap-app/src/record_tests.rs","mdcap-app","--bin mdcap-app","record::tests::live_slow_disk_recovers_checkpoints_and_counts_admission_drops","1","","0","",""
 "crates/mdcap-app/src/record_tests.rs","mdcap-app","--bin mdcap-app","record::tests::live_an_encoder_without_an_initial_idr_fails_instead_of_discarding","1","","0","",""

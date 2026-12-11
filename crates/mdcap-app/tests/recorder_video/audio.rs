@@ -1333,6 +1333,8 @@ unsafe impl windows::core::Interface for PolicyConfig {
 struct DefaultRender {
     policy: PolicyConfig,
     original: Vec<u16>,
+    enumerator: IMMDeviceEnumerator,
+    replacement: Option<Vec<u16>>,
 }
 
 impl DefaultRender {
@@ -1344,11 +1346,40 @@ impl DefaultRender {
                 .ok()
         }
     }
+
+    fn switch(&mut self, id: &[u16]) -> windows::core::Result<()> {
+        let current = unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole)? };
+        if endpoint_id(&current) != self.original {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "The console endpoint changed before the fixture's switch",
+            ));
+        }
+        if let Some(path) = std::env::var_os("MDCAP_RENDER_SWITCH_JOURNAL") {
+            use std::io::Write;
+
+            let original = String::from_utf16_lossy(&self.original[..self.original.len() - 1]);
+            let replacement = String::from_utf16_lossy(&id[..id.len() - 1]);
+            let mut journal = std::fs::File::create(path).expect("open the audio switch journal");
+            writeln!(journal, "{original}\n{replacement}").expect("record the audio switch");
+            journal
+                .sync_all()
+                .expect("flush the audio switch before changing the console default");
+        }
+        self.replacement = Some(id.to_vec());
+        self.select(id)
+    }
 }
 
 impl Drop for DefaultRender {
     fn drop(&mut self) {
-        if let Err(error) = self.select(&self.original) {
+        // Restore only if the console is still using the endpoint this test selected.
+        if let Some(replacement) = &self.replacement
+            && let Ok(current) =
+                unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+            && endpoint_id(&current) == *replacement
+            && let Err(error) = self.select(&self.original)
+        {
             eprintln!("could not restore the original console default: {error}");
         }
     }
@@ -1576,7 +1607,7 @@ fn loopback_click_uses_its_own_packet_stamp_and_mix_rate() {
 
 fn live_r17_switch(take: u32) {
     let _apartment = mdcap_media::sound::Apartment::enter().unwrap();
-    let (default, other, other_name, enumerator, old_mix, new_mix) = unsafe {
+    let (mut default, other, other_name, enumerator, old_mix, new_mix) = unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
         let current = enumerator
@@ -1604,7 +1635,12 @@ fn live_r17_switch(take: u32) {
         let clsid = windows::core::GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
         let policy = CoCreateInstance(&clsid, None, CLSCTX_ALL).expect("IPolicyConfig");
         (
-            DefaultRender { policy, original },
+            DefaultRender {
+                policy,
+                original,
+                enumerator: enumerator.clone(),
+                replacement: None,
+            },
             other,
             endpoint_friendly_name(&replacement)
                 .expect("replacement render endpoint friendly name"),
@@ -1631,7 +1667,7 @@ fn live_r17_switch(take: u32) {
     // Both endpoints play a low tone across the switch. The new one also plays the
     // reference click after the recorder has observed the change.
     let click = Click::start_on(true, Some(other.clone()));
-    default.select(&other).expect("switch the console default");
+    default.switch(&other).expect("switch the console default");
     let current = || unsafe {
         endpoint_id(
             &enumerator
@@ -2418,7 +2454,7 @@ fn live_m3_application_sound_continues_across_a_default_render_change() {
     use mdcap_model::recording::APPLICATION_SOUND_INTERRUPTED;
 
     let _apartment = mdcap_media::sound::Apartment::enter().unwrap();
-    let (default, other) = unsafe {
+    let (mut default, other) = unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
         let current = enumerator
@@ -2438,7 +2474,15 @@ fn live_m3_application_sound_continues_across_a_default_render_change() {
         };
         let clsid = windows::core::GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
         let policy = CoCreateInstance(&clsid, None, CLSCTX_ALL).expect("IPolicyConfig");
-        (DefaultRender { policy, original }, other)
+        (
+            DefaultRender {
+                policy,
+                original,
+                enumerator,
+                replacement: None,
+            },
+            other,
+        )
     };
     let display = mdcap_capture::displays()
         .unwrap()
@@ -2462,7 +2506,7 @@ fn live_m3_application_sound_continues_across_a_default_render_change() {
     });
     let before = recorder.until(|status| status.durable.fragments >= 2);
     assert!(before.sound_warning.is_none(), "{:?}", before.sound_warning);
-    default.select(&other).expect("switch the console default");
+    default.switch(&other).expect("switch the console default");
     let after =
         recorder.until(|status| status.durable.end_100ns > before.elapsed_100ns + 25_000_000);
     assert_eq!(after.phase, Phase::Running);

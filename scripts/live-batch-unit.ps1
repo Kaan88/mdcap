@@ -673,11 +673,30 @@ Assert-Equal (($product | ForEach-Object Item) -join ',') 'record_picker,product
 
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('mdcap-batch-unit-' + [guid]::NewGuid().ToString('N'))
 $fakeRun = Join-Path $scratch '20261210-120000-000-123'
+$quietRun = Join-Path $scratch 'fixture-only'
+$switchPath = Join-Path $quietRun 'render-switch.txt'
 $imagePaths = Get-BatchVhdPaths $fakeRun 'low-disk'
 $journal = Join-Path $fakeRun 'restore.json'
 $productJournal = Join-Path $scratch 'product-journal.txt'
 try {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $imagePaths.Image))
+    [void][IO.Directory]::CreateDirectory($quietRun)
+    $quietState = New-BatchJournal $quietRun
+    Assert-Equal $quietState.AudioSwitch $null 'a fixture-only run starts without a recorded switch'
+    Assert-Equal ($null -eq $quietState.PSObject.Properties['Cursor']) $true 'journal omits cursor state'
+    Restore-BatchRun $quietRun -OwnRun
+    Assert-Equal ([IO.File]::Exists((Join-Path $quietRun 'restored.json'))) $true 'fixture-only run needs no desktop recovery'
+    Assert-Equal (Read-BatchAudioSwitch $quietRun $switchPath) $null 'a stage that stops before the switch needs no recovery'
+    [IO.File]::WriteAllLines($switchPath, [string[]]@('original'))
+    Assert-Equal (Read-BatchAudioSwitch $quietRun $switchPath) $null 'an interrupted pre-switch write needs no recovery'
+    [IO.File]::WriteAllLines($switchPath, [string[]]@('original', 'replacement'))
+    $switch = Read-BatchAudioSwitch $quietRun $switchPath
+    Assert-Equal $switch.Original 'original' 'journal records the console default immediately before the switch'
+    Assert-Equal $switch.Replacement 'replacement' 'journal records the target of the switch'
+    $outside = $false
+    try { Read-BatchAudioSwitch $quietRun (Join-Path $scratch 'render-switch.txt') | Out-Null }
+    catch { $outside = $true }
+    Assert-Equal $outside $true 'audio switch journal is confined to its run'
     $productId = '00000000000000000001-0000000000000000'
     [IO.File]::WriteAllLines($productJournal, @(
         "mdcap-journal 1`tchecksum",
@@ -988,10 +1007,12 @@ try {
         } finally { $held.Dispose() }
     }
 } finally {
-    foreach ($file in @($imagePaths.Image, $journal, $productJournal, (Join-Path $fakeRun 'vhd-cleanup.log'))) {
+    foreach ($file in @($imagePaths.Image, $journal, $productJournal, (Join-Path $fakeRun 'vhd-cleanup.log'), $switchPath,
+        (Join-Path $quietRun 'restore.json'), (Join-Path $quietRun 'restore.json.pending'),
+        (Join-Path $quietRun 'restored.json'), (Join-Path $quietRun 'restore-status.log'))) {
         [IO.File]::Delete($file)
     }
-    foreach ($directory in @((Split-Path -Parent $imagePaths.Image), (Join-Path $fakeRun 'r26'), $fakeRun, $scratch)) {
+    foreach ($directory in @((Split-Path -Parent $imagePaths.Image), (Join-Path $fakeRun 'r26'), $fakeRun, $quietRun, $scratch)) {
         if ([IO.Directory]::Exists($directory)) { [IO.Directory]::Delete($directory, $false) }
     }
 }

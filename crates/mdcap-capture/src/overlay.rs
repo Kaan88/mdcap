@@ -72,6 +72,7 @@ const SHADE: PCWSTR = w!("mdcap selection shade");
 const TILE: PCWSTR = w!("mdcap drawn control");
 const WAKE: u32 = WM_APP + 1;
 thread_local! {
+    static INPUT_TICK: Cell<u32> = const { Cell::new(0) };
     static CLOSE_REQUESTED: Cell<bool> = const { Cell::new(false) };
     static WHEEL_BOUNDS: RefCell<Vec<(Rect, HWND)>> = const { RefCell::new(Vec::new()) };
 }
@@ -725,6 +726,49 @@ impl<'a> Overlay<'a> {
         Ok(())
     }
 
+    /// Reads back, from the shade windows themselves, the rectangles cut out of the shade,
+    /// in desktop pixels. A rounded cut comes back as several rectangles.
+    #[cfg(feature = "test-hooks")]
+    pub fn shade_holes(&self) -> Result<Vec<Rect>> {
+        let mut holes = Vec::new();
+        for surface in &self.surfaces {
+            // SAFETY: Both regions are created and deleted here. The buffer is sized by GDI
+            // and aligned for RGNDATA, whose header is followed by `nCount` RECTs.
+            unsafe {
+                let hole = CreateRectRgn(0, 0, surface.rect.w, surface.rect.h);
+                let shade = CreateRectRgn(0, 0, 0, 0);
+                let kind = GetWindowRgn(surface.shade.0, shade);
+                let combined = CombineRgn(Some(hole), Some(hole), Some(shade), RGN_DIFF);
+                let _ = DeleteObject(shade.into());
+                let size = GetRegionData(hole, 0, None);
+                let mut data = vec![0u32; (size as usize).div_ceil(4)];
+                let read = GetRegionData(hole, size, Some(data.as_mut_ptr().cast()));
+                let _ = DeleteObject(hole.into());
+                if kind == GDI_REGION_TYPE(0) || combined == RGN_ERROR || size == 0 || read != size
+                {
+                    return Err(Error::from_thread());
+                }
+                let header = &*data.as_ptr().cast::<RGNDATAHEADER>();
+                let rects = std::slice::from_raw_parts(
+                    data.as_ptr()
+                        .cast::<u8>()
+                        .add(header.dwSize as usize)
+                        .cast::<RECT>(),
+                    header.nCount as usize,
+                );
+                holes.extend(rects.iter().map(|r| {
+                    Rect::new(
+                        surface.rect.x + r.left,
+                        surface.rect.y + r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                    )
+                }));
+            }
+        }
+        Ok(holes)
+    }
+
     /// Exchanges the image and shade planes for invisible pointer targets in live mode.
     pub fn set_live(&mut self, live: bool) -> Result<()> {
         // SAFETY: These windows all belong to the interface thread and use no activation.
@@ -801,6 +845,18 @@ impl<'a> Overlay<'a> {
     }
 }
 
+/// The tick count Windows stamped on the pointer message [`next_event`] returned last. It
+/// says when the input happened, which can be well before the message was read.
+pub fn input_tick() -> u32 {
+    INPUT_TICK.get()
+}
+
+/// The same clock as [`input_tick`], read now.
+pub fn tick_now() -> u32 {
+    // SAFETY: The call has no arguments and cannot fail.
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount() }
+}
+
 /// Waits for a native message or the supplied deadline in milliseconds. `None` waits indefinitely.
 pub fn next_event(timeout: Option<u32>) -> Result<Event> {
     // SAFETY: Messages are dispatched on the owner thread. Coordinates are copied out by value.
@@ -831,6 +887,12 @@ pub fn next_event(timeout: Option<u32>) -> Result<Event> {
             return Ok(Event::Close);
         }
         let point = Pt::new(message.pt.x, message.pt.y);
+        if matches!(
+            message.message,
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP
+        ) {
+            INPUT_TICK.set(message.time);
+        }
         let mods = || Modifiers {
             shift: message.wParam.0 & 4 != 0,
             ctrl: GetAsyncKeyState(VK_CONTROL.0 as i32) < 0,

@@ -253,6 +253,18 @@ public static class LiveBatchDesktop {
     public struct Point { public int X, Y; }
     [DllImport("user32.dll", SetLastError=true)] static extern bool GetPhysicalCursorPos(out Point point);
     [DllImport("user32.dll", SetLastError=true)] static extern bool SetPhysicalCursorPos(int x, int y);
+
+    public static Point Cursor() {
+        Point point;
+        if (!GetPhysicalCursorPos(out point)) throw new Win32Exception();
+        return point;
+    }
+
+    public static void RestoreCursorIf(int x, int y, int lastX, int lastY) {
+        Point current = Cursor();
+        if (current.X == lastX && current.Y == lastY && (current.X != x || current.Y != y)
+            && !SetPhysicalCursorPos(x, y)) throw new Win32Exception();
+    }
     [DllImport("user32.dll", SetLastError=true)] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
     [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
@@ -284,19 +296,6 @@ public static class LiveBatchDesktop {
             return GetUserObjectInformation(desktop, 2, name, name.Capacity * 2, out needed)
                 ? name.ToString() : "unavailable";
         } finally { CloseDesktop(desktop); }
-    }
-    public static Point Cursor() {
-        Point point;
-        if (!GetPhysicalCursorPos(out point)) throw new Win32Exception();
-        return point;
-    }
-    public static void RestoreCursor(Point point) {
-        var current = Cursor();
-        if ((current.X != point.X || current.Y != point.Y) &&
-            !SetPhysicalCursorPos(point.X, point.Y)) throw new Win32Exception();
-        current = Cursor();
-        if (current.X != point.X || current.Y != point.Y)
-            throw new InvalidOperationException("The restored physical cursor position could not be verified.");
     }
     public static string ACLine() {
         PowerStatus power;
@@ -460,26 +459,14 @@ public static class LiveBatchAudio {
             return defaults;
         } finally { Marshal.ReleaseComObject(enumerator); }
     }
-    public static void Restore(string[] original) {
-        string[] current = Defaults();
-        Policy policy = null;
-        var errors = new System.Collections.Generic.List<Exception>();
+    public static void RestoreConsoleIf(string original, string replacement) {
+        if (!String.Equals(Defaults()[0], replacement, StringComparison.OrdinalIgnoreCase)) return;
+        Policy policy = (Policy)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")));
         try {
-            for (int role = 0; role < original.Length; role++) {
-                if (original[role] == current[role]) continue;
-                try {
-                    if (original[role] == null) throw new InvalidOperationException("Audio role originally had no endpoint: " + role);
-                    if (policy == null)
-                        policy = (Policy)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")));
-                    policy.SetDefaultEndpoint(original[role], role);
-                } catch (Exception error) { errors.Add(error); }
-            }
-        } finally { if (policy != null) Marshal.ReleaseComObject(policy); }
-        current = Defaults();
-        for (int role = 0; role < original.Length; role++)
-            if (current[role] != original[role])
-                errors.Add(new InvalidOperationException("Default endpoint read-back differs for audio role " + role));
-        if (errors.Count != 0) throw new AggregateException(errors);
+            policy.SetDefaultEndpoint(original, 0);
+        } finally { Marshal.ReleaseComObject(policy); }
+        if (!String.Equals(Defaults()[0], original, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Console endpoint read-back differs from the recorded original");
     }
 }
 

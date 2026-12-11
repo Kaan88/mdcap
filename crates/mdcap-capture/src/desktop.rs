@@ -148,6 +148,16 @@ pub fn foreground_source(handle: usize) -> Source {
     identify(HWND(handle as *mut c_void))
 }
 
+/// The front-to-back record of every visible top-level window from the enumeration that
+/// produced [`Metadata::windows`], including the disabled and click-through windows aiming
+/// does not offer. Element detection reads occlusion from it and never enumerates again
+/// to replace it.
+#[derive(Clone, Default)]
+pub struct Stacking {
+    pub(crate) bounds: Rect,
+    pub(crate) windows: Vec<VisualWindow>,
+}
+
 /// The desktop data sampled separately from the frozen pixels.
 pub struct Metadata {
     /// Cursor tip in desktop coordinates.
@@ -158,6 +168,8 @@ pub struct Metadata {
     pub displays: Vec<Display>,
     /// Visible foreign windows in Z order.
     pub windows: Vec<Window>,
+    /// Every visible top-level window from the same enumeration, for occlusion.
+    pub stacking: Stacking,
     /// Foreground application at the key.
     pub source: Source,
     /// Cursor rasterisation, monitor/DPI and window-list costs in microseconds.
@@ -215,13 +227,23 @@ impl Snapshot {
         let pointer_done = clock.now();
         let displays = enumerate(Some(display))?;
         let display_done = clock.now();
-        let windows = windows(bounds, self.pointer, HWND(self.hit as *mut c_void));
+        let mut visual = Vec::new();
+        let windows = window_snapshot(
+            bounds,
+            self.pointer,
+            HWND(self.hit as *mut c_void),
+            Some(&mut visual),
+        );
         let source = identify(HWND(self.foreground as *mut c_void));
         Ok(Metadata {
             pointer: self.pointer,
             cursor,
             displays,
             windows,
+            stacking: Stacking {
+                bounds,
+                windows: visual,
+            },
             source,
             metadata_us: [
                 clock.us(start, pointer_done),
@@ -338,12 +360,14 @@ pub struct Capture {
     /// Counter immediately before BitBlt.
     pub blit_started: u64,
     flush_us: Cell<Option<u32>>,
+    flush_ok: Cell<bool>,
     pub(crate) dc: HDC,
     bitmap: std::sync::Arc<Bitmap>,
     old: HGDIOBJ,
 }
 
 struct Bitmap {
+    rect: Rect,
     handle: HBITMAP,
     data: *const u32,
     len: usize,
@@ -364,7 +388,30 @@ impl Drop for Bitmap {
 
 /// Read-only reference to the frozen bitmap. Can outlive the overlay and its DC.
 #[derive(Clone)]
-pub struct FrozenPixels(std::sync::Arc<Bitmap>);
+pub struct FrozenPixels(std::sync::Arc<Bitmap>, bool);
+
+impl FrozenPixels {
+    /// Physical screen bounds of the immutable bitmap.
+    pub fn bounds(&self) -> Rect {
+        self.0.rect
+    }
+
+    pub(crate) fn comparable(&self) -> bool {
+        self.1
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakFrozenPixels {
+        WeakFrozenPixels(std::sync::Arc::downgrade(&self.0), self.1)
+    }
+}
+
+pub(crate) struct WeakFrozenPixels(std::sync::Weak<Bitmap>, bool);
+
+impl WeakFrozenPixels {
+    pub(crate) fn upgrade(&self) -> Option<FrozenPixels> {
+        Some(FrozenPixels(self.0.upgrade()?, self.1))
+    }
+}
 
 impl AsRef<[u32]> for FrozenPixels {
     fn as_ref(&self) -> &[u32] {
@@ -442,8 +489,10 @@ impl Capture {
                 held: 0,
                 blit_started: 0,
                 flush_us: Cell::new(None),
+                flush_ok: Cell::new(false),
                 dc,
                 bitmap: std::sync::Arc::new(Bitmap {
+                    rect,
                     handle: bitmap,
                     data: data.cast(),
                     len,
@@ -479,6 +528,7 @@ impl Capture {
         let elapsed = clock.us(start, clock.now());
         // Even when an operation failed, GdiFlush has completed the current batch.
         self.flush_us.set(Some(elapsed));
+        self.flush_ok.set(result.is_ok());
         result
             .map(|()| elapsed)
             .map_err(|error| screen_error("GdiFlush", error))
@@ -490,7 +540,7 @@ impl Capture {
             self.flush_us.get().is_some(),
             "Flush GDI before sharing the DIB"
         );
-        FrozenPixels(self.bitmap.clone())
+        FrozenPixels(self.bitmap.clone(), self.flush_ok.get())
     }
 
     /// Borrows the frozen top-down pixels as XRGB DWORDs. The upper byte is unspecified.
@@ -818,6 +868,205 @@ fn hittable(description: WindowDescription, bounds: Rect) -> Option<Rect> {
         return None;
     }
     rect.intersect(bounds)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct VisualWindow {
+    pub identity: (usize, u32),
+    /// Conservative occlusion, including windows with no reliable DWM frame.
+    pub rect: Rect,
+    /// Unclipped DWM bounds with a confirmed uncloaked state.
+    pub frame: Option<Rect>,
+    /// Every queryable fact said the window is an opaque rectangle. See [`surface_plain`].
+    pub plain: bool,
+    /// The monitor of a maximised window. Its frame overhangs the monitor, and the
+    /// compositor shows none of the overhang, on that monitor or the next.
+    pub clip: Option<Rect>,
+}
+
+pub(crate) fn extended_frame(hwnd: HWND) -> Option<Rect> {
+    let mut rect = RECT::default();
+    // SAFETY: The handle is borrowed and DWM receives writable RECT-sized storage.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut rect).cast(),
+            size_of::<RECT>() as u32,
+        )
+        .ok()?;
+    }
+    let rect = physical(rect);
+    (!rect.is_empty()).then_some(rect)
+}
+
+pub(crate) fn window_cloaked(hwnd: HWND) -> Option<bool> {
+    let mut cloak = 0u32;
+    // SAFETY: The handle is borrowed and DWM receives writable DWORD storage.
+    unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloak).cast(), 4) }.ok()?;
+    Some(cloak != 0)
+}
+
+/// Whether Windows describes the window as one opaque rectangle: not layered (alpha, colour
+/// key or per-pixel alpha), not click-through, composed from a redirection surface, with no
+/// window region and no system backdrop material, and per-monitor DPI aware, so that the
+/// compositor does not scale it and UI Automation reports its controls in the pixels it is
+/// drawn in. A failed query counts as not plain, except the backdrop one, which older
+/// builds do not answer.
+///
+/// Glass made with `DwmExtendFrameIntoClientArea` or blur-behind has no query and is not
+/// detected here.
+pub(crate) fn surface_plain(hwnd: HWND) -> bool {
+    // SAFETY: The handle is borrowed. The region is created, queried and deleted here.
+    unsafe {
+        let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+        if ex.0 & (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP).0 != 0 {
+            return false;
+        }
+        let dpi = GetWindowDpiAwarenessContext(hwnd);
+        if !AreDpiAwarenessContextsEqual(dpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE).as_bool()
+            && !AreDpiAwarenessContextsEqual(dpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+                .as_bool()
+        {
+            return false;
+        }
+        let region = CreateRectRgn(0, 0, 0, 0);
+        if region.is_invalid() {
+            return false;
+        }
+        let shaped = GetWindowRgn(hwnd, region) != GDI_REGION_TYPE(0);
+        let _ = DeleteObject(region.into());
+        if shaped {
+            return false;
+        }
+        let mut backdrop = 0u32;
+        // DWMSBT_AUTO is zero and DWMSBT_NONE is one. Mica, acrylic and tabbed are above.
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&raw mut backdrop).cast(),
+            4,
+        )
+        .is_err()
+            || backdrop <= 1
+    }
+}
+
+fn maximised_on(hwnd: HWND) -> Option<Rect> {
+    // SAFETY: The handle is borrowed and USER receives writable, sized MONITORINFO storage.
+    unsafe {
+        if !IsZoomed(hwnd).as_bool() {
+            return None;
+        }
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        )
+        .as_bool()
+        // Without its monitor nothing of the window can be said to show.
+        .then(|| physical(monitor.rcMonitor))
+        .or(Some(Rect::default()))
+    }
+}
+
+/// Whether the window is left out of screen copies, as every overlay window is.
+fn capture_excluded(hwnd: HWND) -> bool {
+    let mut affinity = 0;
+    // SAFETY: The handle is borrowed and USER receives writable DWORD storage.
+    unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.is_ok()
+        && affinity == WDA_EXCLUDEFROMCAPTURE.0
+}
+
+/// The one alpha a layered window has for its whole surface, if it has one.
+fn uniform_alpha(hwnd: HWND) -> Option<u8> {
+    let mut alpha = 255;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+    // SAFETY: The handle is borrowed and both outputs are writable stack storage.
+    unsafe {
+        let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+        (ex.contains(WS_EX_LAYERED)
+            && GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+            && flags.contains(LWA_ALPHA))
+        .then_some(alpha)
+    }
+}
+
+/// The rectangle a window is taken to cover in the stacking record.
+fn stack_rect(extended: Option<Rect>, outer: Option<Rect>, bounds: Rect) -> Option<Rect> {
+    extended.or(outer).unwrap_or(bounds).intersect(bounds)
+}
+
+fn outer_rect(hwnd: HWND) -> Option<Rect> {
+    let mut outer = RECT::default();
+    // SAFETY: The handle is borrowed and USER receives writable RECT storage.
+    unsafe { GetWindowRect(hwnd, &mut outer) }
+        .ok()
+        .map(|()| physical(outer))
+}
+
+/// Looks at the windows now in front of `target` and reports whether each one that
+/// touches `frame` is in `known` with the rectangle it had at the freeze. This can only
+/// withdraw a target: nothing it sees is stored. Returns `None` when `keep_going` ends it.
+pub(crate) fn stack_unchanged(
+    target: HWND,
+    frame: Rect,
+    bounds: Rect,
+    known: &[((usize, u32), Rect)],
+    keep_going: impl Fn() -> bool,
+) -> Option<bool> {
+    // SAFETY: Z order is read from borrowed HWNDs without sending messages to them.
+    unsafe {
+        let own = GetCurrentProcessId();
+        let mut next = GetTopWindow(None);
+        for _ in 0..4096 {
+            if !keep_going() {
+                return None;
+            }
+            let Ok(hwnd) = next else { break };
+            if hwnd == target {
+                return Some(true);
+            }
+            next = GetWindow(hwnd, GW_HWNDNEXT);
+            // The same windows the stacking record leaves out as showing nothing.
+            if !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || window_cloaked(hwnd) == Some(true)
+                || uniform_alpha(hwnd) == Some(0)
+            {
+                continue;
+            }
+            let extended = extended_frame(hwnd);
+            let outer = if extended.is_none() {
+                outer_rect(hwnd)
+            } else {
+                None
+            };
+            let Some(rect) = stack_rect(extended, outer, bounds) else {
+                continue;
+            };
+            if rect.intersect(frame).is_none() {
+                continue;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let identity = (hwnd.0 as usize, pid);
+            match known.iter().find(|(known, _)| *known == identity) {
+                Some((_, known)) if *known == rect => {}
+                Some(_) => return Some(false),
+                // The overlay itself is in front of everything and was never in the record.
+                // It is known by being left out of capture, not by being ours: any other
+                // window of this process is in the picture like anyone else's.
+                None if pid == own && capture_excluded(hwnd) => {}
+                None => return Some(false),
+            }
+        }
+    }
+    // The target is no longer in the Z order.
+    Some(false)
 }
 
 /// What a top-level window puts on screen at one point, as far as Windows will say.
@@ -1371,6 +1620,54 @@ mod region_owner_tests {
 }
 
 pub(crate) fn windows(bounds: Rect, at: Pt, root_hit: HWND) -> Vec<Window> {
+    window_snapshot(bounds, at, root_hit, None)
+}
+
+fn window_snapshot(
+    bounds: Rect,
+    at: Pt,
+    root_hit: HWND,
+    visual: Option<&mut Vec<VisualWindow>>,
+) -> Vec<Window> {
+    // SAFETY: Z order is sampled from borrowed HWNDs without sending messages to them.
+    let mut next = unsafe { GetTopWindow(None) };
+    let handles = std::iter::from_fn(move || {
+        let hwnd = next.as_ref().copied().ok()?;
+        // SAFETY: This only queries the next HWND in the same Z order.
+        next = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+        Some(hwnd)
+    });
+    read_windows(handles, bounds, at, root_hit, visual, false)
+}
+
+#[cfg(feature = "test-hooks")]
+pub(crate) fn fixture_windows(bounds: Rect, handles: &[HWND]) -> (Vec<Window>, Stacking) {
+    let mut visual = Vec::new();
+    let windows = read_windows(
+        handles.iter().copied(),
+        bounds,
+        Pt::default(),
+        HWND::default(),
+        Some(&mut visual),
+        true,
+    );
+    (
+        windows,
+        Stacking {
+            bounds,
+            windows: visual,
+        },
+    )
+}
+
+fn read_windows(
+    handles: impl Iterator<Item = HWND>,
+    bounds: Rect,
+    at: Pt,
+    root_hit: HWND,
+    mut visual: Option<&mut Vec<VisualWindow>>,
+    fixture: bool,
+) -> Vec<Window> {
     let mut found = Vec::new();
     // SAFETY: HWNDs are borrowed. The desktop snapshot does not send messages to other programs.
     unsafe {
@@ -1378,58 +1675,76 @@ pub(crate) fn windows(bounds: Rect, at: Pt, root_hit: HWND) -> Vec<Window> {
         let desktop = GetDesktopWindow();
         let shell = GetShellWindow();
         let mut above_native_hit = !root_hit.is_invalid();
-        let mut next = GetTopWindow(None);
-        for _ in 0..4096 {
-            let Ok(hwnd) = next else { break };
-            next = GetWindow(hwnd, GW_HWNDNEXT);
+        for hwnd in handles.take(4096) {
             if hwnd == root_hit {
                 above_native_hit = false;
             }
             if hwnd == desktop
                 || hwnd == shell
                 || !IsWindowVisible(hwnd).as_bool()
-                || !IsWindowEnabled(hwnd).as_bool()
                 || IsIconic(hwnd).as_bool()
             {
+                continue;
+            }
+            let enabled = IsWindowEnabled(hwnd).as_bool();
+            if visual.is_none() && !enabled {
                 continue;
             }
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             let mut class = [0u16; 64];
             let count = GetClassNameW(hwnd, &mut class).max(0) as usize;
-            if pid == own || mdcap_class(&class[..count]) {
+            // The overlay is not in the picture: it is left out of the copy. Any other
+            // window of ours, and another mdcap process's window (a notice, the recording
+            // frame), is no pick, but it does cover what is behind it.
+            let ours = !fixture && (pid == own || mdcap_class(&class[..count]));
+            let absent = if fixture {
+                pid != own
+            } else {
+                pid == own && capture_excluded(hwnd)
+            };
+            if absent || ours && visual.is_none() {
                 continue;
             }
             let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
             let layered = ex.contains(WS_EX_LAYERED);
-            let mut alpha = 255;
-            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-            let uniform_alpha = layered
-                && GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags))
-                    .is_ok()
-                && flags.contains(LWA_ALPHA);
-            let mut cloak = 0u32;
-            let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloak).cast(), 4);
-            let mut rect = RECT::default();
-            if DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_EXTENDED_FRAME_BOUNDS,
-                (&raw mut rect).cast(),
-                size_of::<RECT>() as u32,
-            )
-            .is_err()
-                && GetWindowRect(hwnd, &mut rect).is_err()
+            let cloak = window_cloaked(hwnd);
+            let fully_transparent = uniform_alpha(hwnd) == Some(0);
+            if cloak == Some(true) || fully_transparent {
+                continue;
+            }
+            let extended = extended_frame(hwnd);
+            let outer = if extended.is_none() {
+                outer_rect(hwnd)
+            } else {
+                None
+            };
+            let identity = (hwnd.0 as usize, pid);
+            if let Some(visual) = visual.as_deref_mut()
+                && let Some(rect) = stack_rect(extended, outer, bounds)
             {
+                visual.push(VisualWindow {
+                    identity,
+                    rect,
+                    frame: (cloak == Some(false)).then_some(extended).flatten(),
+                    plain: surface_plain(hwnd),
+                    clip: maximised_on(hwnd),
+                });
+            }
+            let Some(frame) = extended.or(outer) else {
+                continue;
+            };
+            if !enabled || ours {
                 continue;
             }
             let description = WindowDescription {
-                rect: physical(rect),
+                rect: frame,
                 visible: IsWindowVisible(hwnd).as_bool(),
                 minimized: IsIconic(hwnd).as_bool(),
-                cloaked: cloak != 0,
-                owned: pid == own,
+                cloaked: false,
+                owned: pid == own && !fixture,
                 click_through: layered_click_through(ex),
-                fully_transparent: uniform_alpha && alpha == 0,
+                fully_transparent,
             };
             if let Some(rect) = hittable(description, bounds) {
                 // Native hit testing wins at the sampled pixel for layered holes, for
@@ -1467,7 +1782,7 @@ pub(crate) fn windows(bounds: Rect, at: Pt, root_hit: HWND) -> Vec<Window> {
                     )
                 };
                 found.push(Window {
-                    identity: (hwnd.0 as usize, pid),
+                    identity,
                     rect,
                     pass_through,
                     rounded,

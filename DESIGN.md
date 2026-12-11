@@ -293,8 +293,39 @@ key to open screen capture" (mdcap turns it off, and back on when uninstalled). 
    [Colour and HDR](#colour-and-hdr)). With the GPU step on, the frame was there 345 ms after the
    key (median of twenty, 319 to 424, measured in M1). When the rebuild is ready while the overlay
    is still up, the frozen picture on screen is repainted from it.
-6. In the background, with a time limit: the element rectangles under each window are asked from
-   UI Automation, and text recognition starts on a request.
+6. With the freeze, the child works out which window shows where: from the window list, the
+   Z order and the display layout that the first freeze recorded, as plain computation that
+   asks Windows nothing. A window is offered at a point only where the freeze shows it there,
+   so not under a disabled dialog, a click-through overlay or anything else in front of it
+   that cannot itself be picked, and not in the overhang of a maximised window. Whole windows,
+   `W` and snapping work from the first paint and never depend on what follows.
+   After the frozen picture is shown, and only while the overlay is open, one background scan
+   looks for the parts of windows. Later checks of the desktop can only withdraw control
+   offers. It first asks which displays are SDR (250 ms at most), then
+   compares every window's frame once: a window that has moved, changed size, been hidden or
+   gone loses its control offers. Then it asks the eligible windows for their
+   controls through UI Automation, frontmost first, 100 ms per window and 450 ms for all.
+   Eligible is deliberately narrow: an opaque rectangular window (not layered, not
+   click-through, composed from a redirection surface, with no window region, no system
+   backdrop and no hole found by the hit test at the key) that is per-monitor DPI aware, so
+   Windows does not scale it, and lies wholly on SDR displays, where the GDI copy from the key
+   is the picture on screen. Every other window is offered whole, and still hides what is
+   behind it. A window's controls are offered only if its whole tree was read: every control
+   not reported off screen, to the bottom, within 256 nodes and 16 levels. A tree that is
+   larger or deeper, one where a control reaches outside its parent (a dropdown or popup drawn
+   over other controls), one with an over-fragmented region or an on-screen child under an
+   off-screen parent, or one where a container without size has children
+   offers no controls at all, because the unread or misplaced part may be painted over the
+   rest. Large programs such as browsers and long lists therefore mostly offer whole windows
+   only. A control is cut to what the freeze shows of its window; where two sibling controls
+   overlap, neither is offered there; and each control's pixels are compared with a fresh GDI
+   copy taken after the walk. The scan's reports update an index and nothing on screen (see
+   [Aiming](#aiming)), and the capture's log says for each window asked how many parts it
+   offers or why none. Closing the overlay or entering live mode cancels the scan. If the scan
+   cannot start, fails or runs out of time, windows are offered as before and parts are not. A
+   refrozen picture (`Tab` twice) and a display repainted from the rebuild offer whole windows
+   only.
+   Text recognition starts on a request. See [the capture library hook](crates/mdcap-capture/NOTES.md).
 7. When the capture is finished the child exits, which returns all the memory it used, and the
    resident starts the next standby child.
 
@@ -326,10 +357,21 @@ live mode is cut from the live frame by the window's outline at that moment.
   It shows the rebuilt colours once the rebuild has repainted the frozen picture (before that,
   the copy from the key; after a `Tab` freeze, the live sample). It moves to a side with room,
   and is hidden while dragging, once there is a selection, and while the desktop is live.
-- **Hover picks things:** the window under the pointer is outlined; holding still, or turning the
-  wheel, steps to the parts inside it (panel, list, button, menu) and back out. A click takes what
-  is outlined. A drag draws a rectangle instead.
-- **Snapping:** a dragged edge snaps to the edges of windows and elements; `Ctrl` held turns it off (not `Alt`: the application underneath keeps the keyboard, and
+- **Hover picks things:** the smallest verified part under the pointer (panel, list, button,
+  menu item) is outlined, or else the window the freeze shows there. The outline changes only
+  when the pointer moves: a part found later shows at the next move, never by itself. A click takes
+  the outline when the press was certainly aimed at it: the outline covers the press, is still
+  offered, and has been that outline for 64 ms by the time of the press. Hiding and showing
+  the same outline (a press and release, `Esc`) does not restart that time. Any other click
+  takes the whole window the freeze shows under the press, and nothing where there is none or
+  where that window has since moved. With a selection up there is no outline, and a click
+  outside the selection only clears it. `W` takes the whole window under the pointer. There
+  is no stepping from a part out to its panel or window with the wheel or by holding still. A
+  drag draws a rectangle instead.
+- **Snapping:** a dragged corner snaps to window and element edges within 8 pixels, but only to
+  the stretch of an edge that can be seen: the snapped point lies on that stretch, not on its
+  extension past a corner, behind another window or off the displays. This works on the frozen
+  picture from the key, from its first paint, and not in live mode or after a refreeze. `Ctrl` held turns it off (not `Alt`: the application underneath keeps the keyboard, and
   a lone `Alt` would open its menu bar and close a menu that is open).
 - **Keys while selecting** (read without focus, see [Keys without focus](#keys-without-focus)):
   arrows move the selection by one pixel, `Shift`+arrows resize it, `Ctrl` makes the step ten;
@@ -348,7 +390,7 @@ live mode is cut from the live frame by the window's outline at that moment.
 |---|---|
 | Rectangle | Drag. Handles on the edges and corners afterwards |
 | Window | Click an outlined window. As seen on screen, corners cut to the window's own rounding and made transparent: the window's corner preference from the compositor, as Windows 11's 8- or 4-pixel radius at the window's DPI. Square when the window is full screen, maximised or layered, when it touches two edges of the work area (taken as snapped), and when the corner query fails. The saved PNG and the HDR original share the cut; changing the rectangle by hand removes it. The estimate can differ for programs that draw their own frame. `A` on the toolbar switches to "window alone" (the window as the compositor holds it, with nothing in front of it) and back |
-| Element | Click an outlined part of a window. The rectangles come from UI Automation, asked in the background; when a program does not answer in time, only its windows are offered |
+| Element | Click an outlined part of a window. The rectangles come from UI Automation, asked in the background, for opaque rectangular windows on SDR displays. For every other window, and when a program does not answer in time, only the window is offered |
 | Full screen | `F`, or the key bound to it. With several displays: the one under the pointer; `F` twice takes all |
 | Freeform | `O` (outline), then draw. The result is the outline's bounding box with the outside transparent |
 | Last region, presets | `L` on the overlay, or `Ctrl+Shift+PrtSc` with no overlay (quiet), repeats the newest used screenshot selection from the journal. It is kept as one piece per display, each with the display's id, origin and DPI, and each piece is moved and scaled onto its display now and clipped to it; the picture is the box round the pieces, with the gaps between them transparent. When no earlier region falls on any display now, `Ctrl+Shift+PrtSc` opens the normal aiming overlay with a notice. `1` to `9` for sizes and aspect ratios kept in Settings; a preset is placed by moving it and clicking |
@@ -1446,7 +1488,8 @@ mdcap exits.
 | Interface (each `mdcap-app` role) | The window loop and drawing; in `shot`, the GDI copy on the key, before any window. Never blocks: no file, no clipboard wait, no call into another program |
 | Capture (`shot`, `record`) | The GPU device, duplication and Windows.Graphics.Capture, created behind the overlay; in `shot`, one GPU step per display after the original is durable, and the rebuild with its 150 ms limit |
 | Library | The journal and files; one writer, so order is certain |
-| Workers | The toolkit's `pool`: PNG encoding, thumbnails, recognition, UI Automation queries, helper requests |
+| Element scan (`shot`) | One scan per overlay, and none without one. A watchdog asks which displays are SDR, compares the window frames, then visits eligible windows once. One MTA worker walks UI Automation and verifies pixels for the whole scan, and releases its COM state itself before it returns; the watchdog leaves a stalled one behind at the window's deadline and starts another. Everything stops at once when the overlay closes. |
+| Workers | The toolkit's `pool`: PNG encoding, thumbnails, recognition, helper requests |
 
 ### Toolkit
 
@@ -1727,7 +1770,8 @@ private for resident and child together. This cost awaits the owner's acceptance
 | The chosen AV1 or HEVC encoder cannot start | Records in H.264 SDR and shows the fallback reason on the bar. If H.264 cannot start either, recording reports the error. |
 | mdcap crashes | The toolkit's crash report; at the next start the journal is replayed, unfinished recordings are offered, hotkeys are taken again |
 | mdcap is not running when the key is pressed | Windows' own tool answers if its binding was left on; otherwise nothing. A scheduled task restarts mdcap after a crash (open question 9) |
-| UI Automation does not answer | Windows only, no elements, after 150 ms; asked again in the background |
+| Element scan cannot read a window's whole tree, cannot verify a control, cannot start, or hits its 100 ms window or 450 ms overall deadline | The window remains pickable whole, and the log says why it offers no parts. Each eligible window is visited once. |
+| A window has moved, changed size, been hidden or gone when the element scan looks | The frozen window remains pickable whole and its control offers are withdrawn |
 | A protected window or the secure desktop | Black, as Windows makes it; the notice explains |
 
 ## Spikes: what must be proved first

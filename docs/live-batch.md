@@ -358,6 +358,30 @@ from the regression phase alone for a focused run.
 
 ### Laptop through SSH
 
+The laptop regression inventory includes
+`shot::tests::live_own_window_control_rectangles`. It opens a small
+nonactivating Win32 fixture: a plain popup with three buttons. A click-through
+label covers one button and another moves after the freeze. The test then opens
+the real screenshot overlay over the fixture window's frame only, starts the
+production scan with the overlay open, and takes its reports as wakes from the
+overlay's own message loop. Hit tests over the whole fixture window must offer
+the unchanged visible button, the window where the freeze shows it, and nothing
+under the label. The outline is checked a second way, by reading the cut-out
+region back from the overlay's shade window. Clicks go to the normal aiming
+reducer as fixture-local points stamped with the real input clock: one made
+right after the button's outline appears must take the window, and one made
+after the outline has been up for 96 ms must take the button. The test then
+runs a second time with a new fixture-owned window placed in front of the
+fixture window after the freeze: no control may be offered, and the window
+itself still is. In both runs the window must be outlined at the first paint,
+before the scan exists. The test prints the facts each rule reads and the
+product's own log lines for the scan (`elements window=0 offered=1` in the
+first run, `elements window=0 withheld=changed` in the second), and requires
+them. The test manipulates only windows it created
+and sends no system input. The fixture requires
+the unlocked interactive desktop and runs under the laptop batch's `-OnAcOnly` option.
+To select it, use `-Phase regression -Only '*live_own_window_control_rectangles*'`.
+
 From the reference PC, use the following after the session is authorized.
 The defaults target `kaank@192.168.1.161`, with
 `desktop-k1f333g\kaank` signed in to the laptop desktop.
@@ -474,7 +498,7 @@ The file in `docs` remains the previous baseline.
 
 When the launcher confirms a main-task failure, including during `-Resume`,
 it cleans up the task and attempts recovery. An on-demand task in the original
-user's interactive session restores audio and cursor independently of VHD
+user's interactive session can restore a recorded audio switch or cursor move independently of VHD
 cleanup over SSH. A failed VHD cleanup leaves the storage journal pending.
 Monitor an already-started restore
 with `-Resume`. Use an explicit `-Restore` to retry a failed recovery.
@@ -486,7 +510,11 @@ with `-Resume`. Use an explicit `-Restore` to retry a failed recovery.
 ```
 
 The launcher rejects a missing request under the supplied remote root.
-A pending `restore.json` records audio roles and the physical cursor.
+A pending `restore.json` references an audio switch journal only while a
+test that switches endpoints runs. Recovery changes the console endpoint only if it is still the
+replacement recorded by the test. The unattended product route records cursor
+moves and restores the pointer only if it is still where the driver left it.
+Legacy journals without a stage change record still support VHD cleanup.
 Standalone VHDs are recorded there too, while the remote host keeps a
 separate protected storage journal. Successful desktop recovery renames the
 run journal to `restored.json`. Standalone startup sweeps stale storage
