@@ -280,13 +280,30 @@ impl std::fmt::Display for UnsupportedMixFormat {
 impl std::error::Error for UnsupportedMixFormat {}
 
 const PROCESS_PERIOD: Duration = Duration::from_millis(10);
+/// The delivery window of process loopback until the virtual device reports a usable
+/// buffer size, and the largest window accepted from it.
 pub const PROCESS_WINDOW: Duration = Duration::from_millis(210);
+/// The smallest delivery window accepted from the virtual device.
+pub const PROCESS_WINDOW_MIN: Duration = Duration::from_millis(60);
 
 fn process_delivery_window(frames: u32, rate: u32) -> Option<Duration> {
     let window = Duration::from_secs_f64(f64::from(frames) / f64::from(rate)) + PROCESS_PERIOD;
-    (Duration::from_millis(60)..=PROCESS_WINDOW)
+    (PROCESS_WINDOW_MIN..=PROCESS_WINDOW)
         .contains(&window)
         .then_some(window)
+}
+
+/// Decides, packet by packet, what a capture may publish.
+pub(super) trait PacketGate {
+    fn admit(&mut self, packet: &mut Packet, rate: u32) -> Admit;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Admit {
+    Publish,
+    Drop,
+    /// Nothing from here on is wanted: stop draining.
+    End,
 }
 
 pub(super) fn clip_at(packet: &mut Packet, stamp: u64, cutoff: u64, rate: u32) {
@@ -395,11 +412,7 @@ impl Endpoint {
 
     pub(super) fn start(&mut self, ring: &Ring) -> AudioResult<u64> {
         let origin = qpc_100ns()?;
-        self.segmenter = if self.process_loopback {
-            Segmenter::process_loopback(origin, self.format.rate)
-        } else {
-            Segmenter::new(origin, self.format.rate)
-        };
+        self.segmenter = Segmenter::new(origin, self.format.rate);
         ring.set_capacity(RING_SECONDS * self.format.rate as usize);
         unsafe { self.client.Start()? };
         Ok(origin)
@@ -407,21 +420,21 @@ impl Endpoint {
 
     /// Returns true once WASAPI has no queued packets.
     pub(super) fn drain(&mut self, level: &Level, ring: &Ring) -> windows::core::Result<bool> {
-        self.drain_through(level, ring, None)
+        self.drain_gated(level, ring, None)
     }
 
-    pub(super) fn drain_through(
+    /// Drains through `gate`, which sees every packet after it leaves WASAPI and before it
+    /// is published. Returns true once nothing more is queued or the gate ended the capture.
+    pub(super) fn drain_gated(
         &mut self,
         level: &Level,
         ring: &Ring,
-        cutoff: Option<(u64, Instant)>,
+        mut gate: Option<&mut dyn PacketGate>,
     ) -> windows::core::Result<bool> {
         let cap = &self.cap;
         unsafe {
             for _ in 0..64 {
-                if cutoff.is_some_and(|(_, deadline)| Instant::now() >= deadline)
-                    || cap.GetNextPacketSize()? == 0
-                {
+                if cap.GetNextPacketSize()? == 0 {
                     return Ok(true);
                 }
                 let (mut data, mut n, mut flags, mut pos, mut qpc_stamp) =
@@ -459,30 +472,30 @@ impl Endpoint {
                     silent,
                     samples,
                 };
-                if let Some((cutoff, _)) = cutoff {
-                    let Some(stamp) = packet.qpc.filter(|&stamp| stamp < cutoff) else {
-                        if packet.qpc.is_some() {
-                            return Ok(true);
-                        }
-                        continue;
-                    };
-                    clip_at(&mut packet, stamp, cutoff, self.format.rate);
-                    if packet.frames == 0 {
-                        return Ok(true);
+                if let Some(gate) = gate.as_deref_mut() {
+                    match gate.admit(&mut packet, self.format.rate) {
+                        Admit::Publish => {}
+                        Admit::Drop => continue,
+                        Admit::End => return Ok(true),
                     }
                 }
                 level.feed(&packet.samples);
+                if self.process_loopback {
+                    // The virtual device's positions are not used: the consumer places
+                    // process sound by its stamps and frame count alone.
+                    ring.push(Entry::Packet(packet));
+                    if std::mem::take(&mut self.check_process_buffer)
+                        && let Ok(frames) = self.client.GetBufferSize()
+                        && let Some(window) = process_delivery_window(frames, self.format.rate)
+                    {
+                        ring.push(Entry::DeliveryLatency(window));
+                    }
+                    continue;
+                }
                 if let Some(reason) = self.segmenter.classify(&mut packet, late) {
                     ring.push(Entry::Break(reason));
                 }
                 ring.push(Entry::Packet(packet));
-                if cutoff.is_none()
-                    && std::mem::take(&mut self.check_process_buffer)
-                    && let Ok(frames) = self.client.GetBufferSize()
-                    && let Some(window) = process_delivery_window(frames, self.format.rate)
-                {
-                    ring.push(Entry::DeliveryLatency(window));
-                }
             }
             // Keep draining even if the engine has not signaled again yet.
             windows::Win32::System::Threading::SetEvent(*self.event)?;

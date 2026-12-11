@@ -150,6 +150,59 @@ fn application_notice_uses_application_wording_and_keeps_the_source_name() {
 }
 
 #[test]
+fn the_sound_notice_names_the_source_that_was_lost() {
+    use mdcap_model::recording::{
+        APPLICATION_SOUND_EXITED, APPLICATION_SOUND_LATE, APPLICATION_SOUND_PENDING,
+        APPLICATION_SOUND_UNAVAILABLE, APPLICATION_SOUND_UNTIMED, DEVICE_SOUND_WARNING,
+    };
+
+    // The recorder's own texts for the two application reasons that end in silence.
+    let exited = format!("{APPLICATION_SOUND_EXITED} Its audio is silent.");
+    let unavailable = format!(
+        "{APPLICATION_SOUND_UNAVAILABLE} (activation timed out). The audio track is silent."
+    );
+    for (warning, headline) in [
+        (
+            exited.as_str(),
+            "The selected application exited. Its audio is silent.",
+        ),
+        (
+            unavailable.as_str(),
+            "Application audio is unavailable. Its track is silent.",
+        ),
+        (
+            APPLICATION_SOUND_PENDING,
+            "Application audio is still opening.",
+        ),
+        (APPLICATION_SOUND_LATE, "Application audio started late."),
+        (
+            APPLICATION_SOUND_UNTIMED,
+            "Application audio is incomplete in this recording.",
+        ),
+    ] {
+        let notice = sound_notice(warning);
+        assert_eq!(notice.text, headline);
+        assert!(!notice.text.contains("System sound"), "{warning}");
+        assert_eq!(notice.detail.as_deref(), Some(warning));
+    }
+    // System sound keeps the wording the tray already uses.
+    assert_eq!(
+        sound_notice(DEVICE_SOUND_WARNING),
+        SoundNotice {
+            text: DEVICE_SOUND_WARNING.into(),
+            detail: None,
+        }
+    );
+    assert_eq!(
+        sound_notice("capture loopback: Loopback ended"),
+        SoundNotice {
+            text: "System sound is missing or incomplete in this recording.".into(),
+            detail: Some("capture loopback: Loopback ended".into()),
+        }
+    );
+}
+
+#[test]
 fn controls_and_sound_warning_extensions_coexist() {
     for kept in [None, Some(100)] {
         for controls in [false, true] {

@@ -11,7 +11,9 @@
 //! drift is left to the consumers: R11 fits it from the stamps, R10 resamples smoothly. The
 //! first packet's QPC against `Loopback::origin_qpc()` places the start.
 //!
-//! Process loopback uses caller-selected PCM and the same QPC-stamped ring.
+//! Process loopback (`application`) asks the engine for 48 kHz stereo and puts the stamped
+//! packets in the same kind of ring. Its consumer places them by stamp and frame count on
+//! its own clock (`mdcap_dsp::SampleTimeline`); the virtual device's positions are unused.
 //! The AAC-LC encoder (R12) is in `aac`.
 //!
 //! Manual check (not automated, because it would have to play sound): play any sound, record
@@ -20,6 +22,7 @@
 mod aac;
 #[cfg(test)]
 mod aac_decode;
+mod application;
 mod convert;
 mod level;
 mod loopback;
@@ -31,10 +34,18 @@ mod segment;
 pub use aac::{
     AAC_BLOCK, AacEncoder, AacPacket, PRE_ROLL_SAMPLES, PRIMING_SAMPLES, PauseBlock, RATE,
 };
+#[cfg(feature = "test-hooks")]
+pub use application::TestSource;
+pub use application::{
+    APPLICATION_CHOICE_WAIT, ApplicationLoopback, ApplicationPhase, ApplicationState,
+    ApplicationStatus, ApplicationTarget, application_exited, application_unavailable,
+};
 pub use convert::{MixFormat, to_stereo_f32};
 pub use level::Level;
-pub use loopback::{Loopback, PROCESS_WINDOW, Source, clients_created};
-pub use process::{application_identity, application_sound_candidates};
+pub use loopback::{Loopback, PROCESS_WINDOW, PROCESS_WINDOW_MIN, Source, clients_created};
+pub use process::{
+    application_identity, application_sound_candidates, bind_application, system_time,
+};
 pub use recovery::{FINAL_CAPTURE_WAIT, FinalCaptureIssue, FirstOpen, RecoveringLoopback};
 pub use ring::{Batch, Ring};
 pub use segment::{BreakReason, Counters, EndpointFormat, Entry, Packet, Segmenter, qpc_frames};

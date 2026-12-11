@@ -710,21 +710,28 @@ impl Session {
             self.pipeline = Some(Box::new(fixture));
             return Ok(());
         }
-        let mut options = self.options.expect("accepted options");
-        let region_application = (options.sound
-            == mdcap_model::recording::Sound::RegionApplication)
-            .then(|| target.region_application())
-            .flatten();
-        let application = self.application.as_ref().or(region_application.as_ref());
-        if let Some(application) = application {
-            options.sound = mdcap_model::recording::Sound::Application(application.process);
-            let path = Path::new(&application.executable);
-            let name = path
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or("Application");
-            notify(WorkerEvent::SoundApplication(name.into()));
-        }
+        let options = self.options.expect("accepted options");
+        // Nothing about the sound's target is resolved here: the capture verifies or
+        // chooses its process off this worker and reports the name and any reason.
+        use mdcap_model::recording::Sound;
+        let sound = match options.sound {
+            Sound::Off => None,
+            Sound::System => Some(audio::SoundSource::System),
+            Sound::Application(process) => Some(audio::SoundSource::Application {
+                process,
+                executable: self
+                    .application
+                    .as_ref()
+                    .filter(|application| application.process == process)
+                    .map(|application| application.executable.clone()),
+            }),
+            Sound::RegionApplication => {
+                let bounds = target.bounds;
+                Some(audio::SoundSource::Choose(Box::new(move || {
+                    region_application(bounds)
+                })))
+            }
+        };
         let prepared_window = match (&target.source, self.prepared_window.take()) {
             (PreparedSource::Window(_), Some(source)) => Some(source?),
             (PreparedSource::Window(window), None) => {
@@ -736,7 +743,7 @@ impl Session {
         let mut pipeline = Pipeline::prepare(
             target,
             options,
-            application,
+            sound,
             recording,
             &self.hooks,
             prepared_window,
@@ -832,16 +839,23 @@ enum PreparedSource {
     Window(window::WindowTarget),
 }
 
-impl PreparedTarget {
-    fn region_application(&self) -> Option<mdcap_model::recording::ApplicationIdentity> {
-        let (hwnd, pid) = mdcap_capture::recording_region_owner(self.bounds)?;
-        let created_at = mdcap_capture::window_process_created(hwnd, pid)?;
-        let app = mdcap_audio::application_identity(pid).ok()?;
-        (app.process.created_at == created_at
-            && mdcap_capture::window_process_created(hwnd, pid) == Some(created_at))
-        .then_some(app)
-    }
+/// The application recorded with a region: the owner of the window under the region's
+/// centre (DESIGN.md, "What is recorded"). Runs on the capture's choice thread.
+fn region_application(
+    bounds: Rect,
+) -> Result<mdcap_model::recording::ApplicationIdentity, String> {
+    // Read before the desktop is looked at: a process created later only reuses a PID.
+    let snapshot = mdcap_audio::system_time();
+    let (window, pid) = mdcap_capture::recording_region_owner(bounds)
+        .ok_or("no application window is under the centre of the region")?;
+    // The process handle is open while the window is asked again for its owner.
+    mdcap_audio::bind_application(pid, snapshot, || {
+        mdcap_capture::window_process_created(window, pid).is_some()
+    })
+    .map_err(|error| error.to_string())
+}
 
+impl PreparedTarget {
     fn source_metadata(&self) -> mdcap_capture::Source {
         let handle = match self.request {
             Target::Window { handle, .. } => handle as usize,

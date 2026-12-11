@@ -820,78 +820,311 @@ fn hittable(description: WindowDescription, bounds: Rect) -> Option<Rect> {
     rect.intersect(bounds)
 }
 
-/// Window owner with the greatest visible rectangular coverage of the region.
-pub fn recording_region_owner(bounds: Rect) -> Option<(usize, u32)> {
-    // Window geometry uses physical pixels on the recorder thread.
-    unsafe {
-        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
-    let windows = windows(bounds, Pt::default(), HWND::default());
-    region_owner(bounds, &windows)
+/// What a top-level window puts on screen at one point, as far as Windows will say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Paint {
+    /// Not layered, or layered with one alpha above zero for the whole window.
+    Opaque,
+    /// Nothing to see or an overlay to look through: alpha zero, or a layered window that
+    /// passes input through (`WS_EX_TRANSPARENT`), which is how overlays are built.
+    Clear,
+    /// Per-pixel alpha or a colour key: this pixel may be a hole. Windows does not expose
+    /// another process's alpha, only its own hit test.
+    Unknown,
 }
 
-fn region_owner(bounds: Rect, windows: &[Window]) -> Option<(usize, u32)> {
-    let mut uncovered = vec![bounds];
-    let mut remaining = Vec::new();
-    let mut owners = std::collections::BTreeMap::new();
-    for (z, window) in windows.iter().enumerate() {
-        if uncovered.is_empty() {
-            break;
-        }
-        let mut area = 0;
-        for piece in uncovered.drain(..) {
-            let Some(hit) = piece.intersect(window.rect) else {
-                remaining.push(piece);
+/// One top-level window in the centre-point walk, front to back.
+#[derive(Clone, Copy, Debug)]
+struct Surface {
+    /// The top-level window.
+    window: usize,
+    /// The window and process that make its sound (a packaged app's core window lives in
+    /// another process than its frame).
+    owner: (usize, u32),
+    /// Shown, not minimized and not cloaked. Whether it accepts input plays no part: a
+    /// window disabled by its own modal dialog is as visible as before.
+    shown: bool,
+    /// One of mdcap's windows (the recording frame and bar).
+    own: bool,
+    /// The desktop itself.
+    desktop: bool,
+    /// Its frame contains the point and, if it has a window region, so does the region.
+    covers: bool,
+    paint: Paint,
+}
+
+/// The owner of the frontmost window that shows at a point. `native_hit` is the top-level
+/// window Windows' own hit test finds there, asked only for a window whose transparency
+/// at the point is unknown. Ambiguity ends the walk with no owner: the window behind an
+/// undecided one is never chosen.
+fn centre_owner(
+    surfaces: &[Surface],
+    native_hit: impl FnOnce() -> Option<usize>,
+) -> Option<(usize, u32)> {
+    let surface = surfaces.iter().find(|surface| {
+        surface.shown && !surface.own && surface.covers && surface.paint != Paint::Clear
+    })?;
+    if surface.desktop {
+        return None;
+    }
+    match surface.paint {
+        Paint::Opaque => Some(surface.owner),
+        _ => (native_hit() == Some(surface.window)).then_some(surface.owner),
+    }
+}
+
+fn layered_paint(
+    ex: WINDOW_EX_STYLE,
+    attributes: Option<(u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS)>,
+) -> Paint {
+    if !ex.contains(WS_EX_LAYERED) {
+        return Paint::Opaque;
+    }
+    if ex.contains(WS_EX_TRANSPARENT) {
+        return Paint::Clear;
+    }
+    match attributes {
+        // Drawn with UpdateLayeredWindow: alpha per pixel.
+        None => Paint::Unknown,
+        Some((_, flags)) if flags.contains(LWA_COLORKEY) => Paint::Unknown,
+        Some((0, flags)) if flags.contains(LWA_ALPHA) => Paint::Clear,
+        Some(_) => Paint::Opaque,
+    }
+}
+
+/// The window and process whose sound an "application" region recording takes: the owner
+/// of the frontmost window showing at the region's centre. `None` when that is the desktop
+/// or cannot be decided. The rule looks at one point, so its cost does not grow with the
+/// number or arrangement of windows. Call it off any thread that must not wait.
+pub fn recording_region_owner(bounds: Rect) -> Option<(usize, u32)> {
+    let centre = Pt::new(bounds.x + bounds.w / 2, bounds.y + bounds.h / 2);
+    // Window geometry is compared in physical pixels; the caller's context is restored.
+    with_physical_display_coordinates(|| {
+        let surfaces = surfaces_at(centre);
+        centre_owner(&surfaces, || {
+            // SAFETY: Read-only hit test and ancestor lookup on borrowed handles.
+            unsafe {
+                let hit = WindowFromPoint(POINT {
+                    x: centre.x,
+                    y: centre.y,
+                });
+                (!hit.is_invalid()).then(|| GetAncestor(hit, GA_ROOT).0 as usize)
+            }
+        })
+    })
+}
+
+/// Describes the top-level windows whose frame contains `at`, front to back.
+fn surfaces_at(at: Pt) -> Vec<Surface> {
+    let mut found = Vec::new();
+    // SAFETY: HWNDs are borrowed and only queried. Nothing is sent to another program.
+    unsafe {
+        let own = GetCurrentProcessId();
+        let desktop = GetDesktopWindow();
+        let shell = GetShellWindow();
+        let mut next = GetTopWindow(None);
+        for _ in 0..4096 {
+            let Ok(hwnd) = next else { break };
+            next = GetWindow(hwnd, GW_HWNDNEXT);
+            let mut outer = RECT::default();
+            if GetWindowRect(hwnd, &mut outer).is_err() {
                 continue;
-            };
-            area += i64::from(hit.w) * i64::from(hit.h);
-            remaining.extend(
-                [
-                    Rect::new(piece.x, piece.y, piece.w, hit.y - piece.y),
-                    Rect::new(
-                        piece.x,
-                        hit.bottom(),
-                        piece.w,
-                        piece.bottom() - hit.bottom(),
-                    ),
-                    Rect::new(piece.x, hit.y, hit.x - piece.x, hit.h),
-                    Rect::new(hit.right(), hit.y, piece.right() - hit.right(), hit.h),
-                ]
-                .into_iter()
-                .filter(|rect| !rect.is_empty()),
+            }
+            let mut frame = outer;
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&raw mut frame).cast(),
+                size_of::<RECT>() as u32,
             );
-        }
-        std::mem::swap(&mut uncovered, &mut remaining);
-        if area != 0 {
-            let (total, _) = owners.entry(window.identity.1).or_insert((0, z));
-            *total += area;
+            if !physical(frame).contains(at) {
+                continue;
+            }
+            // A window region is given relative to the window's own rectangle.
+            let region = CreateRectRgn(0, 0, 0, 0);
+            let shaped = GetWindowRgn(hwnd, region) != GDI_REGION_TYPE(0);
+            let inside =
+                !shaped || PtInRegion(region, at.x - outer.left, at.y - outer.top).as_bool();
+            let _ = DeleteObject(region.into());
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let mut class = [0u16; 64];
+            let count = GetClassNameW(hwnd, &mut class).max(0) as usize;
+            let class = &class[..count];
+            let is = |name: &str| class.iter().copied().eq(name.encode_utf16());
+            let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+            let mut alpha = 255;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            let attributes =
+                GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags))
+                    .is_ok()
+                    .then_some((alpha, flags));
+            let mut cloak = 0u32;
+            let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloak).cast(), 4);
+            // A packaged app is drawn by a core window of its own process inside a frame
+            // that belongs to the frame host: the sound is the app's.
+            let mut owner = (hwnd.0 as usize, pid);
+            if is("ApplicationFrameWindow")
+                && let Ok(core) = FindWindowExW(
+                    Some(hwnd),
+                    None,
+                    windows::core::w!("Windows.UI.Core.CoreWindow"),
+                    PCWSTR::null(),
+                )
+            {
+                let mut core_pid = 0;
+                GetWindowThreadProcessId(core, Some(&mut core_pid));
+                if core_pid != 0 {
+                    owner = (core.0 as usize, core_pid);
+                }
+            }
+            found.push(Surface {
+                window: hwnd.0 as usize,
+                owner,
+                shown: IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && cloak == 0,
+                own: pid == own || mdcap_class(class),
+                desktop: hwnd == desktop || hwnd == shell || is("Progman") || is("WorkerW"),
+                covers: inside,
+                paint: layered_paint(ex, attributes),
+            });
         }
     }
-    let (_, z) = owners
-        .into_values()
-        .max_by_key(|&(area, z)| (area, std::cmp::Reverse(z)))?;
-    Some(windows[z].identity)
+    found
 }
 
 #[cfg(test)]
-#[test]
-fn recording_region_counts_only_visible_pixels_and_groups_windows_by_owner() {
-    let region = Rect::new(-100, 0, 100, 100);
-    let window = |handle, pid, x, w| Window {
-        identity: (handle, pid),
-        rect: Rect::new(x, 0, w, 100),
-        rounded: None,
-        pass_through: None,
-    };
-    let front = window(1, 10, -100, 30);
-    let second = window(2, 10, -70, 30);
-    let full = window(3, 20, -100, 100);
-    assert_eq!(
-        region_owner(region, &[front.clone(), second, full.clone()]),
-        Some((1, 10))
-    );
-    assert_eq!(region_owner(region, &[front, full]), Some((3, 20)));
-    assert_eq!(region_owner(region, &[]), None);
+mod region_owner_tests {
+    use super::*;
+
+    fn surface(window: usize, pid: u32) -> Surface {
+        Surface {
+            window,
+            owner: (window, pid),
+            shown: true,
+            own: false,
+            desktop: false,
+            covers: true,
+            paint: Paint::Opaque,
+        }
+    }
+
+    fn no_hit() -> Option<usize> {
+        panic!("the native hit test is only for a window of unknown transparency")
+    }
+
+    #[test]
+    fn the_frontmost_window_showing_at_the_centre_owns_the_region() {
+        let front = surface(1, 10);
+        let behind = surface(2, 20);
+        assert_eq!(centre_owner(&[front, behind], no_hit), Some((1, 10)));
+        // Windows that are hidden, minimized or cloaked, mdcap's own frame and bar, and
+        // windows that do not reach the centre are passed over, whatever their size.
+        let hidden = Surface {
+            shown: false,
+            ..front
+        };
+        let ours = Surface { own: true, ..front };
+        let elsewhere = Surface {
+            covers: false,
+            ..front
+        };
+        assert_eq!(
+            centre_owner(&[hidden, ours, elsewhere, behind], no_hit),
+            Some((2, 20))
+        );
+        assert_eq!(centre_owner(&[], no_hit), None);
+    }
+
+    #[test]
+    fn a_shaped_window_gets_no_credit_for_a_hole_at_the_centre() {
+        // `covers` is false when the window region does not contain the centre.
+        let ring = Surface {
+            covers: false,
+            ..surface(1, 10)
+        };
+        assert_eq!(centre_owner(&[ring, surface(2, 20)], no_hit), Some((2, 20)));
+    }
+
+    #[test]
+    fn overlays_are_looked_through_and_the_desktop_has_no_application() {
+        let overlay = Surface {
+            paint: Paint::Clear,
+            ..surface(1, 10)
+        };
+        let desktop = Surface {
+            desktop: true,
+            ..surface(9, 90)
+        };
+        assert_eq!(
+            centre_owner(&[overlay, surface(2, 20), desktop], no_hit),
+            Some((2, 20))
+        );
+        assert_eq!(
+            centre_owner(&[overlay, desktop, surface(2, 20)], no_hit),
+            None
+        );
+    }
+
+    #[test]
+    fn unknown_transparency_is_decided_by_the_native_hit_or_not_at_all() {
+        let glass = Surface {
+            paint: Paint::Unknown,
+            ..surface(1, 10)
+        };
+        let behind = surface(2, 20);
+        // Solid at the centre: Windows' hit test lands on it.
+        assert_eq!(centre_owner(&[glass, behind], || Some(1)), Some((1, 10)));
+        // A hole, or a window that takes no input: undecided. The window behind is
+        // never chosen on a guess.
+        assert_eq!(centre_owner(&[glass, behind], || Some(2)), None);
+        assert_eq!(centre_owner(&[glass, behind], || None), None);
+    }
+
+    #[test]
+    fn a_packaged_apps_core_process_is_the_owner_of_its_frame() {
+        let frame = Surface {
+            owner: (77, 700),
+            ..surface(1, 10)
+        };
+        assert_eq!(centre_owner(&[frame], no_hit), Some((77, 700)));
+    }
+
+    #[test]
+    fn paint_follows_the_layered_attributes() {
+        let none = WINDOW_EX_STYLE(0);
+        assert_eq!(layered_paint(none, None), Paint::Opaque);
+        // A disabled window (its modal dialog is open) is not a layered style: opaque.
+        assert_eq!(layered_paint(WS_EX_NOACTIVATE, None), Paint::Opaque);
+        assert_eq!(layered_paint(WS_EX_LAYERED, None), Paint::Unknown);
+        assert_eq!(
+            layered_paint(WS_EX_LAYERED, Some((255, LWA_COLORKEY))),
+            Paint::Unknown
+        );
+        assert_eq!(
+            layered_paint(WS_EX_LAYERED, Some((0, LWA_ALPHA))),
+            Paint::Clear
+        );
+        assert_eq!(
+            layered_paint(WS_EX_LAYERED, Some((128, LWA_ALPHA))),
+            Paint::Opaque
+        );
+        assert_eq!(
+            layered_paint(WS_EX_LAYERED | WS_EX_TRANSPARENT, Some((255, LWA_ALPHA))),
+            Paint::Clear
+        );
+    }
+
+    /// Reads the real desktop once without touching it. Whatever is at the centre of the
+    /// primary display, the lookup returns and leaves the thread's DPI context alone.
+    #[test]
+    fn the_lookup_restores_the_callers_dpi_context() {
+        // SAFETY: Reads and compares this thread's own DPI context.
+        unsafe {
+            let before = GetThreadDpiAwarenessContext();
+            let _ = recording_region_owner(Rect::new(0, 0, 200, 200));
+            assert!(AreDpiAwarenessContextsEqual(before, GetThreadDpiAwarenessContext()).as_bool());
+        }
+    }
 }
 
 pub(crate) fn windows(bounds: Rect, at: Pt, root_hit: HWND) -> Vec<Window> {

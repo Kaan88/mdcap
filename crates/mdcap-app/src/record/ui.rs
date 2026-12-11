@@ -242,10 +242,11 @@ fn format_size(bytes: u64) -> String {
 fn sound_warning_label(status: &Status) -> &'static str {
     use mdcap_model::recording::{
         APPLICATION_SOUND_EXITED, APPLICATION_SOUND_LATE, APPLICATION_SOUND_PENDING,
-        APPLICATION_SOUND_UNAVAILABLE,
+        APPLICATION_SOUND_UNAVAILABLE, APPLICATION_SOUND_UNTIMED,
     };
 
     match status.sound_warning.as_deref() {
+        Some(detail) if detail.starts_with(APPLICATION_SOUND_UNTIMED) => "App audio incomplete  ",
         Some(detail) if detail.starts_with(APPLICATION_SOUND_EXITED) => "App exited  ",
         Some(detail) if detail.starts_with(APPLICATION_SOUND_UNAVAILABLE) => {
             "App audio unavailable  "

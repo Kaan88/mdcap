@@ -171,8 +171,13 @@ impl Ring {
         }
     }
 
-    pub(super) fn notify_capture_update(&self) {
-        let wake = self.lock().capture_waker.clone();
+    /// A capture state changed. Wakes the registered waker every time and makes a later
+    /// registration observe the change.
+    pub(super) fn notify_capture_state(&self) {
+        let mut inner = self.lock();
+        inner.capture_notice = true;
+        let wake = inner.capture_waker.clone();
+        drop(inner);
         if let Some(wake) = wake {
             wake();
         }

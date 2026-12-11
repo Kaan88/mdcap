@@ -20,11 +20,37 @@ use super::{
     ProtoError, VERSION, escape, field_at, open, strip_ending, unescape_field, whole_number, word,
 };
 
-/// Use this text as the tray headline for application audio warnings.
+/// What a client shows for `Status.sound_warning`: a headline, and the recorder's own
+/// text when it adds something for the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoundNotice {
+    pub text: String,
+    pub detail: Option<String>,
+}
+
+/// The notice for a sound warning, whatever the sound's source. The tray's sound-notice
+/// mapper should return exactly this, so its headline names the source that was lost.
+pub fn sound_notice(warning: &str) -> SoundNotice {
+    use mdcap_model::recording::DEVICE_SOUND_WARNING;
+    if warning == DEVICE_SOUND_WARNING {
+        return SoundNotice {
+            text: warning.into(),
+            detail: None,
+        };
+    }
+    SoundNotice {
+        text: application_sound_notice(warning)
+            .unwrap_or("System sound is missing or incomplete in this recording.")
+            .into(),
+        detail: Some(warning.into()),
+    }
+}
+
+/// The headline for an application sound warning, or `None` for any other warning.
 pub fn application_sound_notice(warning: &str) -> Option<&'static str> {
     use mdcap_model::recording::{
         APPLICATION_SOUND_EXITED, APPLICATION_SOUND_LATE, APPLICATION_SOUND_PENDING,
-        APPLICATION_SOUND_UNAVAILABLE,
+        APPLICATION_SOUND_UNAVAILABLE, APPLICATION_SOUND_UNTIMED,
     };
     [
         (
@@ -40,6 +66,10 @@ pub fn application_sound_notice(warning: &str) -> Option<&'static str> {
             "Application audio is still opening.",
         ),
         (APPLICATION_SOUND_LATE, "Application audio started late."),
+        (
+            APPLICATION_SOUND_UNTIMED,
+            "Application audio is incomplete in this recording.",
+        ),
     ]
     .into_iter()
     .find_map(|(prefix, text)| warning.starts_with(prefix).then_some(text))
