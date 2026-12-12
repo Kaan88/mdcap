@@ -34,6 +34,26 @@ function Get-Reason([string]$Text) {
     ''
 }
 
+# Each `cargo test -p` selection can resolve features differently from a workspace
+# build, so build every (crate, target) once before the timed runs. A build error is
+# left to the timed run, which records it as that test's reason.
+$builds = $rows | ForEach-Object { "$($_.Crate)`t$($_.Target)" } | Sort-Object -Unique
+foreach ($build in $builds) {
+    $crate, $target = $build -split "`t"
+    Write-Host "building $crate $target"
+    Push-Location $repo
+    # cargo writes progress to stderr; that must not stop the script.
+    $ErrorActionPreference = 'Continue'
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+        & cargo test --locked -p $crate @($target -split ' ') --no-run 2>&1 |
+            Out-File -Append -Encoding utf8 -FilePath (Join-Path $Out 'build.log')
+    } finally {
+        Pop-Location
+        $ErrorActionPreference = 'Stop'
+    }
+}
+
 $results = foreach ($row in $rows) {
     $name = ($row.Crate + '-' + $row.Test) -replace '[^\w.-]', '_'
     $log = Join-Path $Out "$name.log"
@@ -43,7 +63,7 @@ $results = foreach ($row in $rows) {
     $process = Start-Process cargo -ArgumentList $arguments -NoNewWindow -PassThru `
         -WorkingDirectory $repo -RedirectStandardOutput $log -RedirectStandardError "$log.err"
     # Touching Handle now keeps ExitCode readable after the process exits.
-    $null = $process.Handle
+    try { $null = $process.Handle } catch { }
     $finished = $process.WaitForExit($TimeoutSeconds * 1000)
     if (!$finished) {
         & taskkill.exe /T /F /PID $process.Id | Out-Null

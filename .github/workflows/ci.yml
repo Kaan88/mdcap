@@ -81,13 +81,12 @@ jobs:
         run: choco install ffmpeg --no-progress -y
       - name: virtual audio endpoint
         uses: LABSN/sound-ci-helpers@v1
-      - name: build test binaries
-        run: cargo test --workspace --locked --no-run
       - name: run the ignored inventory one test at a time
         shell: pwsh
         env:
           CARGO_TERM_COLOR: never
-        # About 55 rows at 120 s at most stays inside the job's 150 minutes.
+        # The script builds each crate's tests untimed first; about 55 rows at 120 s at
+        # most then stay inside the job's 150 minutes.
         run: ./.github/ci/ignored-tests.ps1 -TimeoutSeconds 120 -Out "${{ runner.temp }}\live"
       - name: keep the logs
         if: always()
