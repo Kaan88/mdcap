@@ -418,3 +418,224 @@ fn frame_cut_edits_limit_audio_and_reordered_video_presentation() {
     assert_eq!(rd32(&output, audio + 28), 0x0001_0000);
     assert!(crate::reader::read_index(&mut std::io::Cursor::new(&output)).is_ok());
 }
+
+#[test]
+fn middle_cut_closes_up_pieces_cut_inside_groups() {
+    // Keep 1.1–1.4 s and 3.2–3.7 s of a clip with a key frame every second. Each piece starts
+    // at its preceding key frame and ends on its last kept picture.
+    let m = regular(60, 10);
+    let c = cut_frame_ends(
+        &m,
+        &[
+            (3 * SEC + 2 * SEC / 10, 3 * SEC + 7 * SEC / 10),
+            (SEC + SEC / 10, SEC + 4 * SEC / 10),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        c.kept,
+        vec![(SEC, SEC + 4 * SEC / 10), (3 * SEC, 3 * SEC + 7 * SEC / 10)]
+    );
+    let source: Vec<u8> = (0..1_001_000u32).map(|i| (i % 251) as u8).collect();
+    let out = c.rewrite.assemble(&source).unwrap();
+    let read = crate::reader::read_index(&mut std::io::Cursor::new(&out)).unwrap();
+    let video = &read.tracks[0].samples;
+    // 4 pictures from the first piece, 7 from the second, back to back.
+    assert_eq!(video.len(), 11);
+    let from: Vec<u64> = (10..14).chain(30..37).collect();
+    for (i, (s, &src)) in video.iter().zip(&from).enumerate() {
+        assert_eq!(s.time, i as u64 * 100, "pictures close up");
+        assert_eq!(s.key, src % 10 == 0);
+        let o = &m.tracks[0].samples[src as usize];
+        assert_eq!(
+            &out[s.offset as usize..][..s.size as usize],
+            &source[o.offset as usize..][..o.size as usize]
+        );
+    }
+    // Sound follows each piece at its own distance from the piece's start.
+    let audio = &read.tracks[1].samples;
+    assert_eq!(audio.len(), 8 + 14);
+    for (i, s) in audio.iter().enumerate() {
+        assert_eq!(s.time, i as u64 * 50);
+        let src = if i < 8 { 20 + i } else { 60 + (i - 8) };
+        let o = &m.tracks[1].samples[src];
+        assert_eq!(
+            &out[s.offset as usize..][..s.size as usize],
+            &source[o.offset as usize..][..o.size as usize]
+        );
+    }
+    // The movie lasts exactly the two pieces.
+    let mvhd = find(&out, &["moov", "mvhd"])[0];
+    assert_eq!(rd32(&out, mvhd.body + 16), 11 * SEC as u32 / 10);
+}
+
+#[test]
+fn middle_cut_single_range_matches_the_one_range_export() {
+    let m = regular(30, 10);
+    let one = cut_frame_end(&m, SEC + SEC / 10, SEC + 4 * SEC / 10).unwrap();
+    let many = cut_frame_ends(&m, &[(SEC + SEC / 10, SEC + 4 * SEC / 10)]).unwrap();
+    assert_eq!(one, many);
+}
+
+#[test]
+fn middle_cut_pieces_that_meet_after_snapping_are_joined() {
+    let m = regular(60, 10);
+    let index = FrameBoundaries::new(m.video().unwrap());
+    // The second piece's key frame (2 s) lies inside the first piece: one piece, no sample twice.
+    assert_eq!(
+        index
+            .resolve(&[
+                (SEC + SEC / 2, 2 * SEC + SEC / 2),
+                (2 * SEC + 7 * SEC / 10, 3 * SEC)
+            ])
+            .unwrap(),
+        vec![(10, 30, SEC, 3 * SEC)]
+    );
+    // A cut of a few pictures inside one group of pictures: the second piece snaps back to the
+    // same key frame, so the cut cannot be made without re-encoding and the pieces join.
+    assert_eq!(
+        index
+            .resolve(&[(SEC, SEC + 3 * SEC / 10), (SEC + 6 * SEC / 10, 2 * SEC)])
+            .unwrap(),
+        vec![(10, 20, SEC, 2 * SEC)]
+    );
+    // Pieces that touch at a key frame are one.
+    assert_eq!(
+        index
+            .resolve(&[(SEC, 2 * SEC), (2 * SEC, 3 * SEC)])
+            .unwrap(),
+        vec![(10, 30, SEC, 3 * SEC)]
+    );
+    // Separate pieces stay apart; empty and reversed ranges are left out.
+    assert_eq!(
+        index
+            .resolve(&[
+                (4 * SEC, 5 * SEC),
+                (5 * SEC, 5 * SEC),
+                (SEC, 2 * SEC),
+                (3 * SEC, SEC)
+            ])
+            .unwrap(),
+        vec![(10, 20, SEC, 2 * SEC), (40, 50, 4 * SEC, 5 * SEC)]
+    );
+    assert_eq!(index.resolve(&[]), Err(Error::NothingKept));
+    assert_eq!(index.resolve(&[(2 * SEC, SEC)]), Err(Error::NothingKept));
+}
+
+#[test]
+fn middle_cut_drops_a_piece_without_decodable_pictures_but_keeps_the_rest() {
+    let mut movie = regular(40, 10);
+    // In the group at 2 s, decode order 20, 23, 21, 22: no safe end at 2.2 or 2.3 s.
+    for (s, cto) in movie.tracks[0].samples[20..24]
+        .iter_mut()
+        .zip([0, 200, -100, -100])
+    {
+        s.cto = cto;
+    }
+    let index = FrameBoundaries::new(movie.video().unwrap());
+    let runs = index
+        .resolve(&[(0, SEC), (2 * SEC + 2 * SEC / 10, 2 * SEC + 3 * SEC / 10)])
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0], (0, 10, 0, SEC));
+}
+
+#[test]
+fn middle_cut_around_an_open_group_keeps_its_pieces_apart_and_joins_by_the_wider_span() {
+    // A picture decoded before the 2 s key frame is presented after it (open group).
+    let mut movie = regular(40, 10);
+    movie.tracks[0].samples[19].cto = 150; // Presented at 2.05 s, decoded before 2 s.
+    let index = FrameBoundaries::new(movie.video().unwrap());
+    // The first piece ends before that picture is decoded (its last picture lasts to 2 s); the
+    // second starts at its
+    // own key frame. They stay two pieces, and the late picture is in neither.
+    let runs = index
+        .resolve(&[(SEC, 2 * SEC), (2 * SEC, 21 * SEC / 10)])
+        .unwrap();
+    assert_eq!(
+        runs,
+        vec![(10, 19, SEC, 2 * SEC), (20, 21, 2 * SEC, 21 * SEC / 10)]
+    );
+    let out = build_frame_ends(&movie, &runs)
+        .unwrap()
+        .rewrite
+        .assemble(&vec![0; 1_001_000])
+        .unwrap();
+    let read = crate::reader::read_index(&mut std::io::Cursor::new(&out)).unwrap();
+    assert_eq!(read.tracks[0].samples.len(), 10);
+    // Pieces that share samples are resolved again as one span from the earlier key frame.
+    let joined = index
+        .resolve(&[
+            (SEC, 2 * SEC + 3 * SEC / 10),
+            (2 * SEC + 2 * SEC / 10, 3 * SEC),
+        ])
+        .unwrap();
+    assert_eq!(joined, vec![index.bounds(SEC, 3 * SEC).unwrap()]);
+}
+
+#[test]
+fn middle_cut_with_reordered_pictures_keeps_times_increasing() {
+    // B-frames throughout (decode 0, 3, 1, 2 in each group of four), two pieces from the middle.
+    let mut movie = regular(48, 4);
+    for (i, s) in movie.tracks[0].samples.iter_mut().enumerate() {
+        s.cto = [100, 300, 0, 0][i % 4];
+    }
+    let c = cut_frame_ends(&movie, &[(SEC, 2 * SEC), (3 * SEC, 4 * SEC)]).unwrap();
+    let out = c.rewrite.assemble(&vec![0; 1_001_000]).unwrap();
+    let read = crate::reader::read_index(&mut std::io::Cursor::new(&out)).unwrap();
+    let v = &read.tracks[0].samples;
+    assert!(v.windows(2).all(|w| w[1].time > w[0].time));
+    // Every kept picture is presented once, in order, with no gap between the pieces.
+    let mut shown: Vec<u64> = v
+        .iter()
+        .map(|s| s.time.saturating_add_signed(i64::from(s.cto)))
+        .collect();
+    shown.sort_unstable();
+    let first = shown[0];
+    for (i, t) in shown.iter().enumerate() {
+        assert_eq!(*t - first, i as u64 * 100);
+    }
+    assert!(
+        read.tracks[1]
+            .samples
+            .windows(2)
+            .all(|w| w[1].time > w[0].time)
+    );
+}
+
+#[test]
+fn middle_cut_of_a_real_recording_has_the_right_bytes_and_plays() {
+    let fr = frames(Codec::Hevc, 240, 30, 60, false);
+    let (file, w, _) = record(Codec::Hevc, &fr, true, Cutting::After(SEC));
+    let m = w.movie();
+    let c = cut_frame_ends(m, &[(SEC / 4, SEC + SEC / 3), (2 * SEC + SEC / 3, 3 * SEC)]).unwrap();
+    let out = c.rewrite.assemble(&file).unwrap();
+    let v = table_samples(&out, 0);
+    assert!(v[0].3, "the first picture is a key frame");
+    let runs = FrameBoundaries::new(m.video().unwrap())
+        .resolve(&[(SEC / 4, SEC + SEC / 3), (2 * SEC + SEC / 3, 3 * SEC)])
+        .unwrap();
+    let kept: Vec<usize> = runs.iter().flat_map(|r| r.0..r.1).collect();
+    assert_eq!(v.len(), kept.len());
+    for (s, &i) in v.iter().zip(&kept) {
+        assert_eq!(&out[s.0 as usize..][..s.1 as usize], &fr[i].expected[..]);
+    }
+    let a = table_samples(&out, 1);
+    assert!(!a.is_empty());
+    assert!(a.windows(2).all(|p| p[1].2 > p[0].2));
+    let parsed = mp4parse::read_mp4(
+        &mut std::io::Cursor::new(&out),
+        mp4parse::ParseStrictness::Normal,
+    );
+    assert!(parsed.is_ok(), "an independent parser reads the file");
+}
+
+#[test]
+fn middle_cut_refuses_pieces_out_of_order() {
+    let m = regular(60, 10);
+    assert!(matches!(
+        build_frame_ends(&m, &[(40, 50, 4 * SEC, 5 * SEC), (10, 20, SEC, 2 * SEC)]),
+        Err(Error::Malformed(_))
+    ));
+    assert_eq!(build_frame_ends(&m, &[]), Err(Error::NothingKept));
+}
