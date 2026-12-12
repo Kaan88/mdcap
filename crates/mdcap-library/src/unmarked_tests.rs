@@ -80,6 +80,7 @@ impl Root {
                 writer_holds: &|_| Ok(false),
                 recorder_alive: &|_, _| false,
                 checkpoint: &checkpoint,
+                wait: &|_| {},
             },
         )
     }
@@ -94,6 +95,7 @@ impl Root {
                 writer_holds: &|_| Ok(false),
                 recorder_alive: &|_, _| false,
                 checkpoint: &|_| Ok(()),
+                wait: &|_| {},
             },
         )
     }
@@ -328,6 +330,84 @@ fn startup_reconciles_recovers_and_offers_a_quiet_take() {
 }
 
 #[test]
+fn a_take_that_just_ended_is_remarked_after_its_quiet_period_in_the_same_pass() {
+    use std::sync::Mutex;
+    let root = Root::new();
+    let take = Take::unmarked(&root, Some(FIXTURE));
+    // The recorder just ended: everything in the folder is seconds old.
+    let skew = Mutex::new(Duration::ZERO);
+    let waits = Mutex::new(Vec::new());
+    let now = || SystemTime::now() + *skew.lock().unwrap();
+    let wait = |time: Duration| {
+        waits.lock().unwrap().push(time);
+        *skew.lock().unwrap() += time;
+    };
+    let report = reconcile_with(
+        &root.0,
+        Instant::now() + QUIET * 2,
+        &Probes {
+            now: &now,
+            writer_holds: &|_| Ok(false),
+            recorder_alive: &|_, _| false,
+            checkpoint: &|_| Ok(()),
+            wait: &wait,
+        },
+    );
+    assert_eq!(report.remarked, [take.id], "{report:?}");
+    assert!(report.deferred.is_empty(), "{report:?}");
+    let waits = waits.into_inner().unwrap();
+    assert_eq!(waits.len(), 1);
+    assert!(waits[0] > QUIET / 2 && waits[0] <= QUIET, "{waits:?}");
+    root.recover();
+    take.assert_recovered(&root);
+}
+
+#[test]
+fn a_quiet_period_that_does_not_fit_the_deadline_is_not_waited_out() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, Some(FIXTURE));
+    let report = reconcile_with(
+        &root.0,
+        Instant::now() + QUIET,
+        &Probes {
+            now: &SystemTime::now,
+            writer_holds: &|_| Ok(false),
+            recorder_alive: &|_, _| false,
+            checkpoint: &|_| Ok(()),
+            wait: &|_| panic!("waited past the deadline"),
+        },
+    );
+    assert_eq!(report.deferred.len(), 1);
+    assert_eq!(report.deferred[0].0, take.id);
+    assert!(!take.marker.exists());
+}
+
+#[test]
+fn a_held_or_running_take_is_not_waited_for() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, Some(FIXTURE));
+    let meta = take.directory.join("meta.txt");
+    let mut text = fs::read_to_string(&meta).unwrap();
+    text.push_str("recorder_pid=4242\nrecorder_created=777\n");
+    fs::write(&meta, text).unwrap();
+    for (writer, alive) in [(true, false), (false, true)] {
+        let report = reconcile_with(
+            &root.0,
+            Instant::now() + TIMEOUT * 10,
+            &Probes {
+                now: &SystemTime::now,
+                writer_holds: &|_| Ok(writer),
+                recorder_alive: &|_, _| alive,
+                checkpoint: &|_| Ok(()),
+                wait: &|_| panic!("waited for a take another process holds"),
+            },
+        );
+        assert_eq!(report.deferred.len(), 1, "{report:?}");
+        assert!(!take.marker.exists());
+    }
+}
+
+#[test]
 fn startup_defers_a_take_that_changed_within_the_quiet_period() {
     let root = Root::new();
     let take = Take::unmarked(&root, Some(FIXTURE));
@@ -359,6 +439,7 @@ fn a_live_recorder_whose_marker_was_deleted_is_not_adopted() {
             writer_holds: &|path| Ok(path.ends_with(PART_FILE)),
             recorder_alive: &|_, _| false,
             checkpoint: &|_| Ok(()),
+            wait: &|_| {},
         },
     );
     assert!(held.remarked.is_empty());
@@ -790,6 +871,7 @@ fn an_expired_deadline_changes_nothing() {
             writer_holds: &|_| Ok(false),
             recorder_alive: &|_, _| false,
             checkpoint: &|_| Ok(()),
+            wait: &|_| {},
         },
     );
     assert!(report.timed_out);
@@ -846,6 +928,7 @@ fn a_library_that_changed_recently_does_not_prove_a_folder_gone() {
             writer_holds: &|_| Ok(false),
             recorder_alive: &|_, _| false,
             checkpoint: &|_| Ok(()),
+            wait: &|_| {},
         },
     );
     assert!(report.deleted.is_empty(), "{report:?}");
@@ -918,6 +1001,7 @@ fn a_file_held_open_for_writing_defers_with_the_real_probe() {
             writer_holds: &writer_holds,
             recorder_alive: &|_, _| false,
             checkpoint: &|_| Ok(()),
+            wait: &|_| {},
         },
     );
     assert!(report.remarked.is_empty(), "{report:?}");
@@ -963,6 +1047,7 @@ fn a_running_recorder_named_in_meta_is_not_adopted() {
             writer_holds: &|_| Ok(false),
             recorder_alive: &alive,
             checkpoint: &|_| Ok(()),
+            wait: &|_| {},
         },
     );
     assert!(report.remarked.is_empty(), "{report:?}");
@@ -1017,7 +1102,7 @@ fn names_that_are_not_plain_ascii_do_not_stop_the_walk() {
     assert!(!root.unmarked().is_empty());
     let report = root.reconcile();
     assert!(report.deleted.is_empty(), "{report:?}");
-    assert!(!take.marker.exists() || report.remarked == [take.id]);
+    assert_eq!(report.remarked, [take.id], "{report:?}");
 }
 
 #[test]

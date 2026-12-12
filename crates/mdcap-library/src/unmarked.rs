@@ -45,7 +45,10 @@
 //! through pause, and the finisher writes its rewrite through one handle). Times are read
 //! through each file rather than from the listing, which NTFS refreshes later still; a file
 //! written through a handle that stays open can show an old time either way, which is why
-//! the handle probe is the guard for an open writer.
+//! the handle probe is the guard for an open writer. When a folder is held back only
+//! because it changed within [`QUIET`], and the rest of the quiet period fits the pass's
+//! deadline with room to walk again, the pass waits it out and settles once more: the usual
+//! unmarked take is found the moment its recorder ends, and is then offered at once.
 //!
 //! Running twice, or two at once, converges: every decision is rechecked under the journal
 //! lock, the marker publication fails if a marker already exists, and a take with a marker
@@ -167,6 +170,8 @@ pub(crate) struct Probes<'a> {
     /// Whether the process with this id and creation time may still run.
     pub(crate) recorder_alive: &'a dyn Fn(u32, u64) -> bool,
     pub(crate) checkpoint: &'a dyn Fn(Step) -> io::Result<()>,
+    /// Waits out the quiet period of a folder that only changed too recently.
+    pub(crate) wait: &'a dyn Fn(Duration),
 }
 
 impl Probes<'static> {
@@ -176,15 +181,51 @@ impl Probes<'static> {
             writer_holds: &writer_holds,
             recorder_alive: &recorder_alive,
             checkpoint: &|_| Ok(()),
+            wait: &std::thread::sleep,
         }
     }
 }
+
+/// Time left for a second round after waiting out a quiet period: room for another walk.
+const ROUND_MARGIN: Duration = Duration::from_secs(10);
 
 pub(crate) fn reconcile_with(
     root: &Path,
     deadline: Instant,
     probes: &Probes<'_>,
 ) -> Reconciliation {
+    let (first, quiet_in) = reconcile_round(root, deadline, probes);
+    // The usual unmarked take is one whose marker was lost while it recorded, found the
+    // moment its recorder ends; its folder is then seconds old. Waiting out the rest of the
+    // quiet period lets this pass offer it now rather than at the next start.
+    let Some(wait) = quiet_in.filter(|wait| {
+        Instant::now()
+            .checked_add(*wait + ROUND_MARGIN)
+            .is_some_and(|ready| ready <= deadline)
+    }) else {
+        return first;
+    };
+    (probes.wait)(wait);
+    let (mut report, _) = reconcile_round(root, deadline, probes);
+    // The second round sees every take still unmarked, so its deferrals and unrecoverables
+    // replace the first's.
+    let mut remarked = first.remarked;
+    remarked.append(&mut report.remarked);
+    report.remarked = remarked;
+    let mut deleted = first.deleted;
+    deleted.append(&mut report.deleted);
+    report.deleted = deleted;
+    report
+}
+
+/// One survey and settlement of every unmarked take, with how long until the folders that
+/// were deferred only for changing too recently have been quiet for [`QUIET`].
+fn reconcile_round(
+    root: &Path,
+    deadline: Instant,
+    probes: &Probes<'_>,
+) -> (Reconciliation, Option<Duration>) {
+    let mut quiet_in: Option<Duration> = None;
     let mut report = Reconciliation::default();
     let survey = survey(root, deadline).and_then(|survey| {
         if survey.is_some() {
@@ -196,7 +237,7 @@ pub(crate) fn reconcile_with(
         Ok(Some(survey)) => survey,
         Ok(None) => {
             retire_stale_notes(root, &BTreeSet::new());
-            return report;
+            return (report, None);
         }
         Err(error) => {
             if is_deadline(&error) {
@@ -208,7 +249,7 @@ pub(crate) fn reconcile_with(
                         .map(|id| (id, error.to_string())),
                 );
             }
-            return report;
+            return (report, None);
         }
     };
     // A take whose folder is back, or that is settled, starts its count again if it goes
@@ -231,6 +272,10 @@ pub(crate) fn reconcile_with(
             Ok(Outcome::Deleted) => report.deleted.push(id),
             Ok(Outcome::Settled) => {}
             Ok(Outcome::Deferred(why)) => report.deferred.push((id, why)),
+            Ok(Outcome::Quieting(why, left)) => {
+                report.deferred.push((id, why));
+                quiet_in = quiet_in.max(Some(left));
+            }
             Ok(Outcome::Unrecoverable(why)) => report.unrecoverable.push((id, why)),
             Err(error) if is_deadline(&error) => {
                 report.deferred.push((id, error.to_string()));
@@ -240,7 +285,7 @@ pub(crate) fn reconcile_with(
             Err(error) => report.deferred.push((id, error.to_string())),
         }
     }
-    report
+    (report, quiet_in)
 }
 
 enum Outcome {
@@ -249,7 +294,26 @@ enum Outcome {
     /// Someone else marked, finished or deleted it meanwhile.
     Settled,
     Deferred(String),
+    /// Deferred only because the folder changed within [`QUIET`]; quiet after the duration
+    /// if nothing changes it again.
+    Quieting(String, Duration),
     Unrecoverable(String),
+}
+
+/// Why a folder may still belong to a live recorder.
+struct Busy {
+    why: String,
+    /// When the only reason is a recent change: how long until it is [`QUIET`].
+    quiet_in: Option<Duration>,
+}
+
+impl Busy {
+    fn outcome(self) -> Outcome {
+        match self.quiet_in {
+            Some(left) => Outcome::Quieting(self.why, left),
+            None => Outcome::Deferred(self.why),
+        }
+    }
 }
 
 fn settle(
@@ -262,8 +326,8 @@ fn settle(
 ) -> io::Result<Outcome> {
     match state {
         UnmarkedState::Folder { directory, .. } => {
-            if let Some(why) = active(&directory, probes)? {
-                return Ok(Outcome::Deferred(why));
+            if let Some(busy) = active(&directory, probes)? {
+                return Ok(busy.outcome());
             }
             remark(root, id, &directory, deadline, probes)
         }
@@ -326,7 +390,12 @@ fn missing_note(root: &Path, id: CaptureId) -> PathBuf {
 fn missed_since(note: &Path) -> io::Result<Option<SystemTime>> {
     let mut text = String::new();
     match File::open(note) {
-        Ok(file) => file.take(64).read_to_string(&mut text).map(|_| ())?,
+        Ok(file) => match file.take(64).read_to_string(&mut text) {
+            Ok(_) => {}
+            // Not text: as unreadable as a bad number, so the count starts again.
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(None),
+            Err(error) => return Err(error),
+        },
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     }
@@ -691,18 +760,41 @@ fn recorder_named(directory: &Path) -> io::Result<Option<(u32, u64)>> {
 }
 
 /// Why the folder may still belong to a live recorder, if it might.
-fn active(directory: &Path, probes: &Probes<'_>) -> io::Result<Option<String>> {
+fn active(directory: &Path, probes: &Probes<'_>) -> io::Result<Option<Busy>> {
+    let busy = |why: String| {
+        Ok(Some(Busy {
+            why,
+            quiet_in: None,
+        }))
+    };
     // A recorder can hold a take with no file open and nothing written for minutes: reserved
     // while its target window is minimized, or between closing the part and starting the
     // rewrite after a long pause. The process that reserved it is the surest sign.
     if let Some((pid, created)) = recorder_named(directory)?
         && (probes.recorder_alive)(pid, created)
     {
-        return Ok(Some("the recorder that started it is still running".into()));
+        return busy("the recorder that started it is still running".into());
     }
     let now = (probes.now)();
-    if recent(now, fs::symlink_metadata(directory)?.modified()?) {
-        return Ok(Some("recording folder changed too recently".into()));
+    // The latest change within the quiet period, as the time left until it is quiet.
+    let mut newest: Option<(String, Duration)> = None;
+    let mut changed = |name: String, modified: SystemTime| match now.duration_since(modified) {
+        Ok(age) if age >= QUIET => Ok(()),
+        Ok(age) => {
+            let left = QUIET - age;
+            if newest.as_ref().is_none_or(|(_, most)| left > *most) {
+                newest = Some((name, left));
+            }
+            Ok(())
+        }
+        // Dated ahead of the clock: no wait is known to end it.
+        Err(_) => Err(format!("{name} changed too recently")),
+    };
+    if let Err(why) = changed(
+        "recording folder".into(),
+        fs::symlink_metadata(directory)?.modified()?,
+    ) {
+        return busy(why);
     }
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
@@ -713,18 +805,25 @@ fn active(directory: &Path, probes: &Probes<'_>) -> io::Result<Option<String>> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if recent(now, metadata.modified()?) {
-            return Ok(Some(format!("{name} changed too recently")));
-        }
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         if metadata.is_file()
             && !crate::is_reparse_point(&metadata)
             && (probes.writer_holds)(&path)?
         {
-            return Ok(Some(format!("another process has {name} open for writing")));
+            return busy(format!("another process has {name} open for writing"));
+        }
+        if let Err(why) = changed(name, metadata.modified()?) {
+            return busy(why);
         }
     }
-    Ok(None)
+    Ok(newest.map(|(name, left)| Busy {
+        why: format!("{name} changed too recently"),
+        quiet_in: Some(left),
+    }))
 }
 
 /// A year, month or day folder on the way to a missing take's folder.
@@ -850,8 +949,8 @@ fn remark(
         ));
     }
     // The lock may have taken a while: a recorder may have resumed meanwhile.
-    if let Some(why) = active(directory, probes)? {
-        return Ok(Outcome::Deferred(why));
+    if let Some(busy) = active(directory, probes)? {
+        return Ok(busy.outcome());
     }
     // A complete marker appears at once or not at all, and never replaces another.
     match crate::write_new(&marker_path(root, id), text.as_bytes()) {
