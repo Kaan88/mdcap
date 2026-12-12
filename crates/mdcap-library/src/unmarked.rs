@@ -15,10 +15,12 @@
 //!   neither, a discard intent or a revoked export are all handled by the existing rules.
 //!   Nothing here reads, moves or deletes media.
 //! - No folder carries the id, the walk saw every folder, and neither the library root nor
-//!   any year, month or day folder changed within [`QUIET`]: the take gets `Deleted`, the
-//!   same rule as a marker whose named folder is gone. No bytes exist to lose. The folders'
-//!   times are read again under the journal lock just before the tombstone, so a folder
-//!   that arrives meanwhile (a library still being copied or restored) defers it instead.
+//!   any year, month or day folder changed within [`QUIET`]: the first such pass only notes
+//!   the miss in `tmp/<id>.recording-missing`. A pass at least [`CONFIRM_MISSING`] later
+//!   that still finds it missing journals `Deleted`, the same rule as a marker whose named
+//!   folder is gone, after reading the folders' times again under the journal lock. A copy
+//!   or restore that has not reached the folder yet, even on a volume that keeps no folder
+//!   times, therefore has a day to finish; a folder that comes back drops the note.
 //! - A link, placeholder, other non-ordinary entry, or an odd name that could be a renamed
 //!   year, month, day or capture folder could hide the folder: left alone and reported for
 //!   another pass.
@@ -27,8 +29,10 @@
 //!
 //! A missing marker also means a missing lease, so a recorder whose marker was deleted while
 //! it ran cannot be seen through the marker. R14e's singleton and pipe probes rule out a
-//! recorder in the caller's Windows session only, so reconciliation guards on its own: a
-//! folder is not re-marked while it or any of its entries changed within [`QUIET`] of now
+//! recorder in the caller's Windows session only, so reconciliation guards on its own,
+//! before the journal lock and again under it: a folder is not re-marked while the recorder
+//! process its `meta.txt` names still runs, while it or any of its entries changed within
+//! [`QUIET`] of now
 //! (times read through the file, not the directory listing, which NTFS refreshes only when
 //! a handle closes; times in the future count as recent), or, on Windows, while another
 //! handle has any of its files open for writing (the fragment writer keeps its handle
@@ -58,6 +62,11 @@ use crate::{
 
 /// How long every entry of a folder must have been unchanged before the folder is re-marked.
 pub const QUIET: Duration = Duration::from_secs(60);
+/// How long after a pass first misses a take's folder a later pass may journal `Deleted`.
+/// One observation cannot tell a lost folder from one a slow copy or restore has not
+/// reached yet, and a volume that keeps no folder times shows no sign of either.
+pub const CONFIRM_MISSING: Duration = Duration::from_secs(24 * 60 * 60);
+const MISSING_EXTENSION: &str = "recording-missing";
 const MAX_META: u64 = 64 * 1024;
 
 /// What the library finds for one journaled, unfinished recording that has no R1 marker.
@@ -145,6 +154,8 @@ pub(crate) enum Step {
 pub(crate) struct Probes<'a> {
     pub(crate) now: &'a dyn Fn() -> SystemTime,
     pub(crate) writer_holds: &'a dyn Fn(&Path) -> io::Result<bool>,
+    /// Whether the process with this id and creation time may still run.
+    pub(crate) recorder_alive: &'a dyn Fn(u32, u64) -> bool,
     pub(crate) checkpoint: &'a dyn Fn(Step) -> io::Result<()>,
 }
 
@@ -153,6 +164,7 @@ impl Probes<'static> {
         Probes {
             now: &SystemTime::now,
             writer_holds: &writer_holds,
+            recorder_alive: &recorder_alive,
             checkpoint: &|_| Ok(()),
         }
     }
@@ -172,7 +184,10 @@ pub(crate) fn reconcile_with(
     });
     let (ids, found) = match survey {
         Ok(Some(survey)) => survey,
-        Ok(None) => return report,
+        Ok(None) => {
+            retire_stale_notes(root, &BTreeSet::new());
+            return report;
+        }
         Err(error) => {
             if is_deadline(&error) {
                 report.timed_out = true;
@@ -186,6 +201,14 @@ pub(crate) fn reconcile_with(
             return report;
         }
     };
+    // A take whose folder is back, or that is settled, starts its count again if it goes
+    // missing later.
+    let unfound = ids
+        .iter()
+        .copied()
+        .filter(|id| found.folders.get(id).is_none_or(Vec::is_empty))
+        .collect();
+    retire_stale_notes(root, &unfound);
     for id in ids {
         if check_deadline(Some(deadline)).is_err() {
             report.timed_out = true;
@@ -238,7 +261,27 @@ fn settle(
             if let Some(why) = unsettled(found, probes)? {
                 return Ok(Outcome::Deferred(why));
             }
-            tombstone(root, id, found, deadline, probes)
+            let note = missing_note(root, id);
+            let now = (probes.now)();
+            match missed_since(&note)? {
+                Some(since)
+                    if now
+                        .duration_since(since)
+                        .is_ok_and(|age| age >= CONFIRM_MISSING) =>
+                {
+                    let outcome = tombstone(root, id, found, deadline, probes)?;
+                    if matches!(outcome, Outcome::Deleted | Outcome::Settled) {
+                        retire_note(&note)?;
+                    }
+                    Ok(outcome)
+                }
+                Some(since) if since <= now => Ok(Outcome::Deferred(MISSING_WAIT.into())),
+                // None yet, unreadable, or dated in the future: start counting now.
+                _ => {
+                    note_missing(root, &note, now)?;
+                    Ok(Outcome::Deferred(MISSING_WAIT.into()))
+                }
+            }
         }
         UnmarkedState::Unseen => Ok(Outcome::Deferred(
             "recording marker is missing and its folder may be behind a link or placeholder".into(),
@@ -250,6 +293,74 @@ fn settle(
         UnmarkedState::Foreign { reason, .. } => Ok(Outcome::Unrecoverable(format!(
             "recording marker is missing and {reason}"
         ))),
+    }
+}
+
+const MISSING_WAIT: &str = "recording marker and folder are missing; a later pass a day after the first miss records the deletion";
+
+fn missing_note(root: &Path, id: CaptureId) -> PathBuf {
+    root.join("tmp").join(format!("{id}.{MISSING_EXTENSION}"))
+}
+
+/// When a pass first found the take's folder missing, from its note.
+fn missed_since(note: &Path) -> io::Result<Option<SystemTime>> {
+    let mut text = String::new();
+    match File::open(note) {
+        Ok(file) => file.take(64).read_to_string(&mut text).map(|_| ())?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    Ok(text
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .and_then(|ms| SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(ms))))
+}
+
+fn note_missing(root: &Path, note: &Path, now: SystemTime) -> io::Result<()> {
+    let tmp = root.join("tmp");
+    fs::create_dir_all(&tmp)?;
+    if !crate::safe_capture_directory(root, &tmp)? {
+        return Ok(());
+    }
+    retire_note(note)?;
+    let ms = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis());
+    match crate::write_new(note, ms.to_string().as_bytes()) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
+        _ => Ok(()),
+    }
+}
+
+fn retire_note(note: &Path) -> io::Result<()> {
+    match fs::remove_file(note) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Removes the notes of takes that are no longer missing: found, marked, finished or deleted.
+fn retire_stale_notes(root: &Path, missing: &BTreeSet<CaptureId>) {
+    let tmp = root.join("tmp");
+    if !crate::safe_capture_directory(root, &tmp).unwrap_or(false) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&tmp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some(MISSING_EXTENSION) {
+            continue;
+        }
+        let id = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| CaptureId::parse(stem).filter(|id| id.to_text() == stem));
+        if id.is_some_and(|id| !missing.contains(&id)) {
+            let _ = fs::remove_file(&path);
+        }
     }
 }
 
@@ -372,8 +483,11 @@ fn walk(
             // the years (tmp, files of the library) cannot. Below a year every folder is a
             // month or a day.
             let renamed_year = name.len() > 4 && crate::digits(&name[..4], 4);
-            if (depth > 0 || renamed_year) && fs::symlink_metadata(&child)?.is_dir() {
-                found.complete = false;
+            if depth > 0 || renamed_year {
+                let metadata = fs::symlink_metadata(&child)?;
+                if metadata.is_dir() || crate::is_reparse_point(&metadata) {
+                    found.complete = false;
+                }
             }
             continue;
         };
@@ -463,8 +577,39 @@ fn foreign(directory: &Path, id: CaptureId) -> io::Result<Option<String>> {
     Ok(None)
 }
 
+/// The recorder process that `meta.txt` names, as its id and creation time.
+fn recorder_named(directory: &Path) -> io::Result<Option<(u32, u64)>> {
+    let meta = directory.join("meta.txt");
+    match fs::symlink_metadata(&meta) {
+        Ok(info) if info.is_file() && !crate::is_reparse_point(&info) => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let mut bytes = Vec::new();
+    File::open(&meta)?.take(MAX_META).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let field = |key: &str| {
+        text.lines()
+            .filter_map(|line| line.split_once('='))
+            .rfind(|(name, _)| *name == key)
+            .and_then(|(_, value)| value.parse::<u64>().ok())
+    };
+    Ok(field("recorder_pid")
+        .and_then(|pid| u32::try_from(pid).ok())
+        .zip(field("recorder_created")))
+}
+
 /// Why the folder may still belong to a live recorder, if it might.
 fn active(directory: &Path, probes: &Probes<'_>) -> io::Result<Option<String>> {
+    // A recorder can hold a take with no file open and nothing written for minutes: reserved
+    // while its target window is minimized, or between closing the part and starting the
+    // rewrite after a long pause. The process that reserved it is the surest sign.
+    if let Some((pid, created)) = recorder_named(directory)?
+        && (probes.recorder_alive)(pid, created)
+    {
+        return Ok(Some("the recorder that started it is still running".into()));
+    }
     let now = (probes.now)();
     if recent(now, fs::symlink_metadata(directory)?.modified()?) {
         return Ok(Some("recording folder changed too recently".into()));
@@ -540,6 +685,10 @@ fn remark(
             "recording folder moved during reconciliation".into(),
         ));
     }
+    // The lock may have taken a while: a recorder may have resumed meanwhile.
+    if let Some(why) = active(directory, probes)? {
+        return Ok(Outcome::Deferred(why));
+    }
     // A complete marker appears at once or not at all, and never replaces another.
     match crate::write_new(&marker_path(root, id), text.as_bytes()) {
         Ok(()) => {}
@@ -599,6 +748,51 @@ fn writer_holds(path: &Path) -> io::Result<bool> {
 #[cfg(not(windows))]
 fn writer_holds(_: &Path) -> io::Result<bool> {
     Ok(false)
+}
+
+/// Whether the process may still run. Only a process that no longer exists, or a reused id
+/// with another creation time, counts as gone; a process this user may not open is alive.
+#[cfg(windows)]
+fn recorder_alive(pid: u32, created: u64) -> bool {
+    use windows::Win32::{
+        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0},
+        System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            WaitForSingleObject,
+        },
+    };
+    // SAFETY: the handle is closed below and used only while open.
+    let process = match unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+    } {
+        Ok(process) => process,
+        Err(error) => return error.code() != ERROR_INVALID_PARAMETER.to_hresult(),
+    };
+    let [mut born, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: the process handle is open and the output pointers are valid.
+    let same = match unsafe {
+        GetProcessTimes(process, &mut born, &mut exited, &mut kernel, &mut user)
+    } {
+        Ok(()) => (u64::from(born.dwHighDateTime) << 32 | u64::from(born.dwLowDateTime)) == created,
+        Err(_) => true,
+    };
+    // SAFETY: a process handle is signaled once the process exits.
+    let running = same && unsafe { WaitForSingleObject(process, 0) } != WAIT_OBJECT_0;
+    // SAFETY: the handle came from OpenProcess and is closed once.
+    unsafe {
+        let _ = CloseHandle(process);
+    }
+    running
+}
+
+/// Process identities in `meta.txt` are Windows ones.
+#[cfg(not(windows))]
+fn recorder_alive(_: u32, _: u64) -> bool {
+    false
 }
 
 #[cfg(test)]

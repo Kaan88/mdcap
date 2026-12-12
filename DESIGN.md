@@ -760,7 +760,7 @@ second, each flushed when complete. If mdcap, the encoder or the PC dies, everyt
 last piece plays. On a normal stop the file is rewritten once into an ordinary MP4 with its index
 at the front (quick, no re-encoding), which is what uploads and players prefer. At the next start
 mdcap finds any unfinished recording and offers it, also one whose `tmp` marker was lost, once
-no recorder is running and its folder has been quiet for a minute. Measured in S4: a recording killed 6.35
+the recorder that started it has exited and its folder has been quiet for a minute. Measured in S4: a recording killed 6.35
 seconds in played through 6.000 s for all three codecs, with no repair needed.
 
 Live finish after a write failure publishes only the acknowledged prefix. After a crash,

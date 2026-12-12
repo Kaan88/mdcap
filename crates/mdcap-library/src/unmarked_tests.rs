@@ -78,9 +78,34 @@ impl Root {
             &Probes {
                 now: &later,
                 writer_holds: &|_| Ok(false),
+                recorder_alive: &|_, _| false,
                 checkpoint: &checkpoint,
             },
         )
+    }
+
+    /// Reconciliation a day after a pass first missed a folder.
+    fn reconcile_next_day(&self) -> Reconciliation {
+        reconcile_with(
+            &self.0,
+            Instant::now() + TIMEOUT,
+            &Probes {
+                now: &|| SystemTime::now() + CONFIRM_MISSING + QUIET * 2,
+                writer_holds: &|_| Ok(false),
+                recorder_alive: &|_, _| false,
+                checkpoint: &|_| Ok(()),
+            },
+        )
+    }
+
+    /// A note that a pass missed the take's folder more than a day ago.
+    fn missed_long_ago(&self, id: CaptureId) {
+        let since = SystemTime::now() - CONFIRM_MISSING * 2;
+        let ms = since
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        fs::write(missing_note(&self.0, id), ms.to_string()).unwrap();
     }
 
     fn recover(&self) -> RecordingRecovery {
@@ -321,6 +346,7 @@ fn a_live_recorder_whose_marker_was_deleted_is_not_adopted() {
         &Probes {
             now: &later,
             writer_holds: &|path| Ok(path.ends_with(PART_FILE)),
+            recorder_alive: &|_, _| false,
             checkpoint: &|_| Ok(()),
         },
     );
@@ -423,10 +449,24 @@ fn a_missing_folder_records_deletion_once() {
     let take = Take::unmarked(&root, Some(FIXTURE));
     take.remove_folder();
     assert_eq!(root.unmarked()[0].state, UnmarkedState::Missing);
+    // One miss proves nothing: the first passes only note it.
     for _ in 0..2 {
         let report = root.reconcile();
-        assert!(report.remarked.is_empty() && report.deferred.is_empty());
+        assert!(
+            report.deleted.is_empty() && report.deferred.len() == 1,
+            "{report:?}"
+        );
+        assert_eq!(root.deleted(take.id), 0);
+        assert!(missing_note(&root.0, take.id).is_file());
+    }
+    for _ in 0..2 {
+        let report = root.reconcile_next_day();
+        assert!(
+            report.remarked.is_empty() && report.deferred.is_empty(),
+            "{report:?}"
+        );
         assert_eq!(root.deleted(take.id), 1);
+        assert!(!missing_note(&root.0, take.id).exists());
         assert!(root.unmarked().is_empty());
         assert!(!take.marker.exists());
         assert!(root.recover().recovered.is_empty());
@@ -647,6 +687,7 @@ fn interrupted_reconciliation_converges_on_rerun() {
         let root = Root::new();
         let take = Take::unmarked(&root, None);
         take.remove_folder();
+        root.missed_long_ago(take.id);
         root.reconcile_at(|step| {
             if step == stop {
                 Err(io::Error::other("interrupted"))
@@ -686,6 +727,7 @@ fn concurrent_reconciliation_and_recovery_publish_one_marker_and_one_record() {
         let take = Take::unmarked(&root, Some(FIXTURE));
         let gone = Take::unmarked(&root, None);
         gone.remove_folder();
+        root.missed_long_ago(gone.id);
         let threads = 4;
         let barrier = Arc::new(Barrier::new(threads));
         let handles: Vec<_> = (0..threads)
@@ -724,6 +766,7 @@ fn an_expired_deadline_changes_nothing() {
         &Probes {
             now: &later,
             writer_holds: &|_| Ok(false),
+            recorder_alive: &|_, _| false,
             checkpoint: &|_| Ok(()),
         },
     );
@@ -750,6 +793,7 @@ fn a_folder_that_arrives_after_the_walk_is_not_tombstoned() {
     let take = Take::unmarked(&root, Some(FIXTURE));
     let saved = root.0.join("saved");
     fs::rename(&take.directory, &saved).unwrap();
+    root.missed_long_ago(take.id);
     // A copy or restore puts the folder back while the pass waits for the journal lock.
     let report = root.reconcile_at(|step| {
         if step == Step::Locked {
@@ -778,12 +822,14 @@ fn a_library_that_changed_recently_does_not_prove_a_folder_gone() {
         &Probes {
             now: &SystemTime::now,
             writer_holds: &|_| Ok(false),
+            recorder_alive: &|_, _| false,
             checkpoint: &|_| Ok(()),
         },
     );
     assert!(report.deleted.is_empty(), "{report:?}");
     assert!(report.deferred[0].1.contains("too recently"));
     assert_eq!(root.deleted(take.id), 0);
+    root.missed_long_ago(take.id);
     assert_eq!(root.reconcile().deleted, [take.id]);
 }
 
@@ -848,6 +894,7 @@ fn a_file_held_open_for_writing_defers_with_the_real_probe() {
         &Probes {
             now: &later,
             writer_holds: &writer_holds,
+            recorder_alive: &|_, _| false,
             checkpoint: &|_| Ok(()),
         },
     );
@@ -857,4 +904,82 @@ fn a_file_held_open_for_writing_defers_with_the_real_probe() {
     fs::remove_file(&rewrite).unwrap();
     age(&take.directory);
     assert_eq!(root.reconcile().remarked, [take.id]);
+}
+
+#[test]
+fn a_missing_note_is_dropped_when_the_folder_returns() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, Some(FIXTURE));
+    let saved = root.0.join("saved");
+    fs::rename(&take.directory, &saved).unwrap();
+    root.reconcile();
+    assert!(missing_note(&root.0, take.id).is_file());
+    // The copy finishes a day later: the take is recovered, not deleted.
+    fs::rename(&saved, &take.directory).unwrap();
+    age(&take.directory);
+    assert_eq!(root.reconcile_next_day().remarked, [take.id]);
+    assert!(!missing_note(&root.0, take.id).exists());
+    root.recover();
+    take.assert_recovered(&root);
+}
+
+#[test]
+fn a_running_recorder_named_in_meta_is_not_adopted() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, None);
+    let meta = take.directory.join("meta.txt");
+    let mut text = fs::read_to_string(&meta).unwrap();
+    text.push_str("recorder_pid=4242\nrecorder_created=777\n");
+    fs::write(&meta, text).unwrap();
+    age(&take.directory);
+    let alive = |pid, created| (pid, created) == (4242, 777);
+    let report = reconcile_with(
+        &root.0,
+        Instant::now() + TIMEOUT,
+        &Probes {
+            now: &later,
+            writer_holds: &|_| Ok(false),
+            recorder_alive: &alive,
+            checkpoint: &|_| Ok(()),
+        },
+    );
+    assert!(report.remarked.is_empty(), "{report:?}");
+    assert!(report.deferred[0].1.contains("still running"));
+    assert!(!take.marker.exists() && take.directory.is_dir());
+    assert_eq!(root.reconcile().remarked, [take.id]);
+}
+
+#[test]
+fn a_recorder_resuming_while_the_lock_is_awaited_is_not_adopted() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, Some(FIXTURE));
+    age(&take.directory);
+    // The test clock runs two quiet periods ahead, so the write that lands while the pass
+    // waits for the journal lock is dated past it.
+    let report = root.reconcile_at(|step| {
+        if step == Step::Locked {
+            File::options()
+                .write(true)
+                .open(&take.part)?
+                .set_modified(SystemTime::now() + QUIET * 10)?;
+        }
+        Ok(())
+    });
+    assert!(report.remarked.is_empty(), "{report:?}");
+    assert!(report.deferred[0].1.contains("too recently"));
+    assert!(!take.marker.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_folder_with_an_odd_name_leaves_a_missing_take_unproven() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, None);
+    let elsewhere = root.0.join("elsewhere");
+    fs::rename(root.0.join("2026"), &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, root.0.join("2026 (old)")).unwrap();
+    assert_eq!(root.unmarked()[0].state, UnmarkedState::Unseen);
+    root.missed_long_ago(take.id);
+    assert!(root.reconcile_next_day().deleted.is_empty());
+    assert_eq!(root.deleted(take.id), 0);
 }
