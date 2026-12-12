@@ -328,6 +328,15 @@ pub(crate) fn resume_recording_discard_with(
     }
     let marker = tmp.join(format!("{id}.{MARKER_EXTENSION}"));
     if !ordinary_file(&marker)? {
+        // A take that is still journaled as unfinished lost its marker instead of retiring
+        // it (retirement follows `Deleted` or `Finished`). Keep a full intent: reconciliation
+        // re-marks the take and a later replay completes the discard under that marker. A
+        // legacy or unreadable intent carries no file identities and is retired as before.
+        if read_ids(root, deadline)?.state(id) == RecordingState::Unfinished
+            && matches!(read_intent(&intent, id), Ok(Some(_)))
+        {
+            return Ok(DiscardReplay::Pending);
+        }
         // The marker is the authority to touch the recording. Retire the intent alone.
         retire_intent(root, id)?;
         return Ok(DiscardReplay::OrphanRetired);

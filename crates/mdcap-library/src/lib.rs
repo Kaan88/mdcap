@@ -2290,6 +2290,11 @@ pub use recovery::{
     RecordingRecovery, RecoveredRecording, acknowledge_recovery_offers, pending_recovery_offers,
     recover_recordings, recover_startup_recordings,
 };
+mod unmarked;
+pub use unmarked::{
+    QUIET as UNMARKED_QUIET, Reconciliation, UnmarkedRecording, UnmarkedState,
+    reconcile_unmarked_recordings, unmarked_recordings,
+};
 mod completion;
 pub use completion::{
     ExportLock, ExportOutcome, LEGACY_THUMBNAIL_MARKER, PENDING, PendingCompletion, THUMBNAIL,
@@ -2341,6 +2346,12 @@ mod disk {
     }
     pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
         File::open(path)?.sync_all()
+    }
+    /// Device and inode stand in for the Windows volume serial and file ID in host tests.
+    pub(super) fn named_identity(file: &File) -> io::Result<(u64, u128)> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        Ok((metadata.dev(), u128::from(metadata.ino())))
     }
 }
 #[cfg(not(windows))]

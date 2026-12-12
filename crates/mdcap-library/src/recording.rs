@@ -724,6 +724,18 @@ fn parse_ids(bytes: &[u8], deadline: Option<Instant>) -> io::Result<JournalIds> 
     Ok(ids)
 }
 
+/// Journaled recordings that are neither finished nor deleted. The caller holds the journal
+/// lock.
+pub(crate) fn unfinished_ids(root: &Path, deadline: Option<Instant>) -> io::Result<Vec<CaptureId>> {
+    let ids = read_ids(root, deadline)?;
+    Ok(ids
+        .recordings
+        .keys()
+        .copied()
+        .filter(|&id| ids.state(id) == RecordingState::Unfinished)
+        .collect())
+}
+
 /// The caller holds the journal lock.
 pub(crate) fn recording_state(
     root: &Path,
