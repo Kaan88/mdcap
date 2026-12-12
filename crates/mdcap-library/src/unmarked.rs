@@ -32,11 +32,12 @@
 //! recorder in the caller's Windows session only, so reconciliation guards on its own,
 //! before the journal lock and again under it: a folder is not re-marked while the recorder
 //! process its `meta.txt` names still runs, while it or any of its entries changed within
-//! [`QUIET`] of now
-//! (times read through the file, not the directory listing, which NTFS refreshes only when
-//! a handle closes; times in the future count as recent), or, on Windows, while another
+//! [`QUIET`] of now (times in the future count as recent), or, on Windows, while another
 //! handle has any of its files open for writing (the fragment writer keeps its handle
-//! through pause, and the finisher writes its rewrite through one handle).
+//! through pause, and the finisher writes its rewrite through one handle). Times are read
+//! through each file rather than from the listing, which NTFS refreshes later still; a file
+//! written through a handle that stays open can show an old time either way, which is why
+//! the handle probe is the guard for an open writer.
 //!
 //! Running twice, or two at once, converges: every decision is rechecked under the journal
 //! lock, the marker publication fails if a marker already exists, and a take with a marker
@@ -72,8 +73,9 @@ const MAX_META: u64 = 64 * 1024;
 /// What the library finds for one journaled, unfinished recording that has no R1 marker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UnmarkedState {
-    /// No folder carries the id, and the walk saw every folder. Reconciliation journals
-    /// `Deleted`.
+    /// No folder carries the id, and the walk saw every folder. Reconciliation notes the
+    /// miss and journals `Deleted` when a pass at least [`CONFIRM_MISSING`] later still
+    /// finds it missing.
     Missing,
     /// No ordinary folder was found, but a link, placeholder or unreadable level may hide
     /// one. Left alone.
@@ -264,6 +266,17 @@ fn settle(
             let note = missing_note(root, id);
             let now = (probes.now)();
             match missed_since(&note)? {
+                // The library changed after the first miss, as a restore would change it:
+                // count again from now.
+                Some(since)
+                    if found
+                        .levels
+                        .iter()
+                        .any(|(_, time)| time.is_some_and(|time| time > since)) =>
+                {
+                    note_missing(root, &note, now)?;
+                    Ok(Outcome::Deferred(MISSING_WAIT.into()))
+                }
                 Some(since)
                     if now
                         .duration_since(since)
@@ -482,7 +495,8 @@ fn walk(
             // A year folder renamed to "2026 (old)" may hold the take; other names beside
             // the years (tmp, files of the library) cannot. Below a year every folder is a
             // month or a day.
-            let renamed_year = name.len() > 4 && crate::digits(&name[..4], 4);
+            let renamed_year =
+                name.len() > 4 && name.get(..4).is_some_and(|year| crate::digits(year, 4));
             if depth > 0 || renamed_year {
                 let metadata = fs::symlink_metadata(&child)?;
                 if metadata.is_dir() || crate::is_reparse_point(&metadata) {
@@ -616,8 +630,8 @@ fn active(directory: &Path, probes: &Probes<'_>) -> io::Result<Option<String>> {
     }
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
-        // Through the file: on Windows the listing's time is refreshed only when a handle
-        // closes, so a file written through one open handle would look old there.
+        // Through the file: on Windows the listing's time lags further behind. An open
+        // writer is caught by the handle probe below, not by the time.
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,

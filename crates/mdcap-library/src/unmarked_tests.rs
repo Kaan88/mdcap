@@ -106,6 +106,16 @@ impl Root {
             .unwrap()
             .as_millis();
         fs::write(missing_note(&self.0, id), ms.to_string()).unwrap();
+        // The library's date folders have not changed since.
+        let mut level = self.0.clone();
+        for name in ["", "2026", "12", "10"] {
+            level.push(name);
+            if level.is_dir() {
+                open_folder(&level)
+                    .set_modified(since - Duration::from_secs(3600))
+                    .unwrap();
+            }
+        }
     }
 
     fn recover(&self) -> RecordingRecovery {
@@ -982,4 +992,32 @@ fn a_linked_folder_with_an_odd_name_leaves_a_missing_take_unproven() {
     root.missed_long_ago(take.id);
     assert!(root.reconcile_next_day().deleted.is_empty());
     assert_eq!(root.deleted(take.id), 0);
+}
+
+#[test]
+fn names_that_are_not_plain_ascii_do_not_stop_the_walk() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, Some(FIXTURE));
+    for dir in [root.0.clone(), root.0.join("2026"), root.0.join("2026/12")] {
+        fs::write(dir.join("kış günü.txt"), b"x").unwrap();
+        fs::create_dir(dir.join("日本の写真")).unwrap();
+    }
+    assert!(!root.unmarked().is_empty());
+    let report = root.reconcile();
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert!(!take.marker.exists() || report.remarked == [take.id]);
+}
+
+#[test]
+fn a_library_change_after_the_first_miss_restarts_the_count() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, None);
+    take.remove_folder();
+    root.missed_long_ago(take.id);
+    // A restore adds another day while the take's own folder has not arrived yet.
+    fs::create_dir(root.0.join("2026/12/11")).unwrap();
+    let report = root.reconcile_next_day();
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert_eq!(root.deleted(take.id), 0);
+    assert!(missing_note(&root.0, take.id).is_file());
 }
