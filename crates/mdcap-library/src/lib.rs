@@ -2622,6 +2622,15 @@ mod disk {
     pub(super) fn named_identity(file: &File) -> io::Result<(u64, u128)> {
         stable_file_identity(file).ok_or_else(|| io::Error::other("No file identity"))
     }
+    /// The Windows times a stamp compares. Elsewhere there are none, so stamps use content.
+    #[allow(non_snake_case)]
+    pub(super) struct FileBasic {
+        pub LastWriteTime: i64,
+        pub ChangeTime: i64,
+    }
+    pub(super) fn file_basic(_: &File) -> io::Result<FileBasic> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     pub(super) fn open_pinned(path: &Path) -> io::Result<File> {
         File::open(path)
     }
