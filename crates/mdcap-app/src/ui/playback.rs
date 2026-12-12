@@ -498,6 +498,7 @@ fn serve(
 }
 
 /// On a refresh, only the newest due picture is useful.
+#[cfg(test)]
 pub(super) fn latest_due<T>(
     queue: &mut std::collections::VecDeque<T>,
     wanted: i64,

@@ -29,9 +29,11 @@ use mdshared_ui::{
     theme::{DARK, LIGHT, Palette},
     window,
 };
+#[cfg(test)]
+use playback::latest_due;
 use playback::{
     Action, CleanPoints, Failure, Frame, PreviewClock, QUEUE_DEPTH, Reply, Worker, clean_points,
-    latest_due, latest_kept_due,
+    latest_kept_due,
 };
 use sound::Sound;
 use std::{
@@ -583,8 +585,6 @@ const HOLD: Duration = Duration::from_millis(500);
 const PREVIEW_CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// A present latency above this is a stall, not the pipeline's depth.
 const MAX_LEAD: Duration = Duration::from_millis(100);
-/// How far ahead of the sound a new in point can be and still be waited for while playing.
-const FAR_IN_POINT: i64 = 5_000_000;
 
 enum EditPlayback {
     Seek(i64),
@@ -1057,10 +1057,11 @@ impl Transport {
                 self.play = false;
                 return EditPlayback::Stop;
             }
-            // A cut can move the in point far past what is playing, or take away the piece
-            // that is playing: go there rather than wait through silence. A new in point just
-            // ahead of the sound (the picture leads it) is left to the envelope below.
-            if kept.start - heard > FAR_IN_POINT {
+            // A cut can move the in point past the picture on screen, or take away the piece
+            // that is playing: go there rather than wait through silence. A new in point
+            // between the sound and the picture (the picture leads it) is left to the
+            // envelope below.
+            if self.current_pts() < kept.start {
                 return EditPlayback::Seek(kept.start);
             }
             if let Some(next) = self.trim.resume_at(heard) {
@@ -1202,12 +1203,20 @@ impl Transport {
         // before a cut is not passed over with the cut pictures due in the same tick.
         let wanted = shown.min(self.piece_end(reached).saturating_sub(1));
         let (play, trim) = (self.play, &self.trim);
-        if let Some(frame) = latest_kept_due(
-            &mut self.queue,
-            wanted,
-            |frame| frame.pts,
-            |pts| !play || trim.keeps(pts),
-        ) {
+        // In a cut piece the seek below brings the next piece's first picture; a later one
+        // shown now would step back.
+        let jumping = play && trim.resume_at(reached).is_some();
+        let due = if jumping {
+            None
+        } else {
+            latest_kept_due(
+                &mut self.queue,
+                wanted,
+                |frame| frame.pts,
+                |pts| !play || trim.keeps(pts),
+            )
+        };
+        if let Some(frame) = due {
             self.show(frame);
             let (w, h) = cx.size();
             let top = chrome::TITLE_H + 44.;
