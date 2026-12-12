@@ -5,6 +5,10 @@ signed in and the desktop unlocked. Close the tray instance of mdcap and wait
 for its standby and recorder children to exit. The batch refuses to start when
 it finds mdcap processes. It does not stop or restart the owner's instance.
 
+CI already runs the ignored tests that pass on GitHub's hosted runner, and can run this
+inventory there for a report; recording, WGC window capture, duplication and HDR cannot
+run there. See [ci.md](ci.md).
+
 ## Checklist
 
 - [ ] Connect AC power, leave the lid open, and keep the desktop unlocked.
