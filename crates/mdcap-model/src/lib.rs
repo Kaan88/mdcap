@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod annotate;
 pub mod geom;
 pub mod ids;
 pub mod image_export;
