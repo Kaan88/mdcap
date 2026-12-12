@@ -1,7 +1,10 @@
 //! Streaming export; all file and mux work runs on the export worker.
 use super::Range;
 use mdcap_library::FreeSpace;
-use mdcap_mux::movie::{Movie, Rewrite};
+use mdcap_mux::{
+    cut::Run,
+    movie::{Movie, Rewrite},
+};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -22,20 +25,31 @@ pub(super) fn run(
     progress: impl FnMut(u8),
 ) -> io::Result<PathBuf> {
     run_validated(
-        source, folder, name, movie, range, full, None, None, cancel, progress,
+        source,
+        folder,
+        name,
+        movie,
+        &[range],
+        full,
+        None,
+        None,
+        cancel,
+        progress,
     )
 }
 
+/// Exports the kept pieces (all of the source when `full`). `resolved` is the pieces already
+/// resolved against this movie's video track, when the window has them.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_validated(
     source: &Path,
     folder: &Path,
     name: &str,
     movie: &Movie,
-    range: Range,
+    kept: &[Range],
     full: bool,
     validated_end: Option<u64>,
-    resolved: Option<(usize, usize, i64, i64)>,
+    resolved: Option<Vec<Run>>,
     cancel: &AtomicBool,
     mut progress: impl FnMut(u8),
 ) -> io::Result<PathBuf> {
@@ -43,11 +57,12 @@ pub(super) fn run_validated(
     let rewrite = if full {
         None
     } else {
+        let pieces: Vec<(i64, i64)> = kept.iter().map(|r| (r.start, r.end)).collect();
         Some(
             resolved
                 .map_or_else(
-                    || mdcap_mux::cut::cut_frame_end(movie, range.start, range.end),
-                    |bounds| mdcap_mux::cut::build_frame_end(movie, bounds),
+                    || mdcap_mux::cut::cut_frame_ends(movie, &pieces),
+                    |runs| mdcap_mux::cut::build_frame_ends(movie, &runs),
                 )
                 .map_err(io::Error::other)?
                 .rewrite,
@@ -300,6 +315,47 @@ mod tests {
         assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
     }
     #[test]
+    fn middle_cut_export_streams_the_closed_up_pieces_and_leaves_the_source() {
+        let tmp = Temp::new();
+        let (source, movie) = fixture(&tmp.0);
+        let end = movie.video().unwrap().presentation_end_100ns();
+        let kept = [
+            Range {
+                start: 0,
+                end: end / 4,
+            },
+            Range {
+                start: end / 2,
+                end: end * 3 / 4,
+            },
+        ];
+        let pieces = [(0, end / 4), (end / 2, end * 3 / 4)];
+        let expected = mdcap_mux::cut::cut_frame_ends(&movie, &pieces).unwrap();
+        let runs = mdcap_mux::cut::FrameBoundaries::new(movie.video().unwrap())
+            .resolve(&pieces)
+            .unwrap();
+        for resolved in [None, Some(runs)] {
+            let output = run_validated(
+                &source,
+                &tmp.0.join("out"),
+                "cut.mp4",
+                &movie,
+                &kept,
+                false,
+                None,
+                resolved,
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
+            let bytes = fs::read(&output).unwrap();
+            assert_eq!(bytes, expected.rewrite.assemble(SOURCE).unwrap());
+            assert!(mdcap_mux::reader::read_index(&mut std::io::Cursor::new(&bytes)).is_ok());
+            fs::remove_file(output).unwrap();
+        }
+        assert_eq!(fs::read(source).unwrap(), SOURCE);
+    }
+    #[test]
     fn torn_fragment_export_copies_only_the_validated_prefix() {
         let tmp = Temp::new();
         let source = tmp.0.join("torn.mp4");
@@ -319,7 +375,7 @@ mod tests {
             &tmp.0.join("out"),
             "out.mp4",
             &indexed.movie,
-            Range { start: 0, end },
+            &[Range { start: 0, end }],
             true,
             Some(indexed.whole_end),
             None,

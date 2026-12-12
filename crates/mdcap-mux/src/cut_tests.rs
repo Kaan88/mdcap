@@ -639,3 +639,81 @@ fn middle_cut_refuses_pieces_out_of_order() {
     ));
     assert_eq!(build_frame_ends(&m, &[]), Err(Error::NothingKept));
 }
+
+#[test]
+fn middle_cut_of_the_recorded_fixture_keeps_sound_in_step_and_lasts_the_pieces() {
+    let source = include_bytes!("../tests/fixtures/no-pause-56930bc.progressive.mp4");
+    let movie = crate::reader::read_index(&mut std::io::Cursor::new(&source[..])).unwrap();
+    let video = movie.video().unwrap();
+    let end = video.presentation_end_100ns();
+    let pieces = [(end / 10, end / 3), (end / 2, end * 4 / 5)];
+    let c = cut_frame_ends(&movie, &pieces).unwrap();
+    let runs = FrameBoundaries::new(video).resolve(&pieces).unwrap();
+    assert_eq!(c.kept, runs.iter().map(|r| (r.2, r.3)).collect::<Vec<_>>());
+    let out = c.rewrite.assemble(source).unwrap();
+    let read = crate::reader::read_index(&mut std::io::Cursor::new(&out)).unwrap();
+    // The movie lasts the kept pieces together.
+    let mvhd = find(&out, &["moov", "mvhd"])[0];
+    let shown: i64 = c.kept.iter().map(|(a, b)| b - a).sum();
+    assert_eq!(i64::from(rd32(&out, mvhd.body + 16)), shown);
+    // Each kept picture's bytes, in order, and the key frame first.
+    let v = &read.tracks[0].samples;
+    assert!(v[0].key);
+    let kept: Vec<usize> = runs.iter().flat_map(|r| r.0..r.1).collect();
+    assert_eq!(v.len(), kept.len());
+    for (s, &i) in v.iter().zip(&kept) {
+        let o = &video.samples[i];
+        assert_eq!(
+            &out[s.offset as usize..][..s.size as usize],
+            &source[o.offset as usize..][..o.size as usize]
+        );
+    }
+    // Every sound packet lands at its distance from its own piece's start.
+    let audio = movie
+        .tracks
+        .iter()
+        .find(|t| t.kind == Kind::Audio)
+        .expect("the fixture has sound");
+    let new_audio = read.tracks.iter().find(|t| t.kind == Kind::Audio).unwrap();
+    let mut piece_start = 0i64;
+    let mut expected = Vec::new();
+    for &(_, _, s, e) in &runs {
+        for x in &audio.samples {
+            let src = movie::to_100ns(presentation_time(x), audio.timescale);
+            if src >= s && src < e {
+                expected.push((
+                    movie::from_100ns(piece_start + (src - s), audio.timescale),
+                    x.offset,
+                    x.size,
+                ));
+            }
+        }
+        piece_start += e - s;
+    }
+    expected.dedup_by_key(|e| e.0);
+    assert_eq!(new_audio.samples.len(), expected.len());
+    for (got, (time, offset, size)) in new_audio.samples.iter().zip(expected) {
+        assert_eq!(got.time, time);
+        assert_eq!(
+            &out[got.offset as usize..][..got.size as usize],
+            &source[offset as usize..][..size as usize]
+        );
+    }
+}
+
+#[test]
+fn middle_cut_copies_source_ranges_past_4_gib() {
+    let mut m = regular(60, 10);
+    for t in &mut m.tracks {
+        for s in &mut t.samples {
+            s.offset += 5 << 30;
+        }
+    }
+    let c = cut_frame_ends(&m, &[(SEC, 2 * SEC), (4 * SEC, 5 * SEC)]).unwrap();
+    assert!(c.rewrite.copies.iter().all(|r| r.offset >= 5 << 30));
+    assert_eq!(
+        c.rewrite.copies.iter().map(|r| r.len).sum::<u64>(),
+        20 * 100 + 40 * 10
+    );
+    assert!(c.rewrite.len() < u64::from(u32::MAX));
+}

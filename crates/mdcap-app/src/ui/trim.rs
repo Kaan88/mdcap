@@ -1,36 +1,32 @@
-//! The trim: one kept range of a recording, its `cuts.txt`, undo, and stepping by real
-//! presentation time. Nothing here touches the recording itself: the source MP4 is only ever
-//! read, and the trim lives beside it in the recording's folder.
+//! The trim of a recording in the editor: its `cuts.txt`, picture-accurate marks, and stepping
+//! by real presentation time. Nothing here touches the recording itself: the source MP4 is only
+//! ever read, and the trim lives beside it in the recording's folder.
 //!
 //! # Model
 //!
-//! A [`Range`] is `[start, end)` in 100 ns units on the movie timeline, the units the
-//! preview and `cuts.txt` share. The out point is the end of the last kept frame (the pts
-//! of the frame after it, or the end of the clip), so the picture on screen when `O` is
-//! pressed stays in the clip.
+//! The kept pieces, their undo history and the text of `cuts.txt` are
+//! [`mdcap_model::trim`]. A [`Range`] is `[start, end)` in 100 ns units on the movie timeline,
+//! the units the preview and `cuts.txt` share. An out point is the end of the last kept frame
+//! (the pts of the frame after it, or the end of the clip), so the picture on screen when `O`
+//! is pressed stays in the clip. A mark for a cut (`Shift+I`, `Shift+O`) takes the picture on
+//! screen out with the piece.
 //!
-//! # Who reads the range
+//! # Who reads the trim
 //!
-//! - Sound outside the kept range is muted: `Transport::kept` reads [`Trim::range`] in one
-//!   place and asks [`Range::contains`] for a position.
-//! - Export reads the same range.
+//! - Playback starts at the in point, stops at the out point, and jumps over pieces cut from
+//!   the middle (`Transport::kept`, [`Trim::resume_at`]). Sound outside the outer edges is
+//!   muted.
+//! - Export reads the kept pieces.
 //!
 //! # `cuts.txt`
 //!
-//! ```text
-//! mdcap-cuts 1
-//! keep 12000000 56000000
-//! ```
-//!
-//! Text, written by hand-readable rules: a header line, then one `keep START END` line per
-//! kept range, in 100 ns units. Version 1 holds exactly one. Blank lines and `#` comments are
-//! ignored. A missing file means the whole clip is kept; a file that cannot be understood is
-//! reported, the whole clip is shown, and the bad file is set aside as `cuts.txt.corrupt`
-//! before the first new save instead of being silently overwritten.
+//! One piece is written with the version 1 header that mdcap 0.2.0 reads; several need
+//! version 2 (see [`mdcap_model::trim`]). A missing file means the whole clip is kept; a file
+//! that cannot be understood is reported, the whole clip is shown, and the bad file is set aside
+//! as `cuts.txt.corrupt` before the first new save instead of being silently overwritten.
 
 use mdcap_mux::movie::Track;
 use std::{
-    collections::VecDeque,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -43,109 +39,27 @@ use std::{
 
 use super::playback::pts as sample_pts;
 
-/// The shortest kept range: 10 ms.
-pub(super) const MIN_SPAN: i64 = 100_000;
-/// How many edits Ctrl+Z can take back.
-const UNDO_DEPTH: usize = 100;
+pub(super) use mdcap_model::trim::{Handle, MIN_SPAN, Range, Trim, parse, render};
+
 pub(super) const FILE_NAME: &str = "cuts.txt";
 const CORRUPT_NAME: &str = "cuts.txt.corrupt";
 const LOCK_NAME: &str = "cuts.txt.lock";
-const HEADER: &str = "mdcap-cuts 1";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Range {
-    pub start: i64,
-    pub end: i64,
+/// Marks made at the picture on screen, snapped to real pictures.
+pub(super) trait Marks {
+    /// `I` or `O`: the indexed picture becomes the in or out point. Crossing the opposite
+    /// edge resets it to the corresponding clip edge.
+    fn mark(&mut self, handle: Handle, t: i64, frames: &Frames) -> bool;
+
+    /// `Shift+I` or `Shift+O`: the piece to cut starts at the indexed picture or ends after
+    /// it, so the picture on screen goes with the cut. Not an edit.
+    fn mark_cut(&mut self, handle: Handle, t: i64, frames: &Frames);
 }
 
-impl Range {
-    pub fn contains(self, pts: i64) -> bool {
-        pts >= self.start && pts < self.end
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Handle {
-    Start,
-    End,
-}
-
-/// The editable kept range with its undo history.
-#[derive(Debug)]
-pub(super) struct Trim {
-    duration: i64,
-    range: Range,
-    undo: VecDeque<Range>,
-    redo: Vec<Range>,
-    /// The range when a handle drag began; it becomes one undo step when the drag ends.
-    grab: Option<Range>,
-}
-
-impl Default for Trim {
-    fn default() -> Self {
-        Self::new(0, None)
-    }
-}
-
-impl Trim {
-    /// A trim of a clip `duration` long. A saved range is clamped to the clip; one that is
-    /// empty after clamping (the file belongs to a longer clip) is ignored.
-    pub fn new(duration: i64, saved: Option<Range>) -> Self {
-        let duration = duration.max(0);
-        let range = saved
-            .map(|r| Range {
-                start: r.start.clamp(0, duration),
-                end: r.end.clamp(0, duration),
-            })
-            .filter(|r| r.end > r.start)
-            .unwrap_or(Range {
-                start: 0,
-                end: duration,
-            });
-        Self {
-            duration,
-            range,
-            undo: VecDeque::new(),
-            redo: Vec::new(),
-            grab: None,
-        }
-    }
-
-    pub fn range(&self) -> Range {
-        self.range
-    }
-
-    pub fn is_full(&self) -> bool {
-        self.range.start == 0 && self.range.end == self.duration
-    }
-
-    /// What goes in `cuts.txt`: `None` (no file) when the whole clip is kept.
-    pub fn saved(&self) -> Option<Range> {
-        (!self.is_full()).then_some(self.range)
-    }
-
-    fn span(&self) -> i64 {
-        MIN_SPAN.min(self.duration)
-    }
-
-    fn commit(&mut self, new: Range) -> bool {
-        if new == self.range {
-            return false;
-        }
-        self.undo.push_back(self.range);
-        if self.undo.len() > UNDO_DEPTH {
-            self.undo.pop_front();
-        }
-        self.redo.clear();
-        self.range = new;
-        true
-    }
-
-    /// Mark the indexed picture in or out. Crossing the opposite edge resets it
-    /// to the corresponding clip edge.
-    pub fn mark(&mut self, handle: Handle, t: i64, frames: &Frames) -> bool {
+impl Marks for Trim {
+    fn mark(&mut self, handle: Handle, t: i64, frames: &Frames) -> bool {
         let Some(at) = frames.floor(t).or_else(|| frames.first()) else {
-            return self.set_edge(handle, t, self.span());
+            return self.set_edge(handle, t, MIN_SPAN.min(self.duration()));
         };
         let edge = match handle {
             Handle::Start => frames.in_edge(at),
@@ -154,114 +68,14 @@ impl Trim {
         self.set_edge(handle, edge, 1)
     }
 
-    #[cfg(test)]
-    pub fn set_in(&mut self, t: i64) -> bool {
-        self.set_edge(Handle::Start, t, self.span())
-    }
-
-    #[cfg(test)]
-    pub fn set_out(&mut self, t: i64) -> bool {
-        self.set_edge(Handle::End, t, self.span())
-    }
-
-    fn set_edge(&mut self, handle: Handle, t: i64, span: i64) -> bool {
-        let span = span.min(self.duration);
-        let range = match handle {
-            Handle::Start => {
-                let start = t.clamp(0, self.duration - span);
-                let end = if self.range.end - start < span {
-                    self.duration
-                } else {
-                    self.range.end
-                };
-                Range { start, end }
-            }
-            Handle::End => {
-                let end = t.clamp(span, self.duration);
-                let start = if end - self.range.start < span {
-                    0
-                } else {
-                    self.range.start
-                };
-                Range { start, end }
-            }
+    fn mark_cut(&mut self, handle: Handle, t: i64, frames: &Frames) {
+        let at = frames.floor(t).or_else(|| frames.first());
+        let edge = match (handle, at) {
+            (_, None) => t,
+            (Handle::Start, Some(at)) => frames.in_edge(at),
+            (Handle::End, Some(at)) => frames.frame_end(at),
         };
-        self.commit(range)
-    }
-
-    /// A handle drag begins: all its moves are one undo step.
-    pub fn begin_drag(&mut self) {
-        self.grab.get_or_insert(self.range);
-    }
-
-    /// A handle is dragged to `t`. Handles never cross, and the range always holds a
-    /// picture: `limit` is the furthest the handle may go (the last picture before the out
-    /// point for the in handle, the end of the first picture after the in point for the out
-    /// handle). Without picture data (`None`), a minimum span of 10 ms is kept.
-    pub fn drag(&mut self, handle: Handle, t: i64, limit: Option<i64>) {
-        if self.grab.is_none() {
-            return;
-        }
-        match handle {
-            Handle::Start => {
-                let most = limit
-                    .unwrap_or(self.range.end - self.span())
-                    .min(self.range.end - 1);
-                self.range.start = t.clamp(0, most.max(0));
-            }
-            Handle::End => {
-                let least = limit
-                    .unwrap_or(self.range.start + self.span())
-                    .max(self.range.start + 1)
-                    .min(self.duration);
-                self.range.end = t.clamp(least, self.duration);
-            }
-        }
-    }
-
-    /// The drag is over. Whether it changed the range.
-    pub fn end_drag(&mut self) -> bool {
-        let Some(before) = self.grab.take() else {
-            return false;
-        };
-        if before == self.range {
-            return false;
-        }
-        self.undo.push_back(before);
-        if self.undo.len() > UNDO_DEPTH {
-            self.undo.pop_front();
-        }
-        self.redo.clear();
-        true
-    }
-
-    /// Ctrl+Z. Ignored in the middle of a drag.
-    pub fn undo(&mut self) -> bool {
-        if self.grab.is_some() {
-            return false;
-        }
-        match self.undo.pop_back() {
-            Some(range) => {
-                self.redo.push(std::mem::replace(&mut self.range, range));
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Ctrl+Y or Ctrl+Shift+Z: puts back what undo took. Any new edit forgets it.
-    pub fn redo(&mut self) -> bool {
-        if self.grab.is_some() {
-            return false;
-        }
-        match self.redo.pop() {
-            Some(range) => {
-                self.undo
-                    .push_back(std::mem::replace(&mut self.range, range));
-                true
-            }
-            None => false,
-        }
+        self.set_mark(handle, edge);
     }
 }
 
@@ -364,6 +178,24 @@ impl Frames {
         }
     }
 
+    /// [`normalize`](Self::normalize) for each saved piece: pieces wholly past this clip's end
+    /// are left out, and with none left the whole clip is kept.
+    pub fn normalize_kept(&self, kept: &[Range]) -> Vec<Range> {
+        let ranges: Vec<Range> = kept
+            .iter()
+            .filter(|r| r.start.clamp(0, self.end) < r.end.clamp(0, self.end))
+            .map(|&r| self.normalize(r))
+            .collect();
+        if ranges.is_empty() {
+            vec![Range {
+                start: 0,
+                end: self.end,
+            }]
+        } else {
+            mdcap_model::trim::normalize(&ranges)
+        }
+    }
+
     /// An in point at `t`. A recording whose first picture comes late starts at 0 when the
     /// in point is at or before that picture, so the whole clip stays "whole".
     pub fn in_edge(&self, t: i64) -> i64 {
@@ -391,47 +223,14 @@ impl Frames {
 pub(super) enum Cuts {
     /// No file: the whole clip.
     None,
-    Range(Range),
+    /// The kept pieces, in order.
+    Kept(Vec<Range>),
     /// A file that was read and is not a trim, and why. It is set aside before a new one is
     /// written.
     Corrupt(String),
     /// A file that could not be read (sharing violation, access denied, ...), and why. It
     /// may be fine, so nothing is written over it until it can be read.
     Unreadable(String),
-}
-
-pub(super) fn render(range: Range) -> String {
-    format!("{HEADER}\nkeep {} {}\n", range.start, range.end)
-}
-
-pub(super) fn parse(text: &str) -> Result<Range, String> {
-    let mut lines = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'));
-    match lines.next() {
-        Some(HEADER) => {}
-        Some(other) => return Err(format!("unknown header {other:?}")),
-        None => return Err("the file is empty".into()),
-    }
-    let mut found = None;
-    for line in lines {
-        let mut fields = line.split_whitespace();
-        let (Some("keep"), Some(a), Some(b), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            return Err(format!("cannot read the line {line:?}"));
-        };
-        let number = |s: &str| s.parse::<i64>().map_err(|_| format!("{s:?} is not a time"));
-        let (start, end) = (number(a)?, number(b)?);
-        if start < 0 || end <= start {
-            return Err(format!("the range {start} to {end} is not valid"));
-        }
-        if found.replace(Range { start, end }).is_some() {
-            return Err("more than one kept range is not supported".into());
-        }
-    }
-    found.ok_or_else(|| "no kept range".into())
 }
 
 /// A byte-for-byte snapshot. An unreadable file has no known revision.
@@ -461,7 +260,7 @@ pub(super) fn load(dir: &Path) -> Snapshot {
         Ok(Revision::Missing) => (Cuts::None, Some(Revision::Missing)),
         Ok(Revision::Present(bytes)) => {
             let cuts = match std::str::from_utf8(&bytes) {
-                Ok(text) => parse(text).map_or_else(Cuts::Corrupt, Cuts::Range),
+                Ok(text) => parse(text).map_or_else(Cuts::Corrupt, Cuts::Kept),
                 Err(_) => Cuts::Corrupt("the file is not text".into()),
             };
             (cuts, Some(Revision::Present(bytes)))
@@ -517,7 +316,7 @@ pub(super) fn is_conflict(error: &io::Error) -> bool {
         .is_some_and(|cause| cause.is::<TrimConflict>())
 }
 
-fn save(dir: &Path, range: Option<Range>, snapshot: &mut Snapshot) -> io::Result<()> {
+fn save(dir: &Path, kept: Option<Vec<Range>>, snapshot: &mut Snapshot) -> io::Result<()> {
     let lock = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -535,10 +334,10 @@ fn save(dir: &Path, range: Option<Range>, snapshot: &mut Snapshot) -> io::Result
         write_atomic(&dir.join(CORRUPT_NAME), bytes, &TEMPS)?;
     }
     let path = dir.join(FILE_NAME);
-    if let Some(range) = range {
-        let bytes = render(range).into_bytes();
+    if let Some(kept) = kept {
+        let bytes = render(&kept).into_bytes();
         write_atomic(&path, &bytes, &TEMPS)?;
-        snapshot.cuts = Cuts::Range(range);
+        snapshot.cuts = Cuts::Kept(kept);
         snapshot.revision = Some(Revision::Present(bytes));
     } else {
         if current != Revision::Missing {
@@ -554,7 +353,7 @@ fn save(dir: &Path, range: Option<Range>, snapshot: &mut Snapshot) -> io::Result
 /// each acknowledgement identifies the edit written, so the shell can finish closing
 /// only once the latest edit is confirmed.
 pub(super) struct Saver {
-    sender: mpsc::Sender<(u64, Option<Range>)>,
+    sender: mpsc::Sender<(u64, Option<Vec<Range>>)>,
 }
 
 impl Saver {
@@ -563,7 +362,7 @@ impl Saver {
         mut snapshot: Snapshot,
         report: impl Fn(u64, io::Result<()>) + Send + 'static,
     ) -> io::Result<Self> {
-        let (sender, receiver) = mpsc::channel::<(u64, Option<Range>)>();
+        let (sender, receiver) = mpsc::channel::<(u64, Option<Vec<Range>>)>();
         thread::Builder::new()
             .name("trim-save".into())
             .spawn(move || {
@@ -577,9 +376,9 @@ impl Saver {
         Ok(Self { sender })
     }
 
-    pub fn save(&self, edit: u64, range: Option<Range>) -> io::Result<()> {
+    pub fn save(&self, edit: u64, kept: Option<Vec<Range>>) -> io::Result<()> {
         self.sender
-            .send((edit, range))
+            .send((edit, kept))
             .map_err(|_| io::Error::other("The trim save worker stopped."))
     }
 }
@@ -596,7 +395,7 @@ mod tests {
     }
 
     fn save_current(dir: &Path, range: Option<Range>) -> io::Result<()> {
-        save(dir, range, &mut load(dir))
+        save(dir, range.map(|r| vec![r]), &mut load(dir))
     }
 
     fn dir(name: &str) -> PathBuf {
@@ -794,7 +593,7 @@ mod tests {
         while t.undo() {
             steps += 1;
         }
-        assert_eq!(steps, UNDO_DEPTH);
+        assert_eq!(steps, mdcap_model::trim::UNDO_DEPTH);
     }
 
     #[test]
@@ -813,10 +612,10 @@ mod tests {
             start: 12_345,
             end: 98_765_432,
         };
-        assert_eq!(parse(&render(r)), Ok(r));
+        assert_eq!(parse(&render(&[r])), Ok(vec![r]));
         assert_eq!(
             parse("# note\r\n\r\nmdcap-cuts 1\r\n keep 1 2 \r\n"),
-            Ok(Range { start: 1, end: 2 })
+            Ok(vec![Range { start: 1, end: 2 }])
         );
     }
 
@@ -826,7 +625,6 @@ mod tests {
             "",
             "\n\n",
             "keep 1 2\n",
-            "mdcap-cuts 2\nkeep 1 2\n",
             "mdcap-cuts 1\n",
             "mdcap-cuts 1\nkeep 1\n",
             "mdcap-cuts 1\nkeep 1 2 3\n",
@@ -851,13 +649,13 @@ mod tests {
             end: 5 * S,
         };
         save_current(&d, Some(a)).unwrap();
-        assert_eq!(load(&d).cuts, Cuts::Range(a));
+        assert_eq!(load(&d).cuts, Cuts::Kept(vec![a]));
         let b = Range {
             start: 2 * S,
             end: 3 * S,
         };
         save_current(&d, Some(b)).unwrap();
-        assert_eq!(load(&d).cuts, Cuts::Range(b));
+        assert_eq!(load(&d).cuts, Cuts::Kept(vec![b]));
         let mut names: Vec<_> = fs::read_dir(&d)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -868,6 +666,68 @@ mod tests {
         assert_eq!(load(&d).cuts, Cuts::None);
         save_current(&d, None).unwrap();
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn several_kept_pieces_round_trip_as_version_2() {
+        let d = dir("pieces");
+        let pieces = vec![
+            Range { start: 0, end: S },
+            Range {
+                start: 2 * S,
+                end: 3 * S,
+            },
+        ];
+        save(&d, Some(pieces.clone()), &mut load(&d)).unwrap();
+        assert!(
+            fs::read_to_string(d.join(FILE_NAME))
+                .unwrap()
+                .starts_with("mdcap-cuts 2\n")
+        );
+        assert_eq!(load(&d).cuts, Cuts::Kept(pieces));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn marking_and_cutting_a_piece_closes_up_around_whole_pictures() {
+        let (t, duration) = thirty();
+        let frames = Frames::new(&t, duration);
+        let at = |n: u64| to_100ns(n * 1000 / 30, 1000);
+        let mut trim = Trim::new(duration, None);
+        // Pictures 30 to 59 marked: the cut runs from picture 30 to where 59 stops showing.
+        trim.mark_cut(Handle::Start, at(30), &frames);
+        trim.mark_cut(Handle::End, at(59), &frames);
+        assert!(trim.cut_marked());
+        assert_eq!(
+            trim.kept(),
+            [
+                Range {
+                    start: 0,
+                    end: at(30)
+                },
+                Range {
+                    start: frames.frame_end(at(59)),
+                    end: duration
+                },
+            ]
+        );
+        assert_eq!(trim.marks(), (None, None));
+        // A saved file with pieces between pictures opens on whole pictures.
+        let loose = [
+            Range {
+                start: 0,
+                end: at(30) - 1,
+            },
+            Range {
+                start: at(60) + 1,
+                end: duration,
+            },
+        ];
+        let normal = frames.normalize_kept(&loose);
+        assert_eq!(normal.len(), 2);
+        assert_eq!(normal[1].start, at(61));
+        assert!(trim.restore(at(45)));
+        assert!(trim.is_full());
     }
 
     #[test]
@@ -894,11 +754,11 @@ mod tests {
         let range = Range { start: 3, end: 9 };
         write_atomic(
             &d.join(FILE_NAME),
-            render(range).as_bytes(),
+            render(&[range]).as_bytes(),
             &AtomicU64::new(0),
         )
         .unwrap();
-        assert_eq!(load(&d).cuts, Cuts::Range(range));
+        assert_eq!(load(&d).cuts, Cuts::Kept(vec![range]));
         assert_eq!(fs::read(&leftover).unwrap(), b"old");
         fs::remove_dir_all(&d).unwrap();
     }
@@ -924,15 +784,19 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let saver =
             Saver::start(d.clone(), load(&d), move |_, r| tx.send(r.is_ok()).unwrap()).unwrap();
-        saver.save(1, Some(Range { start: 1, end: 2 })).unwrap();
+        saver
+            .save(1, Some(vec![Range { start: 1, end: 2 }]))
+            .unwrap();
         assert!(!rx.recv().unwrap());
         assert_eq!(fs::read_to_string(d.join(FILE_NAME)).unwrap(), "garbage");
         fs::remove_dir_all(d.join(CORRUPT_NAME)).unwrap();
-        saver.save(2, Some(Range { start: 1, end: 2 })).unwrap();
+        saver
+            .save(2, Some(vec![Range { start: 1, end: 2 }]))
+            .unwrap();
         assert!(rx.recv().unwrap());
         drop(saver);
         assert_eq!(fs::read_to_string(d.join(CORRUPT_NAME)).unwrap(), "garbage");
-        assert_eq!(load(&d).cuts, Cuts::Range(Range { start: 1, end: 2 }));
+        assert_eq!(load(&d).cuts, Cuts::Kept(vec![Range { start: 1, end: 2 }]));
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1081,7 +945,7 @@ mod tests {
             end: 2 * S,
         };
         save_current(&d, Some(r)).unwrap();
-        assert_eq!(load(&d).cuts, Cuts::Range(r));
+        assert_eq!(load(&d).cuts, Cuts::Kept(vec![r]));
         assert_eq!(fs::read_to_string(d.join(CORRUPT_NAME)).unwrap(), "garbage");
         fs::remove_dir_all(&d).unwrap();
     }
@@ -1098,10 +962,10 @@ mod tests {
             saver
                 .save(
                     edit,
-                    Some(Range {
+                    Some(vec![Range {
                         start: edit as i64,
                         end: 100,
-                    }),
+                    }]),
                 )
                 .unwrap();
         }
@@ -1116,10 +980,10 @@ mod tests {
         }
         assert_eq!(
             load(&d).cuts,
-            Cuts::Range(Range {
+            Cuts::Kept(vec![Range {
                 start: 20,
                 end: 100
-            })
+            }])
         );
         fs::remove_dir_all(&d).unwrap();
     }
@@ -1134,20 +998,20 @@ mod tests {
             start: 10,
             end: 100,
         };
-        save(&d, Some(range), &mut first).unwrap();
+        save(&d, Some(vec![range]), &mut first).unwrap();
         assert!(is_conflict(&save(&d, None, &mut second).unwrap_err()));
         assert!(
             save(
                 &d,
-                Some(Range {
+                Some(vec![Range {
                     start: 20,
                     end: 100
-                }),
+                }]),
                 &mut second
             )
             .is_err()
         );
-        assert_eq!(load(&d).cuts, Cuts::Range(range));
+        assert_eq!(load(&d).cuts, Cuts::Kept(vec![range]));
         assert_eq!(fs::read(d.join(CORRUPT_NAME)).unwrap(), b"bad cuts");
         fs::remove_dir_all(&d).unwrap();
     }
@@ -1165,9 +1029,9 @@ mod tests {
             start: 10,
             end: 100,
         };
-        fs::write(&path, render(saved)).unwrap();
+        fs::write(&path, render(&[saved])).unwrap();
         assert!(save(&d, None, &mut opened).is_err());
-        assert_eq!(load(&d).cuts, Cuts::Range(saved));
+        assert_eq!(load(&d).cuts, Cuts::Kept(vec![saved]));
         fs::remove_dir_all(&d).unwrap();
     }
 

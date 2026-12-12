@@ -33,7 +33,7 @@ use std::collections::VecDeque;
 /// The shortest kept range: 10 ms.
 pub const MIN_SPAN: i64 = 100_000;
 /// How many edits Ctrl+Z can take back.
-const UNDO_DEPTH: usize = 100;
+pub const UNDO_DEPTH: usize = 100;
 const HEADER_ONE: &str = "mdcap-cuts 1";
 const HEADER_MANY: &str = "mdcap-cuts 2";
 

@@ -14,7 +14,7 @@ Streaming rule for the whole plan: no step may use `Rewrite::assemble` or `scan(
 
 ## Slim first version
 
-The first version shipped H.264. The recorder now also supports AV1 and HEVC. MP4 trim export starts at a preceding key frame and ends on a decode-safe frame boundary. Middle cuts and other export formats remain deferred.
+The first version shipped H.264. The recorder now also supports AV1 and HEVC. MP4 trim export starts at a preceding key frame and ends on a decode-safe frame boundary. Middle cuts (several kept pieces, `mdcap-cuts 2`) are on the `trim-middle-cuts` branch. Other export formats remain deferred.
 
 ## Steps
 
