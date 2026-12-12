@@ -717,3 +717,67 @@ fn middle_cut_copies_source_ranges_past_4_gib() {
     );
     assert!(c.rewrite.len() < u64::from(u32::MAX));
 }
+
+/// A middle cut of a real recording decodes from start to end with no errors, every kept
+/// picture comes out, and the sound lasts as long as the picture.
+#[test]
+#[ignore = "requires ffmpeg and ffprobe on PATH"]
+fn ffmpeg_decodes_a_middle_cut_of_the_recorded_fixture_with_sound_in_step() {
+    let source = include_bytes!("../tests/fixtures/no-pause-56930bc.progressive.mp4");
+    let movie = crate::reader::read_index(&mut std::io::Cursor::new(&source[..])).unwrap();
+    let video = movie.video().unwrap();
+    let end = video.presentation_end_100ns();
+    let pieces = [(end / 10, end / 3), (end / 2, end * 4 / 5)];
+    let c = cut_frame_ends(&movie, &pieces).unwrap();
+    let runs = FrameBoundaries::new(video).resolve(&pieces).unwrap();
+    let pictures: usize = runs.iter().map(|r| r.1 - r.0).sum();
+    let shown: i64 = c.kept.iter().map(|(a, b)| b - a).sum();
+    let temp = TestDir::new();
+    let file = temp.path().join("middle-cut.mp4");
+    std::fs::write(&file, c.rewrite.assemble(source).unwrap()).unwrap();
+    // A full decode of both streams, stopping at the first error.
+    let decode = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-xerror", "-i"])
+        .arg(&file)
+        .args(["-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        decode.status.success() && decode.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&decode.stderr)
+    );
+    let probe = |stream: &str, entries: &str| {
+        let out = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-count_frames", "-select_streams", stream])
+            .args(["-show_entries", entries, "-of", "csv=p=0"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    // Every kept picture decodes, including those before each cut point that only lead in.
+    let frames: usize = probe("v:0", "stream=nb_read_frames").parse().unwrap();
+    assert_eq!(frames, pictures);
+    // Decoded frame times only go forward, and the last picture ends where the pieces do.
+    let times: Vec<f64> = probe("v:0", "frame=pts_time")
+        .lines()
+        .map(|l| l.trim_end_matches(',').parse().unwrap())
+        .collect();
+    assert!(times.windows(2).all(|w| w[0] < w[1]), "{times:?}");
+    let seconds = |t: i64| t as f64 / 10_000_000.;
+    let audio: f64 = probe("a:0", "stream=duration").parse().unwrap();
+    let video_end: f64 = probe("v:0", "stream=duration").parse().unwrap();
+    // The sound ends within a few packets of the picture: each piece keeps whole packets.
+    assert!(
+        (audio - seconds(shown)).abs() < 0.1 * runs.len() as f64,
+        "sound {audio} s, picture {} s",
+        seconds(shown)
+    );
+    assert!((video_end - seconds(shown)).abs() < 0.05, "{video_end}");
+}
