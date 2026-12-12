@@ -120,7 +120,12 @@ impl Tool {
     fn labels(self, style: Style) -> [Option<String>; 2] {
         let (first, second) = match self {
             Self::Redact => (
-                Redaction::ALL[style.width].name().to_string(),
+                match Redaction::ALL[style.width] {
+                    Redaction::Solid => "Solid",
+                    Redaction::Pixelate => "Pixelate",
+                    Redaction::Blur => "Blur",
+                }
+                .into(),
                 format!("Block {}", BLOCKS[style.font]),
             ),
             Self::Step => return [None, Some(format!("Size {}", STEPS[style.font]))],
