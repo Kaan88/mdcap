@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # The ordinary suite: what `cargo test` runs on any Windows 11 machine.
+  # windows-2025 is build 26100; windows-2022 is below the app's 22000 minimum.
+  check:
+    name: fmt, clippy, build, test
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked
+      - name: cargo build
+        run: cargo build --workspace --all-targets --locked
+      - name: cargo test
+        run: cargo test --workspace --locked --no-fail-fast
+      # The runner has an interactive desktop, so the GDI screenshot path runs for real.
+      - name: screenshot capture on the runner's desktop
+        env:
+          MDCAP_SCREENSHOT_OUT: ${{ runner.temp }}\mdcap-ci-screenshot.bmp
+        run: >-
+          cargo test --locked -p mdcap-capture --test screenshot --
+          --ignored --exact gdi_copy_of_the_desktop_shows_witness_windows_in_place --nocapture
+      - name: keep the screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-screenshot
+          path: ${{ runner.temp }}\mdcap-ci-screenshot.bmp
+          if-no-files-found: ignore
+
+  # The live inventory (scripts/live-batch-tests.csv) needs a GPU H.264 encoder and audio
+  # endpoints that hosted runners mostly lack. This job only reports how far each test gets.
+  live:
+    name: live tests (informational)
+    runs-on: windows-2025
+    timeout-minutes: 150
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+      - name: FFmpeg
+        run: choco install ffmpeg --no-progress -y
+      - name: virtual audio endpoint
+        uses: LABSN/sound-ci-helpers@v1
+      - name: build test binaries
+        run: cargo test --workspace --locked --no-run
+      - name: run the ignored inventory one test at a time
+        shell: pwsh
+        run: ./.github/ci/ignored-tests.ps1 -Out "${{ runner.temp }}\live"
+      - name: keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-test-logs
+          path: ${{ runner.temp }}\live
+          if-no-files-found: ignore
