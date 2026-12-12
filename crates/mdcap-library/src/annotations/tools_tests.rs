@@ -565,3 +565,42 @@ fn a_repaint_that_cuts_through_strokes_matches_the_full_render() {
         }
     }
 }
+
+#[test]
+fn a_callout_sized_by_its_extent_shows_all_its_text() {
+    for (text, size, widest) in [
+        ("WWWW WWWW WWWW WWWW WWWW", 24., 24. * 18.),
+        ("Click here", 14., 14. * 18.),
+        ("one\ntwo lines and a bit more", 20., 150.),
+        ("a", 40., 40. * 18.),
+    ] {
+        let [w, h] = callout_extent(text, size, widest);
+        let pad = paint::callout_pad(size);
+        RASTER.with_borrow_mut(|raster| {
+            // Laid out as the bubble lays it out: wrapped at its width less the padding.
+            let inside = paint::layout(raster, text, size, Some((w - 2. * pad).max(1.)));
+            let fitted = paint::layout(raster, text, size, Some(widest - 2. * pad));
+            assert_eq!(
+                inside.len(),
+                fitted.len(),
+                "{text:?} wraps into another number of lines"
+            );
+            assert!(
+                inside.width() <= w - 2. * pad,
+                "{text:?} is wider than its bubble"
+            );
+            assert!(
+                inside.height() <= h - 2. * pad,
+                "{text:?} is taller than its bubble"
+            );
+        });
+        assert!(
+            w <= widest.max(size * 3.) + 1.,
+            "{text:?} grew past the widest bubble"
+        );
+    }
+    // Wide text wraps, so it takes more lines than the character guess the app made.
+    let [_, short] = callout_extent("Hi", 24., 24. * 18.);
+    let [_, long] = callout_extent("WWWW WWWW WWWW WWWW WWWW", 24., 24. * 18.);
+    assert!(long > short);
+}

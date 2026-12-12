@@ -463,7 +463,12 @@ fn blend_text(
     Ok(())
 }
 
-fn layout(raster: &mut Raster, text: &str, size: f32, wrap: Option<f32>) -> Layout<Brush> {
+pub(super) fn layout(
+    raster: &mut Raster,
+    text: &str,
+    size: f32,
+    wrap: Option<f32>,
+) -> Layout<Brush> {
     let mut builder = raster
         .layouts
         .ranged_builder(&mut raster.fonts, text, 1., true);

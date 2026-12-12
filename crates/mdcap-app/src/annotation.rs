@@ -1,5 +1,7 @@
 use mdcap_clip::{FormatId, Formats, Pixels};
-use mdcap_library::annotations::{Crop, Document, Geometry, MAX_POINTS, Object, Point, Redaction};
+use mdcap_library::annotations::{
+    self, Crop, Document, Geometry, MAX_POINTS, Object, Point, Redaction,
+};
 use mdshared_text::image::Image;
 use mdshared_ui::{
     gfx::{Face, Painter, Rect},
@@ -194,7 +196,8 @@ impl Tool {
                 *size = STEPS[style.font]
             }
             Geometry::Callout { size, .. } if self == Self::Callout && !first => {
-                *size = SIZES[style.font]
+                *size = SIZES[style.font];
+                refit(shape, visible);
             }
             Geometry::Spotlight { dim, oval, .. } if self == Self::Spotlight => {
                 if first {
@@ -472,6 +475,11 @@ impl Session {
                 if let Some(i) = self.selected {
                     let mut copy = self.document.objects[i].clone();
                     copy.shape.transform(|[x, y]| [x + 8., y + 8.]);
+                    // A copied step takes the next number, as a new one does.
+                    let next = self.next_step();
+                    if let Geometry::Step { number, .. } = &mut copy.shape {
+                        *number = next;
+                    }
                     self.selected = Some(self.document.objects.len());
                     self.document.objects.push(copy);
                 }
@@ -573,6 +581,8 @@ impl Session {
         {
             self.selected = Some(i);
             *text = value;
+            let visible = self.visible();
+            refit(&mut self.document.objects[i].shape, visible);
         }
         self.record(old);
     }
@@ -705,6 +715,7 @@ impl Session {
             Some(Gesture::Move(i, origin)) => {
                 let mut shape = self.start.as_ref().unwrap().objects[i].shape.clone();
                 shape.transform(|[x, y]| [x + point[0] - origin[0], y + point[1] - origin[1]]);
+                self.replace_loupe(&mut shape);
                 self.document.objects[i].shape = shape;
             }
             Some(Gesture::Resize(i, low, high)) => {
@@ -725,6 +736,7 @@ impl Session {
                         p
                     });
                 }
+                self.replace_loupe(&mut shape);
                 self.document.objects[i].shape = shape;
             }
             Some(Gesture::Crop(a, _)) => self.gesture = Some(Gesture::Crop(a, point)),
@@ -777,6 +789,21 @@ impl Session {
     }
 
     /// The number the next step marker takes: one more than the highest so far.
+    /// Puts a moved or resized magnifier's loupe back where it fits when the move took it
+    /// outside the visible picture; a loupe that still fits stays where it went.
+    fn replace_loupe(&self, shape: &mut Geometry) {
+        if let Geometry::Magnifier { from, to, at, zoom } = shape
+            && let Some(visible) = self.visible()
+        {
+            let (low, high) = sorted(*from, *to);
+            let w = (high[0].ceil() - low[0].floor()) * *zoom;
+            let h = (high[1].ceil() - low[1].floor()) * *zoom;
+            if !fits(*at, w, h, visible) {
+                *at = loupe_centre(*from, *to, *zoom, Some(visible));
+            }
+        }
+    }
+
     fn next_step(&self) -> u32 {
         let highest = self.document.objects.iter().filter_map(|o| match o.shape {
             Geometry::Step { number, .. } => Some(number),
@@ -931,19 +958,17 @@ fn inside(centre: Point, w: f32, h: f32, (low, high): Frame) -> Point {
     ]
 }
 
-/// A callout placed by a click: the bubble sized roughly to the text, its tail pointing at the
-/// click.
+/// The widest a callout's bubble grows before its text wraps: eighteen text sizes, or the
+/// visible picture if that is narrower.
+fn callout_width(size: f32, visible: Option<Frame>) -> f32 {
+    let widest = size * 18.;
+    visible.map_or(widest, |(low, high)| widest.min(high[0] - low[0]))
+}
+
+/// A callout placed by a click: the bubble sized to the text as it will be drawn, its tail
+/// pointing at the click.
 fn callout(point: Point, text: String, size: f32, visible: Option<Frame>) -> Geometry {
-    let pad = (size * 0.6).max(4.);
-    let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
-    let width = (longest * size * 0.55 + 2. * pad).clamp(size * 3., size * 18.);
-    let per_line = ((width - 2. * pad) / (size * 0.55)).max(1.);
-    let lines: f32 = text
-        .lines()
-        .map(|l| (l.chars().count() as f32 / per_line).ceil().max(1.))
-        .sum::<f32>()
-        .max(1.);
-    let height = lines * size * 1.3 + 2. * pad;
+    let [width, height] = annotations::callout_extent(&text, size, callout_width(size, visible));
     // Up and right of the click; on each axis the other way when that side does not fit, and
     // kept inside the picture when neither does. The tail always points back at the click.
     let (dx, dy) = (size + width / 2., size * 1.5 + height / 2.);
@@ -976,6 +1001,31 @@ fn callout(point: Point, text: String, size: f32, visible: Option<Frame>) -> Geo
         text,
         size,
     }
+}
+
+/// Sizes a callout's bubble to its text again after the text or its size changed, keeping
+/// its top-left corner where it fits and moving it back inside the picture where it does not.
+fn refit(shape: &mut Geometry, visible: Option<Frame>) {
+    let Geometry::Callout {
+        from,
+        to,
+        text,
+        size,
+        ..
+    } = shape
+    else {
+        return;
+    };
+    let [width, height] = annotations::callout_extent(text, *size, callout_width(*size, visible));
+    let (mut low, _) = sorted(*from, *to);
+    if let Some((a, b)) = visible {
+        for axis in 0..2 {
+            let span = [width, height][axis];
+            low[axis] = low[axis].min(b[axis] - span).max(a[axis]);
+        }
+    }
+    *from = low;
+    *to = [low[0] + width, low[1] + height];
 }
 
 fn sorted(a: Point, b: Point) -> (Point, Point) {
@@ -1184,6 +1234,42 @@ mod tests {
             &edit.document.objects[4].shape,
             Geometry::Callout { text, .. } if text == "Then here"
         ));
+        // Longer text and a larger size refit the bubble from its corner.
+        edit.edit_text([(from[0] + to[0]) / 2., (from[1] + to[1]) / 2.], 6., |_| {
+            Some("Then here, and a good deal more text than fits on one line".into())
+        });
+        let Geometry::Callout {
+            from: longer_from,
+            to: longer_to,
+            ..
+        } = edit.document.objects[4].shape.clone()
+        else {
+            panic!("no callout");
+        };
+        assert_eq!(longer_from, from);
+        assert!(longer_to[0] > to[0] && longer_to[1] > to[1]);
+        let before = edit.document.objects[4].shape.clone();
+        edit.command(Command::Size);
+        let Geometry::Callout {
+            from: sized_from,
+            to: sized_to,
+            size: sized,
+            ..
+        } = edit.document.objects[4].shape.clone()
+        else {
+            panic!("no callout");
+        };
+        let Geometry::Callout {
+            to: old_to,
+            size: old_size,
+            ..
+        } = before
+        else {
+            unreachable!()
+        };
+        assert_ne!(sized, old_size);
+        assert_eq!(sized_from, from);
+        assert_ne!(sized_to, old_to);
 
         // The magnifier's loupe follows the source; zoom changes on the selected magnifier.
         edit.command(Command::Tool(Tool::Magnifier));
@@ -1332,5 +1418,44 @@ mod tests {
         edit.moved([80., 10.], false);
         edit.release();
         assert_eq!(edit.document.objects.len(), 1);
+    }
+
+    #[test]
+    fn a_moved_loupe_stays_in_the_picture_and_a_copied_step_counts_on() {
+        let mut edit = Session::new(Document::default());
+        edit.picture = Some([200., 200.]);
+        edit.command(Command::Tool(Tool::Magnifier));
+        edit.press([20., 80.], 6.);
+        edit.moved([40., 100.], false);
+        edit.release();
+        edit.command(Command::Tool(Tool::Select));
+        edit.press([30., 90.], 6.);
+        edit.moved([150., 90.], false);
+        edit.release();
+        let Geometry::Magnifier { from, to, at, zoom } = edit.document.objects[0].shape else {
+            panic!("no magnifier");
+        };
+        assert_eq!(from, [140., 80.], "the magnifier moved");
+        let w = (to[0] - from[0]) * zoom;
+        let h = (to[1] - from[1]) * zoom;
+        assert!(
+            fits(at, w, h, ([0., 0.], [200., 200.])),
+            "the loupe at {at:?} left the picture"
+        );
+
+        edit.command(Command::Tool(Tool::Step));
+        edit.press([60., 160.], 6.);
+        edit.release();
+        edit.command(Command::Duplicate);
+        let numbers: Vec<_> = edit
+            .document
+            .objects
+            .iter()
+            .filter_map(|o| match o.shape {
+                Geometry::Step { number, .. } => Some(number),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(numbers, [1, 2]);
     }
 }

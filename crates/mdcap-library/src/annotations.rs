@@ -1047,6 +1047,22 @@ fn spread(mut dirty: Rect, objects: &[Object]) -> Rect {
     }
 }
 
+/// The size of a callout bubble that shows `text` at `size` whole, with the text laid out as
+/// the bubble lays it out: wrapped at `max_width` less the padding, and no narrower than a
+/// short bubble. A word too long to wrap makes the bubble wider than `max_width`.
+pub fn callout_extent(text: &str, size: f32, max_width: f32) -> [f32; 2] {
+    let pad = paint::callout_pad(size);
+    let room = (max_width - 2. * pad).max(size);
+    RASTER.with_borrow_mut(|raster| {
+        let layout = paint::layout(raster, text, size, Some(room));
+        // One pixel spare so the bubble's own wrap, at its width less the padding, breaks the
+        // lines exactly where this one did.
+        let width = (layout.width().ceil() + 1.).max(size * 3. - 2. * pad);
+        let height = layout.height().ceil().max(size * 1.3);
+        [width + 2. * pad, height + 2. * pad]
+    })
+}
+
 struct Raster {
     gfx: Gfx,
     fonts: FontContext,
