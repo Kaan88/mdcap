@@ -119,7 +119,15 @@ pub(crate) fn merge_reconciliation(
             .map(|id| format!("{id}: recorded the deletion of a take with no marker or folder")),
     );
     report.retry.extend(reconciled.deferred);
-    report.unrecoverable.extend(reconciled.unrecoverable);
+    // These takes have no marker, which the app's record of warnings already shown keys on,
+    // so a warning would come back at every start. They stay listed by
+    // `unmarked_recordings`, and the log keeps the reason.
+    report.diagnostics.extend(
+        reconciled
+            .unrecoverable
+            .into_iter()
+            .map(|(id, detail)| format!("{id}: cannot recover: {detail}")),
+    );
     report.timed_out |= reconciled.timed_out;
 }
 

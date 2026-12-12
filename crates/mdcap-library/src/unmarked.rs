@@ -14,18 +14,26 @@
 //!   the journal lock. The ordinary marker pass then claims it, so a part, a clip, both,
 //!   neither, a discard intent or a revoked export are all handled by the existing rules.
 //!   Nothing here reads, moves or deletes media.
-//! - No folder carries the id, the walk saw every folder, and neither the library root nor
-//!   any year, month or day folder changed within [`QUIET`]: the first such pass only notes
-//!   the miss in `tmp/<id>.recording-missing`. A pass at least [`CONFIRM_MISSING`] later
-//!   that still finds it missing journals `Deleted`, the same rule as a marker whose named
-//!   folder is gone, after reading the folders' times again under the journal lock. A copy
-//!   or restore that has not reached the folder yet, even on a volume that keeps no folder
-//!   times, therefore has a day to finish; a folder that comes back drops the note.
-//! - A link, placeholder, other non-ordinary entry, or an odd name that could be a renamed
-//!   year, month, day or capture folder could hide the folder: left alone and reported for
-//!   another pass.
+//! - No folder carries the id, the walk saw every folder, and the take's own date folders
+//!   (the days within a day of its id's time) neither changed within [`QUIET`] nor appeared
+//!   or vanished: the first such pass only notes the miss in `tmp/<id>.recording-missing`.
+//!   A pass at least [`CONFIRM_MISSING`] later that still finds it missing journals
+//!   `Deleted`, the same rule as a marker whose named folder is gone, after reading those
+//!   folders' times again under the journal lock. A copy or restore that has not reached the
+//!   folder yet, even on a volume that keeps no folder times, therefore has a day to finish;
+//!   a folder that comes back drops the note, and a change to the take's day after the note
+//!   starts the day again. Captures on other days touch only the root and the shared year
+//!   and month folders, which are not watched, so a library in daily use still converges.
+//! - A link, placeholder, other non-ordinary entry, a name that is not Unicode, or an odd
+//!   name that could be a renamed year, month or day folder could hide the folder: left
+//!   alone and reported for another pass. A folder in a day whose name is not a capture
+//!   folder's ("Demo take") hides the take when its name or its `meta.txt` names the id, or
+//!   when its `meta.txt` names no id at all; one whose `meta.txt` names another take does
+//!   not.
 //! - Two folders carry the id, or the folder's `meta.txt` names another id or kind: left
-//!   alone and reported as unrecoverable.
+//!   alone and logged as unrecoverable. These are diagnostics, not startup warnings: with no
+//!   marker the app cannot tell a warning it already showed, and the take stays listed by
+//!   [`unmarked_recordings`].
 //!
 //! A missing marker also means a missing lease, so a recorder whose marker was deleted while
 //! it ran cannot be seen through the marker. R14e's singleton and pipe probes rule out a
@@ -260,19 +268,18 @@ fn settle(
             remark(root, id, &directory, deadline, probes)
         }
         UnmarkedState::Missing => {
-            if let Some(why) = unsettled(found, probes)? {
+            if let Some(why) = unsettled(root, id, found, probes)? {
                 return Ok(Outcome::Deferred(why));
             }
             let note = missing_note(root, id);
             let now = (probes.now)();
             match missed_since(&note)? {
-                // The library changed after the first miss, as a restore would change it:
-                // count again from now.
+                // The take's date folders changed after the first miss, as a restore would
+                // change them: count again from now.
                 Some(since)
-                    if found
-                        .levels
+                    if day_levels(root, id, found)
                         .iter()
-                        .any(|(_, time)| time.is_some_and(|time| time > since)) =>
+                        .any(|level| level.watched && level.then.is_some_and(|t| t > since)) =>
                 {
                     note_missing(root, &note, now)?;
                     Ok(Outcome::Deferred(MISSING_WAIT.into()))
@@ -406,7 +413,6 @@ fn survey(root: &Path, deadline: Instant) -> io::Result<Option<(Vec<CaptureId>, 
         complete: true,
         ..Found::default()
     };
-    found.levels.push((root.to_path_buf(), modified(root)?));
     walk(root, 0, &wanted, deadline, &mut found)?;
     Ok(Some((unmarked, found)))
 }
@@ -449,7 +455,7 @@ struct Found {
     shadowed: BTreeSet<CaptureId>,
     /// No year, month or day level was skipped.
     complete: bool,
-    /// The root and every year, month and day folder walked, with its time at the walk.
+    /// Every year, month and day folder walked, with its time at the walk.
     levels: Vec<(PathBuf, Option<SystemTime>)>,
 }
 
@@ -470,22 +476,22 @@ fn walk(
         check_deadline(Some(deadline))?;
         let entry = entry?;
         let name = entry.file_name();
+        let child = entry.path();
         let Some(name) = name.to_str() else {
+            // A name that is not Unicode can be any folder, the take's included.
+            if depth > 0 && folder_like(&child)? {
+                found.complete = false;
+            }
             continue;
         };
-        let child = entry.path();
         let id = if depth == 3 {
             match crate::capture_dir_id(name) {
                 Some(id) if wanted.contains(&id) => Some(id),
                 Some(_) => continue,
                 None => {
-                    // A copy or rename of a capture folder ("... (2)") no longer parses but
-                    // may hold the take.
-                    for &id in wanted {
-                        if name.contains(&id.to_text()) {
-                            found.shadowed.insert(id);
-                        }
-                    }
+                    // A copy or rename of a capture folder ("... (2)", "Demo take") no longer
+                    // parses but may hold the take.
+                    shadow_renamed(&child, name, wanted, found)?;
                     continue;
                 }
             }
@@ -497,11 +503,8 @@ fn walk(
             // month or a day.
             let renamed_year =
                 name.len() > 4 && name.get(..4).is_some_and(|year| crate::digits(year, 4));
-            if depth > 0 || renamed_year {
-                let metadata = fs::symlink_metadata(&child)?;
-                if metadata.is_dir() || crate::is_reparse_point(&metadata) {
-                    found.complete = false;
-                }
+            if (depth > 0 || renamed_year) && folder_like(&child)? {
+                found.complete = false;
             }
             continue;
         };
@@ -530,6 +533,79 @@ fn walk(
         }
     }
     Ok(())
+}
+
+/// Whether the entry is a folder, a link or a placeholder: anything that may hold a take.
+fn folder_like(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_dir() || crate::is_reparse_point(&metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Accounts for a folder in a day whose name is not a capture folder's. Its name or its
+/// `meta.txt` may still say it holds a wanted take; when neither says which take it holds,
+/// it may hold any of them.
+fn shadow_renamed(
+    path: &Path,
+    name: &str,
+    wanted: &BTreeSet<CaptureId>,
+    found: &mut Found,
+) -> io::Result<()> {
+    let named: Vec<_> = wanted
+        .iter()
+        .copied()
+        .filter(|id| name.contains(&id.to_text()))
+        .collect();
+    if !named.is_empty() {
+        found.shadowed.extend(named);
+        return Ok(());
+    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if crate::is_reparse_point(&metadata) {
+        found.complete = false;
+        return Ok(());
+    }
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    match meta_id(path) {
+        Some(Some(id)) if wanted.contains(&id) => {
+            found.shadowed.insert(id);
+        }
+        // Another capture's folder, renamed: it holds none of the wanted takes.
+        Some(Some(_)) => {}
+        _ => found.complete = false,
+    }
+    Ok(())
+}
+
+/// The id a folder's `meta.txt` names: `None` when the file cannot be read as an ordinary
+/// file, `Some(None)` when it names no valid id.
+fn meta_id(directory: &Path) -> Option<Option<CaptureId>> {
+    let meta = directory.join("meta.txt");
+    let info = fs::symlink_metadata(&meta).ok()?;
+    if !info.is_file() || crate::is_reparse_point(&info) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::open(&meta)
+        .ok()?
+        .take(MAX_META)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    Some(
+        text.lines()
+            .filter_map(|line| line.split_once('='))
+            .rfind(|(key, _)| *key == "id")
+            .and_then(|(_, value)| CaptureId::parse(value).filter(|id| id.to_text() == value)),
+    )
 }
 
 fn diagnose(id: CaptureId, found: &Found) -> io::Result<UnmarkedState> {
@@ -651,16 +727,90 @@ fn active(directory: &Path, probes: &Probes<'_>) -> io::Result<Option<String>> {
     Ok(None)
 }
 
-/// Why the survey cannot prove the take's folder gone, if it cannot: the library, or a
-/// folder in it, changed too recently or since the walk, so it may still be arriving.
-fn unsettled(found: &Found, probes: &Probes<'_>) -> io::Result<Option<String>> {
+/// A year, month or day folder on the way to a missing take's folder.
+struct DayLevel {
+    path: PathBuf,
+    /// Its time at the walk; `None` when it did not exist then.
+    then: Option<SystemTime>,
+    /// An existing day folder, which a take's folder arriving in it would change. A year or
+    /// month folder only counts when it appears or vanishes: a take's folder never lands in
+    /// one directly, and captures on other days change them, and the root, all the time.
+    watched: bool,
+}
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The date folders the take's folder could be in. Its folder is named for the local date
+/// it started on, which is within a day of the UTC date of its id's time; the id's time is
+/// later than the start only when the clock stepped back, and by no more than the step.
+fn day_levels(root: &Path, id: CaptureId, found: &Found) -> Vec<DayLevel> {
+    let walked = |path: &Path| {
+        found
+            .levels
+            .iter()
+            .find(|(level, _)| level == path)
+            .and_then(|(_, time)| *time)
+    };
+    let mut levels: Vec<DayLevel> = Vec::new();
+    for ms in [
+        id.time_ms().saturating_sub(DAY_MS),
+        id.time_ms(),
+        id.time_ms().saturating_add(DAY_MS),
+    ] {
+        let (year, month, day) = civil_date(ms / DAY_MS);
+        let year = root.join(format!("{year:04}"));
+        let month = year.join(format!("{month:02}"));
+        let day = month.join(format!("{day:02}"));
+        for (path, is_day) in [(year, false), (month, false), (day, true)] {
+            if levels.iter().any(|level| level.path == path) {
+                continue;
+            }
+            let then = walked(&path);
+            levels.push(DayLevel {
+                path,
+                then,
+                watched: is_day && then.is_some(),
+            });
+        }
+    }
+    levels
+}
+
+/// The proleptic Gregorian date of a day counted from 1970-01-01.
+fn civil_date(days: u64) -> (u64, u64, u64) {
+    // Howard Hinnant's civil_from_days, for days on or after the epoch.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    (year, month, day)
+}
+
+/// Why the survey cannot prove the take's folder gone, if it cannot: a date folder that could
+/// hold it changed too recently or since the walk, so the folder may still be arriving.
+fn unsettled(
+    root: &Path,
+    id: CaptureId,
+    found: &Found,
+    probes: &Probes<'_>,
+) -> io::Result<Option<String>> {
     let now = (probes.now)();
-    for (path, then) in &found.levels {
-        let current = modified(path)?;
-        if current != *then || current.is_some_and(|time| recent(now, time)) {
+    for level in day_levels(root, id, found) {
+        let current = modified(&level.path)?;
+        let changed = if level.watched {
+            current != level.then || current.is_some_and(|time| recent(now, time))
+        } else {
+            current.is_some() != level.then.is_some()
+        };
+        if changed {
             return Ok(Some(format!(
                 "recording marker and folder are missing, and {} changed too recently to prove the folder gone",
-                path.display()
+                level.path.display()
             )));
         }
     }
@@ -730,7 +880,7 @@ fn tombstone(
         return Ok(Outcome::Settled);
     }
     // A folder created since the walk changed the time of the folder that received it.
-    if let Some(why) = unsettled(found, probes)? {
+    if let Some(why) = unsettled(root, id, found, probes)? {
         return Ok(Outcome::Deferred(why));
     }
     append_deleted(root, id)?;

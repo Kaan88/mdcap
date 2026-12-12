@@ -141,7 +141,8 @@ fn later() -> SystemTime {
 
 fn start() -> RecordingStart<'static> {
     RecordingStart {
-        time_ms: 10,
+        // 2026-12-10 12:00 UTC, the date of the folder below.
+        time_ms: 1_796_904_000_000,
         fields: Fields {
             year: 2026,
             month: 12,
@@ -535,6 +536,17 @@ fn duplicate_folders_are_reported_and_left_alone() {
         assert_eq!(fs::read(&take.part).unwrap(), FIXTURE);
         assert_eq!(root.finished(take.id) + root.deleted(take.id), 0);
     }
+    // At startup the reason goes to the log, not to a warning shown at every start.
+    let report = recover_startup_recordings(&root.0, &PLENTY, TIMEOUT).unwrap();
+    assert!(report.unrecoverable.is_empty(), "{report:?}");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|line| line.contains("cannot recover") && line.contains("2 folders")),
+        "{report:?}"
+    );
+    assert!(!take.marker.exists());
 }
 
 #[test]
@@ -1014,10 +1026,81 @@ fn a_library_change_after_the_first_miss_restarts_the_count() {
     let take = Take::unmarked(&root, None);
     take.remove_folder();
     root.missed_long_ago(take.id);
-    // A restore adds another day while the take's own folder has not arrived yet.
+    let note = missing_note(&root.0, take.id);
+    let first = fs::read_to_string(&note).unwrap();
+    // A restore adds the day after the take's while its own folder has not arrived yet.
     fs::create_dir(root.0.join("2026/12/11")).unwrap();
     let report = root.reconcile_next_day();
     assert!(report.deleted.is_empty(), "{report:?}");
     assert_eq!(root.deleted(take.id), 0);
-    assert!(missing_note(&root.0, take.id).is_file());
+    assert_ne!(
+        fs::read_to_string(&note).unwrap(),
+        first,
+        "the count started again"
+    );
+}
+
+#[test]
+fn captures_on_other_days_do_not_hold_the_deletion_back() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, None);
+    take.remove_folder();
+    root.missed_long_ago(take.id);
+    // Everyday use since the first miss: new days and months, and the root's own files.
+    let later_take = CaptureId::new(1_797_500_000_000, 0).to_text();
+    fs::create_dir_all(root.0.join(format!("2026/12/20/090000-{later_take}"))).unwrap();
+    fs::create_dir_all(root.0.join("2027/01/02")).unwrap();
+    fs::write(root.0.join("id-high-water"), "touched").unwrap();
+    let report = root.reconcile_next_day();
+    assert_eq!(report.deleted, [take.id], "{report:?}");
+    assert_eq!(root.deleted(take.id), 1);
+}
+
+#[test]
+fn a_renamed_take_folder_without_its_id_in_the_name_leaves_it_unproven() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, Some(FIXTURE));
+    let day = take.directory.parent().unwrap().to_path_buf();
+    // Its meta.txt still names the take.
+    let renamed = day.join("Demo take");
+    fs::rename(&take.directory, &renamed).unwrap();
+    assert_eq!(root.unmarked()[0].state, UnmarkedState::Unseen);
+    root.missed_long_ago(take.id);
+    let report = root.reconcile_next_day();
+    assert!(
+        report.deleted.is_empty() && report.deferred.len() == 1,
+        "{report:?}"
+    );
+
+    // A folder that says nothing of which take it holds may hold this one.
+    fs::remove_file(renamed.join("meta.txt")).unwrap();
+    assert_eq!(root.unmarked()[0].state, UnmarkedState::Unseen);
+    let report = root.reconcile_next_day();
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert_eq!(root.deleted(take.id), 0);
+    assert_eq!(fs::read(renamed.join(PART_FILE)).unwrap(), FIXTURE);
+
+    // One whose meta.txt names another capture does not hold it.
+    let other = CaptureId::new(5, 0).to_text();
+    fs::write(
+        renamed.join("meta.txt"),
+        format!("id={other}\nkind=recording\n"),
+    )
+    .unwrap();
+    assert_eq!(root.unmarked()[0].state, UnmarkedState::Missing);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_name_that_is_not_unicode_leaves_a_missing_take_unproven() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let root = Root::new();
+    let take = Take::unmarked(&root, None);
+    let day = take.directory.parent().unwrap().to_path_buf();
+    take.remove_folder();
+    fs::create_dir(day.join(OsStr::from_bytes(b"take \xff"))).unwrap();
+    assert_eq!(root.unmarked()[0].state, UnmarkedState::Unseen);
+    root.missed_long_ago(take.id);
+    assert!(root.reconcile_next_day().deleted.is_empty());
+    assert_eq!(root.deleted(take.id), 0);
 }
