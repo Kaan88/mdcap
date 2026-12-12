@@ -11,7 +11,6 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# No CARGO_TERM_COLOR=always: scripts/release-dependencies.ps1 parses plain `cargo tree`.
 env:
   CARGO_INCREMENTAL: 0
 
@@ -35,7 +34,11 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo build
         run: cargo build --workspace --all-targets --locked
+      # dtolnay/rust-toolchain sets CARGO_TERM_COLOR=always, and the release checks parse
+      # plain `cargo tree` output through scripts/release-dependencies.ps1.
       - name: cargo test
+        env:
+          CARGO_TERM_COLOR: never
         run: cargo test --workspace --locked --no-fail-fast
       - name: FFmpeg
         run: choco install ffmpeg --no-progress -y
@@ -44,6 +47,7 @@ jobs:
       # SKIP among them fails the job.
       - name: ignored tests that the runner can run
         env:
+          CARGO_TERM_COLOR: never
           MDCAP_SCREENSHOT_OUT: ${{ runner.temp }}\mdcap-ci-screenshot.bmp
         shell: pwsh
         run: >-
