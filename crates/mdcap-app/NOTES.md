@@ -434,7 +434,10 @@ before the jump (sound is still muted only outside the outer edges). Export reso
 piece to its preceding key frame (`FrameBoundaries::resolve`), so a cut can come out shorter
 than marked and pieces that meet after that are joined; the strip dims what is actually left
 out and marks each piece's real start. Sound packets keep their distance from their piece's
-start; the last packet of a piece is shortened, not split.
+start; the last packet of a piece is not split, so the next piece's first packet can follow
+it early or late by up to one packet (exact audio splices are deferred). Open-GOP leading
+pictures of a piece after the first are copied with it and can show just before the splice
+(not seen in mdcap's own recordings, which use closed groups).
 
 Checked on Windows CI: the app's unit tests, an export byte-compared with the mux cut, and an
 ffmpeg decode of a two-piece cut of a real recording. Still to check on the owner's PC: the

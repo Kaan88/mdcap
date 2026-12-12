@@ -583,6 +583,8 @@ const HOLD: Duration = Duration::from_millis(500);
 const PREVIEW_CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// A present latency above this is a stall, not the pipeline's depth.
 const MAX_LEAD: Duration = Duration::from_millis(100);
+/// How far ahead of the sound a new in point can be and still be waited for while playing.
+const FAR_IN_POINT: i64 = 5_000_000;
 
 enum EditPlayback {
     Seek(i64),
@@ -1055,6 +1057,15 @@ impl Transport {
                 self.play = false;
                 return EditPlayback::Stop;
             }
+            // A cut can move the in point far past what is playing, or take away the piece
+            // that is playing: go there rather than wait through silence. A new in point just
+            // ahead of the sound (the picture leads it) is left to the envelope below.
+            if kept.start - heard > FAR_IN_POINT {
+                return EditPlayback::Seek(kept.start);
+            }
+            if let Some(next) = self.trim.resume_at(heard) {
+                return EditPlayback::Seek(next);
+            }
             let started = if self.waiting_for_sound {
                 clock.started.max(now)
             } else {
@@ -1187,8 +1198,9 @@ impl Transport {
         let shown = self.clock.map_or(self.position, |clock| {
             clock.shown(now + self.half_refresh())
         });
-        // Nothing at or after the out point is shown.
-        let wanted = shown.min(end.saturating_sub(1));
+        // Nothing at or after the end of the piece playing is shown, so the last picture
+        // before a cut is not passed over with the cut pictures due in the same tick.
+        let wanted = shown.min(self.piece_end(reached).saturating_sub(1));
         if let Some(frame) = latest_due(&mut self.queue, wanted, |frame| frame.pts)
             .filter(|frame| self.accepts_picture(frame.pts))
         {
@@ -1661,6 +1673,7 @@ impl Shell {
             .trim
             .mark_cut(handle, self.transport.current_pts(), frames);
         if self.exporting.is_none() {
+            self.clear_export_result();
             self.export_note = match self.transport.trim.marks() {
                 (Some(_), Some(_)) if self.transport.trim.marked().is_none() => {
                     Some("The piece to cut must start before it ends.".into())
@@ -1675,15 +1688,25 @@ impl Shell {
 
     /// `X`: cuts the marked piece out of the kept pieces.
     fn cut_marked(&mut self, cx: &mut Cx<'_, Msg>) {
-        let hint = if self.transport.trim.marked().is_none() {
-            Some("Mark the piece to cut with Shift+I and Shift+O, then press X.")
-        } else if self.transport.trim.cut_marked() {
-            self.edited(cx);
-            None
-        } else {
-            Some("That cut would leave nothing kept.")
+        let trim = &self.transport.trim;
+        let hint = match trim.marked() {
+            None => Some("Mark the piece to cut with Shift+I and Shift+O, then press X."),
+            Some(piece)
+                if !trim
+                    .kept()
+                    .iter()
+                    .any(|r| r.start < piece.end && piece.start < r.end) =>
+            {
+                Some("Nothing kept is inside the marked piece.")
+            }
+            Some(_) if self.transport.trim.cut_marked() => {
+                self.edited(cx);
+                None
+            }
+            Some(_) => Some("That cut would leave nothing kept."),
         };
-        if self.exporting.is_none() {
+        if self.exporting.is_none() && hint.is_some() {
+            self.clear_export_result();
             self.export_note = hint.map(Into::into);
         }
         cx.request_redraw_all();
@@ -4669,6 +4692,52 @@ pub(crate) mod tests {
         assert!(transport.play && !transport.seeking);
         assert_eq!(transport.clock, Some(picture));
         assert_eq!(transport.last_device, None);
+    }
+
+    #[test]
+    fn a_live_cut_far_ahead_of_or_around_the_sound_seeks_to_what_is_kept() {
+        let now = Instant::now();
+        let heard = PreviewClock {
+            started: now,
+            pts: 5_000_000,
+            lead: Duration::ZERO,
+        };
+        let playing = |trim: Trim| {
+            let transport = Transport {
+                play: true,
+                position: heard.pts,
+                clock: Some(heard),
+                sound: Some(Sound::detached()),
+                last_device: Some(heard),
+                trim,
+                duration: 100_000_000,
+                ..Default::default()
+            };
+            let sound = transport.sound.as_ref().unwrap();
+            sound.play(heard, transport.kept());
+            sound.publish_current(heard);
+            transport
+        };
+        // The start up to 60 s is cut while 0.5 s is playing.
+        let mut transport = playing(Trim::new(100_000_000, None));
+        assert!(transport.trim.cut(Range {
+            start: 0,
+            end: 60_000_000
+        }));
+        assert!(matches!(
+            transport.edit_playback(now),
+            EditPlayback::Seek(60_000_000)
+        ));
+        // The piece that is playing is cut.
+        let mut transport = playing(Trim::new(100_000_000, None));
+        assert!(transport.trim.cut(Range {
+            start: 1_000_000,
+            end: 20_000_000
+        }));
+        assert!(matches!(
+            transport.edit_playback(now),
+            EditPlayback::Seek(20_000_000)
+        ));
     }
 
     #[test]
