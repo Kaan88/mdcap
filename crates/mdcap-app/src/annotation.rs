@@ -1,5 +1,5 @@
 use mdcap_clip::{FormatId, Formats, Pixels};
-use mdcap_library::annotations::{Crop, Document, Geometry, MAX_POINTS, Object, Point};
+use mdcap_library::annotations::{Crop, Document, Geometry, MAX_POINTS, Object, Point, Redaction};
 use mdshared_text::image::Image;
 use mdshared_ui::{
     gfx::{Face, Painter, Rect},
@@ -60,6 +60,12 @@ pub(crate) enum Tool {
     Text,
     Crop,
     Eyedropper,
+    Redact,
+    Step,
+    Callout,
+    Spotlight,
+    Magnifier,
+    Measure,
 }
 
 impl Tool {
@@ -75,8 +81,94 @@ impl Tool {
             ('t', false) => Self::Text,
             ('k', false) => Self::Crop,
             ('i', _) => Self::Eyedropper,
+            ('x', _) => Self::Redact,
+            ('n', false) => Self::Step,
+            ('b', false) => Self::Callout,
+            ('g', false) => Self::Spotlight,
+            ('m', false) => Self::Magnifier,
+            ('u', false) => Self::Measure,
             _ => return None,
         })
+    }
+
+    /// The tool that draws a shape of this kind, for the M4 kinds whose options differ from
+    /// width and text size.
+    fn of(shape: &Geometry) -> Option<Self> {
+        Some(match shape {
+            Geometry::Redact { .. } => Self::Redact,
+            Geometry::Step { .. } => Self::Step,
+            Geometry::Callout { .. } => Self::Callout,
+            Geometry::Spotlight { .. } => Self::Spotlight,
+            Geometry::Magnifier { .. } => Self::Magnifier,
+            Geometry::Measure { .. } => Self::Measure,
+            _ => return None,
+        })
+    }
+
+    /// How many values each of the tool's two options cycles through.
+    fn counts(self) -> (usize, usize) {
+        match self {
+            Self::Redact => (Redaction::ALL.len(), BLOCKS.len()),
+            Self::Spotlight => (2, DIMS.len()),
+            Self::Magnifier => (ZOOMS.len(), 1),
+            Self::Measure => (WIDTHS.len(), 2),
+            _ => (WIDTHS.len(), SIZES.len()),
+        }
+    }
+
+    /// The labels of the tool's two options; a tool without a second option shows one.
+    fn labels(self, style: Style) -> [Option<String>; 2] {
+        let (first, second) = match self {
+            Self::Redact => (
+                Redaction::ALL[style.width].name().to_string(),
+                format!("Block {}", BLOCKS[style.font]),
+            ),
+            Self::Step => return [None, Some(format!("Size {}", STEPS[style.font]))],
+            Self::Callout => return [None, Some(format!("Size {}", SIZES[style.font]))],
+            Self::Spotlight => (
+                if style.width == 1 { "Oval" } else { "Rect" }.into(),
+                format!("Dim {}%", DIMS[style.font]),
+            ),
+            Self::Magnifier => return [Some(format!("Zoom {}x", ZOOMS[style.width])), None],
+            Self::Measure => (
+                format!("Width {}", WIDTHS[style.width]),
+                if style.font == 1 { "Area" } else { "Distance" }.into(),
+            ),
+            _ => (
+                format!("Width {}", WIDTHS[style.width]),
+                format!("Size {}", SIZES[style.font]),
+            ),
+        };
+        [Some(first), Some(second)]
+    }
+
+    /// Applies the tool's options to a shape it drew.
+    fn apply(self, style: Style, shape: &mut Geometry) {
+        match shape {
+            Geometry::Redact {
+                block, style: kind, ..
+            } if self == Self::Redact => {
+                *kind = Redaction::ALL[style.width];
+                *block = BLOCKS[style.font];
+            }
+            Geometry::Step { size, .. } if self == Self::Step => *size = STEPS[style.font],
+            Geometry::Callout { size, .. } if self == Self::Callout => *size = SIZES[style.font],
+            Geometry::Spotlight { dim, oval, .. } if self == Self::Spotlight => {
+                *oval = style.width == 1;
+                *dim = DIMS[style.font];
+            }
+            Geometry::Magnifier {
+                from, to, at, zoom, ..
+            } if self == Self::Magnifier => {
+                *zoom = ZOOMS[style.width];
+                *at = loupe_centre(*from, *to, *zoom);
+            }
+            Geometry::Measure { width, area, .. } if self == Self::Measure => {
+                *width = WIDTHS[style.width];
+                *area = style.font == 1;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -96,7 +188,7 @@ pub(crate) enum Command {
     Drag,
 }
 
-const TOOLS: [(Tool, &str); 10] = [
+const TOOLS: [(Tool, &str); 16] = [
     (Tool::Select, "Select"),
     (Tool::Arrow, "Arrow"),
     (Tool::Line, "Line"),
@@ -107,6 +199,12 @@ const TOOLS: [(Tool, &str); 10] = [
     (Tool::Text, "Text"),
     (Tool::Crop, "Crop"),
     (Tool::Eyedropper, "Pick"),
+    (Tool::Redact, "Redact"),
+    (Tool::Step, "Step"),
+    (Tool::Callout, "Callout"),
+    (Tool::Spotlight, "Spotlight"),
+    (Tool::Magnifier, "Magnify"),
+    (Tool::Measure, "Measure"),
 ];
 const COLOURS: [[u8; 3]; 6] = [
     [229, 57, 53],
@@ -118,6 +216,10 @@ const COLOURS: [[u8; 3]; 6] = [
 ];
 const WIDTHS: [f32; 6] = [2., 4., 8., 14., 24., 38.];
 const SIZES: [f32; 6] = [14., 18., 24., 32., 48., 72.];
+const BLOCKS: [f32; 4] = [8., 12., 16., 24.];
+const STEPS: [f32; 6] = [20., 26., 32., 40., 52., 64.];
+const DIMS: [f32; 4] = [40., 60., 75., 90.];
+const ZOOMS: [f32; 3] = [2., 3., 4.];
 pub(crate) const PANEL_H: f32 = 57.;
 
 #[derive(Clone, Copy)]
@@ -161,6 +263,24 @@ impl Session {
             width: 4,
             font: 2,
         };
+        // Redaction starts solid, the only kind that is certain; it and the spotlight start
+        // dark, and the measure starts thin.
+        styles[Tool::Redact as usize] = Style {
+            colour: COLOURS[5],
+            width: 0,
+            font: 1,
+        };
+        styles[Tool::Spotlight as usize] = Style {
+            colour: COLOURS[5],
+            width: 0,
+            font: 1,
+        };
+        styles[Tool::Magnifier as usize].width = 0;
+        styles[Tool::Measure as usize] = Style {
+            colour: COLOURS[0],
+            width: 0,
+            font: 0,
+        };
         Self {
             document,
             tool: Tool::Select,
@@ -188,6 +308,17 @@ impl Session {
         }
     }
 
+    /// The tool whose options the panel shows and changes: the selected object's own tool for
+    /// the M4 kinds, so their options can be changed after they are drawn.
+    fn options_tool(&self) -> Tool {
+        match self.selected.and_then(|i| self.document.objects.get(i)) {
+            Some(object) if self.tool == Tool::Select => {
+                Tool::of(&object.shape).unwrap_or(self.tool)
+            }
+            _ => self.tool,
+        }
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.gesture.is_some()
     }
@@ -205,13 +336,17 @@ impl Session {
                 }
             }
             Command::Width | Command::Size => {
-                let style = &mut self.styles[self.tool as usize];
+                let tool = self.options_tool();
+                let (widths, sizes) = tool.counts();
+                let style = &mut self.styles[tool as usize];
                 if cmd == Command::Width {
-                    style.width = (style.width + 1) % WIDTHS.len();
+                    style.width = (style.width + 1) % widths;
                 } else {
-                    style.font = (style.font + 1) % SIZES.len();
+                    style.font = (style.font + 1) % sizes;
                 }
+                let style = *style;
                 if let Some(object) = self.selected.and_then(|i| self.document.objects.get_mut(i)) {
+                    tool.apply(style, &mut object.shape);
                     match &mut object.shape {
                         Geometry::Text { size, .. } if cmd == Command::Size => {
                             *size = SIZES[style.font]
@@ -324,7 +459,16 @@ impl Session {
         input: impl FnOnce(&str) -> Option<String>,
     ) {
         let old = self.document.clone();
-        if self.tool == Tool::Text {
+        if self.tool == Tool::Callout {
+            if let Some(text) = input("").filter(|text| !text.is_empty()) {
+                let size = SIZES[self.styles[Tool::Callout as usize].font];
+                self.selected = Some(self.document.objects.len());
+                self.document.objects.push(Object {
+                    colour: self.colour,
+                    shape: callout(point, text, size),
+                });
+            }
+        } else if self.tool == Tool::Text {
             if let Some(text) = input("").filter(|text| !text.is_empty()) {
                 self.selected = Some(self.document.objects.len());
                 self.document.objects.push(Object {
@@ -337,7 +481,8 @@ impl Session {
                 });
             }
         } else if let Some(i) = self.hit(point, tolerance)
-            && let Geometry::Text { text, .. } = &mut self.document.objects[i].shape
+            && let Geometry::Text { text, .. } | Geometry::Callout { text, .. } =
+                &mut self.document.objects[i].shape
             && let Some(value) = input(text)
         {
             self.selected = Some(i);
@@ -386,7 +531,37 @@ impl Session {
                 points: vec![point],
                 width,
             },
-            Tool::Text | Tool::Eyedropper => return,
+            Tool::Redact => Geometry::Redact {
+                from,
+                to,
+                block: BLOCKS[style.font],
+                style: Redaction::ALL[style.width],
+            },
+            Tool::Step => Geometry::Step {
+                at: point,
+                number: self.next_step(),
+                size: STEPS[style.font],
+                pointer: None,
+            },
+            Tool::Spotlight => Geometry::Spotlight {
+                from,
+                to,
+                dim: DIMS[style.font],
+                oval: style.width == 1,
+            },
+            Tool::Magnifier => Geometry::Magnifier {
+                from,
+                to,
+                at: loupe_centre(from, to, ZOOMS[style.width]),
+                zoom: ZOOMS[style.width],
+            },
+            Tool::Measure => Geometry::Measure {
+                from,
+                to,
+                area: style.font == 1,
+                width,
+            },
+            Tool::Text | Tool::Callout | Tool::Eyedropper => return,
         };
         let i = self.document.objects.len();
         if i >= 4096 {
@@ -408,7 +583,21 @@ impl Session {
                 Geometry::Arrow { to, .. }
                 | Geometry::Line { to, .. }
                 | Geometry::Rectangle { to, .. }
-                | Geometry::Ellipse { to, .. } => *to = point,
+                | Geometry::Ellipse { to, .. }
+                | Geometry::Redact { to, .. }
+                | Geometry::Spotlight { to, .. }
+                | Geometry::Measure { to, .. } => *to = point,
+                Geometry::Magnifier { from, to, at, zoom } => {
+                    *to = point;
+                    *at = loupe_centre(*from, *to, *zoom);
+                }
+                // Dragging away from a step gives it a pointer to what it marks.
+                Geometry::Step {
+                    at, size, pointer, ..
+                } => {
+                    *pointer = ((point[0] - at[0]).hypot(point[1] - at[1]) > *size * 0.75)
+                        .then_some(point);
+                }
                 Geometry::Highlighter { points, .. } if straight => {
                     points.truncate(1);
                     let first = points[0];
@@ -424,7 +613,7 @@ impl Session {
                         points.push(point);
                     }
                 }
-                Geometry::Text { .. } => {}
+                Geometry::Text { .. } | Geometry::Callout { .. } => {}
             },
             Some(Gesture::Move(i, origin)) => {
                 let mut shape = self.start.as_ref().unwrap().objects[i].shape.clone();
@@ -471,10 +660,32 @@ impl Session {
                 });
             }
         }
+        // A click with a frame tool draws nothing rather than an invisible object.
+        if let Some(Gesture::Draw(i)) = self.gesture
+            && let Some(object) = self.document.objects.get(i)
+            && let Geometry::Redact { from, to, .. }
+            | Geometry::Spotlight { from, to, .. }
+            | Geometry::Magnifier { from, to, .. }
+            | Geometry::Measure { from, to, .. } = object.shape
+            && (to[0] - from[0]).abs() < 2.
+            && (to[1] - from[1]).abs() < 2.
+        {
+            self.document.objects.remove(i);
+            self.selected = None;
+        }
         self.gesture = None;
         if let Some(previous) = self.start.take() {
             self.record(previous);
         }
+    }
+
+    /// The number the next step marker takes: one more than the highest so far.
+    fn next_step(&self) -> u32 {
+        let highest = self.document.objects.iter().filter_map(|o| match o.shape {
+            Geometry::Step { number, .. } => Some(number),
+            _ => None,
+        });
+        highest.max().unwrap_or(0).saturating_add(1).min(9999)
     }
 
     pub(crate) fn set_sample(&mut self, colour: [u8; 3]) {
@@ -482,6 +693,14 @@ impl Session {
             style.colour = colour;
         }
         self.colour = colour;
+    }
+
+    #[cfg(test)]
+    fn command_labels(&self) -> Vec<String> {
+        self.cells(Rect::new(0., 0., 1000., PANEL_H), true)
+            .into_iter()
+            .map(|(_, label, _)| label)
+            .collect()
     }
 
     fn cells(&self, rect: Rect, editor: bool) -> Vec<(Command, String, Rect)> {
@@ -501,10 +720,11 @@ impl Session {
             .into_iter()
             .map(|c| (Command::Colour(c), String::new()))
             .collect();
-        let style = self.styles[self.tool as usize];
+        let tool = self.options_tool();
+        let [width, size] = tool.labels(self.styles[tool as usize]);
+        options.extend(width.map(|label| (Command::Width, label)));
+        options.extend(size.map(|label| (Command::Size, label)));
         options.extend([
-            (Command::Width, format!("Width {}", WIDTHS[style.width])),
-            (Command::Size, format!("Size {}", SIZES[style.font])),
             (Command::Undo, "Undo".into()),
             (Command::Redo, "Redo".into()),
             (Command::Delete, "Delete".into()),
@@ -564,6 +784,36 @@ impl Session {
                 p.restore(clip);
             }
         }
+    }
+}
+
+/// Where a magnifier's loupe goes: beside the source, on its right.
+fn loupe_centre(from: Point, to: Point, zoom: f32) -> Point {
+    let (low, high) = sorted(from, to);
+    let w = (high[0] - low[0]).round() * zoom;
+    [high[0] + 12. + w / 2., (low[1] + high[1]) / 2.]
+}
+
+/// A callout placed by a click: the bubble sized roughly to the text, its tail pointing down
+/// and left from it to the click.
+fn callout(point: Point, text: String, size: f32) -> Geometry {
+    let pad = (size * 0.6).max(4.);
+    let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
+    let width = (longest * size * 0.55 + 2. * pad).clamp(size * 3., size * 18.);
+    let per_line = ((width - 2. * pad) / (size * 0.55)).max(1.);
+    let lines: f32 = text
+        .lines()
+        .map(|l| (l.chars().count() as f32 / per_line).ceil().max(1.))
+        .sum::<f32>()
+        .max(1.);
+    let height = lines * size * 1.3 + 2. * pad;
+    let from = [point[0] + size, point[1] - height - size * 1.5];
+    Geometry::Callout {
+        from,
+        to: [from[0] + width, from[1] + height],
+        tip: point,
+        text,
+        size,
     }
 }
 
@@ -694,5 +944,134 @@ mod tests {
             .to_string()
             .contains("4 MiB")
         );
+    }
+
+    #[test]
+    fn the_new_tools_draw_number_and_keep_their_options() {
+        let mut edit = Session::new(Document::default());
+        for (key, shift, tool) in [
+            ('x', false, Tool::Redact),
+            ('x', true, Tool::Redact),
+            ('n', false, Tool::Step),
+            ('b', false, Tool::Callout),
+            ('g', false, Tool::Spotlight),
+            ('m', false, Tool::Magnifier),
+            ('u', false, Tool::Measure),
+        ] {
+            assert_eq!(Tool::key(key, shift), Some(tool));
+        }
+
+        // Redaction starts solid and dark; a click alone draws nothing.
+        edit.command(Command::Tool(Tool::Redact));
+        assert_eq!(edit.colour, COLOURS[5]);
+        edit.press([10., 10.], 6.);
+        edit.release();
+        assert!(edit.document.objects.is_empty());
+        assert!(edit.command_labels().contains(&"Solid".to_string()));
+        edit.press([10., 10.], 6.);
+        edit.moved([50., 30.], false);
+        edit.release();
+        edit.command(Command::Width);
+        assert!(matches!(
+            edit.document.objects[0].shape,
+            Geometry::Redact {
+                style: Redaction::Pixelate,
+                ..
+            }
+        ));
+
+        // Steps count up from the highest, and a drag away gives one a pointer.
+        edit.command(Command::Tool(Tool::Step));
+        for x in [20., 60.] {
+            edit.press([x, 80.], 6.);
+            edit.release();
+        }
+        edit.press([100., 80.], 6.);
+        edit.moved([160., 120.], false);
+        edit.release();
+        let steps: Vec<_> = edit
+            .document
+            .objects
+            .iter()
+            .filter_map(|o| match o.shape {
+                Geometry::Step {
+                    number, pointer, ..
+                } => Some((number, pointer)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(steps, [(1, None), (2, None), (3, Some([160., 120.]))]);
+
+        // A callout is placed by a click with its text, and edited like text.
+        edit.command(Command::Tool(Tool::Callout));
+        edit.edit_text([200., 200.], 6., |_| Some("Click here".into()));
+        let Geometry::Callout { tip, from, to, .. } = edit.document.objects[4].shape.clone() else {
+            panic!("no callout");
+        };
+        assert_eq!(tip, [200., 200.]);
+        assert!(from[0] < to[0] && from[1] < to[1] && to[1] < tip[1]);
+        edit.command(Command::Tool(Tool::Select));
+        edit.edit_text(
+            [(from[0] + to[0]) / 2., (from[1] + to[1]) / 2.],
+            6.,
+            |old| {
+                assert_eq!(old, "Click here");
+                Some("Then here".into())
+            },
+        );
+        assert!(matches!(
+            &edit.document.objects[4].shape,
+            Geometry::Callout { text, .. } if text == "Then here"
+        ));
+
+        // The magnifier's loupe follows the source; zoom changes on the selected magnifier.
+        edit.command(Command::Tool(Tool::Magnifier));
+        edit.press([300., 300.], 6.);
+        edit.moved([320., 310.], false);
+        edit.release();
+        let Geometry::Magnifier { at, .. } = edit.document.objects[5].shape else {
+            panic!("no magnifier");
+        };
+        assert_eq!(at, [352., 305.]);
+        edit.command(Command::Tool(Tool::Select));
+        edit.press([310., 300.], 6.);
+        edit.release();
+        assert!(edit.command_labels().contains(&"Zoom 2x".to_string()));
+        edit.command(Command::Width);
+        assert!(matches!(
+            edit.document.objects[5].shape,
+            Geometry::Magnifier {
+                zoom: 3.,
+                at: [362., 305.],
+                ..
+            }
+        ));
+
+        // Spotlight and measure take their options and pass the object file's checks.
+        edit.command(Command::Tool(Tool::Spotlight));
+        edit.command(Command::Width);
+        edit.press([400., 400.], 6.);
+        edit.moved([460., 440.], false);
+        edit.release();
+        edit.command(Command::Tool(Tool::Measure));
+        edit.command(Command::Size);
+        edit.press([0., 500.], 6.);
+        edit.moved([80., 560.], false);
+        edit.release();
+        let kinds = &edit.document.objects[6..];
+        assert!(matches!(
+            kinds[0].shape,
+            Geometry::Spotlight { oval: true, .. }
+        ));
+        assert!(matches!(
+            kinds[1].shape,
+            Geometry::Measure { area: true, .. }
+        ));
+        edit.document.validate_edit().unwrap();
+        assert_eq!(edit.document.objects.len(), 8);
+
+        // Undo takes back one object at a time.
+        edit.command(Command::Undo);
+        assert_eq!(edit.document.objects.len(), 7);
     }
 }

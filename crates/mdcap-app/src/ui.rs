@@ -2727,7 +2727,7 @@ impl Shell {
                     return false;
                 };
                 match viewer.edit.tool {
-                    Tool::Text => {
+                    Tool::Text | Tool::Callout => {
                         let owner = reuse::hwnd(cx.window());
                         viewer.edit.edit_text(point, tolerance, |value| {
                             crate::annotation::prompt(owner, value)
