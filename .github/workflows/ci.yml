@@ -1,17 +1,18 @@
 name: CI
 
+# Every branch of this repository gets a Windows run on push, so branches built in the
+# cloud are tested before review. A pull request reuses its branch's push run.
 on:
   push:
-    branches: [main]
-  pull_request:
+    branches: ['**']
   workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# No CARGO_TERM_COLOR=always: scripts/release-dependencies.ps1 parses plain `cargo tree`.
 env:
-  CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
 
 jobs:
@@ -31,30 +32,39 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all --check
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo build
         run: cargo build --workspace --all-targets --locked
       - name: cargo test
         run: cargo test --workspace --locked --no-fail-fast
-      # The runner has an interactive desktop, so the GDI screenshot path runs for real.
-      - name: screenshot capture on the runner's desktop
+      - name: FFmpeg
+        run: choco install ffmpeg --no-progress -y
+      # The runner has an interactive desktop, so the GDI screenshot path and the other
+      # ignored tests listed in .github/ci/runner-tests.csv run for real. Any failure or
+      # SKIP among them fails the job.
+      - name: ignored tests that the runner can run
         env:
           MDCAP_SCREENSHOT_OUT: ${{ runner.temp }}\mdcap-ci-screenshot.bmp
+        shell: pwsh
         run: >-
-          cargo test --locked -p mdcap-capture --test screenshot --
-          --ignored --exact gdi_copy_of_the_desktop_shows_witness_windows_in_place --nocapture
+          ./.github/ci/ignored-tests.ps1 -Strict -Inventory .github/ci/runner-tests.csv
+          -Out "${{ runner.temp }}\runner"
       - name: keep the screenshot
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ci-screenshot
-          path: ${{ runner.temp }}\mdcap-ci-screenshot.bmp
+          name: ci-screenshot-and-logs
+          path: |
+            ${{ runner.temp }}\mdcap-ci-screenshot.bmp
+            ${{ runner.temp }}\runner
           if-no-files-found: ignore
 
   # The live inventory (scripts/live-batch-tests.csv) needs a GPU H.264 encoder and audio
-  # endpoints that hosted runners mostly lack. This job only reports how far each test gets.
+  # endpoints that hosted runners mostly lack. This job only reports how far each test gets,
+  # so it runs on main and on demand (Actions > CI > Run workflow), not on every branch.
   live:
     name: live tests (informational)
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: windows-2025
     timeout-minutes: 150
     continue-on-error: true

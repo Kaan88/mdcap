@@ -1,14 +1,19 @@
-# Runs every ignored test listed in scripts/live-batch-tests.csv once, each with a time
-# limit, and writes a pass/fail/timeout table to the job summary. Informational only:
-# the exit code is 0 unless the script itself breaks.
+# Runs ignored tests one at a time, each with a time limit, and writes a
+# pass/skipped/fail/timeout table to the job summary. The default inventory is the live
+# batch list, scripts/live-batch-tests.csv, and the run is informational (exit code 0).
+# With -Strict (for .github/ci/runner-tests.csv) anything but a pass fails the job: a test
+# that prints SKIP there has lost what made it worth running on the runner.
 param(
     [Parameter(Mandatory)][string]$Out,
+    [string]$Inventory = 'scripts/live-batch-tests.csv',
+    [switch]$Strict,
     [int]$TimeoutSeconds = 240
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$rows = @(Import-Csv -LiteralPath (Join-Path $repo 'scripts/live-batch-tests.csv') |
+$rows = @(Import-Csv -LiteralPath (Join-Path $repo $Inventory) |
     Where-Object { $_.Crate -and !$_.Exclude })
+if (!$rows.Count) { throw "No tests in $Inventory." }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 
 function Get-Reason([string]$Text) {
@@ -41,10 +46,16 @@ $results = foreach ($row in $rows) {
     $text = (Get-Content -Raw -LiteralPath $log -ErrorAction SilentlyContinue) + "`n" +
         (Get-Content -Raw -LiteralPath "$log.err" -ErrorAction SilentlyContinue)
     $outcome = if (!$finished) { 'timeout' }
+        elseif ($text -match 'test result: ok\. 1 passed' -and $text -cmatch '\bSKIP') { 'skipped' }
         elseif ($text -match 'test result: ok\. 1 passed') { 'pass' }
         elseif ($text -match 'test result: ok\. 0 passed') { 'not found' }
         else { 'fail' }
-    $reason = if ($outcome -eq 'fail') { Get-Reason $text } else { '' }
+    $reason = switch ($outcome) {
+        'fail' { Get-Reason $text }
+        'skipped' { (($text -split "`r?`n" | Where-Object { $_ -cmatch '\bSKIP' } |
+            Select-Object -First 1) -replace '\|', '/').Trim() }
+        default { '' }
+    }
     Write-Host ('{0,-9} {1,4}s  {2} {3}' -f $outcome, $seconds, $row.Crate, $row.Test)
     if ($reason) { Write-Host "          $reason" }
     [pscustomobject]@{
@@ -55,7 +66,7 @@ $results = foreach ($row in $rows) {
 
 $results | Export-Csv -NoTypeInformation -LiteralPath (Join-Path $Out 'results.csv')
 $counts = $results | Group-Object Outcome | ForEach-Object { "$($_.Count) $($_.Name)" }
-$summary = @("### Live inventory on windows-2025", '', ($counts -join ', '), '',
+$summary = @("### $Inventory on windows-2025", '', ($counts -join ', '), '',
     '| Outcome | s | Crate | Test | Reason |', '|---|---|---|---|---|')
 $summary += $results | ForEach-Object {
     "| $($_.Outcome) | $($_.Seconds) | $($_.Crate) | ``$($_.Test)`` | $($_.Reason) |"
@@ -64,4 +75,8 @@ if ($env:GITHUB_STEP_SUMMARY) {
     $summary | Out-File -Append -Encoding utf8 -FilePath $env:GITHUB_STEP_SUMMARY
 } else {
     $summary
+}
+$bad = @($results | Where-Object Outcome -ne 'pass')
+if ($Strict -and $bad.Count) {
+    throw "$($bad.Count) of $($results.Count) runner tests did not pass: $(($bad | ForEach-Object Test) -join ', ')"
 }
