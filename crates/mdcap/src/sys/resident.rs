@@ -71,10 +71,10 @@ use crate::args::Request;
 use crate::icon;
 use crate::keys::{self, Held, RowState};
 use crate::menu::{self, Command, Item, MenuState};
-use crate::take::{Effect, RecordAction, Take};
 use crate::recovery::{Balloon, Balloons};
 use crate::standby::{Action, ChildId, Event, Role, Shot, Standby};
 use crate::status::Status;
+use crate::take::{Effect, RecordAction, Take};
 use crate::takeover;
 
 /// The tray icon's callback message.
@@ -127,7 +127,11 @@ thread_local! {
 }
 
 fn wake_editor_waiters() {
-    EDITOR_WAITERS.with(|waiters| for signal in waiters.borrow_mut().drain(..) { let _ = signal.set(); });
+    EDITOR_WAITERS.with(|waiters| {
+        for signal in waiters.borrow_mut().drain(..) {
+            let _ = signal.set();
+        }
+    });
 }
 
 fn begin_quit() -> bool {
@@ -682,7 +686,8 @@ impl App {
     fn recover_ended(&mut self) {
         if self.recovery_due && self.recovery.rearm() {
             self.recovery_due = false;
-            self.log.line("recording recovery: run for the ended recorder");
+            self.log
+                .line("recording recovery: run for the ended recorder");
             self.start_recovery();
         }
     }
@@ -770,8 +775,7 @@ impl App {
                     let child = *child;
                     let busy = self.standby.capture_pending();
                     self.change_take(|a| {
-                        a.recording
-                            .picker(|take| take.picker_started(child), busy)
+                        a.recording.picker(|take| take.picker_started(child), busy)
                     });
                 }
                 // Anything else that ends a picker before the recorder owns a take.
@@ -1163,7 +1167,8 @@ impl App {
                     }
                 }
                 super::recording::Event::ToggleFailed(error) => {
-                    self.log.line(&format!("recording pause/resume failed: {error}"));
+                    self.log
+                        .line(&format!("recording pause/resume failed: {error}"));
                     self.recording_notice("Could not pause or resume the recording.");
                 }
             }
@@ -1194,7 +1199,8 @@ impl App {
                     self.log.line(&pick_dispatched_line(&mode));
                 }
                 Effect::CancelPick(child) => {
-                    self.log.line(&format!("record: cancel the picker in child {child}"));
+                    self.log
+                        .line(&format!("record: cancel the picker in child {child}"));
                     if let Some(c) = self.child(child) {
                         let _ = c.write(&ToChild::Cancel.encode());
                     }
@@ -1211,11 +1217,12 @@ impl App {
                         // No watcher at all: the answer is "unreachable", now.
                         let exists = !recorder_stopped(self.instance.as_deref());
                         let busy = self.standby.capture_pending();
-                        effects.extend(
-                            self.recording
-                                .take_mut()
-                                .unreachable(exists, busy, None, now_ms()),
-                        );
+                        effects.extend(self.recording.take_mut().unreachable(
+                            exists,
+                            busy,
+                            None,
+                            now_ms(),
+                        ));
                     }
                 }
                 Effect::Notice(text) => self.recording_notice(text),
@@ -1283,7 +1290,8 @@ impl App {
     /// the menu offered, and only by its identity.
     fn end_recording(&mut self, offered: mdcap_proto::recording::ProcessIdentity) {
         if self.recording.take().end_offer() != Some(offered) {
-            self.log.line("record: end recording skipped; the recorder answered or is gone");
+            self.log
+                .line("record: end recording skipped; the recorder answered or is gone");
             return;
         }
         // The recorder is always the configured app executable, whatever its file name: the
@@ -1296,12 +1304,14 @@ impl App {
         };
         match super::single::terminate_identified(offered.pid, offered.created_at, Some(&image)) {
             Ok(()) => {
-                self.log.line(&format!("record: ended recorder pid {}", offered.pid));
+                self.log
+                    .line(&format!("record: ended recorder pid {}", offered.pid));
                 self.ending = Some(offered);
                 self.record_probe_at = Some(now_ms());
             }
             Err(error) => {
-                self.log.line(&format!("record: could not end the recorder: {error}"));
+                self.log
+                    .line(&format!("record: could not end the recorder: {error}"));
                 self.recording_notice("Could not end the recorder. Details are in the log.");
             }
         }
@@ -1669,14 +1679,16 @@ impl App {
                 .iter()
                 .any(|(id, child)| Some(*id) != current && !child.has_exited())
         {
-            self.log.line("quit refused: capture, recording or recovery is still in progress");
+            self.log
+                .line("quit refused: capture, recording or recovery is still in progress");
             return false;
         }
         // Check before touching the standby pipe. A recorder can inherit the job
         // despite breakaway, so tracked children alone cannot establish that it is safe.
         let standby_pid = current.and_then(|id| self.child(id).map(|child| child.pid));
         if !self.job.wait_until_only(standby_pid, 250) {
-            self.log.line("quit refused: another process is still in the capture job");
+            self.log
+                .line("quit refused: another process is still in the capture job");
             return false;
         }
         // Commit to quit before the pipe closes, so an exit here cannot count as a
@@ -1692,14 +1704,19 @@ impl App {
             let stopped = child.close_and_wait(1_000);
             self.log.line(&format!(
                 "quit: idle standby pid {pid} missed its exit deadline; {}",
-                if stopped { "terminated" } else { "still supervised after termination request" }
+                if stopped {
+                    "terminated"
+                } else {
+                    "still supervised after termination request"
+                }
             ));
             if !stopped {
                 return false;
             }
         }
         if !self.job.wait_until_only(None, 250) {
-            self.log.line("quit deferred: the capture job still has a live process");
+            self.log
+                .line("quit deferred: the capture job still has a live process");
             return false;
         }
         true
@@ -1898,9 +1915,17 @@ impl Resident {
         }
         if command == Command::ToggleRecording {
             with_app(|a| {
-                a.recording.dispatch_displayed_toggle(displayed_toggle, |session, selection, desired| {
-                    if let Some(watcher) = &a.watcher { watcher.set_running(super::recording::Stop { session, selection }, desired); }
-                });
+                a.recording.dispatch_displayed_toggle(
+                    displayed_toggle,
+                    |session, selection, desired| {
+                        if let Some(watcher) = &a.watcher {
+                            watcher.set_running(
+                                super::recording::Stop { session, selection },
+                                desired,
+                            );
+                        }
+                    },
+                );
             });
             return;
         }
@@ -1944,7 +1969,9 @@ impl Resident {
             Command::GiveWindowsKeysBack => give_keys_back(hwnd),
             Command::Quit if !on_request(hwnd, Request::Quit, qpc) => {
                 with_app(|a| {
-                    a.recording_notice("Finish the capture, recording or recovery before quitting.");
+                    a.recording_notice(
+                        "Finish the capture, recording or recovery before quitting.",
+                    );
                 });
             }
             _ => {}
@@ -2353,7 +2380,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(r) if admits(&r) => {
                     REQUESTS.with(|q| q.borrow_mut().push_back((r, stamp)));
                     // SAFETY: posts to our own window.
-                    let posted = unsafe { PostMessageW(Some(hwnd), WM_SERVE, WPARAM(0), LPARAM(0)) }.is_ok();
+                    let posted =
+                        unsafe { PostMessageW(Some(hwnd), WM_SERVE, WPARAM(0), LPARAM(0)) }.is_ok();
                     if !posted {
                         REQUESTS.with_borrow_mut(|q| q.pop_back());
                     }
@@ -2438,7 +2466,11 @@ mod tests {
         Child::start_recovery(
             &std::env::current_exe().unwrap(),
             job,
-            &["--ignored", "--exact", &format!("sys::resident::tests::{fixture}")],
+            &[
+                "--ignored",
+                "--exact",
+                &format!("sys::resident::tests::{fixture}"),
+            ],
         )
         .unwrap()
     }
@@ -2465,7 +2497,10 @@ mod tests {
     fn ready_standby() -> App {
         let job = std::sync::Arc::new(Job::new().unwrap());
         let mut standby = Standby::new();
-        assert!(matches!(standby.step(Event::Begin, 0).as_slice(), [Action::Start(1)]));
+        assert!(matches!(
+            standby.step(Event::Begin, 0).as_slice(),
+            [Action::Start(1)]
+        ));
         assert!(standby.step(Event::Ready(1), 1).is_empty());
         App {
             hwnd: HWND::default(),
@@ -2518,7 +2553,8 @@ mod tests {
         let mut app = ready_standby();
         assert!(app.child(1).unwrap().close_and_wait(5_000));
         app.children.clear();
-        app.children.push((1, standby_fixture(&app.job, "unresponsive_standby_fixture")));
+        app.children
+            .push((1, standby_fixture(&app.job, "unresponsive_standby_fixture")));
         let ready = app.standby.clone();
         app.standby.step(
             Event::Hotkey(Shot {
@@ -2557,7 +2593,10 @@ mod tests {
         assert_eq!(app.standby.word(), "ready");
         app.recovery.acknowledge().unwrap();
         // SAFETY: the test owns this process handle.
-        assert_eq!(unsafe { WaitForSingleObject(process.raw(), 5_000) }, WAIT_OBJECT_0);
+        assert_eq!(
+            unsafe { WaitForSingleObject(process.raw(), 5_000) },
+            WAIT_OBJECT_0
+        );
         // No intervening resident loop turn was needed to reap the recovery worker.
         assert!(app.prepare_quit());
         assert!(!app.recovery.running());
@@ -2663,7 +2702,10 @@ mod tests {
         let depth = Cell::new(0);
         assert!(modal_enter(&depth));
         assert!(!modal_enter(&depth));
-        assert!(!modal_leave(&depth), "the inner loop's end stopped the outer loop's timer");
+        assert!(
+            !modal_leave(&depth),
+            "the inner loop's end stopped the outer loop's timer"
+        );
         assert!(modal_leave(&depth));
         // And again from rest, with three levels.
         assert!(modal_enter(&depth));
@@ -2747,7 +2789,12 @@ mod tests {
         app.recording
             .take_mut()
             .tick(crate::take::UNRESPONSIVE_GRACE_MS, true, false);
-        for wrong in [PathBuf::new(), PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe")] {
+        for wrong in [
+            PathBuf::new(),
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32")
+                .join("cmd.exe"),
+        ] {
             app.app = wrong;
             app.end_recording(process);
             assert!(app.ending.is_none());
@@ -2799,7 +2846,10 @@ mod tests {
         app.recovery.acknowledge().unwrap();
         let deadline = now_ms() + 5_000;
         while app.recovery_due {
-            assert!(now_ms() < deadline, "recovery was never run for the ended recorder");
+            assert!(
+                now_ms() < deadline,
+                "recovery was never run for the ended recorder"
+            );
             app.poll_recovery();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -2916,7 +2966,10 @@ mod tests {
         assert!(app.editor_question());
         app.open_pending_editor();
         assert!(app.pending_editors.is_empty());
-        assert_eq!(EDITOR_WAITS_FOR_BOX, "editor: waiting for the open message box");
+        assert_eq!(
+            EDITOR_WAITS_FOR_BOX,
+            "editor: waiting for the open message box"
+        );
     }
 
     #[test]
@@ -2927,7 +2980,10 @@ mod tests {
         // waiter is registered and looked at again once that handler returns.
         assert_eq!(editor_reply(None, || true), 2);
         assert_eq!(editor_reply(None, || false), 0);
-        assert_eq!(editor_reply(Some(true), || panic!("ready tray must not register")), 1);
+        assert_eq!(
+            editor_reply(Some(true), || panic!("ready tray must not register")),
+            1
+        );
     }
 
     #[test]
@@ -2980,7 +3036,10 @@ mod tests {
         assert!(ui.active && ui.timer);
         // The recorder dies with no terminal status. The probe ends the take, and the same
         // comparison that follows a watcher event sees the icon and the timer change.
-        assert!(view.take_mut().probe(|_| false, || panic!("the process is known")));
+        assert!(
+            view.take_mut()
+                .probe(|_| false, || panic!("the process is known"))
+        );
         view.recorder_gone();
         assert_eq!(ui.changes(&view), (true, true));
         assert_eq!(view.action(edge(false)), RecordAction::Start);

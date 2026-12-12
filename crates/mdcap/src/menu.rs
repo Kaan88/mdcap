@@ -230,9 +230,22 @@ pub fn build(state: &MenuState<'_>) -> Vec<Item> {
         entry(Command::Quit, "Quit", true, false),
     ];
     if let Some(desired) = &state.recording_toggle {
-        let label = if *desired == mdcap_proto::recording::DesiredState::Paused { "Pause recording" } else { "Resume recording" };
-        let position = items.iter().position(|item| matches!(item, Item::Entry { id, .. } if *id == Command::StopRecording.id())).unwrap_or(5) + 1;
-        items.insert(position, entry(Command::ToggleRecording, label, true, false));
+        let label = if *desired == mdcap_proto::recording::DesiredState::Paused {
+            "Pause recording"
+        } else {
+            "Resume recording"
+        };
+        let position = items
+            .iter()
+            .position(
+                |item| matches!(item, Item::Entry { id, .. } if *id == Command::StopRecording.id()),
+            )
+            .unwrap_or(5)
+            + 1;
+        items.insert(
+            position,
+            entry(Command::ToggleRecording, label, true, false),
+        );
     }
     items
 }
@@ -355,7 +368,8 @@ mod tests {
     #[test]
     fn the_menu_has_the_designs_order_with_record_enabled() {
         let (rows, _) = plan(&KeyTable::defaults());
-        let items = build(&MenuState { recording_toggle: None,
+        let items = build(&MenuState {
+            recording_toggle: None,
             recording_action: RecordAction::Start,
             rows: &rows,
             paused: false,
@@ -386,7 +400,8 @@ mod tests {
 
     #[test]
     fn active_recording_exposes_stop() {
-        let items = build(&MenuState { recording_toggle: None,
+        let items = build(&MenuState {
+            recording_toggle: None,
             recording_action: stop_recording(),
             rows: &[],
             paused: false,
@@ -443,7 +458,8 @@ mod tests {
 
     #[test]
     fn pause_is_checked_and_the_windows_keys_item_turns_into_give_back() {
-        let items = build(&MenuState { recording_toggle: None,
+        let items = build(&MenuState {
+            recording_toggle: None,
             recording_action: RecordAction::Start,
             rows: &[],
             paused: true,
@@ -464,7 +480,8 @@ mod tests {
             plan(&KeyTable::parse("Ctrl+Alt+F10 = select\nCtrl+Alt+F11 = window\n").table);
         rows[0].held = Held::Yes;
         rows[1].held = Held::Refused(String::from("taken"));
-        let items = build(&MenuState { recording_toggle: None,
+        let items = build(&MenuState {
+            recording_toggle: None,
             recording_action: RecordAction::Start,
             rows: &rows,
             paused: false,
@@ -498,7 +515,8 @@ mod tests {
         let (defaults, _) = plan(&KeyTable::defaults());
         let cap = (RECOVERED_MENU_BASE - ROW_ID_BASE) as usize;
         let rows = vec![defaults[0].clone(); cap + 1];
-        let items = build(&MenuState { recording_toggle: None,
+        let items = build(&MenuState {
+            recording_toggle: None,
             recording_action: RecordAction::Start,
             rows: &rows,
             paused: false,
@@ -524,7 +542,8 @@ mod tests {
 
     #[test]
     fn an_empty_table_says_so_in_the_keys_submenu() {
-        let items = build(&MenuState { recording_toggle: None,
+        let items = build(&MenuState {
+            recording_toggle: None,
             recording_action: RecordAction::Start,
             rows: &[],
             paused: false,
@@ -555,9 +574,9 @@ mod tests {
             items
                 .into_iter()
                 .find_map(|item| match item {
-                    Item::Entry { id, text, enabled, .. }
-                        if id == Command::Record.id() || id == Command::StopRecording.id() =>
-                    {
+                    Item::Entry {
+                        id, text, enabled, ..
+                    } if id == Command::Record.id() || id == Command::StopRecording.id() => {
                         Some((text, enabled))
                     }
                     _ => None,
@@ -568,7 +587,10 @@ mod tests {
         assert_eq!(item(RecordAction::Probe), ("Record".into(), true));
         assert_eq!(item(RecordAction::Wait), ("Record".into(), false));
         // A take that cannot be named yet, or seen right now, still offers Stop.
-        assert_eq!(item(RecordAction::StopLater), ("Stop recording".into(), true));
+        assert_eq!(
+            item(RecordAction::StopLater),
+            ("Stop recording".into(), true)
+        );
         assert_eq!(item(stop_recording()), ("Stop recording".into(), true));
     }
 

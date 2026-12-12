@@ -9,8 +9,8 @@ use std::path::Path;
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RRF_RT_ANY,
-    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    HKEY_CURRENT_USER, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RRF_RT_ANY, RegDeleteKeyValueW,
+    RegGetValueW, RegSetKeyValueW,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
@@ -114,15 +114,26 @@ pub fn apply(backup: &Path) -> Result<Vec<String>, String> {
     let mut failed = false;
     for c in takeover::changes() {
         match write(c.key, c.value, &c.new) {
-            Ok(()) => done.push(format!("set HKCU\\{}\\{} = {}", c.key, c.value, c.new.show())),
+            Ok(()) => done.push(format!(
+                "set HKCU\\{}\\{} = {}",
+                c.key,
+                c.value,
+                c.new.show()
+            )),
             Err(e) => {
                 failed = true;
                 done.push(format!("FAILED HKCU\\{}\\{}: {e}", c.key, c.value));
             }
         }
     }
-    if failed { Err(done.join("
-")) } else { Ok(done) }
+    if failed {
+        Err(done.join(
+            "
+",
+        ))
+    } else {
+        Ok(done)
+    }
 }
 
 /// The saved values in `backup`, refused when the file is missing, damaged or names a value the
@@ -169,7 +180,10 @@ pub fn restore(backup: &Path) -> Result<Vec<String>, String> {
         return Err(done.join("\n"));
     }
     std::fs::remove_file(backup).map_err(|error| {
-        format!("The Windows keys were restored, but the backup {} could not be removed: {error}", backup.display())
+        format!(
+            "The Windows keys were restored, but the backup {} could not be removed: {error}",
+            backup.display()
+        )
     })?;
     Ok(done)
 }

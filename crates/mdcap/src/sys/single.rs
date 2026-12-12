@@ -90,7 +90,9 @@ pub fn send(hwnd: HWND, request: &Request) -> bool {
 /// Process owning a resident window.
 pub fn window_pid(hwnd: HWND) -> u32 {
     let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
     pid
 }
 
@@ -217,9 +219,7 @@ pub fn terminate_identified(
     image: Option<&[u16]>,
 ) -> Result<(), String> {
     use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME};
-    use windows::Win32::System::Threading::{
-        GetProcessTimes, PROCESS_TERMINATE, TerminateProcess,
-    };
+    use windows::Win32::System::Threading::{GetProcessTimes, PROCESS_TERMINATE, TerminateProcess};
     // SAFETY: a successful open returns a handle this function owns.
     let process = match unsafe {
         OpenProcess(
@@ -239,7 +239,9 @@ pub fn terminate_identified(
         .map_err(|error| format!("cannot read process {pid}: {}", error.message()))?;
     let actual = (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime);
     if actual != created_at {
-        return Err(format!("process {pid} is not the recorder that was identified"));
+        return Err(format!(
+            "process {pid} is not the recorder that was identified"
+        ));
     }
     if let Some(expected) = image {
         let mut path = vec![0; 32_768];
@@ -255,8 +257,7 @@ pub fn terminate_identified(
         }
         .map_err(|error| format!("cannot read process {pid}: {}", error.message()))?;
         // SAFETY: both slices are valid UTF-16 buffers.
-        if unsafe { CompareStringOrdinal(expected, &path[..length as usize], true) } != CSTR_EQUAL
-        {
+        if unsafe { CompareStringOrdinal(expected, &path[..length as usize], true) } != CSTR_EQUAL {
             return Err(format!("process {pid} is not mdcap's recorder executable"));
         }
     }

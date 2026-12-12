@@ -109,7 +109,9 @@ pub fn classify(result: u32, kind: u32, data: &[u8]) -> Result<Val, Unreadable> 
                     .to_string(),
             ))
         }
-        other => Err(format!("it has registry type {other}, not REG_SZ or REG_DWORD")),
+        other => Err(format!(
+            "it has registry type {other}, not REG_SZ or REG_DWORD"
+        )),
     }
 }
 
@@ -226,7 +228,11 @@ pub fn complete_backup(saved: &[Saved]) -> bool {
     let known = changes();
     saved.len() == known.len()
         && known.iter().all(|c| {
-            saved.iter().filter(|s| c.key == s.key && c.value == s.value).count() == 1
+            saved
+                .iter()
+                .filter(|s| c.key == s.key && c.value == s.value)
+                .count()
+                == 1
         })
 }
 
@@ -384,14 +390,26 @@ mod tests {
     #[test]
     fn classify_tells_absent_from_unreadable() {
         assert_eq!(classify(READ_NOT_FOUND, 0, &[]), Ok(Val::Absent));
-        assert_eq!(classify(READ_OK, TYPE_DWORD, &1u32.to_le_bytes()), Ok(Val::Dword(1)));
+        assert_eq!(
+            classify(READ_OK, TYPE_DWORD, &1u32.to_le_bytes()),
+            Ok(Val::Dword(1))
+        );
         let sr: Vec<u8> = "SR\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        assert_eq!(classify(READ_OK, TYPE_SZ, &sr), Ok(Val::Sz(String::from("SR"))));
+        assert_eq!(
+            classify(READ_OK, TYPE_SZ, &sr),
+            Ok(Val::Sz(String::from("SR")))
+        );
         assert!(classify(READ_MORE_DATA, 0, &[]).is_err());
         assert!(classify(5, 0, &[]).is_err(), "access denied is not absent");
-        assert!(classify(READ_OK, 3, &[1, 2]).is_err(), "REG_BINARY is refused");
+        assert!(
+            classify(READ_OK, 3, &[1, 2]).is_err(),
+            "REG_BINARY is refused"
+        );
         assert!(classify(READ_OK, TYPE_DWORD, &[1, 2]).is_err());
-        assert_eq!(classify(READ_OK, TYPE_SZ, &[0x41]), Ok(Val::Sz(String::from("A"))));
+        assert_eq!(
+            classify(READ_OK, TYPE_SZ, &[0x41]),
+            Ok(Val::Sz(String::from("A")))
+        );
     }
 
     #[test]
@@ -400,7 +418,10 @@ mod tests {
         assert_eq!(ok[1].old, Val::Dword(1));
         assert_eq!(ok[0].value, "DisabledHotkeys");
         let refused = plan_apply(&[Ok(Val::Absent), Err(String::from("denied"))]).unwrap_err();
-        assert!(refused.contains("Nothing was changed") && refused.contains("PrintScreenKeyForSnippingEnabled"));
+        assert!(
+            refused.contains("Nothing was changed")
+                && refused.contains("PrintScreenKeyForSnippingEnabled")
+        );
         assert!(plan_apply(&[Ok(Val::Absent)]).is_err());
         assert!(take_text(&[Err(String::from("denied"))]).contains("unreadable (denied)"));
     }

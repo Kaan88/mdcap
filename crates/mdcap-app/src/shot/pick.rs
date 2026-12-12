@@ -323,15 +323,15 @@ impl Session {
                     aim.wants_last = false;
                 }
                 match aim.event(event) {
-                Some(Action::Copy) => self.try_accept(aim, now_ms, probe, link),
-                Some(Action::Cancel | Action::DisplaysChanged | Action::Discard) => {
-                    self.cancel(link)
-                }
-                Some(_) => {
-                    aim.hint = Some("Not for recording");
-                    None
-                }
-                None => None,
+                    Some(Action::Copy) => self.try_accept(aim, now_ms, probe, link),
+                    Some(Action::Cancel | Action::DisplaysChanged | Action::Discard) => {
+                        self.cancel(link)
+                    }
+                    Some(_) => {
+                        aim.hint = Some("Not for recording");
+                        None
+                    }
+                    None => None,
                 }
             }
         };
@@ -1490,8 +1490,14 @@ mod tests {
     }
     #[test]
     fn external_cancel_crossing_confirmation_is_cancelled() {
-        let decision = Outcome::Decision(Decision { target: Target::Display(1), options: Options::default() });
-        assert_eq!(resolve_link(LinkEvent::Cancelled, Some(decision)), Ok(Outcome::Cancelled));
+        let decision = Outcome::Decision(Decision {
+            target: Target::Display(1),
+            options: Options::default(),
+        });
+        assert_eq!(
+            resolve_link(LinkEvent::Cancelled, Some(decision)),
+            Ok(Outcome::Cancelled)
+        );
     }
 
     #[test]

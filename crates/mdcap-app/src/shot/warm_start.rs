@@ -1068,7 +1068,11 @@ mod tests {
             Some((core, _)) => core.to_owned(),
             None => format!("{version}-beta"),
         };
-        fs::write(dir.join(format!("gpu-start-v{other_version}-1-2{SUFFIX}")), b"B").unwrap();
+        fs::write(
+            dir.join(format!("gpu-start-v{other_version}-1-2{SUFFIX}")),
+            b"B",
+        )
+        .unwrap();
         assert_eq!(assess(&dir, SystemTime::now()).faults, 0);
         assert_eq!(markers(&dir), 1);
     }

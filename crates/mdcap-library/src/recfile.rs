@@ -292,7 +292,9 @@ impl RecFileWorker {
         let s = lock(&self.shared);
         let front = *s.pending.front()?;
         (!s.status.stalled && s.status.failed.is_none()).then(|| {
-            self.limits.max_age.saturating_mul(STALL_FACTOR)
+            self.limits
+                .max_age
+                .saturating_mul(STALL_FACTOR)
                 .saturating_sub(front.max(s.last_ack.unwrap_or(front)).elapsed())
         })
     }
