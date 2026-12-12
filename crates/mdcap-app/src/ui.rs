@@ -1200,22 +1200,27 @@ impl Transport {
             clock.shown(now + self.half_refresh())
         });
         // Nothing at or after the end of the piece playing is shown, so the last picture
-        // before a cut is not passed over with the cut pictures due in the same tick.
-        let wanted = shown.min(self.piece_end(reached).saturating_sub(1));
+        // before a cut is not passed over with the cut pictures due in the same tick. In a
+        // cut piece only pictures before it are shown: the seek below brings the next
+        // piece's first picture, and a later one shown now would step back.
         let (play, trim) = (self.play, &self.trim);
-        // In a cut piece the seek below brings the next piece's first picture; a later one
-        // shown now would step back.
-        let jumping = play && trim.resume_at(reached).is_some();
-        let due = if jumping {
-            None
-        } else {
-            latest_kept_due(
-                &mut self.queue,
-                wanted,
-                |frame| frame.pts,
-                |pts| !play || trim.keeps(pts),
-            )
-        };
+        let hole_start = (play && trim.resume_at(reached).is_some())
+            .then(|| {
+                trim.kept()
+                    .iter()
+                    .take_while(|piece| piece.end <= reached)
+                    .last()
+                    .map(|piece| piece.end)
+            })
+            .flatten();
+        let limit = hole_start.unwrap_or_else(|| self.piece_end(reached));
+        let wanted = shown.min(limit.saturating_sub(1));
+        let due = latest_kept_due(
+            &mut self.queue,
+            wanted,
+            |frame| frame.pts,
+            |pts| !play || trim.keeps(pts),
+        );
         if let Some(frame) = due {
             self.show(frame);
             let (w, h) = cx.size();
