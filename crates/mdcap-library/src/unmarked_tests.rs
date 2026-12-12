@@ -184,7 +184,26 @@ fn age(directory: &Path) {
             .set_modified(old)
             .unwrap();
     }
-    File::open(directory).unwrap().set_modified(old).unwrap();
+    open_folder(directory).set_modified(old).unwrap();
+}
+
+/// A folder handle that may change the folder's times.
+#[cfg(windows)]
+fn open_folder(directory: &Path) -> File {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    // FILE_WRITE_ATTRIBUTES: a folder opens only with backup semantics, and setting
+    // its times needs attribute access rather than read access.
+    File::options()
+        .access_mode(0x100)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(directory)
+        .unwrap()
+}
+
+#[cfg(not(windows))]
+fn open_folder(directory: &Path) -> File {
+    File::open(directory).unwrap()
 }
 
 fn init_end(bytes: &[u8]) -> usize {
