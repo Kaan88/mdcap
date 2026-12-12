@@ -12,9 +12,14 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $rows = @(Import-Csv -LiteralPath (Join-Path $repo $Inventory) |
-    Where-Object { $_.Crate -and !$_.Exclude })
+    Where-Object { $_.Crate -and !$_.Exclude -and $_.Scope -ne 'product-record' })
 if (!$rows.Count) { throw "No tests in $Inventory." }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
+
+# A test reports a missing prerequisite with a line that starts SKIP, SKIPPED or
+# R26_RESULT=SKIPPED. With --nocapture, stdout can follow libtest's "test name ... " prefix.
+$skipLine = '(?m)(?:^|\.\.\. )(?:R26_RESULT=)?SKIP(?:PED)?[: ]'
+$passed = '(?m)^test result: ok\. 1 passed; 0 failed'
 
 function Get-Reason([string]$Text) {
     $lines = $Text -split "`r?`n"
@@ -36,7 +41,9 @@ $results = foreach ($row in $rows) {
         @('--', '--ignored', '--exact', $row.Test, '--nocapture')
     $started = Get-Date
     $process = Start-Process cargo -ArgumentList $arguments -NoNewWindow -PassThru `
-        -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+        -WorkingDirectory $repo -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+    # Touching Handle now keeps ExitCode readable after the process exits.
+    $null = $process.Handle
     $finished = $process.WaitForExit($TimeoutSeconds * 1000)
     if (!$finished) {
         & taskkill.exe /T /F /PID $process.Id | Out-Null
@@ -46,13 +53,13 @@ $results = foreach ($row in $rows) {
     $text = (Get-Content -Raw -LiteralPath $log -ErrorAction SilentlyContinue) + "`n" +
         (Get-Content -Raw -LiteralPath "$log.err" -ErrorAction SilentlyContinue)
     $outcome = if (!$finished) { 'timeout' }
-        elseif ($text -match 'test result: ok\. 1 passed' -and $text -cmatch '\bSKIP') { 'skipped' }
-        elseif ($text -match 'test result: ok\. 1 passed') { 'pass' }
+        elseif ($process.ExitCode -eq 0 -and $text -match $passed -and $text -cmatch $skipLine) { 'skipped' }
+        elseif ($process.ExitCode -eq 0 -and $text -match $passed) { 'pass' }
         elseif ($text -match 'test result: ok\. 0 passed') { 'not found' }
         else { 'fail' }
     $reason = switch ($outcome) {
         'fail' { Get-Reason $text }
-        'skipped' { (($text -split "`r?`n" | Where-Object { $_ -cmatch '\bSKIP' } |
+        'skipped' { (($text -split "`r?`n" | Where-Object { $_ -cmatch $skipLine } |
             Select-Object -First 1) -replace '\|', '/').Trim() }
         default { '' }
     }

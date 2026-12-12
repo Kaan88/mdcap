@@ -43,8 +43,9 @@ only for a test that passes on the runner without printing `SKIP`.
 ## Live job (informational)
 
 Runs on `main` and on demand only. It installs FFmpeg and a virtual audio endpoint
-(`LABSN/sound-ci-helpers`), then runs every non-excluded row of
-`scripts/live-batch-tests.csv` once with a time limit and writes a pass / skipped /
+(`LABSN/sound-ci-helpers`), then runs each cargo test row of
+`scripts/live-batch-tests.csv` that is not excluded once, with a two-minute limit per
+test, and writes a pass / skipped /
 fail / timeout table to the job summary. It never fails the workflow.
 
 ## What the hosted runner cannot test

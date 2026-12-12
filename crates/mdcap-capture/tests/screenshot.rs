@@ -9,7 +9,7 @@
 #![cfg(windows)]
 
 use std::{
-    sync::mpsc,
+    sync::mpsc::{self, TryRecvError},
     thread,
     time::{Duration, Instant},
 };
@@ -116,9 +116,17 @@ fn take() -> (Rect, Vec<u32>) {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         pump();
-        if let Ok(copy) = done.try_recv() {
-            worker.join().unwrap();
-            return copy;
+        match done.try_recv() {
+            Ok(copy) => {
+                worker.join().unwrap();
+                return copy;
+            }
+            // The worker panicked: re-raise its panic now, not after the timeout.
+            Err(TryRecvError::Disconnected) => {
+                worker.join().unwrap();
+                unreachable!("the capture thread ended without a result");
+            }
+            Err(TryRecvError::Empty) => {}
         }
         assert!(
             Instant::now() < deadline,
@@ -158,7 +166,7 @@ fn check(desktop: Rect, pixels: &[u32], window: RECT, colour: (u8, u8, u8)) -> R
     }
 }
 
-/// A bottom-up 32-bit BMP: small, dependency-free, and opened by any image viewer.
+/// A top-down 32-bit BMP (negative height): small, dependency-free, and opened by any image viewer.
 fn save_bmp(path: &std::path::Path, desktop: Rect, pixels: &[u32]) {
     let data = pixels.len() * 4;
     let mut out = Vec::with_capacity(54 + data);

@@ -85,7 +85,10 @@ jobs:
         run: cargo test --workspace --locked --no-run
       - name: run the ignored inventory one test at a time
         shell: pwsh
-        run: ./.github/ci/ignored-tests.ps1 -Out "${{ runner.temp }}\live"
+        env:
+          CARGO_TERM_COLOR: never
+        # About 55 rows at 120 s at most stays inside the job's 150 minutes.
+        run: ./.github/ci/ignored-tests.ps1 -TimeoutSeconds 120 -Out "${{ runner.temp }}\live"
       - name: keep the logs
         if: always()
         uses: actions/upload-artifact@v4
