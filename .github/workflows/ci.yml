@@ -1,0 +1,95 @@
+name: CI
+
+# Every branch of this repository gets a Windows run on push, so branches built in the
+# cloud are tested before review. A pull request reuses its branch's push run.
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # The ordinary suite: what `cargo test` runs on any Windows 11 machine.
+  # windows-2025 is build 26100; windows-2022 is below the app's 22000 minimum.
+  check:
+    name: fmt, clippy, build, test
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: cargo build
+        run: cargo build --workspace --all-targets --locked
+      # dtolnay/rust-toolchain sets CARGO_TERM_COLOR=always, and the release checks parse
+      # plain `cargo tree` output through scripts/release-dependencies.ps1.
+      - name: cargo test
+        env:
+          CARGO_TERM_COLOR: never
+        run: cargo test --workspace --locked --no-fail-fast
+      - name: FFmpeg
+        run: choco install ffmpeg --no-progress -y
+      # The runner has an interactive desktop, so the GDI screenshot path and the other
+      # ignored tests listed in .github/ci/runner-tests.csv run for real. Any failure or
+      # SKIP among them fails the job.
+      - name: ignored tests that the runner can run
+        env:
+          CARGO_TERM_COLOR: never
+          MDCAP_SCREENSHOT_OUT: ${{ runner.temp }}\mdcap-ci-screenshot.bmp
+        shell: pwsh
+        run: >-
+          ./.github/ci/ignored-tests.ps1 -Strict -Inventory .github/ci/runner-tests.csv
+          -Out "${{ runner.temp }}\runner"
+      - name: keep the screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-screenshot-and-logs
+          path: |
+            ${{ runner.temp }}\mdcap-ci-screenshot.bmp
+            ${{ runner.temp }}\runner
+          if-no-files-found: ignore
+
+  # The live inventory (scripts/live-batch-tests.csv) needs a GPU H.264 encoder and audio
+  # endpoints that hosted runners mostly lack. This job only reports how far each test gets,
+  # so it runs on main and on demand (Actions > CI > Run workflow), not on every branch.
+  live:
+    name: live tests (informational)
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 150
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+      - name: FFmpeg
+        run: choco install ffmpeg --no-progress -y
+      - name: virtual audio endpoint
+        uses: LABSN/sound-ci-helpers@v1
+      - name: build test binaries
+        run: cargo test --workspace --locked --no-run
+      - name: run the ignored inventory one test at a time
+        shell: pwsh
+        run: ./.github/ci/ignored-tests.ps1 -Out "${{ runner.temp }}\live"
+      - name: keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-test-logs
+          path: ${{ runner.temp }}\live
+          if-no-files-found: ignore
