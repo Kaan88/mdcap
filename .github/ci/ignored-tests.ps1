@@ -15,6 +15,7 @@ $rows = @(Import-Csv -LiteralPath (Join-Path $repo $Inventory) |
     Where-Object { $_.Crate -and !$_.Exclude -and $_.Scope -ne 'product-record' })
 if (!$rows.Count) { throw "No tests in $Inventory." }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
+$Out = (Resolve-Path -LiteralPath $Out).Path
 
 # A test reports a missing prerequisite with a line that starts SKIP, SKIPPED or
 # R26_RESULT=SKIPPED. With --nocapture, stdout can follow libtest's "test name ... " prefix.
@@ -107,3 +108,5 @@ $bad = @($results | Where-Object Outcome -ne 'pass')
 if ($Strict -and $bad.Count) {
     throw "$($bad.Count) of $($results.Count) runner tests did not pass: $(($bad | ForEach-Object Test) -join ', ')"
 }
+# The runner's pwsh wrapper exits with $LASTEXITCODE; a build or taskkill must not set it.
+$global:LASTEXITCODE = 0
