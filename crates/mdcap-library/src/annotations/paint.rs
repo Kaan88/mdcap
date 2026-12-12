@@ -85,9 +85,20 @@ pub(super) fn render(
             let (low, high) = object.shape.loupe();
             let loupe = frame(low, high);
             if let Some(src) = source.intersect(region) {
+                // A redaction above is applied to a copy that holds all of its frame in the
+                // picture, so its blocks are the same blocks the redaction itself averages.
+                let mut area = src;
+                for above in later {
+                    if let Geometry::Redact { from, to, .. } = above.shape
+                        && let Some(covered) = frame(from, to).intersect(region)
+                        && covered.intersect(src).is_some()
+                    {
+                        area = area.union(covered);
+                    }
+                }
                 let mut copy = extract(
                     image,
-                    Rect::new(src.x - region.x, src.y - region.y, src.w, src.h),
+                    Rect::new(area.x - region.x, area.y - region.y, area.w, area.h),
                     check,
                 )?;
                 for above in later {
@@ -100,7 +111,7 @@ pub(super) fn render(
                     {
                         redact(
                             &mut copy,
-                            src,
+                            area,
                             frame(from, to),
                             block,
                             style,
@@ -119,7 +130,7 @@ pub(super) fn render(
                             if !src.contains(mdcap_model::geom::Pt { x: sx, y: sy }) {
                                 continue;
                             }
-                            let from = *at_mut(&mut copy, src, sx, sy);
+                            let from = *at_mut(&mut copy, area, sx, sy);
                             let pixel = at_mut(image, region, x, y);
                             if pixel[3] != 0 && from[3] != 0 {
                                 pixel[..3].copy_from_slice(&from[..3]);
@@ -280,8 +291,9 @@ fn mix(pixel: &mut [u8; 4], colour: [u8; 3], strength: u32) {
 }
 
 /// Replaces the pixels of `frame` that lie in `image`. Pixelate and blur use only the means of
-/// blocks anchored at the document's origin, so the result depends on nothing finer than a
-/// block and is the same however the picture is cropped or repainted.
+/// cells that split the frame's part of the picture evenly, each at least a block wide and
+/// high where the frame allows, so no cell is a thin edge strip and the result depends on
+/// nothing finer than a block. Callers pass a region that holds all of that part.
 fn redact(
     image: &mut Image,
     region: Rect,
@@ -307,12 +319,13 @@ fn redact(
         return Ok(());
     }
     let side = (block.round() as i32).max(4);
-    let (gx, gy) = (area.x.div_euclid(side), area.y.div_euclid(side));
-    let cols = ((area.right() - 1).div_euclid(side) - gx + 1) as usize;
-    let rows = ((area.bottom() - 1).div_euclid(side) - gy + 1) as usize;
-    let cell = |x: i32, y: i32| {
-        (y.div_euclid(side) - gy) as usize * cols + (x.div_euclid(side) - gx) as usize
+    let cols = (area.w / side).max(1) as usize;
+    let rows = (area.h / side).max(1) as usize;
+    let index = |p: i32, start: i32, len: i32, count: usize| {
+        ((p - start) as i64 * count as i64 / len as i64) as usize
     };
+    let cell =
+        |x: i32, y: i32| index(y, area.y, area.h, rows) * cols + index(x, area.x, area.w, cols);
     let mut sums = vec![[0u64; 4]; cols * rows];
     for y in area.y..area.bottom() {
         check()?;
@@ -344,14 +357,14 @@ fn redact(
             let value = if style == Redaction::Pixelate {
                 own
             } else {
-                let position = |p: i32, first: i32, count: usize| {
-                    let u = ((p as f32 + 0.5) / side as f32 - 0.5 - first as f32)
-                        .clamp(0., (count - 1) as f32);
+                let position = |p: i32, start: i32, len: i32, count: usize| {
+                    let u = ((p - start) as f32 + 0.5) * count as f32 / len as f32 - 0.5;
+                    let u = u.clamp(0., (count - 1) as f32);
                     let low = u.floor() as usize;
                     (low, (low + 1).min(count - 1), u - low as f32)
                 };
-                let (x0, x1, tx) = position(x, gx, cols);
-                let (y0, y1, ty) = position(y, gy, rows);
+                let (x0, x1, tx) = position(x, area.x, area.w, cols);
+                let (y0, y1, ty) = position(y, area.y, area.h, rows);
                 let mean = |cx: usize, cy: usize| means[cy * cols + cx].unwrap_or(own);
                 let row = |cy: usize| {
                     let (a, b) = (mean(x0, cy), mean(x1, cy));

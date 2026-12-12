@@ -369,6 +369,7 @@ impl Edit {
             }
             Event::Down(at, _) if rect.contains(at) => {
                 self.note = None;
+                self.session.picture = Some([rect.w as f32, rect.h as f32]);
                 let tolerance = aim
                     .displays
                     .iter()

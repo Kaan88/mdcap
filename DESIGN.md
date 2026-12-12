@@ -414,8 +414,9 @@ The annotate-more-tools branch adds the M4 objects to the same model: redaction 
 pixelate or blur from block means on a grid anchored at the picture's origin), numbered steps
 that count up from the highest and take a pointer when dragged, callouts placed with their text
 like Text, spotlight (rectangle or oval, dim percent), magnifier (zoom 2, 3 or 4, the loupe
-beside the source, never showing what a redaction above it hides) and measure (distance and
-angle, or width and height). Each has its own line in the objects file and its own options on
+beside the source where it fits in the picture, never showing what a redaction above it hides)
+and measure (distance and angle, or width and height). On the overlay plain `X` stays the size
+separator, so `Shift+X` picks Redact there; the editor takes either. Each has its own line in the objects file and its own options on
 the panel; selecting one shows its options so they can be changed afterwards. A repaint of part
 of the preview grows to cover any redaction or magnifier it touches, and every mask is drawn
 over the object's whole ink so a partial repaint matches the full render. Library and app tests

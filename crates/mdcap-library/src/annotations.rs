@@ -292,8 +292,10 @@ impl Geometry {
         let Self::Magnifier { from, to, at, zoom } = self else {
             return ([0.; 2], [0.; 2]);
         };
-        let w = (to[0] - from[0]).abs().round() * zoom;
-        let h = (to[1] - from[1]).abs().round() * zoom;
+        // The same whole pixels as the source frame the magnifier draws.
+        let (low, high) = sorted(*from, *to);
+        let w = (high[0].ceil() - low[0].floor()) * zoom;
+        let h = (high[1].ceil() - low[1].floor()) * zoom;
         let x = (at[0] - w / 2.).round();
         let y = (at[1] - h / 2.).round();
         ([x, y], [x + w.round(), y + h.round()])
@@ -308,8 +310,12 @@ impl Geometry {
         Some(if *area {
             format!("{} × {} px", dx.abs().round(), dy.abs().round())
         } else {
-            let angle = (-dy).atan2(dx).to_degrees();
-            format!("{} px, {}°", dx.hypot(dy).round(), angle.round())
+            // Whole degrees from -179 to 180, never "-0".
+            let mut angle = (-dy).atan2(dx).to_degrees().round() as i32;
+            if angle == -180 {
+                angle = 180;
+            }
+            format!("{} px, {}°", dx.hypot(dy).round(), angle)
         })
     }
 

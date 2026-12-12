@@ -248,6 +248,99 @@ fn a_magnifier_never_shows_what_a_redaction_above_it_hides() {
 }
 
 #[test]
+fn a_magnifier_shows_the_same_blocks_as_a_blurring_redaction_above_it() {
+    // A one-pixel checkerboard: any pixel that was not averaged is pure black or white.
+    let mut rgba = Vec::new();
+    for y in 0..80u32 {
+        for x in 0..120u32 {
+            let v = if (x + y) % 2 == 0 { 0 } else { 255 };
+            rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let base = Image::new(120, 80, rgba).unwrap();
+    for style in [Redaction::Pixelate, Redaction::Blur] {
+        let redaction = object(
+            [0; 3],
+            Geometry::Redact {
+                from: [0., 0.],
+                to: [64., 64.],
+                block: 8.,
+                style,
+            },
+        );
+        // A source smaller than a block, across a block's edge.
+        let loupe = object(
+            [47, 110, 235],
+            Geometry::Magnifier {
+                from: [7., 7.],
+                to: [9., 9.],
+                at: [90., 30.],
+                zoom: 4.,
+            },
+        );
+        let out = composite(base.clone(), &document(vec![loupe, redaction])).unwrap();
+        // The loupe spans 86..94 by 26..34; look inside its 3-pixel border.
+        for y in 28..32 {
+            for x in 88..92 {
+                let [r, ..] = pixel(&out, x, y);
+                assert!(
+                    (100..=155).contains(&r),
+                    "{style:?} loupe at {x},{y} is {r}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_redaction_has_no_thin_cells_at_its_edges() {
+    let mut rgba = Vec::new();
+    for y in 0..40u32 {
+        for x in 0..40u32 {
+            let v = if (x + y) % 2 == 0 { 0 } else { 255 };
+            rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let base = Image::new(40, 40, rgba).unwrap();
+    for style in [Redaction::Pixelate, Redaction::Blur] {
+        let objects = document(vec![object(
+            [0; 3],
+            Geometry::Redact {
+                from: [7., 7.],
+                to: [26., 26.],
+                block: 8.,
+                style,
+            },
+        )]);
+        let out = composite(base.clone(), &objects).unwrap();
+        for y in 7..26 {
+            for x in 7..26 {
+                let [r, ..] = pixel(&out, x, y);
+                assert!((90..=165).contains(&r), "{style:?} at {x},{y} is {r}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_measure_label_never_reads_minus_zero() {
+    let label = |from, to| {
+        Geometry::Measure {
+            from,
+            to,
+            area: false,
+            width: 2.,
+        }
+        .measure_label()
+        .unwrap()
+    };
+    assert_eq!(label([0., 0.], [100., 0.]), "100 px, 0°");
+    assert_eq!(label([100., 0.], [0., 0.]), "100 px, 180°");
+    assert_eq!(label([0., 0.], [0., 0.]), "0 px, 0°");
+    assert_eq!(label([0., 0.], [0., -50.]), "50 px, 90°");
+}
+
+#[test]
 fn the_spotlight_dims_only_outside_its_frame() {
     let base = Image::new(60, 40, [200, 100, 50, 255].repeat(60 * 40)).unwrap();
     let objects = document(vec![object(

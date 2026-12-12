@@ -147,35 +147,93 @@ impl Tool {
         [Some(first), Some(second)]
     }
 
-    /// Applies the tool's options to a shape it drew.
-    fn apply(self, style: Style, shape: &mut Geometry) {
+    /// The tool's style with its options read from a shape it drew, so the panel shows that
+    /// object's own values and a press cycles on from them.
+    fn read(self, shape: &Geometry, mut style: Style) -> Style {
+        match *shape {
+            Geometry::Redact {
+                block, style: kind, ..
+            } if self == Self::Redact => {
+                style.width = Redaction::ALL.iter().position(|&k| k == kind).unwrap_or(0);
+                style.font = nearest(&BLOCKS, block);
+            }
+            Geometry::Step { size, .. } if self == Self::Step => style.font = nearest(&STEPS, size),
+            Geometry::Callout { size, .. } if self == Self::Callout => {
+                style.font = nearest(&SIZES, size)
+            }
+            Geometry::Spotlight { dim, oval, .. } if self == Self::Spotlight => {
+                style.width = usize::from(oval);
+                style.font = nearest(&DIMS, dim);
+            }
+            Geometry::Magnifier { zoom, .. } if self == Self::Magnifier => {
+                style.width = nearest(&ZOOMS, zoom)
+            }
+            Geometry::Measure { width, area, .. } if self == Self::Measure => {
+                style.width = nearest(&WIDTHS, width);
+                style.font = usize::from(area);
+            }
+            _ => {}
+        }
+        style
+    }
+
+    /// Applies the option that `cmd` changed to a shape the tool drew, leaving the other one.
+    fn apply(self, style: Style, cmd: Command, shape: &mut Geometry, visible: Option<Frame>) {
+        let first = cmd == Command::Width;
         match shape {
             Geometry::Redact {
                 block, style: kind, ..
             } if self == Self::Redact => {
-                *kind = Redaction::ALL[style.width];
-                *block = BLOCKS[style.font];
+                if first {
+                    *kind = Redaction::ALL[style.width];
+                } else {
+                    *block = BLOCKS[style.font];
+                }
             }
-            Geometry::Step { size, .. } if self == Self::Step => *size = STEPS[style.font],
-            Geometry::Callout { size, .. } if self == Self::Callout => *size = SIZES[style.font],
+            Geometry::Step { size, .. } if self == Self::Step && !first => {
+                *size = STEPS[style.font]
+            }
+            Geometry::Callout { size, .. } if self == Self::Callout && !first => {
+                *size = SIZES[style.font]
+            }
             Geometry::Spotlight { dim, oval, .. } if self == Self::Spotlight => {
-                *oval = style.width == 1;
-                *dim = DIMS[style.font];
+                if first {
+                    *oval = style.width == 1;
+                } else {
+                    *dim = DIMS[style.font];
+                }
             }
             Geometry::Magnifier {
                 from, to, at, zoom, ..
-            } if self == Self::Magnifier => {
+            } if self == Self::Magnifier && first => {
                 *zoom = ZOOMS[style.width];
-                *at = loupe_centre(*from, *to, *zoom);
+                *at = loupe_centre(*from, *to, *zoom, visible);
             }
             Geometry::Measure { width, area, .. } if self == Self::Measure => {
-                *width = WIDTHS[style.width];
-                *area = style.font == 1;
+                if first {
+                    *width = WIDTHS[style.width];
+                } else {
+                    *area = style.font == 1;
+                }
             }
             _ => {}
         }
     }
 }
+
+/// The index of the table value nearest to `value`.
+fn nearest(table: &[f32], value: f32) -> usize {
+    (0..table.len())
+        .min_by(|&a, &b| {
+            (table[a] - value)
+                .abs()
+                .total_cmp(&(table[b] - value).abs())
+        })
+        .unwrap_or(0)
+}
+
+/// The picture's visible part in document points: its low and high corners.
+type Frame = (Point, Point);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -240,6 +298,8 @@ pub(crate) struct Session {
     pub tool: Tool,
     pub colour: [u8; 3],
     pub use_sample: bool,
+    /// The whole picture's size, so a loupe or a callout is placed where it shows.
+    pub picture: Option<[f32; 2]>,
     styles: [Style; TOOLS.len()],
     selected: Option<usize>,
     undo: Vec<Document>,
@@ -291,6 +351,7 @@ impl Session {
             tool: Tool::Select,
             colour: styles[0].colour,
             use_sample: false,
+            picture: None,
             styles,
             selected: None,
             undo: Vec::new(),
@@ -324,6 +385,25 @@ impl Session {
         }
     }
 
+    /// The style the panel shows for `tool`: the selected object's own options when it is one
+    /// of that tool's objects.
+    fn tool_style(&self, tool: Tool) -> Style {
+        let style = self.styles[tool as usize];
+        match self.selected.and_then(|i| self.document.objects.get(i)) {
+            Some(object) => tool.read(&object.shape, style),
+            None => style,
+        }
+    }
+
+    /// The part of the picture that shows: the crop, or the whole picture when it is known.
+    fn visible(&self) -> Option<Frame> {
+        if let Some(c) = self.document.crop {
+            let low = [c.x as f32, c.y as f32];
+            return Some((low, [low[0] + c.width as f32, low[1] + c.height as f32]));
+        }
+        self.picture.map(|[w, h]| ([0., 0.], [w, h]))
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.gesture.is_some()
     }
@@ -343,15 +423,16 @@ impl Session {
             Command::Width | Command::Size => {
                 let tool = self.options_tool();
                 let (widths, sizes) = tool.counts();
-                let style = &mut self.styles[tool as usize];
+                let mut style = self.tool_style(tool);
                 if cmd == Command::Width {
                     style.width = (style.width + 1) % widths;
                 } else {
                     style.font = (style.font + 1) % sizes;
                 }
-                let style = *style;
+                self.styles[tool as usize] = style;
+                let visible = self.visible();
                 if let Some(object) = self.selected.and_then(|i| self.document.objects.get_mut(i)) {
-                    tool.apply(style, &mut object.shape);
+                    tool.apply(style, cmd, &mut object.shape, visible);
                     match &mut object.shape {
                         Geometry::Text { size, .. } if cmd == Command::Size => {
                             *size = SIZES[style.font]
@@ -470,7 +551,7 @@ impl Session {
                 self.selected = Some(self.document.objects.len());
                 self.document.objects.push(Object {
                     colour: self.colour,
-                    shape: callout(point, text, size),
+                    shape: callout(point, text, size, self.visible()),
                 });
             }
         } else if self.tool == Tool::Text {
@@ -557,7 +638,7 @@ impl Session {
             Tool::Magnifier => Geometry::Magnifier {
                 from,
                 to,
-                at: loupe_centre(from, to, ZOOMS[style.width]),
+                at: loupe_centre(from, to, ZOOMS[style.width], self.visible()),
                 zoom: ZOOMS[style.width],
             },
             Tool::Measure => Geometry::Measure {
@@ -583,6 +664,7 @@ impl Session {
     }
 
     pub(crate) fn moved(&mut self, point: Point, straight: bool) {
+        let visible = self.visible();
         match self.gesture {
             Some(Gesture::Draw(i)) => match &mut self.document.objects[i].shape {
                 Geometry::Arrow { to, .. }
@@ -594,7 +676,7 @@ impl Session {
                 | Geometry::Measure { to, .. } => *to = point,
                 Geometry::Magnifier { from, to, at, zoom } => {
                     *to = point;
-                    *at = loupe_centre(*from, *to, *zoom);
+                    *at = loupe_centre(*from, *to, *zoom, visible);
                 }
                 // Dragging away from a step gives it a pointer to what it marks.
                 Geometry::Step {
@@ -665,15 +747,25 @@ impl Session {
                 });
             }
         }
-        // A click with a frame tool draws nothing rather than an invisible object.
+        // A click with a frame tool draws nothing rather than an invisible object: a frame
+        // needs both sides, a measure some length.
+        let empty = |shape: &Geometry| {
+            let (w, h, frame) = match *shape {
+                Geometry::Redact { from, to, .. }
+                | Geometry::Spotlight { from, to, .. }
+                | Geometry::Magnifier { from, to, .. } => (to[0] - from[0], to[1] - from[1], true),
+                Geometry::Measure { from, to, .. } => (to[0] - from[0], to[1] - from[1], false),
+                _ => return false,
+            };
+            let (w, h) = (w.abs() < 2., h.abs() < 2.);
+            if frame { w || h } else { w && h }
+        };
         if let Some(Gesture::Draw(i)) = self.gesture
-            && let Some(object) = self.document.objects.get(i)
-            && let Geometry::Redact { from, to, .. }
-            | Geometry::Spotlight { from, to, .. }
-            | Geometry::Magnifier { from, to, .. }
-            | Geometry::Measure { from, to, .. } = object.shape
-            && (to[0] - from[0]).abs() < 2.
-            && (to[1] - from[1]).abs() < 2.
+            && self
+                .document
+                .objects
+                .get(i)
+                .is_some_and(|o| empty(&o.shape))
         {
             self.document.objects.remove(i);
             self.selected = None;
@@ -726,7 +818,7 @@ impl Session {
             .map(|c| (Command::Colour(c), String::new()))
             .collect();
         let tool = self.options_tool();
-        let [width, size] = tool.labels(self.styles[tool as usize]);
+        let [width, size] = tool.labels(self.tool_style(tool));
         options.extend(width.map(|label| (Command::Width, label)));
         options.extend(size.map(|label| (Command::Size, label)));
         options.extend([
@@ -792,16 +884,56 @@ impl Session {
     }
 }
 
-/// Where a magnifier's loupe goes: beside the source, on its right.
-fn loupe_centre(from: Point, to: Point, zoom: f32) -> Point {
+/// Where a magnifier's loupe goes: beside the source on the right, or else on the left, below
+/// or above, whichever first fits in the visible picture; failing all, kept inside it.
+fn loupe_centre(from: Point, to: Point, zoom: f32, visible: Option<Frame>) -> Point {
     let (low, high) = sorted(from, to);
-    let w = (high[0] - low[0]).round() * zoom;
-    [high[0] + 12. + w / 2., (low[1] + high[1]) / 2.]
+    // The same whole pixels the library enlarges.
+    let w = (high[0].ceil() - low[0].floor()) * zoom;
+    let h = (high[1].ceil() - low[1].floor()) * zoom;
+    let (cx, cy) = ((low[0] + high[0]) / 2., (low[1] + high[1]) / 2.);
+    let candidates = [
+        [high[0] + 12. + w / 2., cy],
+        [low[0] - 12. - w / 2., cy],
+        [cx, high[1] + 12. + h / 2.],
+        [cx, low[1] - 12. - h / 2.],
+    ];
+    let Some(visible) = visible else {
+        return candidates[0];
+    };
+    candidates
+        .into_iter()
+        .find(|c| fits(*c, w, h, visible))
+        .unwrap_or_else(|| inside(candidates[0], w, h, visible))
 }
 
-/// A callout placed by a click: the bubble sized roughly to the text, its tail pointing down
-/// and left from it to the click.
-fn callout(point: Point, text: String, size: f32) -> Geometry {
+/// Whether a box of `w` by `h` centred on `centre` lies inside `visible`.
+fn fits(centre: Point, w: f32, h: f32, (low, high): Frame) -> bool {
+    centre[0] - w / 2. >= low[0]
+        && centre[0] + w / 2. <= high[0]
+        && centre[1] - h / 2. >= low[1]
+        && centre[1] + h / 2. <= high[1]
+}
+
+/// The nearest centre that keeps such a box inside `visible`, or centred on it when the box is
+/// larger.
+fn inside(centre: Point, w: f32, h: f32, (low, high): Frame) -> Point {
+    let axis = |c: f32, size: f32, a: f32, b: f32| {
+        if size >= b - a {
+            (a + b) / 2.
+        } else {
+            c.clamp(a + size / 2., b - size / 2.)
+        }
+    };
+    [
+        axis(centre[0], w, low[0], high[0]),
+        axis(centre[1], h, low[1], high[1]),
+    ]
+}
+
+/// A callout placed by a click: the bubble sized roughly to the text, its tail pointing at the
+/// click.
+fn callout(point: Point, text: String, size: f32, visible: Option<Frame>) -> Geometry {
     let pad = (size * 0.6).max(4.);
     let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
     let width = (longest * size * 0.55 + 2. * pad).clamp(size * 3., size * 18.);
@@ -812,7 +944,31 @@ fn callout(point: Point, text: String, size: f32) -> Geometry {
         .sum::<f32>()
         .max(1.);
     let height = lines * size * 1.3 + 2. * pad;
-    let from = [point[0] + size, point[1] - height - size * 1.5];
+    // Up and right of the click; on each axis the other way when that side does not fit, and
+    // kept inside the picture when neither does. The tail always points back at the click.
+    let (dx, dy) = (size + width / 2., size * 1.5 + height / 2.);
+    let centre = match visible {
+        Some((low, high)) => {
+            let axis = |c: f32, d: f32, half: f32, a: f32, b: f32| {
+                [c + d, c - d]
+                    .into_iter()
+                    .find(|m| m - half >= a && m + half <= b)
+                    .unwrap_or_else(|| {
+                        if 2. * half >= b - a {
+                            (a + b) / 2.
+                        } else {
+                            (c + d).clamp(a + half, b - half)
+                        }
+                    })
+            };
+            [
+                axis(point[0], dx, width / 2., low[0], high[0]),
+                axis(point[1], -dy, height / 2., low[1], high[1]),
+            ]
+        }
+        None => [point[0] + dx, point[1] - dy],
+    };
+    let from = [centre[0] - width / 2., centre[1] - height / 2.];
     Geometry::Callout {
         from,
         to: [from[0] + width, from[1] + height],
@@ -1078,5 +1234,103 @@ mod tests {
         // Undo takes back one object at a time.
         edit.command(Command::Undo);
         assert_eq!(edit.document.objects.len(), 7);
+    }
+
+    #[test]
+    fn a_selected_object_shows_and_changes_only_its_own_options() {
+        let mut edit = Session::new(Document::default());
+        edit.command(Command::Tool(Tool::Spotlight));
+        edit.press([10., 10.], 6.);
+        edit.moved([60., 40.], false);
+        edit.release();
+        // Picking the tool again leaves the new spotlight; the options then set the next one.
+        edit.command(Command::Tool(Tool::Spotlight));
+        edit.command(Command::Width);
+        edit.command(Command::Size);
+        edit.press([100., 100.], 6.);
+        edit.moved([150., 140.], false);
+        edit.release();
+        edit.command(Command::Tool(Tool::Select));
+        // On its edge: a spotlight is picked by its outline.
+        edit.press([10., 25.], 6.);
+        edit.release();
+        assert_eq!(edit.selected, Some(0));
+        let labels = edit.command_labels();
+        assert!(labels.contains(&"Rect".to_string()), "{labels:?}");
+        assert!(labels.contains(&"Dim 60%".to_string()), "{labels:?}");
+        edit.command(Command::Size);
+        assert!(matches!(
+            edit.document.objects[0].shape,
+            Geometry::Spotlight {
+                oval: false,
+                dim: 75.,
+                ..
+            }
+        ));
+        assert!(matches!(
+            edit.document.objects[1].shape,
+            Geometry::Spotlight {
+                oval: true,
+                dim: 75.,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_loupe_and_the_bubble_stay_in_the_picture() {
+        let mut edit = Session::new(Document::default());
+        edit.picture = Some([200., 200.]);
+        edit.command(Command::Tool(Tool::Magnifier));
+        edit.press([100., 100.], 6.);
+        edit.moved([160., 110.], false);
+        edit.release();
+        // Neither right nor left fits; below does.
+        assert!(matches!(
+            edit.document.objects[0].shape,
+            Geometry::Magnifier {
+                at: [130., 132.],
+                ..
+            }
+        ));
+        edit.command(Command::Tool(Tool::Callout));
+        edit.edit_text([20., 8.], 6., |_| Some("Top corner".into()));
+        let Geometry::Callout { from, to, tip, .. } = edit.document.objects[1].shape.clone() else {
+            panic!("no callout");
+        };
+        assert_eq!(tip, [20., 8.]);
+        assert!(from[0] >= 0. && from[1] >= 0. && to[0] <= 200. && to[1] <= 200.);
+        assert!(from[1] > tip[1], "the bubble goes below a click at the top");
+        // A crop narrows what shows.
+        edit.document.crop = Some(Crop {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 200,
+        });
+        edit.command(Command::Tool(Tool::Magnifier));
+        edit.press([50., 10.], 6.);
+        edit.moved([80., 30.], false);
+        edit.release();
+        // The right side would fit the picture but not the crop, and the left neither.
+        assert!(matches!(
+            edit.document.objects[2].shape,
+            Geometry::Magnifier { at: [65., 62.], .. }
+        ));
+    }
+
+    #[test]
+    fn a_frame_dragged_along_one_axis_draws_nothing() {
+        let mut edit = Session::new(Document::default());
+        edit.command(Command::Tool(Tool::Redact));
+        edit.press([10., 10.], 6.);
+        edit.moved([80., 10.], false);
+        edit.release();
+        assert!(edit.document.objects.is_empty());
+        edit.command(Command::Tool(Tool::Measure));
+        edit.press([10., 10.], 6.);
+        edit.moved([80., 10.], false);
+        edit.release();
+        assert_eq!(edit.document.objects.len(), 1);
     }
 }
