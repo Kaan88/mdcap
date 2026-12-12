@@ -84,15 +84,19 @@ pub fn recover_recordings(
 ///
 /// It first reconciles unfinished takes whose R1 marker is missing
 /// ([`reconcile_unmarked_recordings`](crate::reconcile_unmarked_recordings)), so the marker
-/// pass recovers and offers them like any other. The caller has already found no live
-/// recorder for this library.
+/// pass recovers and offers them like any other, within a quarter of the budget. The
+/// caller's singleton and pipe probes see recorders of this Windows session only, so
+/// reconciliation keeps its own guard against a live writer.
 pub fn recover_startup_recordings(
     root: &Path,
     space: &dyn FreeSpace,
     budget: Duration,
 ) -> io::Result<RecordingRecovery> {
     let deadline = deadline_now() + budget;
-    let reconciled = crate::reconcile_unmarked_recordings(root, deadline);
+    // Reconciliation walks the capture tree, so it gets a bounded share of the budget: a
+    // slow or large library must never starve the marker pass of takes that kept their marker.
+    let reconcile_by = deadline.min(deadline_now() + budget / 4);
+    let reconciled = crate::reconcile_unmarked_recordings(root, reconcile_by);
     let mut report = recover_with_options(root, space, deadline, Some(budget), |_| Ok(()))?;
     merge_reconciliation(&mut report, reconciled);
     Ok(report)

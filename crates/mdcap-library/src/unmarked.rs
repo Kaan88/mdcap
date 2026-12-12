@@ -14,19 +14,25 @@
 //!   the journal lock. The ordinary marker pass then claims it, so a part, a clip, both,
 //!   neither, a discard intent or a revoked export are all handled by the existing rules.
 //!   Nothing here reads, moves or deletes media.
-//! - No folder carries the id, and the walk saw every folder: the take gets `Deleted`, the
-//!   same rule as a marker whose named folder is gone. No bytes exist to lose.
-//! - A link, placeholder or other non-ordinary entry could hide the folder: left alone and
-//!   reported for another pass.
+//! - No folder carries the id, the walk saw every folder, and neither the library root nor
+//!   any year, month or day folder changed within [`QUIET`]: the take gets `Deleted`, the
+//!   same rule as a marker whose named folder is gone. No bytes exist to lose. The folders'
+//!   times are read again under the journal lock just before the tombstone, so a folder
+//!   that arrives meanwhile (a library still being copied or restored) defers it instead.
+//! - A link, placeholder, other non-ordinary entry, or an odd name that could be a renamed
+//!   year, month, day or capture folder could hide the folder: left alone and reported for
+//!   another pass.
 //! - Two folders carry the id, or the folder's `meta.txt` names another id or kind: left
 //!   alone and reported as unrecoverable.
 //!
 //! A missing marker also means a missing lease, so a recorder whose marker was deleted while
-//! it ran cannot be seen through the marker. The caller must have established that no
-//! recorder of this library is live (R14e's singleton and pipe probes). As a second guard a
-//! folder is not re-marked while any of its entries changed within [`QUIET`] of now, or, on
-//! Windows, while another handle has `clip.part.mp4` open for writing (the fragment writer
-//! keeps its handle through pause).
+//! it ran cannot be seen through the marker. R14e's singleton and pipe probes rule out a
+//! recorder in the caller's Windows session only, so reconciliation guards on its own: a
+//! folder is not re-marked while it or any of its entries changed within [`QUIET`] of now
+//! (times read through the file, not the directory listing, which NTFS refreshes only when
+//! a handle closes; times in the future count as recent), or, on Windows, while another
+//! handle has any of its files open for writing (the fragment writer keeps its handle
+//! through pause, and the finisher writes its rewrite through one handle).
 //!
 //! Running twice, or two at once, converges: every decision is rechecked under the journal
 //! lock, the marker publication fails if a marker already exists, and a take with a marker
@@ -172,7 +178,7 @@ pub(crate) fn reconcile_with(
                 report.timed_out = true;
             } else {
                 report.deferred.extend(
-                    survey_ids(root)
+                    survey_ids(root, deadline)
                         .into_iter()
                         .map(|id| (id, error.to_string())),
                 );
@@ -185,8 +191,8 @@ pub(crate) fn reconcile_with(
             report.timed_out = true;
             break;
         }
-        let outcome =
-            diagnose(id, &found).and_then(|state| settle(root, id, state, deadline, probes));
+        let outcome = diagnose(id, &found)
+            .and_then(|state| settle(root, id, state, &found, deadline, probes));
         match outcome {
             Ok(Outcome::Remarked) => report.remarked.push(id),
             Ok(Outcome::Deleted) => report.deleted.push(id),
@@ -217,19 +223,23 @@ fn settle(
     root: &Path,
     id: CaptureId,
     state: UnmarkedState,
+    found: &Found,
     deadline: Instant,
     probes: &Probes<'_>,
 ) -> io::Result<Outcome> {
     match state {
-        UnmarkedState::Folder {
-            directory, part, ..
-        } => {
-            if let Some(why) = active(&directory, part, probes)? {
+        UnmarkedState::Folder { directory, .. } => {
+            if let Some(why) = active(&directory, probes)? {
                 return Ok(Outcome::Deferred(why));
             }
             remark(root, id, &directory, deadline, probes)
         }
-        UnmarkedState::Missing => tombstone(root, id, deadline, probes),
+        UnmarkedState::Missing => {
+            if let Some(why) = unsettled(found, probes)? {
+                return Ok(Outcome::Deferred(why));
+            }
+            tombstone(root, id, found, deadline, probes)
+        }
         UnmarkedState::Unseen => Ok(Outcome::Deferred(
             "recording marker is missing and its folder may be behind a link or placeholder".into(),
         )),
@@ -272,16 +282,32 @@ fn survey(root: &Path, deadline: Instant) -> io::Result<Option<(Vec<CaptureId>, 
         complete: true,
         ..Found::default()
     };
+    found.levels.push((root.to_path_buf(), modified(root)?));
     walk(root, 0, &wanted, deadline, &mut found)?;
     Ok(Some((unmarked, found)))
 }
 
+/// The modification time read through the file itself.
+fn modified(path: &Path) -> io::Result<Option<SystemTime>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata.modified()?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a time is within [`QUIET`] of now. A time ahead of now counts as recent: a clock
+/// that cannot be trusted proves nothing.
+fn recent(now: SystemTime, modified: SystemTime) -> bool {
+    now.duration_since(modified).map_or(true, |age| age < QUIET)
+}
+
 /// Best-effort ids for a report when the survey itself failed.
-fn survey_ids(root: &Path) -> Vec<CaptureId> {
-    let Ok(_journal) = lock_journal_until(root, Instant::now() + Duration::from_secs(5)) else {
+fn survey_ids(root: &Path, deadline: Instant) -> Vec<CaptureId> {
+    let Ok(_journal) = lock_journal_until(root, deadline) else {
         return Vec::new();
     };
-    unfinished_ids(root, None)
+    unfinished_ids(root, Some(deadline))
         .unwrap_or_default()
         .into_iter()
         .filter(|&id| !marker_path(root, id).exists())
@@ -299,6 +325,8 @@ struct Found {
     shadowed: BTreeSet<CaptureId>,
     /// No year, month or day level was skipped.
     complete: bool,
+    /// The root and every year, month and day folder walked, with its time at the walk.
+    levels: Vec<(PathBuf, Option<SystemTime>)>,
 }
 
 fn walk(
@@ -321,17 +349,34 @@ fn walk(
         let Some(name) = name.to_str() else {
             continue;
         };
+        let child = entry.path();
         let id = if depth == 3 {
             match crate::capture_dir_id(name) {
                 Some(id) if wanted.contains(&id) => Some(id),
-                _ => continue,
+                Some(_) => continue,
+                None => {
+                    // A copy or rename of a capture folder ("... (2)") no longer parses but
+                    // may hold the take.
+                    for &id in wanted {
+                        if name.contains(&id.to_text()) {
+                            found.shadowed.insert(id);
+                        }
+                    }
+                    continue;
+                }
             }
         } else if crate::digits(name, if depth == 0 { 4 } else { 2 }) {
             None
         } else {
+            // A year folder renamed to "2026 (old)" may hold the take; other names beside
+            // the years (tmp, files of the library) cannot. Below a year every folder is a
+            // month or a day.
+            let renamed_year = name.len() > 4 && crate::digits(&name[..4], 4);
+            if (depth > 0 || renamed_year) && fs::symlink_metadata(&child)?.is_dir() {
+                found.complete = false;
+            }
             continue;
         };
-        let child = entry.path();
         let metadata = match fs::symlink_metadata(&child) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -343,7 +388,12 @@ fn walk(
             Some(id) => {
                 found.shadowed.insert(id);
             }
-            None if ordinary => walk(&child, depth + 1, wanted, deadline, found)?,
+            None if ordinary => {
+                found
+                    .levels
+                    .push((child.clone(), Some(metadata.modified()?)));
+                walk(&child, depth + 1, wanted, deadline, found)?
+            }
             // A link or placeholder at a date level may hide any folder below it.
             None if metadata.is_dir() || crate::is_reparse_point(&metadata) => {
                 found.complete = false
@@ -414,33 +464,46 @@ fn foreign(directory: &Path, id: CaptureId) -> io::Result<Option<String>> {
 }
 
 /// Why the folder may still belong to a live recorder, if it might.
-fn active(directory: &Path, part: bool, probes: &Probes<'_>) -> io::Result<Option<String>> {
+fn active(directory: &Path, probes: &Probes<'_>) -> io::Result<Option<String>> {
     let now = (probes.now)();
-    let recent = |modified: SystemTime| match now.duration_since(modified) {
-        Ok(age) => age < QUIET,
-        Err(ahead) => ahead.duration() < QUIET,
-    };
-    if recent(fs::symlink_metadata(directory)?.modified()?) {
+    if recent(now, fs::symlink_metadata(directory)?.modified()?) {
         return Ok(Some("recording folder changed too recently".into()));
     }
     for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let modified = match entry.metadata() {
-            Ok(metadata) => metadata.modified()?,
+        let path = entry?.path();
+        // Through the file: on Windows the listing's time is refreshed only when a handle
+        // closes, so a file written through one open handle would look old there.
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        if recent(modified) {
-            return Ok(Some(format!(
-                "{} changed too recently",
-                entry.file_name().to_string_lossy()
-            )));
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if recent(now, metadata.modified()?) {
+            return Ok(Some(format!("{name} changed too recently")));
+        }
+        if metadata.is_file()
+            && !crate::is_reparse_point(&metadata)
+            && (probes.writer_holds)(&path)?
+        {
+            return Ok(Some(format!("another process has {name} open for writing")));
         }
     }
-    if part && (probes.writer_holds)(&directory.join(PART_FILE))? {
-        return Ok(Some(
-            "another process has the recording part open for writing".into(),
-        ));
+    Ok(None)
+}
+
+/// Why the survey cannot prove the take's folder gone, if it cannot: the library, or a
+/// folder in it, changed too recently or since the walk, so it may still be arriving.
+fn unsettled(found: &Found, probes: &Probes<'_>) -> io::Result<Option<String>> {
+    let now = (probes.now)();
+    for (path, then) in &found.levels {
+        let current = modified(path)?;
+        if current != *then || current.is_some_and(|time| recent(now, time)) {
+            return Ok(Some(format!(
+                "recording marker and folder are missing, and {} changed too recently to prove the folder gone",
+                path.display()
+            )));
+        }
     }
     Ok(None)
 }
@@ -492,6 +555,7 @@ fn remark(
 fn tombstone(
     root: &Path,
     id: CaptureId,
+    found: &Found,
     deadline: Instant,
     probes: &Probes<'_>,
 ) -> io::Result<Outcome> {
@@ -501,6 +565,10 @@ fn tombstone(
         || marker_path(root, id).try_exists()?
     {
         return Ok(Outcome::Settled);
+    }
+    // A folder created since the walk changed the time of the folder that received it.
+    if let Some(why) = unsettled(found, probes)? {
+        return Ok(Outcome::Deferred(why));
     }
     append_deleted(root, id)?;
     (probes.checkpoint)(Step::Tombstoned)?;

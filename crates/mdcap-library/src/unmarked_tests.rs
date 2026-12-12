@@ -743,3 +743,118 @@ fn a_library_without_unmarked_takes_is_not_walked() {
     assert!(report.remarked.is_empty() && report.deferred.is_empty());
     drop(lease);
 }
+
+#[test]
+fn a_folder_that_arrives_after_the_walk_is_not_tombstoned() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, Some(FIXTURE));
+    let saved = root.0.join("saved");
+    fs::rename(&take.directory, &saved).unwrap();
+    // A copy or restore puts the folder back while the pass waits for the journal lock.
+    let report = root.reconcile_at(|step| {
+        if step == Step::Locked {
+            fs::rename(&saved, &take.directory)?;
+        }
+        Ok(())
+    });
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert_eq!(report.deferred.len(), 1);
+    assert_eq!(root.deleted(take.id), 0);
+    age(&take.directory);
+    assert_eq!(root.reconcile().remarked, [take.id]);
+    root.recover();
+    take.assert_recovered(&root);
+}
+
+#[test]
+fn a_library_that_changed_recently_does_not_prove_a_folder_gone() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, Some(FIXTURE));
+    take.remove_folder();
+    // The real clock: the day folder lost the capture folder just now.
+    let report = reconcile_with(
+        &root.0,
+        Instant::now() + TIMEOUT,
+        &Probes {
+            now: &SystemTime::now,
+            writer_holds: &|_| Ok(false),
+            checkpoint: &|_| Ok(()),
+        },
+    );
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert!(report.deferred[0].1.contains("too recently"));
+    assert_eq!(root.deleted(take.id), 0);
+    assert_eq!(root.reconcile().deleted, [take.id]);
+}
+
+#[test]
+fn renamed_folders_leave_a_missing_take_unproven() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, Some(FIXTURE));
+    let copy = take.directory.with_file_name(format!(
+        "{} (2)",
+        take.directory.file_name().unwrap().to_string_lossy()
+    ));
+    fs::rename(&take.directory, &copy).unwrap();
+    assert_eq!(root.unmarked()[0].state, UnmarkedState::Unseen);
+    let report = root.reconcile();
+    assert!(report.deleted.is_empty() && report.deferred.len() == 1);
+    fs::rename(&copy, &take.directory).unwrap();
+
+    let day = take.directory.parent().unwrap().to_path_buf();
+    let renamed = day.with_file_name("10 old");
+    fs::rename(&day, &renamed).unwrap();
+    assert_eq!(root.unmarked()[0].state, UnmarkedState::Unseen);
+    let year = root.0.join("2026");
+    fs::rename(&renamed, &day).unwrap();
+    fs::rename(&year, root.0.join("2026 (old)")).unwrap();
+    assert_eq!(root.unmarked()[0].state, UnmarkedState::Unseen);
+    let report = root.reconcile();
+    assert!(report.deleted.is_empty() && report.deferred.len() == 1);
+    assert_eq!(root.deleted(take.id), 0);
+}
+
+#[test]
+fn an_entry_dated_in_the_future_counts_as_recent() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, Some(FIXTURE));
+    age(&take.directory);
+    File::options()
+        .write(true)
+        .open(&take.part)
+        .unwrap()
+        .set_modified(SystemTime::now() + QUIET * 10)
+        .unwrap();
+    let report = root.reconcile();
+    assert!(report.remarked.is_empty(), "{report:?}");
+    assert!(report.deferred[0].1.contains("too recently"));
+    assert!(!take.marker.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_held_open_for_writing_defers_with_the_real_probe() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, Some(FIXTURE));
+    age(&take.directory);
+    // A finisher writes its rewrite through one handle; the part itself is closed.
+    let rewrite = take.directory.join("clip.rewrite.tmp");
+    fs::write(&rewrite, b"x").unwrap();
+    age(&take.directory);
+    let writer = File::options().append(true).open(&rewrite).unwrap();
+    let report = reconcile_with(
+        &root.0,
+        Instant::now() + TIMEOUT,
+        &Probes {
+            now: &later,
+            writer_holds: &writer_holds,
+            checkpoint: &|_| Ok(()),
+        },
+    );
+    assert!(report.remarked.is_empty(), "{report:?}");
+    assert!(report.deferred[0].1.contains("open for writing"));
+    drop(writer);
+    fs::remove_file(&rewrite).unwrap();
+    age(&take.directory);
+    assert_eq!(root.reconcile().remarked, [take.id]);
+}
