@@ -417,3 +417,26 @@ starts at the preceding keyframe and ends at the latest decode-safe picture boun
 editor shows both bounds and marks the actual start. The worker stages a hidden sibling in
 Videos/Screen Recordings and publishes a unique name after flushing; cancellation removes
 its stage. Closing hides the editor, requests cancellation, and waits up to three seconds for export cleanup; abandoned unlocked stages older than five minutes are reclaimed on a later export. The completed stage is made visible immediately before publication, so a crash cannot leave a hidden published export. AAC packets are selected by packet start, so the first overlapping packet may be omitted; presentation edits limit the trailing packet to the video end.
+
+## Middle cuts (R27)
+
+The trim keeps a sorted list of kept pieces (`mdcap_model::trim::Trim`); `I`/`O` and the
+handles move the outer edges and keep the gaps inside. `Shift+I`/`Shift+O` mark a piece at the
+picture on screen (start at its in edge, end where it stops showing), `X` cuts it (refused if
+less than 10 ms would stay kept), `Shift+X` restores the cut piece under a paused playback
+position, and every change is one undo step. `cuts.txt` is written as `mdcap-cuts 1` for one
+piece, so 0.2.0 still reads it, and `mdcap-cuts 2` with one `keep` line a piece otherwise;
+0.2.0 sets a v2 file aside as corrupt on its next save. On opening, each piece is moved onto
+whole pictures and pieces that then touch are joined.
+
+Playback seeks to the next piece when it reaches a cut, so a moment of the cut sound can play
+before the jump (sound is still muted only outside the outer edges). Export resolves each
+piece to its preceding key frame (`FrameBoundaries::resolve`), so a cut can come out shorter
+than marked and pieces that meet after that are joined; the strip dims what is actually left
+out and marks each piece's real start. Sound packets keep their distance from their piece's
+start; the last packet of a piece is shortened, not split.
+
+Checked on Windows CI: the app's unit tests, an export byte-compared with the mux cut, and an
+ffmpeg decode of a two-piece cut of a real recording. Still to check on the owner's PC: the
+keys in the editor, playback over a cut (and how much cut sound is heard), and one export of a
+real recording played in the usual player.

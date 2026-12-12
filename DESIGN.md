@@ -220,7 +220,7 @@ installed one before the first release) and what mdcap does about it.
 | Automatic save to `Pictures\Screenshots` | The library keeps everything; a flat copy goes to a folder of the owner's choice |
 | Screen recording to MP4, with pause | Region, window or screen with GPU H.264, AV1 or HEVC, up to the display's rate, pause, and crash-safe files. |
 | Microphone and system sound | System sound in v1. Per-app sound is post-v1. |
-| Trim; export as GIF | Start/end trim and H.264 MP4 export in v1. Middle cuts are on the `trim-middle-cuts` branch; animated WebP is post-v1. |
+| Trim; export as GIF | Start/end trim, middle cuts and H.264 MP4 export (keyframe, no re-encode). Animated WebP is post-v1. |
 | HDR screenshots (often wrong) | HDR captured as HDR, converted to SDR by the rule in [Colour and HDR](#colour-and-hdr), original kept |
 | "Perfect screenshot" (Copilot+ PCs) | Element detection does the same job without a model |
 | Visual search with Bing, Edit in Clipchamp, Edit in Paint, Share | Left out |
