@@ -630,17 +630,18 @@ impl Shape {
             Shape::Step(s) => {
                 let mut f = Frame::new(s.at.x, s.at.y, 0.0, 0.0).grow(s.radius + 1.0);
                 if let Some(p) = s.pointer {
-                    f = f.union(Frame::new(p.x, p.y, 0.0, 0.0).grow(2.0));
+                    f = f.union(Frame::new(p.x, p.y, 0.0, 0.0).grow((s.radius * 0.25).max(3.0)));
                 }
                 if let Some(note) = step_note_frame(s) {
                     f = f.union(note);
                 }
                 f
             }
+            // Room for the shadow under the bubble.
             Shape::Callout(c) => c
                 .frame
                 .union(Frame::new(c.tip.x, c.tip.y, 0.0, 0.0))
-                .grow(1.0),
+                .grow(3.0),
             Shape::Redact(r) => r.frame,
             Shape::Spotlight(s) => s.frame,
             Shape::Magnifier(m) => m.source.union(magnified(m)).grow(2.0),

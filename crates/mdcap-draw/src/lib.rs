@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod annotate;
+
 use mdcap_model::{
     geom::{Pt, Rect},
     overlay::{LOUPE_SIDE, Rounded},
