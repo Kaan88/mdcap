@@ -25,8 +25,8 @@ pub enum Snap {
 }
 
 /// A cut's result: the new file, and the ranges of the recording actually kept after snapping
-/// (in 100 ns units of the recording's time, in order, merged when they touch), for the editor
-/// to show.
+/// (in 100 ns units of the recording's time, in order; runs that share samples are joined, runs
+/// that only touch in time stay separate), for the editor to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cut {
     pub rewrite: Rewrite,

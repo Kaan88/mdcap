@@ -426,8 +426,9 @@ picture on screen (start at its in edge, end where it stops showing), `X` cuts i
 less than 10 ms would stay kept), `Shift+X` restores the cut piece under a paused playback
 position, and every change is one undo step. `cuts.txt` is written as `mdcap-cuts 1` for one
 piece, so 0.2.0 still reads it, and `mdcap-cuts 2` with one `keep` line a piece otherwise;
-0.2.0 sets a v2 file aside as corrupt on its next save. On opening, each piece is moved onto
-whole pictures and pieces that then touch are joined.
+0.2.0 sets a v2 file aside as corrupt on its next save. On opening, each piece's start is moved
+onto the first picture at or after it (ends are kept as saved; the editor only writes ends on
+picture boundaries), and pieces that then touch are joined.
 
 Playback seeks to the next piece when it reaches a cut, so a moment of the cut sound can play
 before the jump (sound is still muted only outside the outer edges). Export resolves each

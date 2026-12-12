@@ -31,7 +31,7 @@ use mdshared_ui::{
 };
 use playback::{
     Action, CleanPoints, Failure, Frame, PreviewClock, QUEUE_DEPTH, Reply, Worker, clean_points,
-    latest_due,
+    latest_due, latest_kept_due,
 };
 use sound::Sound;
 use std::{
@@ -1201,9 +1201,13 @@ impl Transport {
         // Nothing at or after the end of the piece playing is shown, so the last picture
         // before a cut is not passed over with the cut pictures due in the same tick.
         let wanted = shown.min(self.piece_end(reached).saturating_sub(1));
-        if let Some(frame) = latest_due(&mut self.queue, wanted, |frame| frame.pts)
-            .filter(|frame| self.accepts_picture(frame.pts))
-        {
+        let (play, trim) = (self.play, &self.trim);
+        if let Some(frame) = latest_kept_due(
+            &mut self.queue,
+            wanted,
+            |frame| frame.pts,
+            |pts| !play || trim.keeps(pts),
+        ) {
             self.show(frame);
             let (w, h) = cx.size();
             let top = chrome::TITLE_H + 44.;
