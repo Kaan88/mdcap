@@ -408,7 +408,19 @@ The options row exposes colour, stroke width and text size. Select an object to 
 recolour or delete it. The editor also has Crop and an eyedropper. Text entry uses a native
 edit control with IME and releases the overlay shortcuts until the dialog closes. Object
 edits and crop are undoable within the editing session, and the saved objects reopen for editing
-after restart. The other tool options and the M4 objects below remain planned.
+after restart.
+
+The annotate-more-tools branch adds the M4 objects to the same model: redaction (solid first,
+pixelate or blur from block means on a grid anchored at the picture's origin), numbered steps
+that count up from the highest and take a pointer when dragged, callouts placed with their text
+like Text, spotlight (rectangle or oval, dim percent), magnifier (zoom 2, 3 or 4, the loupe
+beside the source, never showing what a redaction above it hides) and measure (distance and
+angle, or width and height). Each has its own line in the objects file and its own options on
+the panel; selecting one shows its options so they can be changed afterwards. A repaint of part
+of the preview grows to cover any redaction or magnifier it touches, and every mask is drawn
+over the object's whole ink so a partial repaint matches the full render. Library and app tests
+pass on Windows CI; the tools have not yet been used by hand. Still planned: the other tool
+options in the table, step notes, curved arrows, sealed captures and Redact all.
 
 | Tool | Key | Options |
 |---|---|---|
