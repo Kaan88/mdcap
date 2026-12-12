@@ -551,8 +551,16 @@ fn annotation_specimen() {
         colour: Colour::rgb(0xffe14d),
         width: 18.0,
     }));
-    doc.add(redact(Frame::new(480.0, 330.0, 60.0, 30.0), Redaction::Pixelate, 3));
-    doc.add(redact(Frame::new(560.0, 330.0, 60.0, 30.0), Redaction::Blur, 6));
+    doc.add(redact(
+        Frame::new(480.0, 330.0, 60.0, 30.0),
+        Redaction::Pixelate,
+        3,
+    ));
+    doc.add(redact(
+        Frame::new(560.0, 330.0, 60.0, 30.0),
+        Redaction::Blur,
+        6,
+    ));
     doc.add(Shape::Measure(Measure::Distance {
         from: P::new(340.0, 340.0),
         to: P::new(450.0, 380.0),
