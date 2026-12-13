@@ -1433,8 +1433,9 @@ mod tests {
         edit.moved([40., 100.], false);
         edit.release();
         edit.command(Command::Tool(Tool::Select));
-        edit.press([30., 90.], 6.);
-        edit.moved([150., 90.], false);
+        // A magnifier is picked by its source's frame or its loupe.
+        edit.press([20., 90.], 6.);
+        edit.moved([140., 90.], false);
         edit.release();
         let Geometry::Magnifier { from, to, at, zoom } = edit.document.objects[0].shape else {
             panic!("no magnifier");
