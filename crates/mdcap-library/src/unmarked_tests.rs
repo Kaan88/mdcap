@@ -357,7 +357,10 @@ fn a_take_that_just_ended_is_remarked_after_its_quiet_period_in_the_same_pass() 
     assert!(report.deferred.is_empty(), "{report:?}");
     let waits = waits.into_inner().unwrap();
     assert_eq!(waits.len(), 1);
-    assert!(waits[0] > QUIET / 2 && waits[0] <= QUIET, "{waits:?}");
+    assert!(
+        waits[0] > QUIET / 2 && waits[0] <= QUIET + Duration::from_secs(1),
+        "{waits:?}"
+    );
     root.recover();
     take.assert_recovered(&root);
 }
@@ -469,7 +472,14 @@ fn a_folder_without_media_is_retired_by_the_marker_pass() {
     let root = Root::new();
     let take = Take::unmarked(&root, None);
     assert_eq!(root.unmarked()[0].state, take.folder_state(false, false));
-    assert_eq!(root.reconcile().remarked, [take.id]);
+    // The media may still be on its way: the first pass only counts from now.
+    let report = root.reconcile();
+    assert!(report.remarked.is_empty(), "{report:?}");
+    assert!(report.deferred[0].1.contains("no media yet"), "{report:?}");
+    assert!(!take.marker.exists());
+    assert!(missing_note(&root.0, take.id).is_file());
+    assert_eq!(root.reconcile_next_day().remarked, [take.id]);
+    assert!(!missing_note(&root.0, take.id).exists());
     for _ in 0..2 {
         let report = root.recover();
         assert!(report.recovered.is_empty() && report.unrecoverable.is_empty());
@@ -477,6 +487,38 @@ fn a_folder_without_media_is_retired_by_the_marker_pass() {
         assert_eq!(root.deleted(take.id), 1);
         assert!(root.reconcile().remarked.is_empty());
     }
+}
+
+#[test]
+fn media_that_arrives_after_its_folder_is_recovered() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, None);
+    // A sync or restore made the folder first.
+    assert!(root.reconcile().remarked.is_empty());
+    let note = missing_note(&root.0, take.id);
+    let first = fs::read_to_string(&note).unwrap();
+    assert!(root.reconcile().remarked.is_empty());
+    assert_eq!(fs::read_to_string(&note).unwrap(), first);
+    // A file arriving after the first look starts the day again.
+    let since: u64 = first.trim().parse().unwrap();
+    let after = SystemTime::UNIX_EPOCH + Duration::from_millis(since) + QUIET;
+    fs::write(take.directory.join("thumb.jpg"), b"x").unwrap();
+    File::options()
+        .write(true)
+        .open(take.directory.join("thumb.jpg"))
+        .unwrap()
+        .set_modified(after)
+        .unwrap();
+    assert!(root.reconcile_next_day().remarked.is_empty());
+    assert_ne!(fs::read_to_string(&note).unwrap(), first);
+    assert_eq!(root.deleted(take.id), 0);
+    // Then the media arrives, and the take is recovered with no wait.
+    fs::write(&take.part, FIXTURE).unwrap();
+    age(&take.directory);
+    assert_eq!(root.reconcile().remarked, [take.id]);
+    assert!(!note.exists());
+    root.recover();
+    take.assert_recovered(&root);
 }
 
 #[test]
@@ -1032,7 +1074,7 @@ fn a_missing_note_is_dropped_when_the_folder_returns() {
 #[test]
 fn a_running_recorder_named_in_meta_is_not_adopted() {
     let root = Root::new();
-    let take = Take::unmarked(&root, None);
+    let take = Take::unmarked(&root, Some(FIXTURE));
     let meta = take.directory.join("meta.txt");
     let mut text = fs::read_to_string(&meta).unwrap();
     text.push_str("recorder_pid=4242\nrecorder_created=777\n");

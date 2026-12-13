@@ -13,7 +13,10 @@
 //!   published atomically (written to a temporary file, then linked without replacing) under
 //!   the journal lock. The ordinary marker pass then claims it, so a part, a clip, both,
 //!   neither, a discard intent or a revoked export are all handled by the existing rules.
-//!   Nothing here reads, moves or deletes media.
+//!   Nothing here reads, moves or deletes media. A folder with neither a part nor a clip
+//!   would be an empty take, which the marker pass deletes; since a copy or sync that makes
+//!   folders first may not have brought the media yet, such a folder is re-marked only after
+//!   [`CONFIRM_MISSING`] with nothing in it changed, counted by the same note as below.
 //! - No folder carries the id, the walk saw every folder, and the take's own date folders
 //!   (the days within a day of its id's time) neither changed within [`QUIET`] nor appeared
 //!   or vanished: the first such pass only notes the miss in `tmp/<id>.recording-missing`.
@@ -205,7 +208,8 @@ pub(crate) fn reconcile_with(
     }) else {
         return first;
     };
-    (probes.wait)(wait);
+    // A little over, so a slightly slow clock or coarse file times still read as quiet.
+    (probes.wait)(wait + Duration::from_secs(1));
     let (mut report, _) = reconcile_round(root, deadline, probes);
     // The second round sees every take still unmarked, so its deferrals and unrecoverables
     // replace the first's.
@@ -257,7 +261,14 @@ fn reconcile_round(
     let unfound = ids
         .iter()
         .copied()
-        .filter(|id| found.folders.get(id).is_none_or(Vec::is_empty))
+        .filter(|id| match found.folders.get(id).map(Vec::as_slice) {
+            None | Some([]) => true,
+            // The note also counts the wait of a folder that has no media yet.
+            Some([directory]) => {
+                !directory.join(PART_FILE).exists() && !directory.join(CLIP_FILE).exists()
+            }
+            Some(_) => false,
+        })
         .collect();
     retire_stale_notes(root, &unfound);
     for id in ids {
@@ -325,11 +336,44 @@ fn settle(
     probes: &Probes<'_>,
 ) -> io::Result<Outcome> {
     match state {
-        UnmarkedState::Folder { directory, .. } => {
+        UnmarkedState::Folder {
+            directory,
+            part,
+            clip,
+        } => {
             if let Some(busy) = active(&directory, probes)? {
                 return Ok(busy.outcome());
             }
-            remark(root, id, &directory, deadline, probes)
+            let note = missing_note(root, id);
+            if !part && !clip {
+                // Re-marked, a folder with no media is an empty take, which the marker pass
+                // deletes. A copy or sync that makes folders first may not have brought the
+                // media yet: give it the same day as a folder that has not arrived.
+                let now = (probes.now)();
+                let changed = latest_change(&directory)?;
+                match missed_since(&note)? {
+                    Some(since)
+                        if since <= now
+                            && changed.is_none_or(|time| time <= since)
+                            && now
+                                .duration_since(since)
+                                .is_ok_and(|age| age >= CONFIRM_MISSING) => {}
+                    Some(since) if since <= now && changed.is_none_or(|time| time <= since) => {
+                        return Ok(Outcome::Deferred(EMPTY_WAIT.into()));
+                    }
+                    // None yet, unreadable, dated ahead, or the folder changed since: count
+                    // from now.
+                    _ => {
+                        note_missing(root, &note, now)?;
+                        return Ok(Outcome::Deferred(EMPTY_WAIT.into()));
+                    }
+                }
+            }
+            let outcome = remark(root, id, &directory, deadline, probes)?;
+            if matches!(outcome, Outcome::Remarked | Outcome::Settled) {
+                retire_note(&note)?;
+            }
+            Ok(outcome)
         }
         UnmarkedState::Missing => {
             if let Some(why) = unsettled(root, id, found, probes)? {
@@ -380,13 +424,26 @@ fn settle(
     }
 }
 
+const EMPTY_WAIT: &str = "recording marker is missing and its folder has no media yet; a later pass a day after the first look recovers it as it is";
+
 const MISSING_WAIT: &str = "recording marker and folder are missing; a later pass a day after the first miss records the deletion";
 
 fn missing_note(root: &Path, id: CaptureId) -> PathBuf {
     root.join("tmp").join(format!("{id}.{MISSING_EXTENSION}"))
 }
 
-/// When a pass first found the take's folder missing, from its note.
+/// The latest time of the folder or any entry in it.
+fn latest_change(directory: &Path) -> io::Result<Option<SystemTime>> {
+    let mut latest = modified(directory)?;
+    for entry in fs::read_dir(directory)? {
+        let time = modified(&entry?.path())?;
+        latest = latest.max(time);
+    }
+    Ok(latest)
+}
+
+/// When a pass first found the take's folder missing, or present with no media, from its
+/// note.
 fn missed_since(note: &Path) -> io::Result<Option<SystemTime>> {
     let mut text = String::new();
     match File::open(note) {
