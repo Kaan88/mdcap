@@ -405,7 +405,17 @@ impl Geometry {
                 inside(sorted(*from, *to)) || distance(bubble_centre(*from, *to), *tip) <= tolerance
             }
             // The spotlight covers the whole picture, so only its frame selects it.
-            Self::Spotlight { from, to, .. } => edge(*from, *to, tolerance),
+            Self::Spotlight { from, to, oval, .. } => {
+                let [dx, dy] = [x - (from[0] + to[0]) / 2., y - (from[1] + to[1]) / 2.];
+                let rx = (from[0] - to[0]).abs() / 2.;
+                let ry = (from[1] - to[1]).abs() / 2.;
+                if *oval && rx >= 0.5 && ry >= 0.5 {
+                    let angle = (dy / ry).atan2(dx / rx);
+                    (dx - rx * angle.cos()).hypot(dy - ry * angle.sin()) <= tolerance
+                } else {
+                    edge(*from, *to, tolerance)
+                }
+            }
             Self::Magnifier { from, to, .. } => {
                 inside(self.loupe()) || edge(*from, *to, tolerance + 1.)
             }
@@ -1048,17 +1058,18 @@ fn spread(mut dirty: Rect, objects: &[Object]) -> Rect {
 }
 
 /// The size of a callout bubble that shows `text` at `size` whole, with the text laid out as
-/// the bubble lays it out: wrapped at `max_width` less the padding, and no narrower than a
-/// short bubble. A word too long to wrap makes the bubble wider than `max_width`.
+/// the bubble lays it out: wrapped at `max_width` less the padding (a word too long for a line
+/// breaks inside itself), and no narrower than a short bubble.
 pub fn callout_extent(text: &str, size: f32, max_width: f32) -> [f32; 2] {
     let pad = paint::callout_pad(size);
     let room = (max_width - 2. * pad).max(size);
     RASTER.with_borrow_mut(|raster| {
-        let layout = paint::layout(raster, text, size, Some(room));
-        // One pixel spare so the bubble's own wrap, at its width less the padding, breaks the
-        // lines exactly where this one did.
-        let width = (layout.width().ceil() + 1.).max(size * 3. - 2. * pad);
-        let height = layout.height().ceil().max(size * 1.3);
+        let widest = paint::layout(raster, text, size, Some(room));
+        // One pixel spare over the widest line; the height is measured again at the width the
+        // bubble will wrap at, so it holds the lines exactly as they are drawn.
+        let width = (widest.width().ceil() + 1.).max(size * 3. - 2. * pad);
+        let drawn = paint::layout(raster, text, size, Some(width));
+        let height = drawn.height().ceil().max(size * 1.3);
         [width + 2. * pad, height + 2. * pad]
     })
 }

@@ -427,12 +427,16 @@ impl Session {
                 let tool = self.options_tool();
                 let (widths, sizes) = tool.counts();
                 let mut style = self.tool_style(tool);
+                // Only the pressed option is remembered for the tool; its other one stays as
+                // the tool had it, not as the selected object has it.
+                let remembered = &mut self.styles[tool as usize];
                 if cmd == Command::Width {
                     style.width = (style.width + 1) % widths;
+                    remembered.width = style.width;
                 } else {
                     style.font = (style.font + 1) % sizes;
+                    remembered.font = style.font;
                 }
-                self.styles[tool as usize] = style;
                 let visible = self.visible();
                 if let Some(object) = self.selected.and_then(|i| self.document.objects.get_mut(i)) {
                     tool.apply(style, cmd, &mut object.shape, visible);

@@ -573,6 +573,8 @@ fn a_callout_sized_by_its_extent_shows_all_its_text() {
         ("Click here", 14., 14. * 18.),
         ("one\ntwo lines and a bit more", 20., 150.),
         ("a", 40., 40. * 18.),
+        ("Supercalifragilistic", 24., 215.),
+        ("Supercalifragilisticexpialidocious", 72., 244.),
     ] {
         let [w, h] = callout_extent(text, size, widest);
         let pad = paint::callout_pad(size);
@@ -603,4 +605,28 @@ fn a_callout_sized_by_its_extent_shows_all_its_text() {
     let [_, short] = callout_extent("Hi", 24., 24. * 18.);
     let [_, long] = callout_extent("WWWW WWWW WWWW WWWW WWWW", 24., 24. * 18.);
     assert!(long > short);
+}
+
+#[test]
+fn an_oval_spotlight_is_picked_by_its_outline() {
+    let oval = Geometry::Spotlight {
+        from: [100., 100.],
+        to: [300., 300.],
+        dim: 60.,
+        oval: true,
+    };
+    let diagonal = 200. + 100. * std::f32::consts::FRAC_1_SQRT_2;
+    assert!(oval.hit([diagonal, diagonal], 7.));
+    assert!(oval.hit([300., 200.], 7.));
+    assert!(!oval.hit([100., 100.], 7.), "the empty corner picks it");
+    let Geometry::Spotlight { from, to, dim, .. } = oval else {
+        unreachable!()
+    };
+    let rect = Geometry::Spotlight {
+        from,
+        to,
+        dim,
+        oval: false,
+    };
+    assert!(rect.hit([100., 100.], 7.));
 }

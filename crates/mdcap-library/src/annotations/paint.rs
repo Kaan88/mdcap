@@ -6,7 +6,7 @@ use std::io;
 use mdcap_model::geom::Rect;
 use mdshared_text::{bitmap::Bitmap, image::Image, text::Brush};
 use mdshared_ui::gfx::Painter;
-use parley::{FontFamily, Layout, StyleProperty};
+use parley::{FontFamily, Layout, OverflowWrap, StyleProperty};
 
 use super::{Geometry, Object, Point, Raster, Redaction, Shape, bubble_centre, extract, sorted};
 
@@ -475,6 +475,10 @@ pub(super) fn layout(
     let families = "Segoe UI, Noto Sans, sans-serif";
     builder.push_default(StyleProperty::FontFamily(FontFamily::from(families)));
     builder.push_default(StyleProperty::FontSize(size));
+    if wrap.is_some() {
+        // A word too long for the line breaks inside itself rather than overflowing it.
+        builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
+    }
     mdshared_text::push_emoji_runs(&mut builder, text, families);
     let mut layout = builder.build(text);
     layout.break_all_lines(wrap);
