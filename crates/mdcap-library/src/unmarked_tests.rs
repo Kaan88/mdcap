@@ -499,13 +499,14 @@ fn media_that_arrives_after_its_folder_is_recovered() {
     let first = fs::read_to_string(&note).unwrap();
     assert!(root.reconcile().remarked.is_empty());
     assert_eq!(fs::read_to_string(&note).unwrap(), first);
-    // A file arriving after the first look starts the day again.
+    // An empty part arriving after the first look is not media yet, but starts the day
+    // again.
     let since: u64 = first.trim().parse().unwrap();
     let after = SystemTime::UNIX_EPOCH + Duration::from_millis(since) + QUIET;
-    fs::write(take.directory.join("thumb.jpg"), b"x").unwrap();
+    fs::write(&take.part, b"").unwrap();
     File::options()
         .write(true)
-        .open(take.directory.join("thumb.jpg"))
+        .open(&take.part)
         .unwrap()
         .set_modified(after)
         .unwrap();
@@ -519,6 +520,50 @@ fn media_that_arrives_after_its_folder_is_recovered() {
     assert!(!note.exists());
     root.recover();
     take.assert_recovered(&root);
+}
+
+#[test]
+fn a_folder_with_no_recording_but_other_files_is_left_alone() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, None);
+    fs::write(take.directory.join("my video.mp4"), FIXTURE).unwrap();
+    age(&take.directory);
+    for _ in 0..2 {
+        let report = root.reconcile_next_day();
+        assert_eq!(report.unrecoverable.len(), 1, "{report:?}");
+        assert!(report.unrecoverable[0].1.contains("my video.mp4"));
+        assert!(!take.marker.exists());
+        assert_eq!(root.deleted(take.id), 0);
+    }
+    assert_eq!(
+        fs::read(take.directory.join("my video.mp4")).unwrap(),
+        FIXTURE
+    );
+}
+
+#[test]
+fn a_year_folder_renamed_to_any_name_leaves_a_missing_take_unproven() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, Some(FIXTURE));
+    let archive = root.0.join("archive");
+    fs::rename(root.0.join("2026"), &archive).unwrap();
+    assert_eq!(root.unmarked()[0].state, UnmarkedState::Unseen);
+    root.missed_long_ago(take.id);
+    let report = root.reconcile_next_day();
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert_eq!(root.deleted(take.id), 0);
+    let moved = archive.join(take.directory.strip_prefix(root.0.join("2026")).unwrap());
+    assert_eq!(fs::read(moved.join(PART_FILE)).unwrap(), FIXTURE);
+}
+
+#[test]
+fn folders_beside_the_years_that_hold_no_months_do_not_stop_a_proof() {
+    let root = Root::new();
+    let take = Take::unmarked(&root, None);
+    take.remove_folder();
+    fs::create_dir_all(root.0.join("exports/report")).unwrap();
+    fs::create_dir_all(root.0.join("damaged/120000-x")).unwrap();
+    assert_eq!(root.unmarked()[0].state, UnmarkedState::Missing);
 }
 
 #[test]

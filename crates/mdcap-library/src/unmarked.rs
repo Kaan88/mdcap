@@ -13,10 +13,11 @@
 //!   published atomically (written to a temporary file, then linked without replacing) under
 //!   the journal lock. The ordinary marker pass then claims it, so a part, a clip, both,
 //!   neither, a discard intent or a revoked export are all handled by the existing rules.
-//!   Nothing here reads, moves or deletes media. A folder with neither a part nor a clip
-//!   would be an empty take, which the marker pass deletes; since a copy or sync that makes
-//!   folders first may not have brought the media yet, such a folder is re-marked only after
-//!   [`CONFIRM_MISSING`] with nothing in it changed, counted by the same note as below.
+//!   Nothing here reads, moves or deletes media. A folder with neither a clip nor a part
+//!   holding bytes would be an empty take, which the marker pass deletes; since a copy or
+//!   sync that makes folders first may not have brought the media yet, such a folder is
+//!   re-marked only after [`CONFIRM_MISSING`] with nothing in it changed, counted by the
+//!   same note as below, and left alone as unrecoverable if it holds any other file.
 //! - No folder carries the id, the walk saw every folder, and the take's own date folders
 //!   (the days within a day of its id's time) neither changed within [`QUIET`] nor appeared
 //!   or vanished: the first such pass only notes the miss in `tmp/<id>.recording-missing`.
@@ -27,8 +28,9 @@
 //!   a folder that comes back drops the note, and a change to the take's day after the note
 //!   starts the day again. Captures on other days touch only the root and the shared year
 //!   and month folders, which are not watched, so a library in daily use still converges.
-//! - A link, placeholder, other non-ordinary entry, a name that is not Unicode, or an odd
-//!   name that could be a renamed year, month or day folder could hide the folder: left
+//! - A link, placeholder, other non-ordinary entry, a name that is not Unicode, an odd name
+//!   that could be a renamed month or day folder, or a folder beside the years that is named
+//!   like one, holds a two-digit folder or cannot be listed could hide the folder: left
 //!   alone and reported for another pass. A folder in a day whose name is not a capture
 //!   folder's ("Demo take") hides the take when its name or its `meta.txt` names the id, or
 //!   when its `meta.txt` names no id at all; one whose `meta.txt` names another take does
@@ -264,9 +266,7 @@ fn reconcile_round(
         .filter(|id| match found.folders.get(id).map(Vec::as_slice) {
             None | Some([]) => true,
             // The note also counts the wait of a folder that has no media yet.
-            Some([directory]) => {
-                !directory.join(PART_FILE).exists() && !directory.join(CLIP_FILE).exists()
-            }
+            Some([directory]) => !has_media(directory),
             Some(_) => false,
         })
         .collect();
@@ -336,16 +336,19 @@ fn settle(
     probes: &Probes<'_>,
 ) -> io::Result<Outcome> {
     match state {
-        UnmarkedState::Folder {
-            directory,
-            part,
-            clip,
-        } => {
+        UnmarkedState::Folder { directory, .. } => {
             if let Some(busy) = active(&directory, probes)? {
                 return Ok(busy.outcome());
             }
             let note = missing_note(root, id);
-            if !part && !clip {
+            if !has_media(&directory) {
+                // The marker pass deletes only a folder that holds nothing else; one that
+                // does would be journaled deleted and still kept.
+                if let Some(other) = other_entry(&directory)? {
+                    return Ok(Outcome::Unrecoverable(format!(
+                        "recording marker is missing and its folder has no recording but holds {other}"
+                    )));
+                }
                 // Re-marked, a folder with no media is an empty take, which the marker pass
                 // deletes. A copy or sync that makes folders first may not have brought the
                 // media yet: give it the same day as a folder that has not arrived.
@@ -430,6 +433,25 @@ const MISSING_WAIT: &str = "recording marker and folder are missing; a later pas
 
 fn missing_note(root: &Path, id: CaptureId) -> PathBuf {
     root.join("tmp").join(format!("{id}.{MISSING_EXTENSION}"))
+}
+
+/// Whether the folder holds a clip or a part with any bytes. An empty part, as a copy that
+/// created files first leaves, is not media yet.
+fn has_media(directory: &Path) -> bool {
+    directory.join(CLIP_FILE).exists()
+        || fs::symlink_metadata(directory.join(PART_FILE)).is_ok_and(|part| part.len() > 0)
+}
+
+/// An entry other than `meta.txt`, by name.
+fn other_entry(directory: &Path) -> io::Result<Option<String>> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name != "meta.txt" && name != PART_FILE {
+            return Ok(Some(name.to_string_lossy().into_owned()));
+        }
+    }
+    Ok(None)
 }
 
 /// The latest time of the folder or any entry in it.
@@ -605,7 +627,12 @@ fn walk(
         let child = entry.path();
         let Some(name) = name.to_str() else {
             // A name that is not Unicode can be any folder, the take's included.
-            if depth > 0 && folder_like(&child)? {
+            let hides = if depth > 0 {
+                folder_like(&child)?
+            } else {
+                may_be_year(&child, "")?
+            };
+            if hides {
                 found.complete = false;
             }
             continue;
@@ -624,12 +651,15 @@ fn walk(
         } else if crate::digits(name, if depth == 0 { 4 } else { 2 }) {
             None
         } else {
-            // A year folder renamed to "2026 (old)" may hold the take; other names beside
-            // the years (tmp, files of the library) cannot. Below a year every folder is a
-            // month or a day.
-            let renamed_year =
-                name.len() > 4 && name.get(..4).is_some_and(|year| crate::digits(year, 4));
-            if (depth > 0 || renamed_year) && folder_like(&child)? {
+            // Below a year every folder is a month or a day. Beside the years, a year folder
+            // renamed to "2026 (old)" or "archive" may hold the take; other folders of the
+            // library (tmp) hold no months.
+            let hides = if depth > 0 {
+                folder_like(&child)?
+            } else {
+                may_be_year(&child, name)?
+            };
+            if hides {
                 found.complete = false;
             }
             continue;
@@ -668,6 +698,41 @@ fn folder_like(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// Whether an entry beside the year folders may be a renamed year: a folder named like one,
+/// a link or placeholder, or a folder that holds a month-like folder or cannot be listed.
+fn may_be_year(path: &Path, name: &str) -> io::Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if crate::is_reparse_point(&metadata) {
+        return Ok(true);
+    }
+    if !metadata.is_dir() {
+        return Ok(false);
+    }
+    if name.get(..4).is_some_and(|year| crate::digits(year, 4)) {
+        return Ok(true);
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return Ok(true);
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Ok(true);
+        };
+        let month = entry
+            .file_name()
+            .to_str()
+            .is_none_or(|name| crate::digits(name, 2));
+        if month && folder_like(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Accounts for a folder in a day whose name is not a capture folder's. Its name or its
