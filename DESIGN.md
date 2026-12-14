@@ -45,7 +45,7 @@ Tray **Record** and the configured recording hotkeys open the standby recording 
 region, window and display targets. Stop from the controls, tray or recording key publishes to
 the per-user library. Completion copies the clip to Videos and opens it in the trim editor.
 The recording editor plays with sound (the output device's clock leads the picture), seeks,
-saves one kept range (`cuts.txt`) and exports MP4. The default-instance route has a laptop
+saves the kept pieces (`cuts.txt`) and exports MP4. The default-instance route has a laptop
 acceptance stage in [Live batch](docs/live-batch.md#product-recording-route).
 Unbuilt keys do nothing and unbuilt menu items are absent (see
 [Release scope](#release-scope-first-release)). The pure crates are listed under
@@ -58,7 +58,7 @@ documentation and experience. The spikes' results and what is left of them are u
 **Main window status.** The tray opens one window per library and instance. The recent strip
 opens screenshots and recordings. The screenshot viewer supports zoom, pan, fit, Copy and Save
 As PNG, and opens from the quiet thumbnail and capture Edit actions. The recording pane plays
-with sound, seeks, saves one kept range (`cuts.txt`), and exports MP4. Annotation objects remain
+with sound, seeks, saves the kept pieces (`cuts.txt`), and exports MP4. Annotation objects remain
 pending.
 
 **What the spikes changed.** The decisions below were taken on 2026-12-04 from the spike
@@ -220,7 +220,7 @@ installed one before the first release) and what mdcap does about it.
 | Automatic save to `Pictures\Screenshots` | The library keeps everything; a flat copy goes to a folder of the owner's choice |
 | Screen recording to MP4, with pause | Region, window or screen with GPU H.264, AV1 or HEVC, up to the display's rate, pause, and crash-safe files. |
 | Microphone and system sound | System sound in v1. Per-app sound is post-v1. |
-| Trim; export as GIF | Start/end trim and H.264 MP4 export in v1. Middle cuts and animated WebP are post-v1. |
+| Trim; export as GIF | Start/end trim, middle cuts and H.264 MP4 export (keyframe, no re-encode). Animated WebP is post-v1. |
 | HDR screenshots (often wrong) | HDR captured as HDR, converted to SDR by the rule in [Colour and HDR](#colour-and-hdr), original kept |
 | "Perfect screenshot" (Copilot+ PCs) | Element detection does the same job without a model |
 | Visual search with Bing, Edit in Clipchamp, Edit in Paint, Share | Left out |
@@ -781,7 +781,13 @@ proved (see [Crates](#crates)).
 ### Trim and export
 
 A small editor in the main window: the video, a timeline with a strip of frames, handles for the
-start and the end. Post-v1 adds cuts in the middle (`I` and `O` mark, `X` cuts, `Ctrl+Z` undoes).
+start and the end. Cuts in the middle: `I` and `O` still move the outer start and end;
+`Shift+I` and `Shift+O` mark the piece to cut at the picture on screen, `X` cuts it, `Shift+X`
+puts back the cut piece under the paused playhead, and `Ctrl+Z` undoes. Playback jumps over cut
+pieces. Export closes up the kept pieces without re-encoding: each starts at its preceding key
+frame, so a cut can come out shorter than marked, and pieces that meet after that are joined.
+`cuts.txt` stays `mdcap-cuts 1` for one kept piece (readable by 0.2.0) and is `mdcap-cuts 2`
+(one `keep` line a piece) for several.
 The arrows step frame by frame. The preview plays the sound, in step with the picture (owner,
 2026-12-05). **Export:**
 

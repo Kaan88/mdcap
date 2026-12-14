@@ -14,7 +14,7 @@ Streaming rule for the whole plan: no step may use `Rewrite::assemble` or `scan(
 
 ## Slim first version
 
-The first version shipped H.264. The recorder now also supports AV1 and HEVC. MP4 trim export starts at a preceding key frame and ends on a decode-safe frame boundary. Middle cuts and other export formats remain deferred.
+The first version shipped H.264. The recorder now also supports AV1 and HEVC. MP4 trim export starts at a preceding key frame and ends on a decode-safe frame boundary. Middle cuts (several kept pieces, `mdcap-cuts 2`) are built, see R27. Other export formats remain deferred.
 
 ## Steps
 
@@ -323,6 +323,7 @@ Picker integration:
 | R22 (1.5 h) | Video decode, present and seek (async MF, H.264, seek from the previous clean point, cancel by generation); missing decoder keeps the UI responsive. Works on ordinary and fragmented clips. | `mdcap-app`/`mdcap-media` | R4, R4b, R5 (scaffold), R21 | Seek forward and back; displayed PTS against an external reference. | O |
 | R23 (1 h) | Simple trim UI: start and end handles, `I`/`O`, frame stepping by real PTS, one kept range in `cuts.txt` (atomic), undo, lazy strip thumbnail. | `mdcap-app` (ui) | R22 | Trim both ends, undo, reopen: same range; VFR clip steps correctly; source hash unchanged. | S |
 | R24 (1 h) | Preview sound: MF AAC decode (no dependency on the encoder wrapper), render against the preview clock, flush on seek, mute outside the kept range. | `mdcap-app` (ui) | R22 | Scrub a flash and click clip: no stale audio, at most 20 ms. | O |
+| R27 (2 h) | Middle cuts: several kept pieces in `mdcap_model::trim` (undo, marks, restore), `cuts.txt` v2 (v1 kept for one piece), `Shift+I`/`Shift+O` mark, `X` cuts, `Shift+X` restores, playback jumps over cut pieces, the strip dims them, export joins the pieces through `cut::cut_frame_ends`. | `mdcap-model`, `mdcap-mux`, `mdcap-app` (ui) | R23, R25 | Model and file round trips; several-piece export byte-checked against the source and decoded by ffmpeg with the sound lasting the picture (Windows CI). Owner's PC: keys, playback over a cut, one real export. | S |
 | R25 (1 h) | Keyframe export: R4's index and the kept range into `cut::cut`, streamed (no whole-file buffers), preview of the actual snapped bounds, atomic publish. | `mdcap-app`, `mdcap-mux` (calls) | R4, R23 | Reopened MP4: packet hashes and A/V offset equal the kept span; original hash unchanged; a large-offset (over 4 GiB sparse) case. | S |
 
 R22 and R23 should borrow the indexed `Movie` rather than clone it: a 10-hour, 60 fps index can occupy roughly 125 MB.
@@ -352,7 +353,7 @@ Critical path: R1, R2, R3a, R5, R7, R8, R14b, R14c, R14d, R15, R16, R26 (with R5
 
 v1 omits these items that DESIGN.md or FEATURES.md list for M3; each needs the owner's acceptance:
 - Codec and Keep HDR controls in the picker and settings UI.
-- Middle cuts, exact (re-encoded) export, single-frame export and animated WebP (v1: one kept range, keyframe export).
+- Exact (re-encoded) export, single-frame export and animated WebP (v1: keyframe export; middle cuts added in R27).
 
 ## Later (deferred)
 
@@ -484,7 +485,7 @@ available. Codec-preserving trim export can still copy indexed packets.
 - Application sound picker UI and browser isolation check.
 - Preserve the AAC priming packet with edit-list timing across recording, recovery, rewrite,
   trim, export and editor playback.
-- Multi-range trim, exact export, exact audio splices, single-frame export, animated WebP.
+- Exact export, exact audio splices at middle cuts, single-frame export, animated WebP.
 - Forced CFR, rate fallback offers.
 - Compositor-drop evidence, build-22000 floor matrix, hardware power-cut tests, physical device-change test.
 - Lock/suspend policy beyond auto-pause (D4), quit-while-recording choice.
