@@ -5,6 +5,10 @@ signed in and the desktop unlocked. Close the tray instance of mdcap and wait
 for its standby and recorder children to exit. The batch refuses to start when
 it finds mdcap processes. It does not stop or restart the owner's instance.
 
+CI already runs the ignored tests that pass on GitHub's hosted runner, and can run this
+inventory there for a report; recording, WGC window capture, duplication and HDR cannot
+run there. See [ci.md](ci.md).
+
 ## Checklist
 
 - [ ] Connect AC power, leave the lid open, and keep the desktop unlocked.
@@ -317,6 +321,12 @@ A run in a profile that had no `%LOCALAPPDATA%\mdcap` folder removes the empty `
 and the folder that ordinary `mdcap-app` starts create there, and nothing else.
 
 ### Codec recording rows
+
+**H.264-only release.** The AV1, HEVC and HDR10 rows below, and
+`record::tests::live_forced_codec_fallback_records_h264_with_sound_from_the_gate` (it requests
+HEVC), are marked skipped in `scripts/live-batch-tests.csv` (the `Exclude` column) because the
+recorder now answers a request for those formats with `unsupported`. Only `audio::live_codec_h264`
+runs. Remove the `Exclude` entries when the codecs return.
 
 | Exact test | Hardware | Evidence |
 |---|---|---|

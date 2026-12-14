@@ -724,6 +724,18 @@ fn parse_ids(bytes: &[u8], deadline: Option<Instant>) -> io::Result<JournalIds> 
     Ok(ids)
 }
 
+/// Journaled recordings that are neither finished nor deleted. The caller holds the journal
+/// lock.
+pub(crate) fn unfinished_ids(root: &Path, deadline: Option<Instant>) -> io::Result<Vec<CaptureId>> {
+    let ids = read_ids(root, deadline)?;
+    Ok(ids
+        .recordings
+        .keys()
+        .copied()
+        .filter(|&id| ids.state(id) == RecordingState::Unfinished)
+        .collect())
+}
+
 /// The caller holds the journal lock.
 pub(crate) fn recording_state(
     root: &Path,
@@ -911,15 +923,14 @@ mod tests {
     const WATCHDOG: Duration = Duration::from_secs(60);
 
     fn test_root(label: &str) -> PathBuf {
-        std::env::temp_dir()
-            .join(format!(
-                "test-rec-{label}-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ))
+        std::env::temp_dir().join(format!(
+            "test-rec-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
     }
 
     fn fields() -> Fields {
@@ -1155,12 +1166,16 @@ mod tests {
     impl ReservationGate {
         fn while_locked(&self) -> io::Result<()> {
             self.holding.send(()).map_err(io::Error::other)?;
-            self.contended.recv_timeout(WATCHDOG).map_err(io::Error::other)
+            self.contended
+                .recv_timeout(WATCHDOG)
+                .map_err(io::Error::other)
         }
 
         fn after_unlock(&self) -> io::Result<()> {
             self.unlocked.send(()).map_err(io::Error::other)?;
-            self.completed.recv_timeout(WATCHDOG).map_err(io::Error::other)
+            self.completed
+                .recv_timeout(WATCHDOG)
+                .map_err(io::Error::other)
         }
     }
 
@@ -1174,9 +1189,16 @@ mod tests {
             let (retrying, contended) = mpsc::channel();
             let (unlocked, outside_lock) = mpsc::channel();
             let (stored, completed) = mpsc::channel();
-            let gate = ReservationGate { holding, contended, unlocked, completed };
-            let holder = scope.spawn(move || test_deadline_clock::with_clock(|_| hold_first(&gate)));
-            held.recv_timeout(WATCHDOG).expect("holder did not reach the locked checkpoint");
+            let gate = ReservationGate {
+                holding,
+                contended,
+                unlocked,
+                completed,
+            };
+            let holder =
+                scope.spawn(move || test_deadline_clock::with_clock(|_| hold_first(&gate)));
+            held.recv_timeout(WATCHDOG)
+                .expect("holder did not reach the locked checkpoint");
             let contended = std::rc::Rc::new(std::cell::Cell::new(false));
             let saw_contention = contended.clone();
             let contender = test_deadline_clock::with_lock_retry(

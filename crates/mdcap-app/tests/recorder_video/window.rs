@@ -110,10 +110,17 @@ impl TestWindow {
             .env("MDCAP_TEST_MINIMIZE_HWND", self.handle.to_string())
             .output()
             .unwrap();
-        assert!(helper.status.success(), "{}", String::from_utf8_lossy(&helper.stdout));
+        assert!(
+            helper.status.success(),
+            "{}",
+            String::from_utf8_lossy(&helper.stdout)
+        );
         let deadline = Instant::now() + TIMEOUT;
         while !unsafe { IsIconic(self.hwnd()) }.as_bool() {
-            assert!(Instant::now() < deadline, "cross-process minimize did not take effect");
+            assert!(
+                Instant::now() < deadline,
+                "cross-process minimize did not take effect"
+            );
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -399,11 +406,14 @@ fn check_window_unavailable_before_accept(unavailable: SHOW_WINDOW_CMD, restore:
     let mut recorder = Recorder::spawn_logged();
     let selection = window.arm(&mut recorder);
     window.show(unavailable);
-    recorder.accept_with(selection, Options {
-        sound: mdcap_model::recording::Sound::System,
-        countdown: false,
-        ..Options::default()
-    });
+    recorder.accept_with(
+        selection,
+        Options {
+            sound: mdcap_model::recording::Sound::System,
+            countdown: false,
+            ..Options::default()
+        },
+    );
     let paused = recorder.until(|s| s.phase == Phase::Paused);
     assert_eq!(paused.reason, Some(Reason::TargetMinimized));
     assert_eq!(paused.elapsed_100ns, 0);
@@ -418,16 +428,14 @@ fn check_window_unavailable_before_accept(unavailable: SHOW_WINDOW_CMD, restore:
     let log = recorder.log();
     assert!(!log.contains(AUDIO_PREPARED), "{log}");
     desire(&mut recorder, selection, DesiredState::Running);
-    let running = recorder.until(|s| {
-        s.phase == Phase::Running && s.durable.fragments > 0 && s.sound_level.is_some()
-    });
+    let running = recorder
+        .until(|s| s.phase == Phase::Running && s.durable.fragments > 0 && s.sound_level.is_some());
     let log = recorder.log();
     assert!(log.contains(AUDIO_PREPARED), "{log}");
     assert_eq!(running.reason, None);
     window.show(SW_HIDE);
-    let paused = recorder.until(|s| {
-        s.phase == Phase::Paused && s.durable.end_100ns > running.durable.end_100ns
-    });
+    let paused = recorder
+        .until(|s| s.phase == Phase::Paused && s.durable.end_100ns > running.durable.end_100ns);
     assert_eq!(paused.reason, Some(Reason::TargetMinimized));
     drop(window);
     let done = recorder.until(|s| s.phase == Phase::Finished);
@@ -439,7 +447,11 @@ fn check_window_unavailable_before_accept(unavailable: SHOW_WINDOW_CMD, restore:
         movie.video().unwrap().end_100ns() as u64,
         done.durable.end_100ns
     );
-    let sound = movie.tracks.iter().find(|track| track.kind == mdcap_mux::movie::Kind::Audio).unwrap();
+    let sound = movie
+        .tracks
+        .iter()
+        .find(|track| track.kind == mdcap_mux::movie::Kind::Audio)
+        .unwrap();
     assert_eq!(sound.end_100ns() as u64, done.durable.end_100ns);
     recorder.disconnect_and_wait();
 }
@@ -472,12 +484,12 @@ fn live_window_dwm_cloak_auto_pauses_and_waits_for_resume() {
         // SAFETY: DWM reads one BOOL and the test owns this live window.
         unsafe {
             DwmSetWindowAttribute(window.hwnd(), DWMWA_CLOAK, (&value as *const u32).cast(), 4)
-        }.unwrap();
+        }
+        .unwrap();
     };
     cloak(1);
-    let paused = recorder.until(|s| {
-        s.phase == Phase::Paused && s.durable.end_100ns > before.durable.end_100ns
-    });
+    let paused = recorder
+        .until(|s| s.phase == Phase::Paused && s.durable.end_100ns > before.durable.end_100ns);
     assert_eq!(paused.reason, Some(Reason::TargetMinimized));
     cloak(0);
     thread::sleep(Duration::from_secs(1));

@@ -28,3 +28,4 @@ pub mod revision;
 pub mod select;
 pub mod settings;
 pub mod snap;
+pub mod trim;

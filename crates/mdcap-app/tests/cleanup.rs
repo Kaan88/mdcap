@@ -149,6 +149,7 @@ fn dir_is(path: &Path) -> bool {
 }
 
 #[test]
+#[ignore = "the clean role is unavailable in the first release; see DESIGN.md Release scope"]
 fn settings_that_leave_any_doubt_delete_nothing() {
     let fixture = Fixture::new("settings");
     fixture.trust_clock();
@@ -170,6 +171,7 @@ fn settings_that_leave_any_doubt_delete_nothing() {
 }
 
 #[test]
+#[ignore = "the clean role is unavailable in the first release; see DESIGN.md Release scope"]
 fn the_first_pass_waits_without_failing_and_a_trusted_clock_lets_the_next_one_work() {
     let fixture = Fixture::new("clock");
     // Expected states succeed: the first pass, and a baseline that has not held yet.
@@ -197,6 +199,7 @@ fn the_first_pass_waits_without_failing_and_a_trusted_clock_lets_the_next_one_wo
 }
 
 #[test]
+#[ignore = "the clean role is unavailable in the first release; see DESIGN.md Release scope"]
 fn a_wrong_clock_fails_visibly_and_confirm_clock_is_the_way_out() {
     let fixture = Fixture::new("confirm");
     // The last cleanup trusted a time a year from now: the clock is behind it.
@@ -241,6 +244,7 @@ fn a_wrong_clock_fails_visibly_and_confirm_clock_is_the_way_out() {
 }
 
 #[test]
+#[ignore = "the clean role is unavailable in the first release; see DESIGN.md Release scope"]
 fn the_cleaner_yields_to_a_real_foreground_role_and_to_an_announced_one() {
     let fixture = Fixture::new("yield");
     fixture.trust_clock();
@@ -278,6 +282,7 @@ fn the_cleaner_yields_to_a_real_foreground_role_and_to_an_announced_one() {
 }
 
 #[test]
+#[ignore = "the clean role is unavailable in the first release; see DESIGN.md Release scope"]
 fn the_cleaner_neither_waits_for_nor_takes_the_settings_lock() {
     let fixture = Fixture::new("settings-lock");
     fixture.trust_clock();
@@ -305,4 +310,24 @@ fn the_cleaner_neither_waits_for_nor_takes_the_settings_lock() {
         );
         assert!(!dir_is(&fixture.folders[0]));
     });
+}
+
+#[test]
+fn the_clean_role_is_unavailable_and_leaves_an_old_library_untouched() {
+    let fixture = Fixture::new("unavailable");
+    fixture.trust_clock();
+    for args in [&["clean"][..], &["clean", "--confirm-clock"]] {
+        let mut command = fixture.role(args);
+        let output = command
+            .arg("--library")
+            .arg(&fixture.root)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(mdcap_proto::exit::FAILED));
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("cleanup is not available in this version")
+        );
+    }
+    assert!(fixture.untouched());
 }

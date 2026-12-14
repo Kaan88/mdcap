@@ -35,7 +35,6 @@ pub fn default_folder() -> io::Result<PathBuf> {
     }
 }
 
-
 /// The name of a recording's flat copy, without its extension: the default template filled
 /// from the recording's time and source, as the screenshot copy is named.
 pub fn recording_export_stem(capture: &journal::Capture) -> io::Result<String> {
@@ -101,7 +100,11 @@ mod tests {
 
     #[test]
     fn a_recording_is_named_by_the_screenshots_template() {
-        let mut capture = journal::Capture::new(CaptureId::new(1, 0), 1_765_000_000_000, CaptureKind::Recording);
+        let mut capture = journal::Capture::new(
+            CaptureId::new(1, 0),
+            1_765_000_000_000,
+            CaptureKind::Recording,
+        );
         capture.app = String::from("Edge");
         assert_eq!(
             recording_export_stem(&capture).unwrap(),
@@ -110,7 +113,13 @@ mod tests {
         // A recording with no known source still gets a plain, valid name.
         capture.app.clear();
         let stem = recording_export_stem(&capture).unwrap();
-        assert_eq!(stem, names::render(crate::TEMPLATE, &local_fields(capture.time_ms).unwrap()));
-        assert!(!stem.is_empty() && !stem.contains([':', '/', '\\']), "{stem}");
+        assert_eq!(
+            stem,
+            names::render(crate::TEMPLATE, &local_fields(capture.time_ms).unwrap())
+        );
+        assert!(
+            !stem.is_empty() && !stem.contains([':', '/', '\\']),
+            "{stem}"
+        );
     }
 }

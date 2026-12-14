@@ -12,6 +12,7 @@ function Assert-MdcapReleaseImports([string]$Name, [string[]]$Dlls) {
         $allowed += @(
             'api-ms-win-core-winrt-error-l1-1-0.dll', 'api-ms-win-core-winrt-l1-1-0.dll',
             'api-ms-win-shcore-scaling-l1-1-1.dll', 'bcryptprimitives.dll', 'combase.dll',
+            'comctl32.dll', 'comdlg32.dll', 'mmdevapi.dll',
             'd3d11.dll', 'd3dcompiler_47.dll', 'dwmapi.dll', 'dwrite.dll', 'dxgi.dll',
             'gdi32.dll', 'imm32.dll', 'mfplat.dll', 'ole32.dll', 'powrprof.dll',
             'propsys.dll', 'psapi.dll', 'uxtheme.dll'

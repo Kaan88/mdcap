@@ -116,7 +116,9 @@ fn parse(args: Vec<OsString>) -> Result<Options, String> {
         match flag.to_str() {
             Some("--library") => options.library = Some(value()?.into()),
             Some("--folder") => options.folder = Some(value()?.into()),
-            Some("--mode") => options.mode = Some(Mode::parse(&value()?.to_string_lossy())?),
+            Some("--mode") => {
+                options.mode = Some(Mode::parse_available(&value()?.to_string_lossy())?)
+            }
             Some("--after") => options.after = Some(After::parse(&value()?.to_string_lossy())?),
             Some("--script") => options.script = Some(value()?.into()),
             Some("--recorder-instance") => {
@@ -2083,15 +2085,18 @@ fn paint(
     let annotation = live.accepts_key_preview();
     let bar = toolbar(aim, quiet || live.transparent(), annotation);
     let label_display = selected.or(proposed).and_then(|r| aim.control_display(r));
-    let hint = aim.hint.map(|hint| match hint {
-        "No previous region"
-        | "Live capture unavailable"
-        | "Confirm again when the live frame is frozen"
-        | "The display was repainted. Confirm again"
-        | "Sharing is blocked: the display could not be repainted"
-        | "Colour copy failed"
-        | "Colour copied" => hint,
-        _ => "Not built yet",
+    // Any other hint shows nothing: the overlay never says "Not built yet".
+    let hint = aim.hint.filter(|hint| {
+        matches!(
+            *hint,
+            "No previous region"
+                | "Live capture unavailable"
+                | "Confirm again when the live frame is frozen"
+                | "The display was repainted. Confirm again"
+                | "Sharing is blocked: the display could not be repainted"
+                | "Colour copy failed"
+                | "Colour copied"
+        )
     });
     let mut sprites: Vec<_> = aim
         .displays
@@ -4053,6 +4058,20 @@ mod tests {
         });
         assert_eq!(waited, Err("the message loop ended"));
         assert!(worker.is_finished() && pumped >= 3);
+    }
+
+    #[test]
+    fn the_child_refuses_delay_and_preset_modes_and_reads_the_others() {
+        let args = |mode: &str| vec![OsString::from("--mode"), OsString::from(mode)];
+        for refused in ["delay:5", "preset:x"] {
+            assert!(
+                parse(args(refused))
+                    .err()
+                    .is_some_and(|e| e.contains("not available in this version")),
+                "{refused}"
+            );
+        }
+        assert_eq!(parse(args("select")).unwrap().mode, Some(Mode::Select));
     }
 
     #[test]

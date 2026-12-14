@@ -103,7 +103,11 @@ fn begin_starts_the_first_child_with_a_new_id_and_nothing_else() {
 fn a_hotkey_with_a_ready_child_sends_first_and_logs_after() {
     let mut m = ready_machine();
     let out = m.step(Event::Hotkey(shot(777)), 100);
-    assert_eq!(out[0], Action::Send(1, shot(777)), "the send comes before any log line");
+    assert_eq!(
+        out[0],
+        Action::Send(1, shot(777)),
+        "the send comes before any log line"
+    );
     assert!(starts(&out).is_empty());
     assert_eq!(m.word(), "busy");
 }
@@ -152,7 +156,10 @@ fn diagnostic_details_are_logged_without_marking_the_pick_failed() {
     let mut m = busy_machine();
     let child = cur(&m);
     let out = m.step(Event::Diagnostic(child, "recorder detail".into()), 120);
-    assert!(out.iter().any(|action| matches!(action, Action::Log(text) if text.contains("recorder detail"))));
+    assert!(
+        out.iter()
+            .any(|action| matches!(action, Action::Log(text) if text.contains("recorder detail")))
+    );
     assert_eq!(m.word(), "busy");
     assert_eq!(m.failures(), 0);
 }
@@ -184,7 +191,11 @@ fn a_lingering_child_is_killed_ten_seconds_after_done_and_not_before() {
     let out = m.step(Event::Tick, 150 + LINGER_MS);
     assert_eq!(kills(&out), vec![1]);
     assert!(m.lingering().is_empty());
-    assert_eq!(m.deadline(), None, "only a ready child is left: no time limit");
+    assert_eq!(
+        m.deadline(),
+        None,
+        "only a ready child is left: no time limit"
+    );
     assert_eq!(m.current(), Some(2), "the new standby child is untouched");
 }
 
@@ -204,7 +215,10 @@ fn a_hotkey_between_shot_and_done_is_ignored_and_logged() {
     let mut m = busy_machine();
     let out = m.step(Event::Hotkey(shot(2)), 120);
     assert!(sends(&out).is_empty() && starts(&out).is_empty());
-    assert!(out.iter().any(|a| matches!(a, Action::Log(t) if t.contains("in progress"))));
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::Log(t) if t.contains("in progress")))
+    );
     visible(&mut m, 130);
     let out = m.step(Event::Hotkey(shot(3)), 140);
     assert!(sends(&out).is_empty() && starts(&out).is_empty());
@@ -258,7 +272,10 @@ fn never_more_than_one_capture_waits() {
     m.step(Event::Begin, 0);
     m.step(Event::Hotkey(shot(1)), 1);
     let out = m.step(Event::Hotkey(shot(2)), 2);
-    assert!(out.iter().any(|a| matches!(a, Action::Log(t) if t.contains("ignored"))));
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::Log(t) if t.contains("ignored")))
+    );
     assert_eq!(sends(&ready(&mut m, 3)), vec![shot(1)]);
 }
 
@@ -377,8 +394,22 @@ fn a_ready_child_serving_a_key_forgets_earlier_failures() {
     assert_eq!(m.failures(), 0);
     // Days later an isolated death counts as the first again.
     let c = cur(&m);
-    m.step(Event::Visible { child: c, pixels_ms: 1, visible_ms: 2 }, 40);
-    m.step(Event::Done { child: c, id: String::from("i"), outcome: Outcome::Copied }, 50);
+    m.step(
+        Event::Visible {
+            child: c,
+            pixels_ms: 1,
+            visible_ms: 2,
+        },
+        40,
+    );
+    m.step(
+        Event::Done {
+            child: c,
+            id: String::from("i"),
+            outcome: Outcome::Copied,
+        },
+        50,
+    );
     ready(&mut m, 60);
     exited(&mut m, 9, 100_000_000);
     assert_eq!(m.failures(), 1);
@@ -400,10 +431,19 @@ fn a_start_that_fails_counts_and_the_third_drops_the_waiting_capture() {
     m.step(Event::Hotkey(shot(8)), 1);
     m.step(Event::StartFailed(cur(&m), String::from("no file")), 2);
     m.step(Event::StartFailed(cur(&m), String::from("no file")), 3);
-    assert!(matches!(m.phase(), Phase::Waiting { pending: Some(_), .. }));
+    assert!(matches!(
+        m.phase(),
+        Phase::Waiting {
+            pending: Some(_),
+            ..
+        }
+    ));
     m.step(Event::Tick, 5_000);
     let out = m.step(Event::StartFailed(cur(&m), String::from("no file")), 5_001);
-    assert!(out.iter().any(|a| matches!(a, Action::Log(t) if t.contains("dropped"))));
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::Log(t) if t.contains("dropped")))
+    );
     assert_eq!(m.phase(), &Phase::Stopped);
 }
 
@@ -416,8 +456,14 @@ fn done_with_editor_or_pin_starts_the_role_with_its_arguments() {
     m.step(Event::Hotkey(shot(2)), 170);
     let out = done(&mut m, Outcome::Pinned, 180);
     assert!(out.contains(&Action::StartRole(Role::Pin(String::from("x")))));
-    assert_eq!(Role::Editor(String::from("a")).args(), vec!["ui", "--open", "a"]);
-    assert_eq!(Role::Pin(String::from("b")).args(), vec!["pin", "--add", "b"]);
+    assert_eq!(
+        Role::Editor(String::from("a")).args(),
+        vec!["ui", "--open", "a"]
+    );
+    assert_eq!(
+        Role::Pin(String::from("b")).args(),
+        vec!["pin", "--add", "b"]
+    );
     ready(&mut m, 190);
     m.step(Event::Hotkey(shot(3)), 200);
     let out = done(&mut m, Outcome::Copied, 210);
@@ -458,8 +504,16 @@ fn events_from_unknown_children_are_logged_and_change_nothing() {
     for event in [
         Event::Ready(99),
         Event::Exited(99, 0),
-        Event::Visible { child: 99, pixels_ms: 1, visible_ms: 2 },
-        Event::Done { child: 99, id: String::from("i"), outcome: Outcome::Copied },
+        Event::Visible {
+            child: 99,
+            pixels_ms: 1,
+            visible_ms: 2,
+        },
+        Event::Done {
+            child: 99,
+            id: String::from("i"),
+            outcome: Outcome::Copied,
+        },
         Event::WriteFailed(99, String::new()),
     ] {
         let out = m.step(event.clone(), 50);
@@ -522,7 +576,11 @@ fn random_runs_against_a_simulated_edge_keep_every_rule() {
                         alive.remove(c);
                     }
                     Action::Send(c, s) => {
-                        assert_eq!(m.current(), Some(*c), "seed {seed}: sent to a non-current child");
+                        assert_eq!(
+                            m.current(),
+                            Some(*c),
+                            "seed {seed}: sent to a non-current child"
+                        );
                         assert!(alive.contains_key(c), "seed {seed}: sent to a dead child");
                         assert!(s.qpc <= hotkeys);
                     }
@@ -531,16 +589,25 @@ fn random_runs_against_a_simulated_edge_keep_every_rule() {
             }
             // Invariants after every step.
             if let Some(c) = m.current() {
-                assert!(alive.contains_key(&c), "seed {seed}: current child {c} not alive");
+                assert!(
+                    alive.contains_key(&c),
+                    "seed {seed}: current child {c} not alive"
+                );
             }
             let lingering = m.lingering().len();
             let current = usize::from(m.has_child());
             if m.word() != "quitting" {
-                assert!(alive.len() <= current + lingering, "seed {seed}: untracked child");
+                assert!(
+                    alive.len() <= current + lingering,
+                    "seed {seed}: untracked child"
+                );
             }
             // While quitting, the job object ends lingering children, not a tick.
             for &(_, done) in m.lingering().iter().filter(|_| m.word() != "quitting") {
-                assert!(now < done + LINGER_MS + 3_000, "seed {seed}: a child lingered too long");
+                assert!(
+                    now < done + LINGER_MS + 3_000,
+                    "seed {seed}: a child lingered too long"
+                );
             }
             assert!(m.failures() <= MAX_FAILURES);
             if m.word() == "stopped" {
@@ -555,8 +622,16 @@ fn random_runs_against_a_simulated_edge_keep_every_rule() {
                     Event::Hotkey(shot(hotkeys))
                 }
                 (1, Some(c)) => Event::Ready(c),
-                (2, Some(c)) => Event::Visible { child: c, pixels_ms: 1, visible_ms: 2 },
-                (3, Some(c)) => Event::Done { child: c, id: String::from("i"), outcome: Outcome::Copied },
+                (2, Some(c)) => Event::Visible {
+                    child: c,
+                    pixels_ms: 1,
+                    visible_ms: 2,
+                },
+                (3, Some(c)) => Event::Done {
+                    child: c,
+                    id: String::from("i"),
+                    outcome: Outcome::Copied,
+                },
                 (4, Some(c)) => {
                     alive.remove(&c);
                     Event::Exited(c, (rng.next() % 3) as u32)

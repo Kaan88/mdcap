@@ -8,6 +8,29 @@ the [markdown-shared-rs](https://github.com/Kaan88/markdown-shared-rs) toolkit (
 this document adds beyond those choices were accepted as a whole on 2026-12-04; what was not
 selected is under [Future, maybe](#future-maybe) and is not designed here.
 
+### Release scope (first release)
+
+The first release is screenshots as they work today plus basic H.264 recording. What is built
+but not offered stays in the code for later releases; only the way in is closed, so nothing a
+user can reach fails or says "Not built yet":
+
+- Delayed capture: no "Capture after 5 seconds" tray item; `delay:N` and `preset:Name` are
+  refused as modes in `keys.txt` (the row is reported as not registered, like any bad row) and
+  in `--capture`.
+- Screenshot overlay: the keys of unbuilt tools (O, A, E, D, H, N, B, G, M, U, I, K, Delete,
+  Ctrl+Shift+S, Ctrl+P, Ctrl+T, Ctrl+A, Ctrl+Z, Ctrl+Y, Shift+A, Shift+F, Shift+I, Shift+X) are
+  still swallowed but do nothing; S, P, R and T do nothing there and are the recording picker's
+  sound, pointer, rate and countdown keys. Typing a size still works; a first `x` is ignored.
+- Recording is H.264 without HDR. `record-choices.txt` entries for AV1, HEVC or Keep HDR load
+  as H.264 / off, and the recorder's wire parser answers a request for them with
+  `unsupported`. Existing HEVC and AV1 clips still play and recover.
+- `mdcap-app pin` prints "pin is not available in this version" and exits 1; no capture ends
+  as pinned.
+- `mdcap-app clean` prints "cleanup is not available in this version" and exits 1 without opening
+  the library: the first release deletes no capture, on its own or on command. `delay:` and
+  `preset:` are also refused in the resident's `capture` request and in the screenshot child's
+  `--mode`.
+
 **M1 snapshot, draft 3, 2026-12-04. The spikes have been run, and M1 is
 built and works end to end:** the tray program `mdcap.exe` (icon, native menu, hotkeys, the
 standby child) and the `mdcap-app shot` capture child (GDI copy on the key, frozen overlay,
@@ -21,10 +44,10 @@ Tray **Record** and the configured recording hotkeys open the standby recording 
 region, window and display targets. Stop from the controls, tray or recording key publishes to
 the per-user library. Completion copies the clip to Videos and opens it in the trim editor.
 The recording editor plays with sound (the output device's clock leads the picture), seeks,
-saves one kept range (`cuts.txt`) and exports MP4. The default-instance route has a laptop
+saves the kept pieces (`cuts.txt`) and exports MP4. The default-instance route has a laptop
 acceptance stage in [Live batch](docs/live-batch.md#product-recording-route).
-Unbuilt keys and menu items say
-"not built yet". The pure crates are listed under
+Unbuilt keys do nothing and unbuilt menu items are absent (see
+[Release scope](#release-scope-first-release)). The pure crates are listed under
 [Crates](#crates). Statements about how Windows behaves that the
 spikes measured on the owner's PC say so and give the number; the others are still from
 documentation and experience. The spikes' results and what is left of them are under
@@ -36,7 +59,7 @@ opens screenshots and recordings. The screenshot editor supports zoom, pan, fit,
 tools, crop, an eyedropper, Copy, Save As PNG, and file handoff. It opens from the quiet thumbnail
 and capture Edit actions. Objects reopen from their committed revision. An uncertain selection,
 base or annotation revision cannot be shared. The recording pane plays with sound, seeks, saves
-one kept range (`cuts.txt`), and exports MP4. Native annotation checks are in the laptop batch.
+the kept pieces (`cuts.txt`), and exports MP4. Native annotation checks are in the laptop batch.
 
 **What the spikes changed.** The decisions below were taken on 2026-12-04 from the spike
 measurements; each is the owner's to overturn, and each says what it costs where it is described.
@@ -197,7 +220,7 @@ installed one before the first release) and what mdcap does about it.
 | Automatic save to `Pictures\Screenshots` | The library keeps everything; a flat copy goes to a folder of the owner's choice |
 | Screen recording to MP4, with pause | Region, window or screen with GPU H.264, AV1 or HEVC, up to the display's rate, pause, and crash-safe files. |
 | Microphone and system sound | System sound in v1. Per-app sound is post-v1. |
-| Trim; export as GIF | Start/end trim and H.264 MP4 export in v1. Middle cuts and animated WebP are post-v1. |
+| Trim; export as GIF | Start/end trim, middle cuts and H.264 MP4 export (keyframe, no re-encode). Animated WebP is post-v1. |
 | HDR screenshots (often wrong) | HDR captured as HDR, converted to SDR by the rule in [Colour and HDR](#colour-and-hdr), original kept |
 | "Perfect screenshot" (Copilot+ PCs) | Element detection does the same job without a model |
 | Visual search with Bing, Edit in Clipchamp, Edit in Paint, Share | Left out |
@@ -817,7 +840,8 @@ The recording is written as fragmented MP4: a header, then self-contained pieces
 second, each flushed when complete. If mdcap, the encoder or the PC dies, everything up to the
 last piece plays. On a normal stop the file is rewritten once into an ordinary MP4 with its index
 at the front (quick, no re-encoding), which is what uploads and players prefer. At the next start
-mdcap finds any unfinished recording and offers it. Measured in S4: a recording killed 6.35
+mdcap finds any unfinished recording and offers it, also one whose `tmp` marker was lost, once
+the recorder that started it has exited and its folder has been quiet for a minute. Measured in S4: a recording killed 6.35
 seconds in played through 6.000 s for all three codecs, with no repair needed.
 
 Live finish after a write failure publishes only the acknowledged prefix. After a crash,
@@ -838,7 +862,13 @@ proved (see [Crates](#crates)).
 ### Trim and export
 
 A small editor in the main window: the video, a timeline with a strip of frames, handles for the
-start and the end. Post-v1 adds cuts in the middle (`I` and `O` mark, `X` cuts, `Ctrl+Z` undoes).
+start and the end. Cuts in the middle: `I` and `O` still move the outer start and end;
+`Shift+I` and `Shift+O` mark the piece to cut at the picture on screen, `X` cuts it, `Shift+X`
+puts back the cut piece under the paused playhead, and `Ctrl+Z` undoes. Playback jumps over cut
+pieces. Export closes up the kept pieces without re-encoding: each starts at its preceding key
+frame, so a cut can come out shorter than marked, and pieces that meet after that are joined.
+`cuts.txt` stays `mdcap-cuts 1` for one kept piece (readable by 0.2.0) and is `mdcap-cuts 2`
+(one `keep` line a piece) for several.
 The arrows step frame by frame. The preview plays the sound, in step with the picture (owner,
 2026-12-05). **Export:**
 

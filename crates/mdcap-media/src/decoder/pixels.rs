@@ -157,7 +157,10 @@ impl Converter {
         // the worker created, which is protected for use from more than one thread.
         unsafe {
             let mut resource: Option<ID3D11Texture2D> = None;
-            surface.GetResource(&ID3D11Texture2D::IID, std::ptr::from_mut(&mut resource).cast())?;
+            surface.GetResource(
+                &ID3D11Texture2D::IID,
+                std::ptr::from_mut(&mut resource).cast(),
+            )?;
             let resource = resource.ok_or_else(|| Error::from_hresult(E_FAIL))?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             resource.GetDesc(&mut desc);
@@ -170,15 +173,12 @@ impl Converter {
             {
                 self.gpu = Some(gpu::Gpu::new(device, geometry)?);
             }
-            self.gpu
-                .as_ref()
-                .expect("created or found above")
-                .convert(
-                    &resource,
-                    surface.GetSubresourceIndex()?,
-                    desc.MipLevels,
-                    bgra,
-                )?;
+            self.gpu.as_ref().expect("created or found above").convert(
+                &resource,
+                surface.GetSubresourceIndex()?,
+                desc.MipLevels,
+                bgra,
+            )?;
             Ok(())
         }
     }
@@ -323,11 +323,13 @@ impl Resize {
         bgra: &mut Vec<u8>,
         current: &impl Fn() -> bool,
     ) -> std::result::Result<(), PictureError> {
-        let Some(geometry @ Geometry {
-            raster: (w, h),
-            size: (width, height),
-            ..
-        }) = self.key
+        let Some(
+            geometry @ Geometry {
+                raster: (w, h),
+                size: (width, height),
+                ..
+            },
+        ) = self.key
         else {
             return Err(PictureError::InvalidRaster);
         };
@@ -357,7 +359,9 @@ impl Resize {
             let (uw, uh) = (cw.div_ceil(sx) * 2, ch.div_ceil(sy));
             self.filtered.resize(yw * yh + uw * uh, 0);
             let (y, uv) = self.filtered.split_at_mut(yw * yh);
-            box_filter(luma, y, w as usize, h as usize, stride, yw, sx, sy, 1, current)?;
+            box_filter(
+                luma, y, w as usize, h as usize, stride, yw, sx, sy, 1, current,
+            )?;
             box_filter(chroma, uv, cw, ch, stride, uw, sx, sy, 2, current)?;
             (&*y, &*uv, yw, uw)
         };
@@ -449,7 +453,8 @@ fn box_filter(
             let last = ((x + 1) * sx - 1).min(w - 1) * channels;
             for (c, out) in block.iter_mut().enumerate() {
                 let (a, b) = (first + c, last + c);
-                *out = ((u16::from(lines[a]) + u16::from(lines[b])
+                *out = ((u16::from(lines[a])
+                    + u16::from(lines[b])
                     + u16::from(next[a])
                     + u16::from(next[b])
                     + 2)
@@ -514,7 +519,17 @@ mod tests {
         let mut resize = Resize::default();
         // The whole 4 by 4 raster to 2 by 2: every output pixel is one averaged block.
         // Luma blocks are 94, 32, 32 and 16; chroma averages to 122 and 156.
-        let picture = convert(&mut resize, Crop { width: 4, height: 4, ..APERTURE }, (2, 2), &BYTES, 6);
+        let picture = convert(
+            &mut resize,
+            Crop {
+                width: 4,
+                height: 4,
+                ..APERTURE
+            },
+            (2, 2),
+            &BYTES,
+            6,
+        );
         assert_eq!(picture[0], [78, 77, 141, 255]);
         assert_eq!(picture[1], [6, 5, 69, 255]);
         assert_eq!(picture[2], [6, 5, 69, 255]);
@@ -525,11 +540,19 @@ mod tests {
         let mut flat = [128u8; 36];
         flat[..24].fill(100);
         for size in [(2, 2), (3, 3), (2, 4), (4, 2), (1, 1), (1, 2), (2, 1)] {
-            let picture = convert(&mut resize, Crop { width: 4, height: 4, ..APERTURE }, size, &flat, 6);
+            let picture = convert(
+                &mut resize,
+                Crop {
+                    width: 4,
+                    height: 4,
+                    ..APERTURE
+                },
+                size,
+                &flat,
+                6,
+            );
             assert!(
-                picture
-                    .iter()
-                    .all(|px| px[..3] == [98, 98, 98]),
+                picture.iter().all(|px| px[..3] == [98, 98, 98]),
                 "{size:?}: {picture:?}"
             );
         }
@@ -560,26 +583,60 @@ mod tests {
         for size in [(5, 3), (2, 2), (1, 1), (2, 1), (1, 2), (3, 1), (2, 3)] {
             let mut picture = Vec::new();
             resize
-                .prepare(Crop { x: 1, y: 1, width: 3, height: 1 }, (5, 3), size)
+                .prepare(
+                    Crop {
+                        x: 1,
+                        y: 1,
+                        width: 3,
+                        height: 1,
+                    },
+                    (5, 3),
+                    size,
+                )
                 .unwrap();
-            resize
-                .convert(&bytes, 8, &mut picture, &|| true)
-                .unwrap();
+            resize.convert(&bytes, 8, &mut picture, &|| true).unwrap();
             assert_eq!(picture.len(), size.0 as usize * size.1 as usize * 4);
         }
         // A stride too narrow for the chroma line is refused, as is an aperture outside.
         let mut picture = Vec::new();
-        resize.prepare(Crop { width: 4, height: 4, ..APERTURE }, (4, 4), (2, 2)).unwrap();
+        resize
+            .prepare(
+                Crop {
+                    width: 4,
+                    height: 4,
+                    ..APERTURE
+                },
+                (4, 4),
+                (2, 2),
+            )
+            .unwrap();
         assert!(matches!(
             resize.convert(&BYTES, 3, &mut picture, &|| true),
             Err(PictureError::InvalidRaster)
         ));
         assert!(matches!(
-            resize.prepare(Crop { x: 2, width: 4, height: 4, ..APERTURE }, (4, 4), (2, 2)),
+            resize.prepare(
+                Crop {
+                    x: 2,
+                    width: 4,
+                    height: 4,
+                    ..APERTURE
+                },
+                (4, 4),
+                (2, 2)
+            ),
             Err(PictureError::InvalidRaster)
         ));
         assert!(matches!(
-            resize.prepare(Crop { width: 4, height: 4, ..APERTURE }, (4, 4), (0, 2)),
+            resize.prepare(
+                Crop {
+                    width: 4,
+                    height: 4,
+                    ..APERTURE
+                },
+                (4, 4),
+                (0, 2)
+            ),
             Err(PictureError::InvalidRaster)
         ));
     }
@@ -607,7 +664,16 @@ mod tests {
             height: 9,
         };
         let mut resize = Resize::default();
-        for size in [(17, 9), (9, 5), (5, 3), (2, 1), (17, 5), (4, 3), (6, 2), (1, 1)] {
+        for size in [
+            (17, 9),
+            (9, 5),
+            (5, 3),
+            (2, 1),
+            (17, 5),
+            (4, 3),
+            (6, 2),
+            (1, 1),
+        ] {
             let mut picture = Vec::new();
             resize.prepare(crop, (w, h), size).unwrap();
             resize
@@ -704,8 +770,7 @@ mod tests {
             ((i as f64 + 0.5) * f64::from(visible) / f64::from(size) - 0.5)
                 .clamp(0., f64::from(visible - 1))
         };
-        let averaged =
-            |at: f64, step: usize| (at - (step as f64 - 1.) / 2.) / step as f64;
+        let averaged = |at: f64, step: usize| (at - (step as f64 - 1.) / 2.) / step as f64;
         (0..size.1)
             .flat_map(|j| (0..size.0).map(move |i| (i, j)))
             .map(|(i, j)| {

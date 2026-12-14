@@ -2552,6 +2552,11 @@ pub use recovery::{
     RecordingRecovery, RecoveredRecording, acknowledge_recovery_offers, pending_recovery_offers,
     recover_recordings, recover_startup_recordings,
 };
+mod unmarked;
+pub use unmarked::{
+    QUIET as UNMARKED_QUIET, Reconciliation, UnmarkedRecording, UnmarkedState,
+    reconcile_unmarked_recordings, unmarked_recordings,
+};
 mod completion;
 pub use completion::{
     ExportLock, ExportOutcome, LEGACY_THUMBNAIL_MARKER, PENDING, PendingCompletion, THUMBNAIL,

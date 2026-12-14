@@ -105,7 +105,8 @@ pub enum Key {
     Live,
     /// A registered key that is only used as a held modifier.
     Swallow,
-    /// A shortcut reserved for a future feature.
+    /// A shortcut reserved for a future feature. It is swallowed and does nothing in the
+    /// screenshot overlay; the recording picker reads S, R, P and T from it.
     Unavailable(&'static str),
     /// Confirm with Copy.
     Copy,
@@ -1315,7 +1316,7 @@ unsafe fn present_canvas(hwnd: HWND, canvas: &Canvas, alpha: u8, dirty: Rect) ->
 }
 
 /// The labels of the keys the recording picker reads as its own (S, P, R, T): the screenshot
-/// overlay reserves these keys for features not built, and the picker matches the same labels.
+/// overlay swallows these keys and does nothing with them, and the picker matches the same labels.
 pub const HINT_SOUND: &str = "Scrolling";
 pub const HINT_POINTER: &str = "Pointer layer";
 pub const HINT_RATE: &str = "Rectangle annotation";

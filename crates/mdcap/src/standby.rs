@@ -328,7 +328,18 @@ impl Standby {
 
     /// Whether a capture is active or waiting for a helper.
     pub fn capture_pending(&self) -> bool {
-        matches!(self.phase, Phase::Busy { .. } | Phase::Starting { pending: Some(_), .. } | Phase::Waiting { pending: Some(_), .. })
+        matches!(
+            self.phase,
+            Phase::Busy { .. }
+                | Phase::Starting {
+                    pending: Some(_),
+                    ..
+                }
+                | Phase::Waiting {
+                    pending: Some(_),
+                    ..
+                }
+        )
     }
 
     /// The phase in one word, for the status file and the tray menu: `idle`, `starting`, `ready`,
@@ -450,9 +461,12 @@ impl Standby {
                 ),
                 None => Phase::Ready { child },
             },
-            (Phase::Starting { pending, .. }, Event::StartFailed(_, error)) => {
-                self.fail(format!("could not start the child: {error}"), pending, now, out)
-            }
+            (Phase::Starting { pending, .. }, Event::StartFailed(_, error)) => self.fail(
+                format!("could not start the child: {error}"),
+                pending,
+                now,
+                out,
+            ),
             (Phase::Starting { pending, .. }, Event::Exited(_, code)) => self.fail(
                 format!("the child exited with code {code} before it was ready"),
                 pending,
@@ -635,7 +649,9 @@ impl Standby {
             out.push(Action::Log(format!("hotkey: {why}; this press is ignored")));
         };
         match phase {
-            Phase::Ready { child } => self.send(child, shot, now, "the standby child is ready", out),
+            Phase::Ready { child } => {
+                self.send(child, shot, now, "the standby child is ready", out)
+            }
             Phase::Starting {
                 child,
                 since,

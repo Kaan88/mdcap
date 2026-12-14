@@ -29,9 +29,11 @@ use mdshared_ui::{
     theme::{DARK, LIGHT, Palette},
     window,
 };
+#[cfg(test)]
+use playback::latest_due;
 use playback::{
     Action, CleanPoints, Failure, Frame, PreviewClock, QUEUE_DEPTH, Reply, Worker, clean_points,
-    latest_due,
+    latest_kept_due,
 };
 use sound::Sound;
 use std::{
@@ -49,7 +51,7 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use trim::{Cuts, Frames, Handle, Range, Saver, Snapshot, Trim};
+use trim::{Cuts, Frames, Handle, Marks, Range, Saver, Snapshot, Trim};
 
 thread_local! {
     static EDITOR_WORKERS: RefCell<Vec<JoinHandle<()>>> = const { RefCell::new(Vec::new()) };
@@ -880,8 +882,9 @@ impl Transport {
         }
     }
 
-    /// The kept range of the trim: where playback starts and stops, and the one place the
-    /// preview sound (R24) and the export (R25) read it from.
+    /// The outer edges of the trim: where playback starts and stops, and the range the
+    /// preview sound (R24) is muted outside. Pieces cut from the middle are jumped over
+    /// ([`Trim::resume_at`]); the export reads the kept pieces.
     fn kept(&self) -> Range {
         self.trim.range()
     }
@@ -889,14 +892,24 @@ impl Transport {
     fn seek_target(&self, target: i64) -> i64 {
         let kept = self.kept();
         if self.play && kept.end > kept.start {
-            target.clamp(kept.start, kept.end - 1)
+            let target = target.clamp(kept.start, kept.end - 1);
+            self.trim.resume_at(target).unwrap_or(target)
         } else {
             target.clamp(0, self.duration)
         }
     }
 
     fn accepts_picture(&self, pts: i64) -> bool {
-        !self.play || self.kept().contains(pts)
+        !self.play || self.trim.keeps(pts)
+    }
+
+    /// Where the kept piece playing at `t` ends: playback is timed to stop or jump there.
+    fn piece_end(&self, t: i64) -> i64 {
+        self.trim
+            .kept()
+            .iter()
+            .find(|piece| piece.end > t)
+            .map_or(self.kept().end, |piece| piece.end)
     }
 
     /// The picture a key acts on: the one on screen, or the target of the seek on its way,
@@ -1056,6 +1069,16 @@ impl Transport {
                 self.play = false;
                 return EditPlayback::Stop;
             }
+            // A cut can move the in point past the picture on screen, or take away the piece
+            // that is playing: go there rather than wait through silence. A new in point
+            // between the sound and the picture (the picture leads it) is left to the
+            // envelope below.
+            if self.current_pts() < kept.start {
+                return EditPlayback::Seek(kept.start);
+            }
+            if let Some(next) = self.trim.resume_at(heard) {
+                return EditPlayback::Seek(next);
+            }
             let started = if self.waiting_for_sound {
                 clock.started.max(now)
             } else {
@@ -1072,6 +1095,8 @@ impl Transport {
             self.last_device = None;
         } else if !kept.contains(self.current_pts()) {
             return EditPlayback::Seek(kept.start);
+        } else if let Some(next) = self.trim.resume_at(self.current_pts()) {
+            return EditPlayback::Seek(next);
         }
         EditPlayback::Schedule
     }
@@ -1186,11 +1211,29 @@ impl Transport {
         let shown = self.clock.map_or(self.position, |clock| {
             clock.shown(now + self.half_refresh())
         });
-        // Nothing at or after the out point is shown.
-        let wanted = shown.min(end.saturating_sub(1));
-        if let Some(frame) = latest_due(&mut self.queue, wanted, |frame| frame.pts)
-            .filter(|frame| self.accepts_picture(frame.pts))
-        {
+        // Nothing at or after the end of the piece playing is shown, so the last picture
+        // before a cut is not passed over with the cut pictures due in the same tick. In a
+        // cut piece only pictures before it are shown: the seek below brings the next
+        // piece's first picture, and a later one shown now would step back.
+        let (play, trim) = (self.play, &self.trim);
+        let hole_start = (play && trim.resume_at(reached).is_some())
+            .then(|| {
+                trim.kept()
+                    .iter()
+                    .take_while(|piece| piece.end <= reached)
+                    .last()
+                    .map(|piece| piece.end)
+            })
+            .flatten();
+        let limit = hole_start.unwrap_or_else(|| self.piece_end(reached));
+        let wanted = shown.min(limit.saturating_sub(1));
+        let due = latest_kept_due(
+            &mut self.queue,
+            wanted,
+            |frame| frame.pts,
+            |pts| !play || trim.keeps(pts),
+        );
+        if let Some(frame) = due {
             self.show(frame);
             let (w, h) = cx.size();
             let top = chrome::TITLE_H + 44.;
@@ -1205,6 +1248,9 @@ impl Transport {
             self.play = false;
             self.stop_clock(cx, false);
             cx.request_redraw_all();
+        } else if let Some(next) = self.trim.resume_at(reached) {
+            // A piece cut from the middle is jumped over to the next kept piece.
+            self.seek(cx, next);
         } else {
             self.refill();
             self.schedule(cx);
@@ -1252,8 +1298,9 @@ impl Transport {
             worker.set_clock(given);
             self.sent = given;
         }
-        // The stop is when the out point is heard, not `lead` before it.
-        let end = self.kept().end;
+        // The stop is when the out point (or the end of the playing piece, before a cut) is
+        // heard, not `lead` before it.
+        let end = self.piece_end(clock.media_time_now(now).clamp(0, self.duration));
         let stop = clock.at(end);
         let half = self.half_refresh();
         let due = self
@@ -1661,6 +1708,63 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// `Shift+I` or `Shift+O` at the picture on screen: where the piece to cut starts or
+    /// ends. Not an edit until `X`.
+    fn mark_cut(&mut self, cx: &mut Cx<'_, Msg>, handle: Handle) {
+        let Some(frames) = frames_of(&self.state) else {
+            return;
+        };
+        self.transport
+            .trim
+            .mark_cut(handle, self.transport.current_pts(), frames);
+        if self.exporting.is_none() {
+            self.clear_export_result();
+            self.export_note = match self.transport.trim.marks() {
+                (Some(_), Some(_)) if self.transport.trim.marked().is_none() => {
+                    Some("The piece to cut must start before it ends.".into())
+                }
+                (Some(_), None) => Some("Cut starts here. Shift+O marks its end, X cuts.".into()),
+                (None, Some(_)) => Some("Cut ends here. Shift+I marks its start, X cuts.".into()),
+                _ => Some("X cuts the marked piece.".into()),
+            };
+        }
+        cx.request_redraw_all();
+    }
+
+    /// `X`: cuts the marked piece out of the kept pieces.
+    fn cut_marked(&mut self, cx: &mut Cx<'_, Msg>) {
+        let trim = &self.transport.trim;
+        let hint = match trim.marked() {
+            None => Some("Mark the piece to cut with Shift+I and Shift+O, then press X."),
+            Some(piece)
+                if !trim
+                    .kept()
+                    .iter()
+                    .any(|r| r.start < piece.end && piece.start < r.end) =>
+            {
+                Some("Nothing kept is inside the marked piece.")
+            }
+            Some(_) if self.transport.trim.cut_marked() => {
+                self.edited(cx);
+                None
+            }
+            Some(_) => Some("That cut would leave nothing kept."),
+        };
+        if self.exporting.is_none() && hint.is_some() {
+            self.clear_export_result();
+            self.export_note = hint.map(Into::into);
+        }
+        cx.request_redraw_all();
+    }
+
+    /// `Shift+X`: puts back the cut piece at the play position.
+    fn restore_cut(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.transport.trim.restore(self.transport.current_pts()) {
+            self.edited(cx);
+        }
+        cx.request_redraw_all();
+    }
+
     /// Left or Right: one picture, by real presentation time.
     fn step(&mut self, cx: &mut Cx<'_, Msg>, forward: bool) {
         if self.transport.play {
@@ -1849,8 +1953,10 @@ impl Shell {
             return;
         };
         let range = self.transport.kept();
+        let kept = self.transport.trim.kept().to_vec();
         let full = self.transport.trim.is_full();
-        let resolved = (!full).then(|| clip.boundaries.bounds(range.start, range.end));
+        let pieces: Vec<(i64, i64)> = kept.iter().map(|r| (r.start, r.end)).collect();
+        let resolved = (!full).then(|| clip.boundaries.resolve(&pieces));
         if resolved.as_ref().is_some_and(Result::is_err) {
             self.export_note = Some("No decodable frames in this range.".into());
             self.export_folder = None;
@@ -1882,7 +1988,7 @@ impl Shell {
                         &folder,
                         &name,
                         &movie,
-                        range,
+                        &kept,
                         full,
                         validated_end,
                         resolved,
@@ -2148,6 +2254,22 @@ impl Shell {
                     }
                     Some(KeyName::Char('o')) if plain && !k.repeat && free => {
                         self.mark(cx, Handle::End)
+                    }
+                    Some(KeyName::Char('i'))
+                        if k.mods.shift && !k.mods.ctrl && !k.repeat && free =>
+                    {
+                        self.mark_cut(cx, Handle::Start)
+                    }
+                    Some(KeyName::Char('o'))
+                        if k.mods.shift && !k.mods.ctrl && !k.repeat && free =>
+                    {
+                        self.mark_cut(cx, Handle::End)
+                    }
+                    Some(KeyName::Char('x')) if plain && !k.repeat && free => self.cut_marked(cx),
+                    Some(KeyName::Char('x'))
+                        if k.mods.shift && !k.mods.ctrl && !k.repeat && free =>
+                    {
+                        self.restore_cut(cx)
                     }
                     Some(KeyName::Left) if !k.mods.ctrl && free => self.step(cx, false),
                     Some(KeyName::Right) if !k.mods.ctrl && free => self.step(cx, true),
@@ -3220,10 +3342,10 @@ impl App for Shell {
             cx.set_title(&format!("{} - mdcap", clip.title));
             self.transport.duration = clip.duration;
             let saved = match &clip.cuts.cuts {
-                Cuts::Range(range) => Some(clip.frames.normalize(*range)),
-                _ => None,
+                Cuts::Kept(kept) => clip.frames.normalize_kept(kept),
+                _ => Vec::new(),
             };
-            self.transport.trim = Trim::new(clip.duration, saved);
+            self.transport.trim = Trim::with_kept(clip.duration, &saved);
             // The first picture is the in point.
             self.transport.position = self.transport.trim.range().start;
             match &clip.cuts.cuts {
@@ -3565,32 +3687,46 @@ impl Shell {
         }
         let kept = transport.kept();
         let (start, end) = (at(kept.start), at(kept.end));
-        let actual = if self.transport.trim.is_full() {
-            Some((0, 0, 0, self.transport.duration))
+        let pieces = transport.trim.kept();
+        // What export writes: each kept piece from its preceding keyframe.
+        let actual: Option<Vec<(i64, i64)>> = if transport.trim.is_full() {
+            Some(vec![(0, transport.duration)])
         } else {
-            self.state
-                .clip()
-                .and_then(|c| c.boundaries.bounds(kept.start, kept.end).ok())
+            let wanted: Vec<(i64, i64)> = pieces.iter().map(|r| (r.start, r.end)).collect();
+            self.state.clip().and_then(|c| {
+                c.boundaries
+                    .resolve(&wanted)
+                    .ok()
+                    .map(|runs| runs.iter().map(|&(_, _, a, b)| (a, b)).collect())
+            })
         };
-        let (shown_start, shown_end) = actual.map_or((start, end), |(_, _, a, b)| (at(a), at(b)));
-        // What is trimmed away is dimmed.
-        for cut in [
-            Rect::new(strip.x, strip.y, shown_start - strip.x, strip.h),
-            Rect::new(shown_end, strip.y, strip.right() - shown_end, strip.h),
-        ] {
+        // What is trimmed away is dimmed: before the first piece, between pieces and after
+        // the last.
+        let shown: Vec<(f32, f32)> = match &actual {
+            Some(runs) => runs.iter().map(|&(a, b)| (at(a), at(b))).collect(),
+            None => pieces.iter().map(|r| (at(r.start), at(r.end))).collect(),
+        };
+        let mut from = strip.x;
+        for &(a, b) in &shown {
+            let cut = Rect::new(from, strip.y, a - from, strip.h);
             if cut.w > 0. {
                 p.fill_a(cut, pal.pane, 0.78);
             }
+            from = from.max(b);
+        }
+        let tail = Rect::new(from, strip.y, strip.right() - from, strip.h);
+        if tail.w > 0. {
+            p.fill_a(tail, pal.pane, 0.78);
         }
         p.restore(clip);
-        p.fill(
-            Rect::new(start, strip.y - 2., (end - start).max(0.), 2.),
-            pal.accent,
-        );
-        p.fill(
-            Rect::new(start, strip.bottom(), (end - start).max(0.), 2.),
-            pal.accent,
-        );
+        for r in pieces {
+            let (a, b) = (at(r.start), at(r.end));
+            p.fill(Rect::new(a, strip.y - 2., (b - a).max(0.), 2.), pal.accent);
+            p.fill(
+                Rect::new(a, strip.bottom(), (b - a).max(0.), 2.),
+                pal.accent,
+            );
+        }
         for x in [start, end] {
             let handle = Rect::new(x - HANDLE_W / 2., strip.y - 4., HANDLE_W, strip.h + 8.);
             p.rbox(handle, 3., pal.accent);
@@ -3600,9 +3736,31 @@ impl Shell {
                 pal.on_accent,
             );
         }
-        if let Some((_, _, snapped, _)) = actual {
+        if let Some(runs) = &actual {
+            for &(snapped, _) in runs {
+                p.fill(
+                    Rect::new(at(snapped) - 1., strip.y - 4., 2., strip.h + 8.),
+                    pal.warn,
+                );
+            }
+        }
+        // The marks of a piece about to be cut, as brackets under the strip.
+        let marks = transport.trim.marks();
+        for (mark, inward) in [(marks.0, 1.), (marks.1, -1.)] {
+            let Some(t) = mark else { continue };
+            let x = at(t);
+            p.fill(Rect::new(x - 1., strip.bottom() + 2., 2., 6.), pal.warn);
+            let (lo, hi) = if inward > 0. {
+                (x, x + 6.)
+            } else {
+                (x - 6., x)
+            };
+            p.fill(Rect::new(lo, strip.bottom() + 6., hi - lo, 2.), pal.warn);
+        }
+        if let Some(piece) = transport.trim.marked() {
+            let (a, b) = (at(piece.start), at(piece.end));
             p.fill(
-                Rect::new(at(snapped) - 1., strip.y - 4., 2., strip.h + 8.),
+                Rect::new(a, strip.bottom() + 6., (b - a).max(0.), 2.),
                 pal.warn,
             );
         }
@@ -3614,17 +3772,21 @@ impl Shell {
             Rect::new(at(head) - 1., strip.y - 6., 2., strip.h + 12.),
             pal.text,
         );
-        self.draw_footer(p, strip, h, || {
-            actual.map_or_else(
-                || "No decodable frames in this range".into(),
-                |(_, _, a, b)| {
-                    format!(
-                        "Export: {:.3} to {:.3} s (preceding keyframe; audio uses whole packets)",
-                        a as f64 / TICKS_PER_SECOND,
-                        b as f64 / TICKS_PER_SECOND
-                    )
-                },
-            )
+        self.draw_footer(p, strip, h, || match actual.as_deref() {
+            None | Some([]) => "No decodable frames in this range".into(),
+            Some([(a, b)]) => format!(
+                "Export: {:.3} to {:.3} s (preceding keyframe; audio uses whole packets)",
+                *a as f64 / TICKS_PER_SECOND,
+                *b as f64 / TICKS_PER_SECOND
+            ),
+            Some(runs) => {
+                let total: i64 = runs.iter().map(|(a, b)| b - a).sum();
+                format!(
+                    "Export: {} pieces, {:.3} s (each from its preceding keyframe; audio uses whole packets)",
+                    runs.len(),
+                    total as f64 / TICKS_PER_SECOND
+                )
+            }
         });
     }
 
@@ -4981,6 +5143,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_live_cut_far_ahead_of_or_around_the_sound_seeks_to_what_is_kept() {
+        let now = Instant::now();
+        let heard = PreviewClock {
+            started: now,
+            pts: 5_000_000,
+            lead: Duration::ZERO,
+        };
+        let playing = |trim: Trim| {
+            let transport = Transport {
+                play: true,
+                position: heard.pts,
+                clock: Some(heard),
+                sound: Some(Sound::detached()),
+                last_device: Some(heard),
+                trim,
+                duration: 100_000_000,
+                ..Default::default()
+            };
+            let sound = transport.sound.as_ref().unwrap();
+            sound.play(heard, transport.kept());
+            sound.publish_current(heard);
+            transport
+        };
+        // The start up to 60 s is cut while 0.5 s is playing.
+        let mut transport = playing(Trim::new(100_000_000, None));
+        assert!(transport.trim.cut(Range {
+            start: 0,
+            end: 60_000_000
+        }));
+        assert!(matches!(
+            transport.edit_playback(now),
+            EditPlayback::Seek(60_000_000)
+        ));
+        // The piece that is playing is cut.
+        let mut transport = playing(Trim::new(100_000_000, None));
+        assert!(transport.trim.cut(Range {
+            start: 1_000_000,
+            end: 20_000_000
+        }));
+        assert!(matches!(
+            transport.edit_playback(now),
+            EditPlayback::Seek(20_000_000)
+        ));
+    }
+
+    #[test]
     fn a_live_out_point_at_heard_time_stops_without_starting_another_run() {
         let now = Instant::now();
         let heard = PreviewClock {
@@ -5961,17 +6169,18 @@ pub(crate) mod tests {
         // Undo and redo the same edit: the file follows each.
         assert!(trim.undo());
         save(2, trim.saved());
-        assert_eq!(ready(&f, id).cuts.cuts, Cuts::Range(trim.range()));
+        assert_eq!(ready(&f, id).cuts.cuts, Cuts::Kept(vec![trim.range()]));
         assert!(trim.redo());
         save(3, trim.saved());
         drop(saver);
         // Close and reopen.
         drop(clip);
         let reopened = ready(&f, id);
-        let Cuts::Range(saved) = reopened.cuts.cuts else {
+        let Cuts::Kept(saved) = reopened.cuts.cuts.clone() else {
             panic!("no trim was read back: {:?}", reopened.cuts);
         };
-        assert_eq!(saved, wanted);
+        assert_eq!(saved, vec![wanted]);
+        let saved = saved[0];
         assert_eq!(Trim::new(reopened.duration, Some(saved)).range(), wanted);
         assert_eq!(
             fs::read(&reopened.path).unwrap(),

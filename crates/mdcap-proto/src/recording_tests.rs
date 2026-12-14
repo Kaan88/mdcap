@@ -287,7 +287,7 @@ fn every_recorder_command_round_trips() {
             desired,
         }));
     }
-    for codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
+    for codec in [Codec::H264] {
         for frame_rate in [
             FrameRate::Fps30,
             FrameRate::Fps60,
@@ -300,7 +300,7 @@ fn every_recorder_command_round_trips() {
                         codec,
                         frame_rate,
                         constant_frame_rate: flag,
-                        keep_hdr: !flag,
+                        keep_hdr: false,
                         cursor: flag,
                         countdown: !flag,
                         sound,
@@ -1436,6 +1436,36 @@ fn unknown_reason_kinds_cannot_collide_with_the_typed_reason_words() {
 }
 
 #[test]
+fn av1_hevc_and_hdr_requests_are_refused_as_unsupported_in_this_release() {
+    for (codec, hdr) in [
+        ("av1", "0"),
+        ("hevc", "0"),
+        ("av1", "1"),
+        ("hevc", "1"),
+        ("h264", "1"),
+    ] {
+        for command in ["accept\t4\t1", "accept-application\t4\t1"] {
+            let tail = if command.starts_with("accept-application") {
+                "\tC:\\a.exe"
+            } else {
+                ""
+            };
+            let line = format!(
+                "{}{command}\t{codec}\t60\t0\t{hdr}\t1\t1\toff{tail}\n",
+                frame!("\trecord-command\t12\t2\t9\t2\t")
+            );
+            let decoded = decode_request(&line).unwrap();
+            assert_eq!(decoded.command, Command::Unsupported, "{line:?}");
+        }
+    }
+    let line = frame!("\trecord-command\t12\t2\t9\t2\taccept\t4\t1\th264\t60\t0\t0\t1\t1\toff\n");
+    assert!(matches!(
+        decode_request(line).unwrap().command,
+        Command::Accept { .. }
+    ));
+}
+
+#[test]
 fn unsupported_options_are_rejected_through_the_codec() {
     let mut recorder = Recorder::new(SessionToken(12));
     let (reply, _) = exchange_request(
@@ -1454,7 +1484,7 @@ fn unsupported_options_are_rejected_through_the_codec() {
     assert!(matches!(
         reply,
         FromRecorder::Reply(Reply {
-            result: Err(ControlError::HdrNeedsCodec),
+            result: Err(ControlError::Unsupported),
             ..
         })
     ));

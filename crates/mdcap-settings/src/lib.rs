@@ -1998,11 +1998,8 @@ mod tests {
         }
         store
             .update(|s| {
-                s.keys.add(Row::new(
-                    Key::new(KeyCode::F1),
-                    Mode::Preset("Work 2".into()),
-                    After::Quiet,
-                ));
+                s.keys
+                    .add(Row::new(Key::new(KeyCode::F1), Mode::Window, After::Quiet));
             })
             .unwrap();
         let table = store.load().unwrap().settings.keys;
