@@ -307,6 +307,12 @@ impl Edit {
                 "Undo" => Some(Command::Undo),
                 "Redo" => Some(Command::Redo),
                 "Duplicate annotation" => Some(Command::Duplicate),
+                "Redact" => Some(Command::Tool(Tool::Redact)),
+                "Step marker" => Some(Command::Tool(Tool::Step)),
+                "Callout" => Some(Command::Tool(Tool::Callout)),
+                "Spotlight" => Some(Command::Tool(Tool::Spotlight)),
+                "Magnifier" => Some(Command::Tool(Tool::Magnifier)),
+                "Measure" => Some(Command::Tool(Tool::Measure)),
                 feature if feature == mdcap_capture::HINT_RATE => {
                     Some(Command::Tool(Tool::Rectangle))
                 }
@@ -363,6 +369,7 @@ impl Edit {
             }
             Event::Down(at, _) if rect.contains(at) => {
                 self.note = None;
+                self.session.picture = Some([rect.w as f32, rect.h as f32]);
                 let tolerance = aim
                     .displays
                     .iter()
@@ -375,7 +382,9 @@ impl Edit {
                         && previous.y.abs_diff(at.y) <= 5
                 });
                 self.last_text = Some((at, now));
-                if self.session.tool == Tool::Text || self.session.tool == Tool::Select && double {
+                if matches!(self.session.tool, Tool::Text | Tool::Callout)
+                    || self.session.tool == Tool::Select && double
+                {
                     self.session.cancel();
                     self.session.edit_text(point(at), tolerance, |value| {
                         overlay

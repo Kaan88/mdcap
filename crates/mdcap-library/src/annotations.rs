@@ -39,24 +39,143 @@ pub struct Object {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Geometry {
-    Arrow { from: Point, to: Point, width: f32 },
-    Line { from: Point, to: Point, width: f32 },
-    Rectangle { from: Point, to: Point, width: f32 },
-    Ellipse { from: Point, to: Point, width: f32 },
-    Pen { points: Vec<Point>, width: f32 },
-    Highlighter { points: Vec<Point>, width: f32 },
-    Text { at: Point, text: String, size: f32 },
+    Arrow {
+        from: Point,
+        to: Point,
+        width: f32,
+    },
+    Line {
+        from: Point,
+        to: Point,
+        width: f32,
+    },
+    Rectangle {
+        from: Point,
+        to: Point,
+        width: f32,
+    },
+    Ellipse {
+        from: Point,
+        to: Point,
+        width: f32,
+    },
+    Pen {
+        points: Vec<Point>,
+        width: f32,
+    },
+    Highlighter {
+        points: Vec<Point>,
+        width: f32,
+    },
+    Text {
+        at: Point,
+        text: String,
+        size: f32,
+    },
+    /// Replaces the pixels in the frame; `block` is the side of the blocks that pixelate and
+    /// blur average over.
+    Redact {
+        from: Point,
+        to: Point,
+        block: f32,
+        style: Redaction,
+    },
+    /// A numbered disc of diameter `size`, with an optional pointer to what it marks.
+    Step {
+        at: Point,
+        number: u32,
+        size: f32,
+        pointer: Option<Point>,
+    },
+    /// A speech bubble from `from` to `to` whose tail points at `tip`; the text wraps inside it.
+    Callout {
+        from: Point,
+        to: Point,
+        tip: Point,
+        text: String,
+        size: f32,
+    },
+    /// Dims everything outside the frame (a rectangle, or the ellipse in it) by `dim` percent.
+    Spotlight {
+        from: Point,
+        to: Point,
+        dim: f32,
+        oval: bool,
+    },
+    /// The frame from `from` to `to`, enlarged `zoom` times into a loupe centred on `at`.
+    Magnifier {
+        from: Point,
+        to: Point,
+        at: Point,
+        zoom: f32,
+    },
+    /// A distance and angle between two points, or with `area` the size of the rectangle.
+    Measure {
+        from: Point,
+        to: Point,
+        area: bool,
+        width: f32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Redaction {
+    /// The only redaction that is certain, so it is offered first.
+    #[default]
+    Solid,
+    Pixelate,
+    Blur,
+}
+
+impl Redaction {
+    pub const ALL: [Self; 3] = [Self::Solid, Self::Pixelate, Self::Blur];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Pixelate => "pixelate",
+            Self::Blur => "blur",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|style| style.name() == name)
+    }
 }
 
 impl Geometry {
+    /// The stroke's points, or the object's first anchor.
     pub fn points(&self) -> &[Point] {
         match self {
             Self::Pen { points, .. } | Self::Highlighter { points, .. } => points,
             Self::Arrow { from, .. }
             | Self::Line { from, .. }
             | Self::Rectangle { from, .. }
-            | Self::Ellipse { from, .. } => std::slice::from_ref(from),
-            Self::Text { at, .. } => std::slice::from_ref(at),
+            | Self::Ellipse { from, .. }
+            | Self::Redact { from, .. }
+            | Self::Callout { from, .. }
+            | Self::Spotlight { from, .. }
+            | Self::Magnifier { from, .. }
+            | Self::Measure { from, .. } => std::slice::from_ref(from),
+            Self::Text { at, .. } | Self::Step { at, .. } => std::slice::from_ref(at),
+        }
+    }
+
+    /// Every point the object has, in the order the object file writes them.
+    fn anchors(&self) -> Vec<Point> {
+        match self {
+            Self::Pen { points, .. } | Self::Highlighter { points, .. } => points.clone(),
+            Self::Arrow { from, to, .. }
+            | Self::Line { from, to, .. }
+            | Self::Rectangle { from, to, .. }
+            | Self::Ellipse { from, to, .. }
+            | Self::Redact { from, to, .. }
+            | Self::Spotlight { from, to, .. }
+            | Self::Measure { from, to, .. } => vec![*from, *to],
+            Self::Callout { from, to, tip, .. } => vec![*from, *to, *tip],
+            Self::Magnifier { from, to, at, .. } => vec![*from, *to, *at],
+            Self::Text { at, .. } => vec![*at],
+            Self::Step { at, pointer, .. } => std::iter::once(*at).chain(*pointer).collect(),
         }
     }
 
@@ -65,9 +184,22 @@ impl Geometry {
             Self::Arrow { from, to, .. }
             | Self::Line { from, to, .. }
             | Self::Rectangle { from, to, .. }
-            | Self::Ellipse { from, to, .. } => {
+            | Self::Ellipse { from, to, .. }
+            | Self::Redact { from, to, .. }
+            | Self::Spotlight { from, to, .. }
+            | Self::Measure { from, to, .. } => {
                 *from = map(*from);
                 *to = map(*to);
+            }
+            Self::Callout { from, to, tip, .. } => {
+                *from = map(*from);
+                *to = map(*to);
+                *tip = map(*tip);
+            }
+            Self::Magnifier { from, to, at, .. } => {
+                *from = map(*from);
+                *to = map(*to);
+                *at = map(*at);
             }
             Self::Pen { points, .. } | Self::Highlighter { points, .. } => {
                 for point in points {
@@ -75,6 +207,12 @@ impl Geometry {
                 }
             }
             Self::Text { at, .. } => *at = map(*at),
+            Self::Step { at, pointer, .. } => {
+                *at = map(*at);
+                if let Some(pointer) = pointer {
+                    *pointer = map(*pointer);
+                }
+            }
         }
     }
 
@@ -87,15 +225,9 @@ impl Geometry {
                 high[axis] = high[axis].max(point[axis]);
             }
         };
-        for &point in self.points() {
-            include(point);
-        }
         match self {
-            Self::Arrow { to, .. }
-            | Self::Line { to, .. }
-            | Self::Rectangle { to, .. }
-            | Self::Ellipse { to, .. } => include(*to),
             Self::Text { at, text, size } => {
+                include(*at);
                 let columns = text
                     .lines()
                     .map(|line| line.chars().count())
@@ -106,7 +238,35 @@ impl Geometry {
                     at[1] + 1.3 * *size * text.lines().count().max(1) as f32,
                 ]);
             }
-            _ => {}
+            Self::Step {
+                at, size, pointer, ..
+            } => {
+                let r = size / 2.;
+                include([at[0] - r, at[1] - r]);
+                include([at[0] + r, at[1] + r]);
+                if let Some(pointer) = pointer {
+                    include(*pointer);
+                }
+            }
+            Self::Magnifier { from, to, .. } => {
+                include(*from);
+                include(*to);
+                let (a, b) = self.loupe();
+                include(a);
+                include(b);
+            }
+            Self::Measure { from, to, .. } => {
+                include(*from);
+                include(*to);
+                let (a, b) = self.label_box();
+                include(a);
+                include(b);
+            }
+            _ => {
+                for point in self.anchors() {
+                    include(point);
+                }
+            }
         }
         (low, high)
     }
@@ -118,16 +278,76 @@ impl Geometry {
             | Self::Rectangle { width, .. }
             | Self::Ellipse { width, .. }
             | Self::Pen { width, .. }
-            | Self::Highlighter { width, .. } => width,
-            Self::Text { size, .. } => size,
+            | Self::Highlighter { width, .. }
+            | Self::Measure { width, .. } => width,
+            Self::Text { size, .. } | Self::Step { size, .. } | Self::Callout { size, .. } => size,
+            Self::Redact { block, .. } => block,
+            Self::Spotlight { dim, .. } => dim,
+            Self::Magnifier { zoom, .. } => zoom,
         }
+    }
+
+    /// The enlarged copy of a magnifier, centred on its `at`.
+    fn loupe(&self) -> (Point, Point) {
+        let Self::Magnifier { from, to, at, zoom } = self else {
+            return ([0.; 2], [0.; 2]);
+        };
+        // The same whole pixels as the source frame the magnifier draws.
+        let (low, high) = sorted(*from, *to);
+        let w = (high[0].ceil() - low[0].floor()) * zoom;
+        let h = (high[1].ceil() - low[1].floor()) * zoom;
+        let x = (at[0] - w / 2.).round();
+        let y = (at[1] - h / 2.).round();
+        ([x, y], [x + w.round(), y + h.round()])
+    }
+
+    /// The text a measure is labelled with.
+    pub fn measure_label(&self) -> Option<String> {
+        let Self::Measure { from, to, area, .. } = self else {
+            return None;
+        };
+        let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+        Some(if *area {
+            format!("{} × {} px", dx.abs().round(), dy.abs().round())
+        } else {
+            // Whole degrees from -179 to 180, never "-0".
+            let mut angle = (-dy).atan2(dx).to_degrees().round() as i32;
+            if angle == -180 {
+                angle = 180;
+            }
+            format!("{} px, {}°", dx.hypot(dy).round(), angle)
+        })
+    }
+
+    fn label_size(width: f32) -> f32 {
+        (11. + 1.5 * width).min(48.)
+    }
+
+    /// A generous box for a measure's label plate, so the ink bounds always hold it.
+    fn label_box(&self) -> (Point, Point) {
+        let Self::Measure {
+            from, to, width, ..
+        } = self
+        else {
+            return ([0.; 2], [0.; 2]);
+        };
+        let size = Self::label_size(*width);
+        let chars = self.measure_label().unwrap_or_default().chars().count() as f32;
+        let (w, h) = (chars * size * 0.75 + size, size * 2.);
+        let [cx, cy] = self.label_at(*from, *to);
+        ([cx - w / 2., cy - h / 2.], [cx + w / 2., cy + h / 2.])
+    }
+
+    /// Where a measure's label is centred: the middle of the line, or of the rectangle.
+    fn label_at(&self, from: Point, to: Point) -> Point {
+        [(from[0] + to[0]) / 2., (from[1] + to[1]) / 2.]
     }
 
     /// Tests the visible stroke or the text box with an image-space tolerance.
     pub fn hit(&self, point: Point, tolerance: f32) -> bool {
         let [x, y] = point;
         let near = tolerance + self.size() / 2.;
-        let segment = |[ax, ay]: Point, [bx, by]: Point| {
+        let distance = |[ax, ay]: Point, [bx, by]: Point| {
             let (dx, dy) = (bx - ax, by - ay);
             let len = dx * dx + dy * dy;
             let t = if len == 0. {
@@ -135,7 +355,21 @@ impl Geometry {
             } else {
                 (((x - ax) * dx + (y - ay) * dy) / len).clamp(0., 1.)
             };
-            (x - ax - t * dx).hypot(y - ay - t * dy) <= near
+            (x - ax - t * dx).hypot(y - ay - t * dy)
+        };
+        let segment = |a: Point, b: Point| distance(a, b) <= near;
+        let inside = |(lo, hi): (Point, Point)| {
+            (0..2).all(|axis| (lo[axis] - tolerance..=hi[axis] + tolerance).contains(&point[axis]))
+        };
+        let edge = |[ax, ay]: Point, [bx, by]: Point, near: f32| {
+            [
+                ([ax, ay], [bx, ay]),
+                ([bx, ay], [bx, by]),
+                ([bx, by], [ax, by]),
+                ([ax, by], [ax, ay]),
+            ]
+            .into_iter()
+            .any(|(a, b)| distance(a, b) <= near)
         };
         match self {
             Self::Line { from, to, .. } => segment(*from, *to),
@@ -144,16 +378,7 @@ impl Geometry {
                     || arrow_head(*from, *to, *width)
                         .is_some_and(|(a, b)| segment(a, *to) || segment(b, *to))
             }
-            Self::Rectangle {
-                from: [ax, ay],
-                to: [bx, by],
-                ..
-            } => {
-                segment([*ax, *ay], [*bx, *ay])
-                    || segment([*bx, *ay], [*bx, *by])
-                    || segment([*bx, *by], [*ax, *by])
-                    || segment([*ax, *by], [*ax, *ay])
-            }
+            Self::Rectangle { from, to, .. } => edge(*from, *to, near),
             Self::Ellipse { from, to, .. } => {
                 let [dx, dy] = [x - (from[0] + to[0]) / 2., y - (from[1] + to[1]) / 2.];
                 let rx = (from[0] - to[0]).abs() / 2.;
@@ -169,14 +394,52 @@ impl Geometry {
                 points.first().is_some_and(|p| segment(*p, *p))
                     || points.windows(2).any(|pair| segment(pair[0], pair[1]))
             }
-            Self::Text { .. } => {
-                let (lo, hi) = self.bounds();
-                (0..2).all(|axis| {
-                    (lo[axis] - tolerance..=hi[axis] + tolerance).contains(&point[axis])
-                })
+            Self::Text { .. } | Self::Redact { .. } => inside(self.bounds()),
+            Self::Step {
+                at, size, pointer, ..
+            } => {
+                (x - at[0]).hypot(y - at[1]) <= size / 2. + tolerance
+                    || pointer.is_some_and(|p| distance(*at, p) <= tolerance + 2.)
+            }
+            Self::Callout { from, to, tip, .. } => {
+                inside(sorted(*from, *to)) || distance(bubble_centre(*from, *to), *tip) <= tolerance
+            }
+            // The spotlight covers the whole picture, so only its frame selects it.
+            Self::Spotlight { from, to, oval, .. } => {
+                let [dx, dy] = [x - (from[0] + to[0]) / 2., y - (from[1] + to[1]) / 2.];
+                let rx = (from[0] - to[0]).abs() / 2.;
+                let ry = (from[1] - to[1]).abs() / 2.;
+                if *oval && rx >= 0.5 && ry >= 0.5 {
+                    let angle = (dy / ry).atan2(dx / rx);
+                    (dx - rx * angle.cos()).hypot(dy - ry * angle.sin()) <= tolerance
+                } else {
+                    edge(*from, *to, tolerance)
+                }
+            }
+            Self::Magnifier { from, to, .. } => {
+                inside(self.loupe()) || edge(*from, *to, tolerance + 1.)
+            }
+            Self::Measure { from, to, area, .. } => {
+                inside(self.label_box())
+                    || if *area {
+                        edge(*from, *to, near)
+                    } else {
+                        segment(*from, *to)
+                    }
             }
         }
     }
+}
+
+fn sorted(a: Point, b: Point) -> (Point, Point) {
+    (
+        [a[0].min(b[0]), a[1].min(b[1])],
+        [a[0].max(b[0]), a[1].max(b[1])],
+    )
+}
+
+fn bubble_centre(from: Point, to: Point) -> Point {
+    [(from[0] + to[0]) / 2., (from[1] + to[1]) / 2.]
 }
 
 fn arrow_head([ax, ay]: Point, [bx, by]: Point, width: f32) -> Option<(Point, Point)> {
@@ -221,19 +484,33 @@ impl Document {
         for object in &self.objects {
             let shape = &object.shape;
             let valid_point = |p: &Point| p.iter().all(|n| n.is_finite() && n.abs() <= 262_144.);
-            let valid_end = match shape {
-                Geometry::Arrow { to, .. }
-                | Geometry::Line { to, .. }
-                | Geometry::Rectangle { to, .. }
-                | Geometry::Ellipse { to, .. } => valid_point(to),
-                Geometry::Text { text, .. } => text.len() <= MAX_TEXT_BYTES,
+            let anchors = shape.anchors();
+            let size = shape.size();
+            let valid_kind = match shape {
+                Geometry::Text { text, .. } | Geometry::Callout { text, .. } => {
+                    text.len() <= MAX_TEXT_BYTES
+                }
+                Geometry::Redact { block, .. } => (4. ..=128.).contains(block),
+                Geometry::Step { number, size, .. } => {
+                    (1..=9999).contains(number) && (8. ..=512.).contains(size)
+                }
+                Geometry::Spotlight { dim, .. } => (1. ..=100.).contains(dim),
+                Geometry::Magnifier { .. } => {
+                    let (low, high) = shape.loupe();
+                    (1. ..=16.).contains(&size)
+                        && valid_point(&low)
+                        && valid_point(&high)
+                        && high[0] - low[0] <= 32_768.
+                        && high[1] - low[1] <= 32_768.
+                }
+                Geometry::Measure { width, .. } => (1. ..=64.).contains(width),
                 _ => true,
             };
-            if !valid_end
-                || !(1. ..=512.).contains(&shape.size())
-                || shape.points().is_empty()
-                || shape.points().len() > MAX_POINTS
-                || !shape.points().iter().all(valid_point)
+            if !valid_kind
+                || !(1. ..=512.).contains(&size)
+                || anchors.is_empty()
+                || anchors.len() > MAX_POINTS
+                || !anchors.iter().all(valid_point)
             {
                 return Err(invalid("invalid object geometry or style"));
             }
@@ -281,21 +558,42 @@ fn encode(document: &Document) -> Vec<u8> {
         shape,
     } in &document.objects
     {
-        let (kind, end) = match shape {
-            Geometry::Arrow { to, .. } => ("arrow", Some(to)),
-            Geometry::Line { to, .. } => ("line", Some(to)),
-            Geometry::Rectangle { to, .. } => ("rectangle", Some(to)),
-            Geometry::Ellipse { to, .. } => ("ellipse", Some(to)),
-            Geometry::Pen { .. } => ("pen", None),
-            Geometry::Highlighter { .. } => ("highlighter", None),
-            Geometry::Text { .. } => ("text", None),
+        let kind = match shape {
+            Geometry::Arrow { .. } => "arrow",
+            Geometry::Line { .. } => "line",
+            Geometry::Rectangle { .. } => "rectangle",
+            Geometry::Ellipse { .. } => "ellipse",
+            Geometry::Pen { .. } => "pen",
+            Geometry::Highlighter { .. } => "highlighter",
+            Geometry::Text { .. } => "text",
+            Geometry::Redact { .. } => "redact",
+            Geometry::Step { .. } => "step",
+            Geometry::Callout { .. } => "callout",
+            Geometry::Spotlight { .. } => "spotlight",
+            Geometry::Magnifier { .. } => "magnifier",
+            Geometry::Measure { .. } => "measure",
         };
         let _ = write!(out, "{kind}\t{r:02x}{g:02x}{b:02x}\t{}", shape.size());
-        for [x, y] in shape.points().iter().chain(end) {
+        for [x, y] in shape.anchors() {
             let _ = write!(out, "\t{x},{y}");
         }
-        if let Geometry::Text { text, .. } = shape {
-            let _ = write!(out, "\t{}", journal::escape(text));
+        match shape {
+            Geometry::Text { text, .. } | Geometry::Callout { text, .. } => {
+                let _ = write!(out, "\t{}", journal::escape(text));
+            }
+            Geometry::Redact { style, .. } => {
+                let _ = write!(out, "\t{}", style.name());
+            }
+            Geometry::Step { number, .. } => {
+                let _ = write!(out, "\t{number}");
+            }
+            Geometry::Spotlight { oval, .. } => {
+                out.push_str(if *oval { "\toval" } else { "\trect" });
+            }
+            Geometry::Measure { area, .. } => {
+                out.push_str(if *area { "\tarea" } else { "\tdistance" });
+            }
+            _ => {}
         }
         out.push('\n');
     }
@@ -361,6 +659,57 @@ fn decode_object(fields: &[&str]) -> Option<Object> {
                 Geometry::Highlighter { points, width }
             }
         }
+        ("redact", [from, to, style]) => Geometry::Redact {
+            from: point(from)?,
+            to: point(to)?,
+            block: width,
+            style: Redaction::parse(style)?,
+        },
+        ("step", [at, number]) => Geometry::Step {
+            at: point(at)?,
+            number: number.parse().ok()?,
+            size: width,
+            pointer: None,
+        },
+        ("step", [at, pointer, number]) => Geometry::Step {
+            at: point(at)?,
+            number: number.parse().ok()?,
+            size: width,
+            pointer: Some(point(pointer)?),
+        },
+        ("callout", [from, to, tip, text]) => Geometry::Callout {
+            from: point(from)?,
+            to: point(to)?,
+            tip: point(tip)?,
+            text: journal::unescape(text).ok()?,
+            size: width,
+        },
+        ("spotlight", [from, to, shape]) => Geometry::Spotlight {
+            from: point(from)?,
+            to: point(to)?,
+            dim: width,
+            oval: match *shape {
+                "oval" => true,
+                "rect" => false,
+                _ => return None,
+            },
+        },
+        ("magnifier", [from, to, at]) => Geometry::Magnifier {
+            from: point(from)?,
+            to: point(to)?,
+            at: point(at)?,
+            zoom: width,
+        },
+        ("measure", [from, to, what]) => Geometry::Measure {
+            from: point(from)?,
+            to: point(to)?,
+            area: match *what {
+                "area" => true,
+                "distance" => false,
+                _ => return None,
+            },
+            width,
+        },
         (kind, [from, to]) => {
             let (from, to) = (point(from)?, point(to)?);
             match kind {
@@ -379,7 +728,10 @@ fn decode_object(fields: &[&str]) -> Option<Object> {
     })
 }
 
+mod paint;
 mod store;
+#[cfg(test)]
+mod tools_tests;
 pub use store::{Conflict, Saved, is_conflict, save, settle, stage_initial};
 pub(crate) use store::{INITIAL, MAX_BYTES, PENDING, SIDECARS, Seen, Sidecars, classify};
 pub(crate) use store::{Pending, doubtful_without_damage, remove_sidecars};
@@ -564,7 +916,7 @@ pub fn composite_checked(
     } else {
         extract(&base, region, check)?
     };
-    render_objects(&mut image, region, &document.objects, check)?;
+    render_objects(&mut image, region, region, &document.objects, check)?;
     Ok(image)
 }
 
@@ -605,9 +957,10 @@ impl PreviewCache {
                     }
                 }
             }
+            dirty = spread(dirty, &next.objects);
             if let Some(part) = dirty.intersect(bounds) {
                 let mut patch = extract(base, part, &|| Ok(()))?;
-                render_objects(&mut patch, part, &next.objects, &|| Ok(()))?;
+                render_objects(&mut patch, part, bounds, &next.objects, &|| Ok(()))?;
                 let stride = image.width as usize * 4;
                 let start = ((part.y - bounds.y) as usize * image.width as usize
                     + (part.x - bounds.x) as usize)
@@ -663,7 +1016,15 @@ fn extract(base: &Image, region: Rect, check: &dyn Fn() -> io::Result<()>) -> io
 
 fn ink_bounds(shape: &Geometry) -> Rect {
     let (low, high) = shape.bounds();
-    let padding = 6. * shape.size() + 2.;
+    let padding = match shape {
+        // A spotlight dims the whole picture; its own bounds only say where the hole is.
+        Geometry::Spotlight { .. } => return Rect::new(-300_000, -300_000, 600_000, 600_000),
+        Geometry::Redact { .. } => 0.,
+        Geometry::Step { .. } | Geometry::Callout { .. } => 3.,
+        Geometry::Magnifier { .. } => 5.,
+        Geometry::Measure { width, .. } => 2. * width + 10.,
+        _ => 6. * shape.size() + 2.,
+    };
     let x = (low[0] - padding).floor() as i32;
     let y = (low[1] - padding).floor() as i32;
     Rect::new(
@@ -672,6 +1033,45 @@ fn ink_bounds(shape: &Geometry) -> Rect {
         (high[0] + padding).ceil() as i32 - x,
         (high[1] + padding).ceil() as i32 - y,
     )
+}
+
+/// Grows a repaint so it holds every object whose pixels depend on others far away: a
+/// redaction averages its whole frame, and a magnifier copies its source into its loupe.
+fn spread(mut dirty: Rect, objects: &[Object]) -> Rect {
+    loop {
+        let grown = objects
+            .iter()
+            .filter(|object| {
+                matches!(
+                    object.shape,
+                    Geometry::Redact { .. } | Geometry::Magnifier { .. }
+                )
+            })
+            .map(|object| ink_bounds(&object.shape))
+            .filter(|ink| ink.intersect(dirty).is_some())
+            .fold(dirty, Rect::union);
+        if grown == dirty {
+            return dirty;
+        }
+        dirty = grown;
+    }
+}
+
+/// The size of a callout bubble that shows `text` at `size` whole, with the text laid out as
+/// the bubble lays it out: wrapped at `max_width` less the padding (a word too long for a line
+/// breaks inside itself), and no narrower than a short bubble.
+pub fn callout_extent(text: &str, size: f32, max_width: f32) -> [f32; 2] {
+    let pad = paint::callout_pad(size);
+    let room = (max_width - 2. * pad).max(size);
+    RASTER.with_borrow_mut(|raster| {
+        let widest = paint::layout(raster, text, size, Some(room));
+        // One pixel spare over the widest line; the height is measured again at the width the
+        // bubble will wrap at, so it holds the lines exactly as they are drawn.
+        let width = (widest.width().ceil() + 1.).max(size * 3. - 2. * pad);
+        let drawn = paint::layout(raster, text, size, Some(width));
+        let height = drawn.height().ceil().max(size * 1.3);
+        [width + 2. * pad, height + 2. * pad]
+    })
 }
 
 struct Raster {
@@ -695,9 +1095,13 @@ thread_local! {
     });
 }
 
+/// Paints `objects` into `image`, whose pixels are the document's `region`. `frame` is the
+/// whole picture: each object is rasterized over its ink there whatever `region` is, so a
+/// repaint of part of the picture gives exactly the pixels of the full render.
 fn render_objects(
     image: &mut Image,
     region: Rect,
+    frame: Rect,
     objects: &[Object],
     check: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<()> {
@@ -705,10 +1109,18 @@ fn render_objects(
         return Ok(());
     }
     RASTER.with_borrow_mut(|raster| {
-        for object in objects {
+        for (i, object) in objects.iter().enumerate() {
             check()?;
-            if let Some(ink) = ink_bounds(&object.shape).intersect(region) {
-                render(image, raster, object, region, ink, check)?;
+            let Some(full) = ink_bounds(&object.shape).intersect(frame) else {
+                continue;
+            };
+            if let Some(ink) = full.intersect(region) {
+                if paint::owns(&object.shape) {
+                    let later = &objects[i + 1..];
+                    paint::render(image, raster, object, later, region, full, ink, check)?;
+                } else {
+                    render(image, raster, object, region, full, ink, check)?;
+                }
             }
         }
         Ok(())
@@ -720,13 +1132,16 @@ fn render(
     raster: &mut Raster,
     object: &Object,
     region: Rect,
+    area: Rect,
     ink: Rect,
     check: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     let Rect { x, y, w, h } = ink;
     let shape = &object.shape;
-    let mut mask = Bitmap::new(w as u32, h as u32);
-    let offset = |[px, py]: Point| [px - x as f32, py - y as f32];
+    // The mask covers the object's whole ink in the picture, not only the pixels painted now:
+    // antialiasing depends on where a path lies in its mask.
+    let mut mask = Bitmap::new(area.w as u32, area.h as u32);
+    let offset = |[px, py]: Point| [px - area.x as f32, py - area.y as f32];
     let is_text = matches!(shape, Geometry::Text { .. });
     match shape {
         Geometry::Text { at, text, size } => {
@@ -747,7 +1162,7 @@ fn render(
                     &layout,
                     tx.round(),
                     (ty + *size * i as f32 * 1.3).round(),
-                    (0, 0, w, h),
+                    (0, 0, area.w, area.h),
                     object.colour,
                 );
             }
@@ -759,12 +1174,16 @@ fn render(
             painter.stroke_path(&path, shape.size(), [255; 3], 1.);
         }
     }
+    let margin = (x - area.x) as usize * 4;
     for (row, mask) in mask
         .pixels
         .chunks_exact(mask.width as usize * 4)
+        .skip((y - area.y) as usize)
+        .take(h as usize)
         .enumerate()
     {
         check()?;
+        let mask = &mask[margin..margin + w as usize * 4];
         let start =
             ((row + (y - region.y) as usize) * base.width as usize + (x - region.x) as usize) * 4;
         for (pixel, cover) in base.rgba[start..start + mask.len()]
@@ -856,7 +1275,13 @@ fn stroke(shape: &Geometry, offset: impl Fn(Point) -> Point) -> Shape {
             let [x, y] = offset(points[points.len() - 1]);
             path.line_to(x, y)
         }
-        Geometry::Text { .. } => unreachable!(),
+        Geometry::Text { .. }
+        | Geometry::Redact { .. }
+        | Geometry::Step { .. }
+        | Geometry::Callout { .. }
+        | Geometry::Spotlight { .. }
+        | Geometry::Magnifier { .. }
+        | Geometry::Measure { .. } => unreachable!(),
     }
 }
 

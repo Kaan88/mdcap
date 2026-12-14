@@ -2848,8 +2848,9 @@ impl Shell {
                 let Some(point) = viewer.point(canvas, (*x, *y), false) else {
                     return false;
                 };
+                viewer.edit.picture = Some([viewer.image.width as f32, viewer.image.height as f32]);
                 match viewer.edit.tool {
-                    Tool::Text => {
+                    Tool::Text | Tool::Callout => {
                         let owner = reuse::hwnd(cx.window());
                         viewer.edit.edit_text(point, tolerance, |value| {
                             crate::annotation::prompt(owner, value)
