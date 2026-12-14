@@ -62,3 +62,13 @@ Measured on 2026-12-12:
 These still need the live batch on a real PC ([live-batch.md](live-batch.md)).
 Ordinary tests that need hardware D3D11 skip themselves on the runner, so a green run
 does not cover them either.
+
+## Known flaky tests
+
+These timing-dependent tests sometimes fail on the hosted runner and pass when rerun.
+Rerun the failed jobs once (`gh run rerun <id> --failed`) before treating a failure as real:
+
+- `record::pipeline_start_tests::a_late_first_picture_does_not_move_the_gate_or_trim_the_sound_before_it`
+- `record::tests::quiesce_drains_the_encoder_after_stop_fails`: seen 2026-12-14 on
+  `annotate` (one fragment more than expected); passed on the rerun.
+- A discard test in `crates/mdcap-app/src/record_tests.rs`.
