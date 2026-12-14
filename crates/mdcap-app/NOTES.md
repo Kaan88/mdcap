@@ -18,7 +18,7 @@ The shot role serves one capture. In standby it prints Ready and waits on stdin 
 
 When registered successfully, the overlay swallows Esc, Shift+Esc, Alt+F4, Enter, Ctrl+C, Ctrl+Shift+C, Ctrl+S, Ctrl+Shift+S, F, Shift+F, W, Backspace, X, 0–9, Space, arrows, Tab, L, O, S, P, A, C, R, E, D, H, T, N, B, G, M, U, I, K, Delete, Ctrl+P, Ctrl+T, Ctrl+E, Ctrl+A, Ctrl+Z, Ctrl+Y, Shift+A, Shift+I and Shift+X. Arrows and Space also register with Shift, Ctrl and Ctrl+Shift. Space is read as a held move modifier, Shift constrains the drag and Ctrl suspends snapping. A lone Alt goes to the underlying program.
 
-Shortcuts of unbuilt features are swallowed and do nothing; they show no hint. Digits 1–9 begin typed size input. X adds a separator to a size in progress and is ignored when it would be the first character. Any other key still goes to the application underneath. A registration conflict is logged and Windows retains that key’s existing routing.
+Shortcuts of unbuilt features are swallowed and do nothing; they show no hint. Digits 1–9 begin typed size input. X adds a separator to a size in progress and is ignored when it would be the first character; Shift+X picks Redact. N, B, G, M and U pick Step, Callout, Spotlight, Magnifier and Measure; in the editor plain X picks Redact. Any other key still goes to the application underneath. A registration conflict is logged and Windows retains that key’s existing routing.
 
 ## Library transactions
 

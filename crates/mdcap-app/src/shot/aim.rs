@@ -13,6 +13,8 @@ use mdcap_model::{
 pub(super) enum Action {
     Copy,
     CopyFile,
+    Drag,
+    Keep,
     Edit,
     Save,
     Cancel,
@@ -28,7 +30,13 @@ impl Action {
     pub fn uses_selection(self) -> bool {
         matches!(
             self,
-            Self::Copy | Self::CopyFile | Self::Save | Self::Quiet | Self::Edit
+            Self::Copy
+                | Self::CopyFile
+                | Self::Drag
+                | Self::Keep
+                | Self::Save
+                | Self::Quiet
+                | Self::Edit
         )
     }
 }

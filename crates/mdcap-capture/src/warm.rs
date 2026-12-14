@@ -1147,11 +1147,11 @@ pub fn fp16_fixture() -> Result<String, String> {
     for &colour in &rebuilt.rgb {
         bitmap.extend_from_slice(&(colour | 0xff00_0000).to_le_bytes());
     }
-    let overlay = crate::Overlay::open(&a, &[rect], clock, crate::EarlyKeys::register(false))
+    let mut overlay = crate::Overlay::open(&a, &[rect], clock, crate::EarlyKeys::register(false))
         .map_err(|e| e.to_string())?;
     let paint = recomposited.now();
     overlay
-        .repaint(rect, &[rect], &bitmap)
+        .present(vec![(rect, std::rc::Rc::new(bitmap))])
         .map_err(|e| e.to_string())?;
     let repaint = recomposited.us(paint, recomposited.now());
     let key_to_repaint = clock.ms(a.held, clock.now());

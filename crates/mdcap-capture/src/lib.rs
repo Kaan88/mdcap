@@ -16,7 +16,7 @@ mod overlay;
 mod rebuild;
 mod warm;
 
-pub use clipboard::{ClipboardError, publish_clipboard};
+pub use clipboard::{ClipboardError, clipboard_files, publish_clipboard};
 pub use desktop::{
     BackgroundThread, Capture, Clock, Cursor, Display, FrozenPixels, Metadata, Snapshot, Source,
     Window, display_bounds, displays, foreground, foreground_source, pointer_position,
@@ -41,8 +41,8 @@ pub use mdcap_recorder_ipc::{
 };
 pub use overlay::{
     EarlyKeys, Event, HINT_COUNTDOWN, HINT_POINTER, HINT_RATE, HINT_SOUND, HiddenSurfaces, Key,
-    Modifiers, Notice, Overlay, Tile, Wake, Witness, activation_count, close_requested, drag_file,
-    next_event, work_area,
+    Modifiers, Notice, Overlay, PreviewLayer, Raster, Shown, Tile, Wake, Witness, activation_count,
+    close_requested, drag_file, next_event, work_area,
 };
 pub use rebuild::{Counts, Distortion, Rebuilt, TileHashes, rebuild, tile_hashes};
 pub use warm::{KeyFrame, KeyFrameError, Unproven, Warm, fp16_fixture};

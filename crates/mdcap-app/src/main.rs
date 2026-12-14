@@ -2,6 +2,9 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod annotation;
 // Not reachable in this release (`clean_role` refuses); later releases dispatch it again.
 #[cfg(windows)]
 #[allow(dead_code)]
