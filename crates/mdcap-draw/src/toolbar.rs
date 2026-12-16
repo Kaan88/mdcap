@@ -146,7 +146,7 @@ impl<K> Item<K> {
         let tight = fit == Fit::Tight;
         match &self.art {
             Art::Icon(_) => fit.item(),
-            Art::Swatch(_) if tight => 24.,
+            Art::Swatch(_) if tight => 26.,
             Art::Swatch(_) => 28.,
             Art::Weight(_) if tight => 26.,
             Art::Weight(_) => 30.,
@@ -315,7 +315,9 @@ impl<K: Copy + PartialEq> Strip<K> {
         }
         let width: f32 = right.iter().map(|g| g.width(fit)).sum::<f32>()
             + gap * right.len().saturating_sub(1) as f32;
-        let mut x = (rect.right() - PAD - width).max(x + gap);
+        // With nothing on the left the right side needs no gap before it.
+        let floor = if strip.items.is_empty() { x } else { x + gap };
+        let mut x = (rect.right() - PAD - width).max(floor);
         if !strip.items.is_empty() && !right.is_empty() {
             strip.divider(x - gap);
         }

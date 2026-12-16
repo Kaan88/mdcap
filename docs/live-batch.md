@@ -695,8 +695,8 @@ intended look are `mockups/out/main-editor-*.png` and `mockups/out/overlay-annot
 - [ ] **Zoom in the status line.** The minus and plus buttons zoom, a press on the percentage
   fits; `Ctrl+-`, `Ctrl+=` (on a Turkish keyboard too, where `=` is Shift+0) and `Ctrl+0` do the
   same; the status text never runs under the zoom controls.
-- [ ] **Narrow editor window.** Snap the window to half of the screen: every tool is still
-  there. Make the window as narrow as it goes: Save As and Copy become icons first, the
+- [ ] **Narrow editor window.** At 100 % display scale, snap the window to half of a 1920 px
+  screen: every tool is still there. Make the window as narrow as it goes: Save As and Copy become icons first, the
   items get a little smaller, then the marking and then the drawing tools disappear; Undo, Redo and Copy
   stay; nothing overlaps and nothing runs past the right edge.
 - [ ] **Save failed.** In the conflict check above, the options row's right side shows "Discard

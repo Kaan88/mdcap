@@ -1328,7 +1328,7 @@ after a short hover (the toolkit's `tooltip`, drawn as its tip bubble). Zoom out
 percentage (a press fits the picture to the window) and zoom in are at the right of the status
 line; `Ctrl+-`, `Ctrl+=` and `Ctrl+0` do the same. A narrow window drops the labels of Save As
 and Copy to icons first, then draws the items and the gaps between groups smaller (so a window
-snapped to half of a 1920 px screen keeps every tool), then drops the marking tools and then the drawing tools, which have keys;
+960 px wide, half of a 1920 px screen at 100 % scale, keeps every tool), then drops the marking tools and then the drawing tools, which have keys;
 Undo and Redo stay longest. On the options row the last option groups go, and those without a
 key (such as Shows or Dim) are then out of reach until the window is wider. A view-only picture shows the tools row
 with its delivery buttons disabled and no options row. The trim pane's Play and Export are the
