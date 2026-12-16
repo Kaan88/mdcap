@@ -1551,17 +1551,17 @@ maybe-rayon 0.1.1
   LICENSE [text 416]
 
 mdshared-app 0.1.0
-  git+https://github.com/Kaan88/markdown-shared-rs?rev=dc78d37ae378ccb4079315b2b2731093a3ace912#dc78d37ae378ccb4079315b2b2731093a3ace912
-  markdown-shared-rs-dc78d37ae378ccb4079315b2b2731093a3ace912.txt [text 417]
+  git+https://github.com/Kaan88/markdown-shared-rs?rev=1e060a6a6628e37201f7759f872ef1187f1c3d88#1e060a6a6628e37201f7759f872ef1187f1c3d88
+  markdown-shared-rs-1e060a6a6628e37201f7759f872ef1187f1c3d88.txt [text 417]
 
 mdshared-text 0.1.0
-  git+https://github.com/Kaan88/markdown-shared-rs?rev=dc78d37ae378ccb4079315b2b2731093a3ace912#dc78d37ae378ccb4079315b2b2731093a3ace912
-  markdown-shared-rs-dc78d37ae378ccb4079315b2b2731093a3ace912.txt [text 417]
+  git+https://github.com/Kaan88/markdown-shared-rs?rev=1e060a6a6628e37201f7759f872ef1187f1c3d88#1e060a6a6628e37201f7759f872ef1187f1c3d88
+  markdown-shared-rs-1e060a6a6628e37201f7759f872ef1187f1c3d88.txt [text 417]
 
 mdshared-ui 0.1.0
-  git+https://github.com/Kaan88/markdown-shared-rs?rev=dc78d37ae378ccb4079315b2b2731093a3ace912#dc78d37ae378ccb4079315b2b2731093a3ace912
+  git+https://github.com/Kaan88/markdown-shared-rs?rev=1e060a6a6628e37201f7759f872ef1187f1c3d88#1e060a6a6628e37201f7759f872ef1187f1c3d88
   src/notice.rs [text 418]
-  markdown-shared-rs-dc78d37ae378ccb4079315b2b2731093a3ace912.txt [text 417]
+  markdown-shared-rs-1e060a6a6628e37201f7759f872ef1187f1c3d88.txt [text 417]
 
 memchr 2.8.3
   https://github.com/BurntSushi/memchr
@@ -2856,6 +2856,13 @@ tinystr 0.8.5
   Declared license: Unicode-3.0
   LICENSE [text 101]
 
+tinyvec 1.13.3
+  https://github.com/Lokathor/tinyvec
+  Declared license: Zlib OR Apache-2.0 OR MIT
+  LICENSE-APACHE.md [text 46]
+  LICENSE-MIT.md [text 551]
+  LICENSE-ZLIB.md [text 55]
+
 to_method 1.1.0
   https://github.com/whentze/to_method
   Declared license: CC0-1.0
@@ -2864,15 +2871,15 @@ to_method 1.1.0
 tracing 0.1.44
   https://github.com/tokio-rs/tracing
   Declared license: MIT
-  LICENSE [text 551]
-  README.md [text 552]
+  LICENSE [text 552]
+  README.md [text 553]
 
 tracing-core 0.1.36
   https://github.com/tokio-rs/tracing
   Declared license: MIT
-  LICENSE [text 551]
-  src/spin/LICENSE [text 553]
-  README.md [text 552]
+  LICENSE [text 552]
+  src/spin/LICENSE [text 554]
+  README.md [text 553]
 
 unicode-ident 1.0.27
   https://github.com/dtolnay/unicode-ident
@@ -2880,54 +2887,73 @@ unicode-ident 1.0.27
   LICENSE-APACHE [text 10]
   LICENSE-MIT [text 4]
   LICENSE-UNICODE [text 1]
-  README.md [text 554]
+  README.md [text 555]
+
+unicode-normalization 0.1.26
+  https://github.com/unicode-rs/unicode-normalization
+  Declared license: (MIT OR Apache-2.0) AND Unicode-3.0
+  COPYRIGHT [text 556]
+  LICENSE-APACHE [text 5]
+  LICENSE-MIT [text 100]
+  LICENSE-UNICODE [text 1]
+  scripts/unicode.py [text 557]
+  scripts/unicode.py [text 558]
+  src/decompose.rs [text 447]
+  src/lib.rs [text 447]
+  src/lookups.rs [text 559]
+  src/normalize.rs [text 447]
+  src/perfect_hash.rs [text 559]
+  src/recompose.rs [text 447]
+  src/replace.rs [text 447]
+  src/tables.rs [text 560]
+  src/test.rs [text 447]
 
 unicode-segmentation 1.13.3
   https://github.com/unicode-rs/unicode-segmentation
   Declared license: MIT OR Apache-2.0
-  COPYRIGHT [text 555]
+  COPYRIGHT [text 556]
   LICENSE-APACHE [text 5]
   LICENSE-MIT [text 100]
-  src/grapheme.rs [text 556]
+  src/grapheme.rs [text 561]
   src/lib.rs [text 447]
-  src/sentence.rs [text 556]
-  src/tables.rs [text 557]
-  src/word.rs [text 556]
+  src/sentence.rs [text 561]
+  src/tables.rs [text 560]
+  src/word.rs [text 561]
   tests/test.rs [text 447]
-  tests/testdata/mod.rs [text 557]
+  tests/testdata/mod.rs [text 560]
 
 utf8_iter 1.1.0
   https://github.com/hsivonen/utf8_iter
   Declared license: Apache-2.0 OR MIT
-  COPYRIGHT [text 558]
+  COPYRIGHT [text 562]
   LICENSE-APACHE [text 46]
-  LICENSE-MIT [text 559]
-  src/basic.rs [text 560]
-  src/handler.rs [text 560]
-  src/indices.rs [text 561]
-  src/lib.rs [text 560]
-  src/macros.rs [text 560]
-  src/report.rs [text 560]
-  src/str.rs [text 560]
+  LICENSE-MIT [text 563]
+  src/basic.rs [text 564]
+  src/handler.rs [text 564]
+  src/indices.rs [text 565]
+  src/lib.rs [text 564]
+  src/macros.rs [text 564]
+  src/report.rs [text 564]
+  src/str.rs [text 564]
 
 utf_types 1.0.0
   https://github.com/hsivonen/utf_types
   Declared license: Apache-2.0 OR MIT
-  COPYRIGHT [text 562]
+  COPYRIGHT [text 566]
   LICENSE-APACHE [text 46]
-  LICENSE-MIT [text 559]
-  CONTRIBUTING.md [text 563]
-  src/lib.rs [text 560]
-  src/utf16.rs [text 560]
-  src/utf8.rs [text 560]
+  LICENSE-MIT [text 563]
+  CONTRIBUTING.md [text 567]
+  src/lib.rs [text 564]
+  src/utf16.rs [text 564]
   src/utf8.rs [text 564]
+  src/utf8.rs [text 568]
 
 v_frame 0.3.9
   https://github.com/rust-av/v_frame
   Declared license: BSD-2-Clause
-  LICENSE [text 565]
-  src/frame.rs [text 566]
-  src/lib.rs [text 567]
+  LICENSE [text 569]
+  src/frame.rs [text 570]
+  src/lib.rs [text 571]
   src/math.rs [text 514]
   src/pixel.rs [text 516]
   src/plane.rs [text 516]
@@ -2951,107 +2977,107 @@ winapi-util 0.1.11
 windows 0.62.2
   https://github.com/microsoft/windows-rs
   Declared license: MIT OR Apache-2.0
-  license-apache-2.0 [text 568]
-  license-mit [text 569]
+  license-apache-2.0 [text 572]
+  license-mit [text 573]
 
 windows-collections 0.3.2
   https://github.com/microsoft/windows-rs
   Declared license: MIT OR Apache-2.0
-  license-apache-2.0 [text 568]
-  license-mit [text 569]
+  license-apache-2.0 [text 572]
+  license-mit [text 573]
 
 windows-core 0.62.2
   https://github.com/microsoft/windows-rs
   Declared license: MIT OR Apache-2.0
-  license-apache-2.0 [text 568]
-  license-mit [text 569]
+  license-apache-2.0 [text 572]
+  license-mit [text 573]
 
 windows-future 0.3.2
   https://github.com/microsoft/windows-rs
   Declared license: MIT OR Apache-2.0
-  license-apache-2.0 [text 568]
-  license-mit [text 569]
+  license-apache-2.0 [text 572]
+  license-mit [text 573]
 
 windows-implement 0.60.2
   https://github.com/microsoft/windows-rs
   Declared license: MIT OR Apache-2.0
-  license-apache-2.0 [text 568]
-  license-mit [text 569]
+  license-apache-2.0 [text 572]
+  license-mit [text 573]
 
 windows-interface 0.59.3
   https://github.com/microsoft/windows-rs
   Declared license: MIT OR Apache-2.0
-  license-apache-2.0 [text 568]
-  license-mit [text 569]
+  license-apache-2.0 [text 572]
+  license-mit [text 573]
 
 windows-link 0.2.1
   https://github.com/microsoft/windows-rs
   Declared license: MIT OR Apache-2.0
-  license-apache-2.0 [text 568]
-  license-mit [text 569]
+  license-apache-2.0 [text 572]
+  license-mit [text 573]
 
 windows-numerics 0.3.1
   https://github.com/microsoft/windows-rs
   Declared license: MIT OR Apache-2.0
-  license-apache-2.0 [text 568]
-  license-mit [text 569]
+  license-apache-2.0 [text 572]
+  license-mit [text 573]
 
 windows-result 0.4.1
   https://github.com/microsoft/windows-rs
   Declared license: MIT OR Apache-2.0
-  license-apache-2.0 [text 568]
-  license-mit [text 569]
+  license-apache-2.0 [text 572]
+  license-mit [text 573]
 
 windows-strings 0.5.1
   https://github.com/microsoft/windows-rs
   Declared license: MIT OR Apache-2.0
-  license-apache-2.0 [text 568]
-  license-mit [text 569]
+  license-apache-2.0 [text 572]
+  license-mit [text 573]
 
 windows-sys 0.52.0
   https://github.com/microsoft/windows-rs
   Declared license: MIT OR Apache-2.0
-  license-apache-2.0 [text 568]
-  license-mit [text 569]
+  license-apache-2.0 [text 572]
+  license-mit [text 573]
 
 windows-sys 0.59.0
   https://github.com/microsoft/windows-rs
   Declared license: MIT OR Apache-2.0
-  license-apache-2.0 [text 568]
-  license-mit [text 569]
+  license-apache-2.0 [text 572]
+  license-mit [text 573]
 
 windows-sys 0.61.2
   https://github.com/microsoft/windows-rs
   Declared license: MIT OR Apache-2.0
-  license-apache-2.0 [text 568]
-  license-mit [text 569]
+  license-apache-2.0 [text 572]
+  license-mit [text 573]
 
 windows-targets 0.52.6
   https://github.com/microsoft/windows-rs
   Declared license: MIT OR Apache-2.0
-  license-apache-2.0 [text 568]
-  license-mit [text 569]
+  license-apache-2.0 [text 572]
+  license-mit [text 573]
 
 windows-threading 0.2.1
   https://github.com/microsoft/windows-rs
   Declared license: MIT OR Apache-2.0
-  license-apache-2.0 [text 568]
-  license-mit [text 569]
+  license-apache-2.0 [text 572]
+  license-mit [text 573]
 
 windows_x86_64_msvc 0.52.6
   https://github.com/microsoft/windows-rs
   Declared license: MIT OR Apache-2.0
-  license-apache-2.0 [text 568]
-  license-mit [text 569]
+  license-apache-2.0 [text 572]
+  license-mit [text 573]
 
 winit 0.30.13
   https://github.com/rust-windowing/winit
   Declared license: Apache-2.0
   LICENSE [text 73]
-  src/keyboard.rs [text 570]
-  src/keyboard.rs [text 571]
-  src/keyboard.rs [text 572]
-  src/platform_impl/linux/x11/activation.rs [text 573]
+  src/keyboard.rs [text 574]
+  src/keyboard.rs [text 575]
+  src/keyboard.rs [text 576]
+  src/platform_impl/linux/x11/activation.rs [text 577]
 
 writeable 0.6.4
   https://github.com/unicode-org/icu4x
@@ -3061,19 +3087,19 @@ writeable 0.6.4
 xxhash-rust 0.8.21
   https://github.com/DoumanAsh/xxhash-rust
   Declared license: BSL-1.0
-  LICENSE [text 574]
+  LICENSE [text 578]
 
 y4m 0.8.0
   https://github.com/image-rs/y4m.git
   Declared license: MIT
-  LICENSE [text 575]
-  README.md [text 576]
+  LICENSE [text 579]
+  README.md [text 580]
 
 yazi 0.2.2
   https://github.com/dfrg/yazi
   Declared license: Apache-2.0 OR MIT
   LICENSE-APACHE [text 5]
-  LICENSE-MIT [text 577]
+  LICENSE-MIT [text 581]
   README.md [text 7]
 
 yoke 0.8.4
@@ -3096,212 +3122,212 @@ zeno 0.3.3
 zerocopy 0.7.35
   https://github.com/google/zerocopy
   Declared license: BSD-2-Clause OR Apache-2.0 OR MIT
-  LICENSE-APACHE [text 578]
-  LICENSE-BSD [text 579]
-  LICENSE-MIT [text 580]
+  LICENSE-APACHE [text 582]
+  LICENSE-BSD [text 583]
+  LICENSE-MIT [text 584]
   src/third_party/rust/LICENSE-APACHE [text 10]
   src/third_party/rust/LICENSE-MIT [text 4]
-  CONTRIBUTING.md [text 581]
-  CONTRIBUTING.md [text 582]
-  Cargo.toml.orig [text 583]
-  README.md [text 581]
-  README.md [text 584]
-  cargo.sh [text 585]
-  clippy.toml [text 586]
-  generate-readme.sh [text 587]
-  rustfmt.toml [text 588]
-  src/byteorder.rs [text 589]
-  src/lib.rs [text 590]
-  src/lib.rs [text 591]
-  src/macro_util.rs [text 588]
-  src/macros.rs [text 586]
-  src/post_monomorphization_compile_fail_tests.rs [text 590]
-  src/util.rs [text 586]
-  src/wrappers.rs [text 586]
-  tests/trybuild.rs [text 589]
-  tests/ui-msrv/include_value_not_from_bytes.rs [text 592]
-  tests/ui-msrv/include_value_wrong_size.rs [text 592]
-  tests/ui-msrv/invalid-impls/invalid-impls.rs [text 588]
-  tests/ui-msrv/max-align.rs [text 586]
-  tests/ui-msrv/transmute-dst-not-frombytes.rs [text 588]
-  tests/ui-msrv/transmute-mut-alignment-increase.rs [text 586]
-  tests/ui-msrv/transmute-mut-const.rs [text 586]
-  tests/ui-msrv/transmute-mut-dst-generic.rs [text 586]
-  tests/ui-msrv/transmute-mut-dst-not-a-reference.rs [text 586]
-  tests/ui-msrv/transmute-mut-dst-not-asbytes.rs [text 586]
-  tests/ui-msrv/transmute-mut-dst-not-frombytes.rs [text 586]
-  tests/ui-msrv/transmute-mut-dst-unsized.rs [text 586]
-  tests/ui-msrv/transmute-mut-illegal-lifetime.rs [text 586]
-  tests/ui-msrv/transmute-mut-size-decrease.rs [text 586]
-  tests/ui-msrv/transmute-mut-size-increase.rs [text 586]
-  tests/ui-msrv/transmute-mut-src-dst-generic.rs [text 586]
-  tests/ui-msrv/transmute-mut-src-dst-not-references.rs [text 586]
-  tests/ui-msrv/transmute-mut-src-dst-unsized.rs [text 586]
-  tests/ui-msrv/transmute-mut-src-generic.rs [text 586]
-  tests/ui-msrv/transmute-mut-src-immutable.rs [text 586]
-  tests/ui-msrv/transmute-mut-src-not-a-reference.rs [text 586]
-  tests/ui-msrv/transmute-mut-src-not-asbytes.rs [text 586]
-  tests/ui-msrv/transmute-mut-src-not-frombytes.rs [text 586]
-  tests/ui-msrv/transmute-mut-src-unsized.rs [text 586]
-  tests/ui-msrv/transmute-ptr-to-usize.rs [text 588]
-  tests/ui-msrv/transmute-ref-alignment-increase.rs [text 586]
-  tests/ui-msrv/transmute-ref-dst-generic.rs [text 586]
-  tests/ui-msrv/transmute-ref-dst-mutable.rs [text 586]
-  tests/ui-msrv/transmute-ref-dst-not-a-reference.rs [text 586]
-  tests/ui-msrv/transmute-ref-dst-not-frombytes.rs [text 586]
-  tests/ui-msrv/transmute-ref-dst-unsized.rs [text 586]
-  tests/ui-msrv/transmute-ref-illegal-lifetime.rs [text 586]
-  tests/ui-msrv/transmute-ref-size-decrease.rs [text 586]
-  tests/ui-msrv/transmute-ref-size-increase.rs [text 586]
-  tests/ui-msrv/transmute-ref-src-dst-generic.rs [text 586]
-  tests/ui-msrv/transmute-ref-src-dst-not-references.rs [text 586]
-  tests/ui-msrv/transmute-ref-src-dst-unsized.rs [text 586]
-  tests/ui-msrv/transmute-ref-src-generic.rs [text 586]
-  tests/ui-msrv/transmute-ref-src-not-a-reference.rs [text 586]
-  tests/ui-msrv/transmute-ref-src-not-asbytes.rs [text 586]
-  tests/ui-msrv/transmute-ref-src-unsized.rs [text 586]
-  tests/ui-msrv/transmute-size-decrease.rs [text 586]
-  tests/ui-msrv/transmute-size-increase.rs [text 586]
-  tests/ui-msrv/transmute-src-not-asbytes.rs [text 586]
-  tests/ui-nightly/include_value_not_from_bytes.rs [text 592]
-  tests/ui-nightly/include_value_wrong_size.rs [text 592]
-  tests/ui-nightly/invalid-impls/invalid-impls.rs [text 588]
-  tests/ui-nightly/max-align.rs [text 586]
-  tests/ui-nightly/transmute-dst-not-frombytes.rs [text 588]
-  tests/ui-nightly/transmute-mut-alignment-increase.rs [text 586]
-  tests/ui-nightly/transmute-mut-const.rs [text 586]
-  tests/ui-nightly/transmute-mut-dst-generic.rs [text 586]
-  tests/ui-nightly/transmute-mut-dst-not-a-reference.rs [text 586]
-  tests/ui-nightly/transmute-mut-dst-not-asbytes.rs [text 586]
-  tests/ui-nightly/transmute-mut-dst-not-frombytes.rs [text 586]
-  tests/ui-nightly/transmute-mut-dst-unsized.rs [text 586]
-  tests/ui-nightly/transmute-mut-illegal-lifetime.rs [text 586]
-  tests/ui-nightly/transmute-mut-size-decrease.rs [text 586]
-  tests/ui-nightly/transmute-mut-size-increase.rs [text 586]
-  tests/ui-nightly/transmute-mut-src-dst-generic.rs [text 586]
-  tests/ui-nightly/transmute-mut-src-dst-not-references.rs [text 586]
-  tests/ui-nightly/transmute-mut-src-dst-unsized.rs [text 586]
-  tests/ui-nightly/transmute-mut-src-generic.rs [text 586]
-  tests/ui-nightly/transmute-mut-src-immutable.rs [text 586]
-  tests/ui-nightly/transmute-mut-src-not-a-reference.rs [text 586]
-  tests/ui-nightly/transmute-mut-src-not-asbytes.rs [text 586]
-  tests/ui-nightly/transmute-mut-src-not-frombytes.rs [text 586]
-  tests/ui-nightly/transmute-mut-src-unsized.rs [text 586]
-  tests/ui-nightly/transmute-ptr-to-usize.rs [text 588]
-  tests/ui-nightly/transmute-ref-alignment-increase.rs [text 586]
-  tests/ui-nightly/transmute-ref-dst-generic.rs [text 586]
-  tests/ui-nightly/transmute-ref-dst-mutable.rs [text 586]
-  tests/ui-nightly/transmute-ref-dst-not-a-reference.rs [text 586]
-  tests/ui-nightly/transmute-ref-dst-not-frombytes.rs [text 586]
-  tests/ui-nightly/transmute-ref-dst-unsized.rs [text 586]
-  tests/ui-nightly/transmute-ref-illegal-lifetime.rs [text 586]
-  tests/ui-nightly/transmute-ref-size-decrease.rs [text 586]
-  tests/ui-nightly/transmute-ref-size-increase.rs [text 586]
-  tests/ui-nightly/transmute-ref-src-dst-generic.rs [text 586]
-  tests/ui-nightly/transmute-ref-src-dst-not-references.rs [text 586]
-  tests/ui-nightly/transmute-ref-src-dst-unsized.rs [text 586]
-  tests/ui-nightly/transmute-ref-src-generic.rs [text 586]
-  tests/ui-nightly/transmute-ref-src-not-a-reference.rs [text 586]
-  tests/ui-nightly/transmute-ref-src-not-asbytes.rs [text 586]
-  tests/ui-nightly/transmute-ref-src-unsized.rs [text 586]
-  tests/ui-nightly/transmute-size-decrease.rs [text 586]
-  tests/ui-nightly/transmute-size-increase.rs [text 586]
-  tests/ui-nightly/transmute-src-not-asbytes.rs [text 586]
-  tests/ui-stable/include_value_not_from_bytes.rs [text 592]
-  tests/ui-stable/include_value_wrong_size.rs [text 592]
-  tests/ui-stable/invalid-impls/invalid-impls.rs [text 588]
-  tests/ui-stable/max-align.rs [text 586]
-  tests/ui-stable/transmute-dst-not-frombytes.rs [text 588]
-  tests/ui-stable/transmute-mut-alignment-increase.rs [text 586]
-  tests/ui-stable/transmute-mut-const.rs [text 586]
-  tests/ui-stable/transmute-mut-dst-generic.rs [text 586]
-  tests/ui-stable/transmute-mut-dst-not-a-reference.rs [text 586]
-  tests/ui-stable/transmute-mut-dst-not-asbytes.rs [text 586]
-  tests/ui-stable/transmute-mut-dst-not-frombytes.rs [text 586]
-  tests/ui-stable/transmute-mut-dst-unsized.rs [text 586]
-  tests/ui-stable/transmute-mut-illegal-lifetime.rs [text 586]
-  tests/ui-stable/transmute-mut-size-decrease.rs [text 586]
-  tests/ui-stable/transmute-mut-size-increase.rs [text 586]
-  tests/ui-stable/transmute-mut-src-dst-generic.rs [text 586]
-  tests/ui-stable/transmute-mut-src-dst-not-references.rs [text 586]
-  tests/ui-stable/transmute-mut-src-dst-unsized.rs [text 586]
-  tests/ui-stable/transmute-mut-src-generic.rs [text 586]
-  tests/ui-stable/transmute-mut-src-immutable.rs [text 586]
-  tests/ui-stable/transmute-mut-src-not-a-reference.rs [text 586]
-  tests/ui-stable/transmute-mut-src-not-asbytes.rs [text 586]
-  tests/ui-stable/transmute-mut-src-not-frombytes.rs [text 586]
-  tests/ui-stable/transmute-mut-src-unsized.rs [text 586]
-  tests/ui-stable/transmute-ptr-to-usize.rs [text 588]
-  tests/ui-stable/transmute-ref-alignment-increase.rs [text 586]
-  tests/ui-stable/transmute-ref-dst-generic.rs [text 586]
-  tests/ui-stable/transmute-ref-dst-mutable.rs [text 586]
-  tests/ui-stable/transmute-ref-dst-not-a-reference.rs [text 586]
-  tests/ui-stable/transmute-ref-dst-not-frombytes.rs [text 586]
-  tests/ui-stable/transmute-ref-dst-unsized.rs [text 586]
-  tests/ui-stable/transmute-ref-illegal-lifetime.rs [text 586]
-  tests/ui-stable/transmute-ref-size-decrease.rs [text 586]
-  tests/ui-stable/transmute-ref-size-increase.rs [text 586]
-  tests/ui-stable/transmute-ref-src-dst-generic.rs [text 586]
-  tests/ui-stable/transmute-ref-src-dst-not-references.rs [text 586]
-  tests/ui-stable/transmute-ref-src-dst-unsized.rs [text 586]
-  tests/ui-stable/transmute-ref-src-generic.rs [text 586]
-  tests/ui-stable/transmute-ref-src-not-a-reference.rs [text 586]
-  tests/ui-stable/transmute-ref-src-not-asbytes.rs [text 586]
-  tests/ui-stable/transmute-ref-src-unsized.rs [text 586]
-  tests/ui-stable/transmute-size-decrease.rs [text 586]
-  tests/ui-stable/transmute-size-increase.rs [text 586]
-  tests/ui-stable/transmute-src-not-asbytes.rs [text 586]
+  CONTRIBUTING.md [text 585]
+  CONTRIBUTING.md [text 586]
+  Cargo.toml.orig [text 587]
+  README.md [text 585]
+  README.md [text 588]
+  cargo.sh [text 589]
+  clippy.toml [text 590]
+  generate-readme.sh [text 591]
+  rustfmt.toml [text 592]
+  src/byteorder.rs [text 593]
+  src/lib.rs [text 594]
+  src/lib.rs [text 595]
+  src/macro_util.rs [text 592]
+  src/macros.rs [text 590]
+  src/post_monomorphization_compile_fail_tests.rs [text 594]
+  src/util.rs [text 590]
+  src/wrappers.rs [text 590]
+  tests/trybuild.rs [text 593]
+  tests/ui-msrv/include_value_not_from_bytes.rs [text 596]
+  tests/ui-msrv/include_value_wrong_size.rs [text 596]
+  tests/ui-msrv/invalid-impls/invalid-impls.rs [text 592]
+  tests/ui-msrv/max-align.rs [text 590]
+  tests/ui-msrv/transmute-dst-not-frombytes.rs [text 592]
+  tests/ui-msrv/transmute-mut-alignment-increase.rs [text 590]
+  tests/ui-msrv/transmute-mut-const.rs [text 590]
+  tests/ui-msrv/transmute-mut-dst-generic.rs [text 590]
+  tests/ui-msrv/transmute-mut-dst-not-a-reference.rs [text 590]
+  tests/ui-msrv/transmute-mut-dst-not-asbytes.rs [text 590]
+  tests/ui-msrv/transmute-mut-dst-not-frombytes.rs [text 590]
+  tests/ui-msrv/transmute-mut-dst-unsized.rs [text 590]
+  tests/ui-msrv/transmute-mut-illegal-lifetime.rs [text 590]
+  tests/ui-msrv/transmute-mut-size-decrease.rs [text 590]
+  tests/ui-msrv/transmute-mut-size-increase.rs [text 590]
+  tests/ui-msrv/transmute-mut-src-dst-generic.rs [text 590]
+  tests/ui-msrv/transmute-mut-src-dst-not-references.rs [text 590]
+  tests/ui-msrv/transmute-mut-src-dst-unsized.rs [text 590]
+  tests/ui-msrv/transmute-mut-src-generic.rs [text 590]
+  tests/ui-msrv/transmute-mut-src-immutable.rs [text 590]
+  tests/ui-msrv/transmute-mut-src-not-a-reference.rs [text 590]
+  tests/ui-msrv/transmute-mut-src-not-asbytes.rs [text 590]
+  tests/ui-msrv/transmute-mut-src-not-frombytes.rs [text 590]
+  tests/ui-msrv/transmute-mut-src-unsized.rs [text 590]
+  tests/ui-msrv/transmute-ptr-to-usize.rs [text 592]
+  tests/ui-msrv/transmute-ref-alignment-increase.rs [text 590]
+  tests/ui-msrv/transmute-ref-dst-generic.rs [text 590]
+  tests/ui-msrv/transmute-ref-dst-mutable.rs [text 590]
+  tests/ui-msrv/transmute-ref-dst-not-a-reference.rs [text 590]
+  tests/ui-msrv/transmute-ref-dst-not-frombytes.rs [text 590]
+  tests/ui-msrv/transmute-ref-dst-unsized.rs [text 590]
+  tests/ui-msrv/transmute-ref-illegal-lifetime.rs [text 590]
+  tests/ui-msrv/transmute-ref-size-decrease.rs [text 590]
+  tests/ui-msrv/transmute-ref-size-increase.rs [text 590]
+  tests/ui-msrv/transmute-ref-src-dst-generic.rs [text 590]
+  tests/ui-msrv/transmute-ref-src-dst-not-references.rs [text 590]
+  tests/ui-msrv/transmute-ref-src-dst-unsized.rs [text 590]
+  tests/ui-msrv/transmute-ref-src-generic.rs [text 590]
+  tests/ui-msrv/transmute-ref-src-not-a-reference.rs [text 590]
+  tests/ui-msrv/transmute-ref-src-not-asbytes.rs [text 590]
+  tests/ui-msrv/transmute-ref-src-unsized.rs [text 590]
+  tests/ui-msrv/transmute-size-decrease.rs [text 590]
+  tests/ui-msrv/transmute-size-increase.rs [text 590]
+  tests/ui-msrv/transmute-src-not-asbytes.rs [text 590]
+  tests/ui-nightly/include_value_not_from_bytes.rs [text 596]
+  tests/ui-nightly/include_value_wrong_size.rs [text 596]
+  tests/ui-nightly/invalid-impls/invalid-impls.rs [text 592]
+  tests/ui-nightly/max-align.rs [text 590]
+  tests/ui-nightly/transmute-dst-not-frombytes.rs [text 592]
+  tests/ui-nightly/transmute-mut-alignment-increase.rs [text 590]
+  tests/ui-nightly/transmute-mut-const.rs [text 590]
+  tests/ui-nightly/transmute-mut-dst-generic.rs [text 590]
+  tests/ui-nightly/transmute-mut-dst-not-a-reference.rs [text 590]
+  tests/ui-nightly/transmute-mut-dst-not-asbytes.rs [text 590]
+  tests/ui-nightly/transmute-mut-dst-not-frombytes.rs [text 590]
+  tests/ui-nightly/transmute-mut-dst-unsized.rs [text 590]
+  tests/ui-nightly/transmute-mut-illegal-lifetime.rs [text 590]
+  tests/ui-nightly/transmute-mut-size-decrease.rs [text 590]
+  tests/ui-nightly/transmute-mut-size-increase.rs [text 590]
+  tests/ui-nightly/transmute-mut-src-dst-generic.rs [text 590]
+  tests/ui-nightly/transmute-mut-src-dst-not-references.rs [text 590]
+  tests/ui-nightly/transmute-mut-src-dst-unsized.rs [text 590]
+  tests/ui-nightly/transmute-mut-src-generic.rs [text 590]
+  tests/ui-nightly/transmute-mut-src-immutable.rs [text 590]
+  tests/ui-nightly/transmute-mut-src-not-a-reference.rs [text 590]
+  tests/ui-nightly/transmute-mut-src-not-asbytes.rs [text 590]
+  tests/ui-nightly/transmute-mut-src-not-frombytes.rs [text 590]
+  tests/ui-nightly/transmute-mut-src-unsized.rs [text 590]
+  tests/ui-nightly/transmute-ptr-to-usize.rs [text 592]
+  tests/ui-nightly/transmute-ref-alignment-increase.rs [text 590]
+  tests/ui-nightly/transmute-ref-dst-generic.rs [text 590]
+  tests/ui-nightly/transmute-ref-dst-mutable.rs [text 590]
+  tests/ui-nightly/transmute-ref-dst-not-a-reference.rs [text 590]
+  tests/ui-nightly/transmute-ref-dst-not-frombytes.rs [text 590]
+  tests/ui-nightly/transmute-ref-dst-unsized.rs [text 590]
+  tests/ui-nightly/transmute-ref-illegal-lifetime.rs [text 590]
+  tests/ui-nightly/transmute-ref-size-decrease.rs [text 590]
+  tests/ui-nightly/transmute-ref-size-increase.rs [text 590]
+  tests/ui-nightly/transmute-ref-src-dst-generic.rs [text 590]
+  tests/ui-nightly/transmute-ref-src-dst-not-references.rs [text 590]
+  tests/ui-nightly/transmute-ref-src-dst-unsized.rs [text 590]
+  tests/ui-nightly/transmute-ref-src-generic.rs [text 590]
+  tests/ui-nightly/transmute-ref-src-not-a-reference.rs [text 590]
+  tests/ui-nightly/transmute-ref-src-not-asbytes.rs [text 590]
+  tests/ui-nightly/transmute-ref-src-unsized.rs [text 590]
+  tests/ui-nightly/transmute-size-decrease.rs [text 590]
+  tests/ui-nightly/transmute-size-increase.rs [text 590]
+  tests/ui-nightly/transmute-src-not-asbytes.rs [text 590]
+  tests/ui-stable/include_value_not_from_bytes.rs [text 596]
+  tests/ui-stable/include_value_wrong_size.rs [text 596]
+  tests/ui-stable/invalid-impls/invalid-impls.rs [text 592]
+  tests/ui-stable/max-align.rs [text 590]
+  tests/ui-stable/transmute-dst-not-frombytes.rs [text 592]
+  tests/ui-stable/transmute-mut-alignment-increase.rs [text 590]
+  tests/ui-stable/transmute-mut-const.rs [text 590]
+  tests/ui-stable/transmute-mut-dst-generic.rs [text 590]
+  tests/ui-stable/transmute-mut-dst-not-a-reference.rs [text 590]
+  tests/ui-stable/transmute-mut-dst-not-asbytes.rs [text 590]
+  tests/ui-stable/transmute-mut-dst-not-frombytes.rs [text 590]
+  tests/ui-stable/transmute-mut-dst-unsized.rs [text 590]
+  tests/ui-stable/transmute-mut-illegal-lifetime.rs [text 590]
+  tests/ui-stable/transmute-mut-size-decrease.rs [text 590]
+  tests/ui-stable/transmute-mut-size-increase.rs [text 590]
+  tests/ui-stable/transmute-mut-src-dst-generic.rs [text 590]
+  tests/ui-stable/transmute-mut-src-dst-not-references.rs [text 590]
+  tests/ui-stable/transmute-mut-src-dst-unsized.rs [text 590]
+  tests/ui-stable/transmute-mut-src-generic.rs [text 590]
+  tests/ui-stable/transmute-mut-src-immutable.rs [text 590]
+  tests/ui-stable/transmute-mut-src-not-a-reference.rs [text 590]
+  tests/ui-stable/transmute-mut-src-not-asbytes.rs [text 590]
+  tests/ui-stable/transmute-mut-src-not-frombytes.rs [text 590]
+  tests/ui-stable/transmute-mut-src-unsized.rs [text 590]
+  tests/ui-stable/transmute-ptr-to-usize.rs [text 592]
+  tests/ui-stable/transmute-ref-alignment-increase.rs [text 590]
+  tests/ui-stable/transmute-ref-dst-generic.rs [text 590]
+  tests/ui-stable/transmute-ref-dst-mutable.rs [text 590]
+  tests/ui-stable/transmute-ref-dst-not-a-reference.rs [text 590]
+  tests/ui-stable/transmute-ref-dst-not-frombytes.rs [text 590]
+  tests/ui-stable/transmute-ref-dst-unsized.rs [text 590]
+  tests/ui-stable/transmute-ref-illegal-lifetime.rs [text 590]
+  tests/ui-stable/transmute-ref-size-decrease.rs [text 590]
+  tests/ui-stable/transmute-ref-size-increase.rs [text 590]
+  tests/ui-stable/transmute-ref-src-dst-generic.rs [text 590]
+  tests/ui-stable/transmute-ref-src-dst-not-references.rs [text 590]
+  tests/ui-stable/transmute-ref-src-dst-unsized.rs [text 590]
+  tests/ui-stable/transmute-ref-src-generic.rs [text 590]
+  tests/ui-stable/transmute-ref-src-not-a-reference.rs [text 590]
+  tests/ui-stable/transmute-ref-src-not-asbytes.rs [text 590]
+  tests/ui-stable/transmute-ref-src-unsized.rs [text 590]
+  tests/ui-stable/transmute-size-decrease.rs [text 590]
+  tests/ui-stable/transmute-size-increase.rs [text 590]
+  tests/ui-stable/transmute-src-not-asbytes.rs [text 590]
 
 zerocopy-derive 0.7.35
   https://github.com/google/zerocopy
   Declared license: BSD-2-Clause OR Apache-2.0 OR MIT
-  LICENSE-APACHE [text 578]
-  LICENSE-BSD [text 579]
-  LICENSE-MIT [text 580]
-  Cargo.toml.orig [text 589]
-  src/ext.rs [text 589]
-  src/lib.rs [text 589]
-  src/repr.rs [text 589]
-  tests/enum_as_bytes.rs [text 589]
-  tests/enum_from_zeroes.rs [text 589]
-  tests/enum_known_layout.rs [text 592]
-  tests/enum_unaligned.rs [text 589]
-  tests/hygiene.rs [text 589]
-  tests/paths_and_modules.rs [text 589]
-  tests/priv_in_pub.rs [text 589]
-  tests/struct_as_bytes.rs [text 589]
-  tests/struct_from_bytes.rs [text 589]
-  tests/struct_from_zeroes.rs [text 589]
-  tests/struct_known_layout.rs [text 592]
-  tests/struct_unaligned.rs [text 589]
-  tests/trybuild.rs [text 589]
-  tests/ui-msrv/derive_transparent.rs [text 589]
-  tests/ui-msrv/enum.rs [text 589]
-  tests/ui-msrv/enum_from_bytes_u8_too_few.rs [text 589]
-  tests/ui-msrv/late_compile_pass.rs [text 589]
-  tests/ui-msrv/mid_compile_pass.rs [text 586]
-  tests/ui-msrv/struct.rs [text 589]
-  tests/ui-msrv/union.rs [text 589]
-  tests/ui-nightly/derive_transparent.rs [text 589]
-  tests/ui-nightly/enum.rs [text 589]
-  tests/ui-nightly/enum_from_bytes_u8_too_few.rs [text 589]
-  tests/ui-nightly/late_compile_pass.rs [text 589]
-  tests/ui-nightly/mid_compile_pass.rs [text 586]
-  tests/ui-nightly/struct.rs [text 589]
-  tests/ui-nightly/union.rs [text 589]
-  tests/ui-stable/derive_transparent.rs [text 589]
-  tests/ui-stable/enum.rs [text 589]
-  tests/ui-stable/enum_from_bytes_u8_too_few.rs [text 589]
-  tests/ui-stable/late_compile_pass.rs [text 589]
-  tests/ui-stable/mid_compile_pass.rs [text 586]
-  tests/ui-stable/struct.rs [text 589]
-  tests/ui-stable/union.rs [text 589]
-  tests/union_as_bytes.rs [text 589]
-  tests/union_from_bytes.rs [text 589]
-  tests/union_from_zeroes.rs [text 589]
-  tests/union_known_layout.rs [text 592]
-  tests/union_unaligned.rs [text 589]
-  tests/util.rs [text 589]
+  LICENSE-APACHE [text 582]
+  LICENSE-BSD [text 583]
+  LICENSE-MIT [text 584]
+  Cargo.toml.orig [text 593]
+  src/ext.rs [text 593]
+  src/lib.rs [text 593]
+  src/repr.rs [text 593]
+  tests/enum_as_bytes.rs [text 593]
+  tests/enum_from_zeroes.rs [text 593]
+  tests/enum_known_layout.rs [text 596]
+  tests/enum_unaligned.rs [text 593]
+  tests/hygiene.rs [text 593]
+  tests/paths_and_modules.rs [text 593]
+  tests/priv_in_pub.rs [text 593]
+  tests/struct_as_bytes.rs [text 593]
+  tests/struct_from_bytes.rs [text 593]
+  tests/struct_from_zeroes.rs [text 593]
+  tests/struct_known_layout.rs [text 596]
+  tests/struct_unaligned.rs [text 593]
+  tests/trybuild.rs [text 593]
+  tests/ui-msrv/derive_transparent.rs [text 593]
+  tests/ui-msrv/enum.rs [text 593]
+  tests/ui-msrv/enum_from_bytes_u8_too_few.rs [text 593]
+  tests/ui-msrv/late_compile_pass.rs [text 593]
+  tests/ui-msrv/mid_compile_pass.rs [text 590]
+  tests/ui-msrv/struct.rs [text 593]
+  tests/ui-msrv/union.rs [text 593]
+  tests/ui-nightly/derive_transparent.rs [text 593]
+  tests/ui-nightly/enum.rs [text 593]
+  tests/ui-nightly/enum_from_bytes_u8_too_few.rs [text 593]
+  tests/ui-nightly/late_compile_pass.rs [text 593]
+  tests/ui-nightly/mid_compile_pass.rs [text 590]
+  tests/ui-nightly/struct.rs [text 593]
+  tests/ui-nightly/union.rs [text 593]
+  tests/ui-stable/derive_transparent.rs [text 593]
+  tests/ui-stable/enum.rs [text 593]
+  tests/ui-stable/enum_from_bytes_u8_too_few.rs [text 593]
+  tests/ui-stable/late_compile_pass.rs [text 593]
+  tests/ui-stable/mid_compile_pass.rs [text 590]
+  tests/ui-stable/struct.rs [text 593]
+  tests/ui-stable/union.rs [text 593]
+  tests/union_as_bytes.rs [text 593]
+  tests/union_from_bytes.rs [text 593]
+  tests/union_from_zeroes.rs [text 593]
+  tests/union_known_layout.rs [text 596]
+  tests/union_unaligned.rs [text 593]
+  tests/util.rs [text 593]
 
 zerofrom 0.1.8
   https://github.com/unicode-org/icu4x
@@ -3322,7 +3348,7 @@ zerovec 0.11.9
   https://github.com/unicode-org/icu4x
   Declared license: Unicode-3.0
   LICENSE [text 101]
-  src/ule/vartuple.rs [text 593]
+  src/ule/vartuple.rs [text 597]
 
 zerovec-derive 0.11.7
   https://github.com/unicode-org/icu4x
@@ -3333,53 +3359,53 @@ zune-core 0.5.4
   https://github.com/etemesi254/zune-image
   Declared license: MIT OR Apache-2.0 OR Zlib
   LICENSE-APACHE [text 158]
-  LICENSE-MIT [text 594]
-  LICENSE-ZLIB [text 595]
-  src/bit_depth.rs [text 596]
-  src/bytestream.rs [text 596]
-  src/bytestream/traits.rs [text 596]
-  src/bytestream/writer.rs [text 596]
-  src/colorspace.rs [text 596]
-  src/lib.rs [text 597]
-  src/log.rs [text 596]
-  src/options/decoder.rs [text 596]
-  src/options/encoder.rs [text 596]
-  src/result.rs [text 596]
-  src/serde.rs [text 596]
+  LICENSE-MIT [text 598]
+  LICENSE-ZLIB [text 599]
+  src/bit_depth.rs [text 600]
+  src/bytestream.rs [text 600]
+  src/bytestream/traits.rs [text 600]
+  src/bytestream/writer.rs [text 600]
+  src/colorspace.rs [text 600]
+  src/lib.rs [text 601]
+  src/log.rs [text 600]
+  src/options/decoder.rs [text 600]
+  src/options/encoder.rs [text 600]
+  src/result.rs [text 600]
+  src/serde.rs [text 600]
 
 zune-jpeg 0.5.15
   https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg
   Declared license: MIT OR Apache-2.0 OR Zlib
   LICENSE-APACHE [text 158]
-  LICENSE-MIT [text 594]
-  LICENSE-ZLIB [text 595]
-  src/bitstream.rs [text 596]
-  src/color_convert.rs [text 596]
-  src/color_convert/avx.rs [text 596]
-  src/color_convert/neon64.rs [text 598]
-  src/color_convert/scalar.rs [text 596]
-  src/components.rs [text 596]
-  src/decoder.rs [text 596]
-  src/errors.rs [text 596]
-  src/headers.rs [text 596]
-  src/huffman.rs [text 596]
-  src/idct.rs [text 596]
-  src/idct/avx2.rs [text 596]
-  src/idct/neon.rs [text 596]
-  src/idct/scalar.rs [text 596]
-  src/lib.rs [text 596]
-  src/marker.rs [text 596]
-  src/mcu.rs [text 596]
-  src/mcu_prog.rs [text 596]
-  src/misc.rs [text 596]
-  src/unsafe_utils_avx2.rs [text 596]
-  src/unsafe_utils_neon.rs [text 596]
-  src/upsampler.rs [text 596]
-  src/upsampler/avx2.rs [text 598]
-  src/upsampler/neon.rs [text 598]
-  src/upsampler/portable_simd.rs [text 596]
-  src/upsampler/scalar.rs [text 596]
-  src/worker.rs [text 596]
+  LICENSE-MIT [text 598]
+  LICENSE-ZLIB [text 599]
+  src/bitstream.rs [text 600]
+  src/color_convert.rs [text 600]
+  src/color_convert/avx.rs [text 600]
+  src/color_convert/neon64.rs [text 602]
+  src/color_convert/scalar.rs [text 600]
+  src/components.rs [text 600]
+  src/decoder.rs [text 600]
+  src/errors.rs [text 600]
+  src/headers.rs [text 600]
+  src/huffman.rs [text 600]
+  src/idct.rs [text 600]
+  src/idct/avx2.rs [text 600]
+  src/idct/neon.rs [text 600]
+  src/idct/scalar.rs [text 600]
+  src/lib.rs [text 600]
+  src/marker.rs [text 600]
+  src/mcu.rs [text 600]
+  src/mcu_prog.rs [text 600]
+  src/misc.rs [text 600]
+  src/unsafe_utils_avx2.rs [text 600]
+  src/unsafe_utils_neon.rs [text 600]
+  src/upsampler.rs [text 600]
+  src/upsampler/avx2.rs [text 602]
+  src/upsampler/neon.rs [text 602]
+  src/upsampler/portable_simd.rs [text 600]
+  src/upsampler/scalar.rs [text 600]
+  src/worker.rs [text 600]
 
 ===== Text 1 =====
 UNICODE LICENSE V3
@@ -15550,6 +15576,8 @@ use crate::theme::Palette;
 use mdshared_app::relaunch::RESTART;
 use mdshared_app::updater::{App, GO, Stage, Updates};
 
+pub(crate) const BAR_BUTTON_TEXT: f32 = 12.5;
+
 /// A text button on a bar, its left edge at `x` and centred on `cy`: quiet until hovered, or
 /// filled with the accent when `primary`. Returns its rectangle.
 #[allow(clippy::too_many_arguments)] // a bar-button call: position, label and state flags
@@ -15581,13 +15609,13 @@ pub fn bar_button(
         (mix(pal.bar, pal.text, lift), pal.text)
     };
     p.rbox(b, 5.0, fill);
-    p.text_center(Face::Ui, 12.5, b, label, text);
+    p.text_center(Face::Ui, BAR_BUTTON_TEXT, b, label, text);
     b
 }
 
 /// The width [`bar_button`] gives `label`.
 pub fn bar_button_w(p: &mut Painter, label: &str) -> f32 {
-    (p.measure(Face::Ui, 12.5, label) + 22.0).round()
+    (p.measure(Face::Ui, BAR_BUTTON_TEXT, label) + 22.0).round()
 }
 
 /// Which of the update bar's controls the pointer is over or holds down.
@@ -19233,6 +19261,14 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 
 ===== Text 551 =====
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+===== Text 552 =====
 Copyright (c) 2019 Tokio Contributors
 
 Permission is hereby granted, free of charge, to any
@@ -19260,10 +19296,10 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-===== Text 552 =====
+===== Text 553 =====
 This project is licensed under the [MIT license](LICENSE).
 
-===== Text 553 =====
+===== Text 554 =====
 The MIT License (MIT)
 
 Copyright (c) 2014 Mathijs van de Nes
@@ -19287,13 +19323,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-===== Text 554 =====
+===== Text 555 =====
 All intellectual property within this crate that is **not generated** using the
 Unicode Character Database as input is licensed under either of <a
 href="LICENSE-APACHE">Apache License, Version 2.0</a> or <a
 href="LICENSE-MIT">MIT license</a> at your option.
 
-===== Text 555 =====
+===== Text 556 =====
 Licensed under the Apache License, Version 2.0
 <LICENSE-APACHE or
 http://www.apache.org/licenses/LICENSE-2.0> or the MIT
@@ -19303,19 +19339,10 @@ notice may not be copied, modified, or distributed except
 according to those terms.
 
 
-===== Text 556 =====
-Copyright 2012-2014 The Rust Project Developers. See the COPYRIGHT
-file at the top-level directory of this distribution and at
-http://rust-lang.org/COPYRIGHT.
-
-Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
-http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
-<LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
-option. This file may not be copied, modified, or distributed
-except according to those terms.
-
 ===== Text 557 =====
-Copyright 2012-2018 The Rust Project Developers. See the COPYRIGHT
+!/usr/bin/env python
+
+Copyright 2011-2018 The Rust Project Developers. See the COPYRIGHT
 file at the top-level directory of this distribution and at
 http://rust-lang.org/COPYRIGHT.
 
@@ -19326,6 +19353,49 @@ option. This file may not be copied, modified, or distributed
 except according to those terms.
 
 ===== Text 558 =====
+file at the top-level directory of this distribution and at
+http://rust-lang.org/COPYRIGHT.
+
+Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+<LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
+option. This file may not be copied, modified, or distributed
+except according to those terms.
+
+===== Text 559 =====
+Copyright 2019 The Rust Project Developers. See the COPYRIGHT
+file at the top-level directory of this distribution and at
+http://rust-lang.org/COPYRIGHT.
+
+Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+<LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
+option. This file may not be copied, modified, or distributed
+except according to those terms.
+
+===== Text 560 =====
+Copyright 2012-2018 The Rust Project Developers. See the COPYRIGHT
+file at the top-level directory of this distribution and at
+http://rust-lang.org/COPYRIGHT.
+
+Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+<LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
+option. This file may not be copied, modified, or distributed
+except according to those terms.
+
+===== Text 561 =====
+Copyright 2012-2014 The Rust Project Developers. See the COPYRIGHT
+file at the top-level directory of this distribution and at
+http://rust-lang.org/COPYRIGHT.
+
+Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+<LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
+option. This file may not be copied, modified, or distributed
+except according to those terms.
+
+===== Text 562 =====
 Copyright Mozilla Foundation
 
 Licensed under the Apache License (Version 2.0), or the MIT license,
@@ -19370,7 +19440,7 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 <LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
 
 
-===== Text 559 =====
+===== Text 563 =====
 Copyright Mozilla Foundation
 
 Permission is hereby granted, free of charge, to any
@@ -19398,7 +19468,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-===== Text 560 =====
+===== Text 564 =====
 Copyright Mozilla Foundation
 
 Licensed under the Apache License (Version 2.0), or the MIT license,
@@ -19415,7 +19485,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the Licenses for the specific language governing permissions and
 limitations under the Licenses.
 
-===== Text 561 =====
+===== Text 565 =====
 The code in this file was adapted from the CharIndices implementation of
 the Rust standard library at revision ab32548539ec38a939c1b58599249f3b54130026
 (https://github.com/rust-lang/rust/blob/ab32548539ec38a939c1b58599249f3b54130026/library/core/src/str/iter.rs).
@@ -19435,7 +19505,7 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 <http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 <LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
 
-===== Text 562 =====
+===== Text 566 =====
 Copyright Mozilla Foundation
 
 Licensed under the Apache License (Version 2.0), or the MIT license,
@@ -19458,14 +19528,14 @@ Test code is dedicated to the Public Domain when so designated (see
 the individual files for PD/CC0-dedicated sections).
 
 
-===== Text 563 =====
+===== Text 567 =====
 # Copyright Notices
 
-===== Text 564 =====
+===== Text 568 =====
 Any copyright to the test code below this comment is dedicated to the
 Public Domain. http://creativecommons.org/publicdomain/zero/1.0/
 
-===== Text 565 =====
+===== Text 569 =====
 BSD 2-Clause License
 
 Copyright (c) 2017-2022, the rav1e contributors
@@ -19493,7 +19563,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
-===== Text 566 =====
+===== Text 570 =====
 Copyright (c) 2018-2020, The rav1e contributors. All rights reserved
 
 This source code is subject to the terms of the BSD 2 Clause License and
@@ -19503,7 +19573,7 @@ obtain it at www.aomedia.org/license/software. If the Alliance for Open
 Media Patent License 1.0 was not distributed with this source code in the
 PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
-===== Text 567 =====
+===== Text 571 =====
 Copyright (c) 2020, The rav1e contributors. All rights reserved
 
 This source code is subject to the terms of the BSD 2 Clause License and
@@ -19513,7 +19583,7 @@ obtain it at www.aomedia.org/license/software. If the Alliance for Open
 Media Patent License 1.0 was not distributed with this source code in the
 PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
-===== Text 568 =====
+===== Text 572 =====
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -19717,7 +19787,7 @@ PATENTS file, you can obtain it at www.aomedia.org/license/patent.
    limitations under the License.
 
 
-===== Text 569 =====
+===== Text 573 =====
     MIT License
 
     Copyright (c) Microsoft Corporation.
@@ -19741,7 +19811,7 @@ PATENTS file, you can obtain it at www.aomedia.org/license/patent.
     SOFTWARE
 
 
-===== Text 570 =====
+===== Text 574 =====
 This file contains a substantial portion of the UI Events Specification by the W3C. In
 particular, the variant names within `Key` and `KeyCode` and their documentation are modified
 versions of contents of the aforementioned specification.
@@ -19762,7 +19832,7 @@ These documents were used under the terms of the following license. This W3C lic
 the W3C short notice apply to the `Key` and `KeyCode` enums and their variants and the
 documentation attached to their variants.
 
-===== Text 571 =====
+===== Text 575 =====
 --------- BEGINNING OF W3C LICENSE --------------------------------------------------------------
 
 License
@@ -19798,7 +19868,7 @@ work will at all times remain with copyright holders.
 
 --------- END OF W3C LICENSE --------------------------------------------------------------------
 
-===== Text 572 =====
+===== Text 576 =====
 --------- BEGINNING OF W3C SHORT NOTICE ---------------------------------------------------------
 
 winit: https://github.com/rust-windowing/winit
@@ -19813,10 +19883,10 @@ FITNESS FOR A PARTICULAR PURPOSE.
 
 --------- END OF W3C SHORT NOTICE ---------------------------------------------------------------
 
-===== Text 573 =====
+===== Text 577 =====
 SPDX-License-Identifier: Apache-2.0
 
-===== Text 574 =====
+===== Text 578 =====
 Boost Software License - Version 1.0 - August 17th, 2003
 
 Permission is hereby granted, free of charge, to any person or organization
@@ -19842,7 +19912,7 @@ ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-===== Text 575 =====
+===== Text 579 =====
 The MIT License (MIT)
 
 Copyright (c) 2015-2019 PistonDevelopers
@@ -19867,10 +19937,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-===== Text 576 =====
+===== Text 580 =====
 Library is licensed under [MIT](LICENSE).
 
-===== Text 577 =====
+===== Text 581 =====
 Copyright (c) 2020 Chad Brokaw
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -19892,7 +19962,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-===== Text 578 =====
+===== Text 582 =====
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -20097,7 +20167,7 @@ THE SOFTWARE.
 
 
 
-===== Text 579 =====
+===== Text 583 =====
 Copyright 2019 The Fuchsia Authors.
 
 Redistribution and use in source and binary forms, with or without
@@ -20124,7 +20194,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
-===== Text 580 =====
+===== Text 584 =====
 Copyright 2023 The Fuchsia Authors
 
 Permission is hereby granted, free of charge, to any
@@ -20153,17 +20223,17 @@ DEALINGS IN THE SOFTWARE.
 
 
 
-===== Text 581 =====
+===== Text 585 =====
 <!-- Copyright 2022 The Fuchsia Authors
 
-===== Text 582 =====
+===== Text 586 =====
 Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
 <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
 license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
 This file may not be copied, modified, or distributed except according to
 those terms. -->
 
-===== Text 583 =====
+===== Text 587 =====
 Copyright 2018 The Fuchsia Authors
 
 Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
@@ -20172,47 +20242,7 @@ license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
 This file may not be copied, modified, or distributed except according to
 those terms.
 
-===== Text 584 =====
-Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
-<LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
-license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
-This file may not be copied, modified, or distributed except according to
-those terms.
-
-===== Text 585 =====
-!/bin/bash
-
-Copyright 2023 The Fuchsia Authors
-
-Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
-<LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
-license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
-This file may not be copied, modified, or distributed except according to
-those terms.
-
-===== Text 586 =====
-Copyright 2023 The Fuchsia Authors
-
-Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
-<LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
-license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
-This file may not be copied, modified, or distributed except according to
-those terms.
-
-===== Text 587 =====
-!/bin/bash
-
-Copyright 2022 The Fuchsia Authors
-
-Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
-<LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
-license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
-This file may not be copied, modified, or distributed except according to
-those terms.
-
 ===== Text 588 =====
-Copyright 2022 The Fuchsia Authors
-
 Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
 <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
 license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
@@ -20220,7 +20250,9 @@ This file may not be copied, modified, or distributed except according to
 those terms.
 
 ===== Text 589 =====
-Copyright 2019 The Fuchsia Authors
+!/bin/bash
+
+Copyright 2023 The Fuchsia Authors
 
 Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
 <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
@@ -20229,6 +20261,44 @@ This file may not be copied, modified, or distributed except according to
 those terms.
 
 ===== Text 590 =====
+Copyright 2023 The Fuchsia Authors
+
+Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+<LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+This file may not be copied, modified, or distributed except according to
+those terms.
+
+===== Text 591 =====
+!/bin/bash
+
+Copyright 2022 The Fuchsia Authors
+
+Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+<LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+This file may not be copied, modified, or distributed except according to
+those terms.
+
+===== Text 592 =====
+Copyright 2022 The Fuchsia Authors
+
+Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+<LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+This file may not be copied, modified, or distributed except according to
+those terms.
+
+===== Text 593 =====
+Copyright 2019 The Fuchsia Authors
+
+Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+<LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+This file may not be copied, modified, or distributed except according to
+those terms.
+
+===== Text 594 =====
 Copyright 2018 The Fuchsia Authors
 
 Licensed under the 2-Clause BSD License <LICENSE-BSD or
@@ -20238,7 +20308,7 @@ license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
 This file may not be copied, modified, or distributed except according to
 those terms.
 
-===== Text 591 =====
+===== Text 595 =====
 This encodes the most important part of the test: our
 understanding of how Rust determines the layout of repr(C)
 types. Sized repr(C) types are trivial, but DST types have
@@ -20253,12 +20323,12 @@ some subtlety. Note that:
   `offset + elem_size * elems` rounded up to the next
   alignment.
 
-===== Text 592 =====
+===== Text 596 =====
 Copyright 2022 The Fuchsia Authors. All rights reserved.
 Use of this source code is governed by a BSD-style license that can be
 found in the LICENSE file.
 
-===== Text 593 =====
+===== Text 597 =====
 # Safety
 
 ## Representation
@@ -20287,7 +20357,7 @@ Safety checklist for `VarULE`:
 6. All other methods are left at their default impl.
 7. The two ULEs have byte equality, so this composition has byte equality.
 
-===== Text 594 =====
+===== Text 598 =====
 MIT License
 
 Copyright (c) zune-image developers
@@ -20311,7 +20381,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-===== Text 595 =====
+===== Text 599 =====
 zlib License
 
 (C) zune-image developers
@@ -20333,19 +20403,19 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 
-===== Text 596 =====
+===== Text 600 =====
 Copyright (c) 2023.
 
 This software is free software;
 
 You can redistribute it or modify it under terms of the MIT, Apache License or Zlib license
 
-===== Text 597 =====
+===== Text 601 =====
 Copyright (c) 2023.
 
 This software is free software; You can redistribute it or modify it under terms of the MIT, Apache License or Zlib license
 
-===== Text 598 =====
+===== Text 602 =====
 Copyright (c) 2025.
 
 This software is free software;
