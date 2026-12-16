@@ -67,10 +67,11 @@ they can be done in sittings:
 
 ## 6. Flaky tests (CI)
 
-Three are listed in [ci.md](ci.md): the late-first-picture pipeline test, `quiesce_drains_the_encoder_after_stop_fails`,
-and a discard test in `record_tests.rs`. For each: rerun it in a loop on CI to get a failure
+Four are listed in [ci.md](ci.md): two pipeline start tests (the late-first-picture one and
+`h264_opens_its_gate_at_once`, which fail at the same sample-time check, so start there),
+`quiesce_drains_the_encoder_after_stop_fails`, and a discard test in `record_tests.rs`. For each: rerun it in a loop on CI to get a failure
 rate, find the timing it depends on, and fix the test or the code. Remove it from the list once
-fifty runs pass. Size M for all three. This makes every later CI result in this plan easier to
+fifty runs pass. Size M for all four. This makes every later CI result in this plan easier to
 trust, so it can run beside 1.1 to 1.3.
 
 ## 7. Decisions only the owner can make

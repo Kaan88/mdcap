@@ -69,6 +69,10 @@ These timing-dependent tests sometimes fail on the hosted runner and pass when r
 Rerun the failed jobs once (`gh run rerun <id> --failed`) before treating a failure as real:
 
 - `record::pipeline_start_tests::a_late_first_picture_does_not_move_the_gate_or_trim_the_sound_before_it`
+- `record::video::pipeline::start_tests::h264_opens_its_gate_at_once`: seen 2026-12-16 on
+  `docs/loose-ends-2026-12` (a docs-only branch). It fails at the same assertion as the test
+  above (`pipeline_start_tests.rs`, the sample times against the pictures the test recorded as
+  delivered), so the two likely share one cause in that check.
 - `record::tests::quiesce_drains_the_encoder_after_stop_fails`: seen 2026-12-14 on
   `annotate` (one fragment more than expected); passed on the rerun.
 - A discard test in `crates/mdcap-app/src/record_tests.rs`.
