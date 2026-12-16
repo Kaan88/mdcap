@@ -8,7 +8,7 @@
 use super::*;
 use mdcap_library::PART_FILE;
 use mdcap_media::{Frame, SourceStats, testing};
-use mdcap_model::pacing::to_timescale;
+use mdcap_model::pacing::{MIN_HOLD, TIMESCALE, checkpoint_at, to_timescale};
 use mdcap_model::recording::Sound;
 use mdcap_mux::reader_frag::read_fragmented_index;
 use startup::VideoEncoder;
@@ -428,10 +428,8 @@ fn take(name: &str, codec: RecordingCodec, first_after: Duration) {
     let first_after = first_after.as_nanos() as i64 / 100;
     assert!(wall(delivered[0]) - gate >= first_after);
     assert!(wall(delivered[0]) - gate < first_after + 10_000_000);
-    assert_eq!(
-        video.samples.iter().map(|s| s.time).collect::<Vec<_>>(),
-        expected
-    );
+    let samples: Vec<u64> = video.samples.iter().map(|s| s.time).collect();
+    assert_pictures_match(&samples, &expected);
 
     // Every block of sound from the gate on is in the file once and in order: block n
     // holds the 1,024 samples that begin n blocks after the gate.
@@ -465,6 +463,51 @@ fn take(name: &str, codec: RecordingCodec, first_after: Duration) {
     );
     drop(file);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The pictures in the file against the pictures the source delivered, both in 90 kHz
+/// from the gate. They match one for one except where the pacer's own rules apply: a
+/// source that is late by the hold or more past a checkpoint gets a maintenance key (a
+/// repeat of the newest picture at the tick's time), and a picture that then arrives
+/// within one 60 fps slot of that repeat is the ceiling's to skip. On a loaded runner the
+/// source thread is sometimes not scheduled for 60 ms or more, so both happen there.
+fn assert_pictures_match(samples: &[u64], delivered: &[u64]) {
+    let hold = to_timescale(MIN_HOLD);
+    let slot = TIMESCALE.div_ceil(60);
+    let first_checkpoint = to_timescale(checkpoint_at(0));
+    let context = || format!("file {samples:?}, delivered {delivered:?}");
+    // The last sample in the file, and whether it was a repeat.
+    let mut previous: Option<(u64, bool)> = None;
+    let mut offered = None;
+    let mut pending = delivered.iter().copied().peekable();
+    let missing = |picture: u64, previous: Option<(u64, bool)>| {
+        assert!(
+            matches!(previous, Some((repeat, true)) if picture - repeat < slot),
+            "picture {picture} is missing: {}",
+            context()
+        );
+    };
+    for &sample in samples {
+        while let Some(picture) = pending.next_if(|&picture| picture < sample) {
+            missing(picture, previous);
+            offered = Some(picture);
+        }
+        if pending.next_if_eq(&sample).is_some() {
+            offered = Some(sample);
+            previous = Some((sample, false));
+            continue;
+        }
+        let since = offered.expect("a repeat before the first picture");
+        assert!(
+            sample - since >= hold && sample >= first_checkpoint,
+            "{sample} is neither a delivered picture nor a maintenance key: {}",
+            context()
+        );
+        previous = Some((sample, true));
+    }
+    for picture in pending {
+        missing(picture, previous);
+    }
 }
 
 /// AV1 and HEVC are proven on a transform of their own. The recording gets a second,

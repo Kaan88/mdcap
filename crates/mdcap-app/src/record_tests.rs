@@ -2624,6 +2624,29 @@ fn quiesce_drains_the_encoder_after_stop_fails() {
     stop_fault_quiesces_and_publishes(None);
 }
 
+/// Waits for the worker to release the take's lease and returns the marker's path.
+/// Dropping the recorder bounds its worker join (`WORKER_EXIT_WAIT`), so on a slow
+/// machine the worker can still be finishing when the drop returns.
+fn wait_for_lease_release(root: &Path, id: CaptureId) -> PathBuf {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let marker = root.join("tmp").join(format!("{id}.recording"));
+    let lease = std::fs::File::open(&marker).unwrap();
+    loop {
+        match lease.try_lock_shared() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the worker kept the take's lease"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("checking the take's lease: {error}"),
+        }
+    }
+    marker
+}
+
 fn block_publication(take: &MediaTake) -> PathBuf {
     let part = files(&take.root)
         .into_iter()
@@ -2726,22 +2749,8 @@ fn a_confirmed_discard_whose_intent_fails_stays_out_of_completion() {
     take.host.worker_update(published);
     assert_eq!(take.settled().phase, Phase::Failed);
     drop(take.host);
-    // The recorder bounds its worker join. Keep the journal locked until the worker's
-    // final attempt has failed and released the take's lease.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let marker = take.root.join("tmp").join(format!("{id}.recording"));
-    let lease = std::fs::File::open(&marker).unwrap();
-    loop {
-        match lease.try_lock_shared() {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) => {
-                assert!(Instant::now() < deadline, "discard worker kept its lease");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(error) => panic!("checking discard lease: {error}"),
-        }
-    }
-    drop(lease);
+    // Keep the journal locked until the worker's final attempt has failed.
+    let marker = wait_for_lease_release(&take.root, id);
     drop(journal);
     assert!(
         take.root
@@ -2826,6 +2835,9 @@ fn failure_to_record_discard_intent_leaves_discard_for_startup_without_publishin
     );
     assert!(take.host.completion.is_none());
     drop(take.host);
+    // Startup runs once the recorder is gone. Recovery skips a take whose lease is live,
+    // so wait for the worker's final discard request and its release of the lease.
+    wait_for_lease_release(&take.root, id);
     assert!(
         mdcap_library::pending_completions(&take.root)
             .unwrap()
