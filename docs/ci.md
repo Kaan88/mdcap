@@ -82,6 +82,12 @@ The table goes to the job summary, and `budgets.json` plus the resident's log to
 `budgets` artifact. On the runner the standby child is the no-GPU one, because the runner
 has no hardware Direct3D 11 device; the warm standby that holds a device needs the PC.
 
+First run, 2026-12-16: `mdcap.exe` 1.20 MB and `mdcap-app.exe` 23.28 MB, 24.48 MB
+together. The target in `DESIGN.md` leaves out the helper's encoders, which this does not
+separate, so the job sets no size limit yet. Over ten idle minutes the resident used 0 ms
+of processor time and the no-GPU standby child 15.6 ms (one clock tick); each grew by
+56 KiB of private memory.
+
 `-MaxTotalBytes` and `-MaxIdleProcessorMs` turn a number into a failure, and `-Strict`
 also fails on a missing standby child or a process that starts or exits while idle.
 Without them the script only reports, and it fails only when it cannot measure.
