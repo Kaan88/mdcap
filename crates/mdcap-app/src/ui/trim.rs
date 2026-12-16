@@ -41,9 +41,11 @@ use super::playback::pts as sample_pts;
 
 pub(super) use mdcap_model::trim::{Handle, MIN_SPAN, Range, Trim, parse, render};
 
-pub(super) const FILE_NAME: &str = "cuts.txt";
-const CORRUPT_NAME: &str = "cuts.txt.corrupt";
-const LOCK_NAME: &str = "cuts.txt.lock";
+// The names cleanup and discard accept (`mdcap_library::owned`). The temporary is
+// `cuts.txt.<pid>.<serial>.tmp` (`owned::is_cuts_temp`).
+pub(super) const FILE_NAME: &str = mdcap_library::owned::CUTS;
+const CORRUPT_NAME: &str = mdcap_library::owned::CUTS_CORRUPT;
+const LOCK_NAME: &str = mdcap_library::owned::CUTS_LOCK;
 
 /// Marks made at the picture on screen, snapped to real pictures.
 pub(super) trait Marks {
@@ -272,13 +274,15 @@ pub(super) fn load(dir: &Path) -> Snapshot {
 
 static TEMPS: AtomicU64 = AtomicU64::new(0);
 
+/// The temporary a save goes through: `cuts.txt.<pid>.<serial>.tmp`, a name cleanup and
+/// discard know as the trim's.
+fn temp_name(serial: u64) -> String {
+    format!("{FILE_NAME}.{}.{serial}.tmp", std::process::id())
+}
+
 fn write_atomic(path: &Path, bytes: &[u8], sequence: &AtomicU64) -> io::Result<()> {
     let (temp, mut file) = loop {
-        let temp = path.with_file_name(format!(
-            "{FILE_NAME}.{}.{}.tmp",
-            std::process::id(),
-            sequence.fetch_add(1, Ordering::Relaxed)
-        ));
+        let temp = path.with_file_name(temp_name(sequence.fetch_add(1, Ordering::Relaxed)));
         match fs::File::create_new(&temp) {
             Ok(file) => break (temp, file),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -637,6 +641,16 @@ mod tests {
             "mdcap-cuts 1\ncut 1 2\n",
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn every_name_the_writer_uses_is_one_cleanup_knows() {
+        for name in [FILE_NAME, CORRUPT_NAME, LOCK_NAME] {
+            assert!(mdcap_library::owned::RECORDING.contains(&name), "{name}");
+        }
+        for serial in [0, 1, u64::MAX] {
+            assert!(mdcap_library::owned::is_cuts_temp(&temp_name(serial)));
         }
     }
 

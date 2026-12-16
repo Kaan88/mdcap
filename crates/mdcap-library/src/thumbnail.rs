@@ -147,7 +147,7 @@ fn pixels(bitmap: HBITMAP) -> io::Result<(u32, u32, Vec<u8>)> {
 }
 
 /// Puts the frame beside the clip, or writes nothing once the recording is gone.
-fn publish(root: &Path, directory: &Path, id: CaptureId, png: &[u8]) -> io::Result<()> {
+pub(crate) fn publish(root: &Path, directory: &Path, id: CaptureId, png: &[u8]) -> io::Result<()> {
     // A discard holds the same lock while it removes a capture's files.
     let _lock = crate::lock_until(root, Instant::now() + LOCK_WAIT)?;
     let gone = crate::recording::discard_pending(root, id)?

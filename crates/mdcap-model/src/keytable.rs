@@ -416,6 +416,10 @@ pub enum Mode {
 }
 
 impl Mode {
+    pub fn available(&self) -> bool {
+        !matches!(self, Self::Preset(_) | Self::SelectAfterDelay(_))
+    }
+
     /// The mode in the settings file's form.
     ///
     /// A preset is written `preset:Name` and a delay `delay:5`. A preset name cannot contain a

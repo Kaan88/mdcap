@@ -253,7 +253,7 @@ pub(crate) fn reap_empty_directory(directory: &Path, has_empty_part: bool) -> io
             return Ok(false);
         }
     }
-    let meta = directory.join("meta.txt");
+    let meta = directory.join(crate::owned::META);
     match fs::symlink_metadata(&meta) {
         Ok(info) if info.is_file() && !crate::is_reparse_point(&info) => crate::remove(&meta)?,
         Ok(_) => return Ok(false),
@@ -356,7 +356,7 @@ pub(crate) fn start_with(
         provenance(&f.app, &f.title, None),
         start.extra_meta
     );
-    let meta = write_owned(&directory.join("meta.txt"), meta.as_bytes())?;
+    let meta = write_owned(&directory.join(crate::owned::META), meta.as_bytes())?;
     checkpoint(Step::Metadata)?;
     sync_capture_dirs(root, &directory)?;
     checkpoint(Step::Flushed)?;
@@ -1012,7 +1012,7 @@ mod tests {
                 .marker
                 .ends_with(format!("tmp/{}.recording", started.id))
         );
-        let meta = fs::read_to_string(started.directory.join("meta.txt")).unwrap();
+        let meta = fs::read_to_string(started.directory.join(crate::owned::META)).unwrap();
         assert!(meta.contains("kind=recording\n") && meta.contains("codec=h264\n"));
         assert!(meta.contains(&format!("id={}\n", started.id)));
         assert!(!started.part_path().exists());
@@ -1076,11 +1076,14 @@ mod tests {
             let directory = root.join(format!("2026/12/04/000000-{id}"));
             let marker = root.join(format!("tmp/{id}.recording"));
             let before_dir = directory.exists();
-            let before_meta = fs::read(directory.join("meta.txt")).ok();
+            let before_meta = fs::read(directory.join(crate::owned::META)).ok();
             for _ in 0..2 {
                 recover(&root, None).unwrap();
                 assert_eq!(directory.exists(), before_dir, "{stop:?}");
-                assert_eq!(fs::read(directory.join("meta.txt")).ok(), before_meta);
+                assert_eq!(
+                    fs::read(directory.join(crate::owned::META)).ok(),
+                    before_meta
+                );
                 assert_eq!(marker.exists(), stop != Step::HighWater, "{stop:?}");
                 let expected: &[CaptureKind] = if stop == Step::Journal {
                     &[CaptureKind::Recording]
@@ -1240,7 +1243,14 @@ mod tests {
         assert_eq!(listed.len(), 1);
         let entry = &listed[0];
         assert!(!entry.leased && entry.journaled && !entry.deleted);
-        assert!(entry.directory.as_ref().unwrap().join("meta.txt").exists());
+        assert!(
+            entry
+                .directory
+                .as_ref()
+                .unwrap()
+                .join(crate::owned::META)
+                .exists()
+        );
         let claim = claim_recording(&root, entry.id).unwrap().unwrap();
         assert_eq!(claim.entry.directory, entry.directory);
         assert!(claim_recording(&root, entry.id).unwrap().is_none());

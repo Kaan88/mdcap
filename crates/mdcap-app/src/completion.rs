@@ -48,6 +48,8 @@ pub(crate) enum Notice {
     LowSpace,
     /// The copy failed for another reason, which is in the completion log.
     Failed,
+    /// The recording's folder is on a network share, which gets no copies.
+    NetworkFolder,
 }
 
 enum Job {
@@ -74,18 +76,17 @@ struct Settings {
 }
 
 impl Settings {
-    fn new(instance: Option<String>, editor: bool) -> Self {
+    fn new(instance: Option<String>, editor: bool, root: &Path) -> Self {
+        let defaults = mdcap_model::settings::Settings::default();
+        let settings = mdcap_settings::Store::for_run(Some(root), instance.as_deref())
+            .and_then(|store| store.load_logged(|warning| log(root, warning)))
+            .unwrap_or_else(|error| {
+                log(root, &format!("Settings: {error}"));
+                defaults
+            });
         Self {
-            editor: editor && instance.is_none(),
+            editor: editor && instance.is_none() && !settings.silent_recording_stop,
             instance,
-        }
-    }
-
-    fn destination(&self, root: &Path) -> io::Result<PathBuf> {
-        if self.instance.is_some() {
-            Ok(root.join("exports"))
-        } else {
-            mdcap_library::recordings_folder()
         }
     }
 }
@@ -189,14 +190,14 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = OsString>) -> i32 {
             })
         }),
         Job::One(id) => (|| {
-            let settings = Settings::new(instance, opens_editor);
+            let settings = Settings::new(instance, opens_editor, &root);
             let directory = folder(&root, id)?;
             let make_frame = |id| make_frame(&root, &directory, id, settings.instance.as_deref());
             let open_editor = |id| editor(&root, id, settings.instance.as_deref());
             complete(&root, &directory, id, &settings, &make_frame, &open_editor)?;
             retry(&root, &settings, Some(id))
         })(),
-        Job::Retry => retry(&root, &Settings::new(instance, opens_editor), None),
+        Job::Retry => retry(&root, &Settings::new(instance, opens_editor, &root), None),
     };
     if let Err(error) = done {
         log(&root, &error.to_string());
@@ -283,14 +284,14 @@ fn complete(
             || Ok(()),
             || {
                 let lock = held.insert(ExportLock::acquire(root)?);
-                export(lock, root, directory, id, &settings.destination(root)?)
+                export(lock, root, directory, id)
             },
         );
         for notice in notices.drain(..) {
             notify(settings.instance.as_deref(), notice);
         }
         let result = if let Some(lock) = held {
-            drain_exports(&lock, root, settings, Some(id))
+            drain_exports(&lock, root, Some(id))
         } else {
             Ok(())
         };
@@ -326,9 +327,15 @@ fn coordinate(
         Ok(
             ExportOutcome::Exported(_)
             | ExportOutcome::NotPending
-            | ExportOutcome::DeferredForRecording
-            | ExportOutcome::DeferredDestination,
+            | ExportOutcome::DeferredForRecording,
         ) => None,
+        // Listed in the main window and Settings, with "Copy now": no balloon of its own.
+        Ok(ExportOutcome::DeferredDestination) => {
+            log(
+                "folder copy: the folder chosen when it was recorded can't be verified; it waits for you in Settings",
+            );
+            None
+        }
         Ok(ExportOutcome::Pending) => {
             log("not copied to the Videos folder: not enough space; it will be tried again");
             Some(Notice::LowSpace)
@@ -346,17 +353,24 @@ fn export(
     root: &Path,
     directory: &Path,
     id: CaptureId,
-    destination: &Path,
 ) -> io::Result<ExportOutcome> {
+    // Copied or discarded already: retire the marker even when the folder-copy record is
+    // missing or can't be read, or the recording would be kept for ever.
+    if let Some(done) = mdcap_library::retire_inactive(lock, root, directory, id)? {
+        return Ok(done);
+    }
+    let Some(destination) = mdcap_library::CopyDestination::read(directory)? else {
+        return Ok(ExportOutcome::NotPending);
+    };
     let capture = mdcap_library::capture_by_id(root, id)?
         .ok_or_else(|| io::Error::other("Recording missing from the journal"))?;
-    let stem = mdcap_library::recording_export_stem(&capture)?;
+    let stem = mdcap_library::recording_export_stem_with_template(&capture, &destination.template)?;
     mdcap_library::export_recording(
         lock,
         root,
         directory,
         id,
-        destination,
+        &destination,
         &stem,
         &SystemFreeSpace,
     )
@@ -397,7 +411,7 @@ fn retry(root: &Path, settings: &Settings, completed: Option<CaptureId>) -> io::
         return Ok(());
     }
     match ExportLock::acquire(root) {
-        Ok(lock) => drain_exports(&lock, root, settings, None),
+        Ok(lock) => drain_exports(&lock, root, None),
         Err(error) if error.kind() == io::ErrorKind::TimedOut => {
             log(root, &format!("retrying folder copies: {error}"));
             Ok(())
@@ -408,12 +422,7 @@ fn retry(root: &Path, settings: &Settings, completed: Option<CaptureId>) -> io::
 
 /// The lock holder checks again after its last copy. A waiter can time out while we are
 /// blocked on a destination, and its durable obligation will still be picked up here.
-fn drain_exports(
-    lock: &ExportLock,
-    root: &Path,
-    settings: &Settings,
-    first: Option<CaptureId>,
-) -> io::Result<()> {
+fn drain_exports(lock: &ExportLock, root: &Path, first: Option<CaptureId>) -> io::Result<()> {
     if mdcap_library::recording_in_progress(root)? {
         return Ok(());
     }
@@ -429,12 +438,11 @@ fn drain_exports(
         if pending.is_empty() {
             return Ok(());
         }
-        let destination = settings.destination(root)?;
         for pending in pending {
             if mdcap_library::recording_in_progress(root)? {
                 return Ok(());
             }
-            match export(lock, root, &pending.directory, pending.id, &destination) {
+            match export(lock, root, &pending.directory, pending.id) {
                 Ok(ExportOutcome::DeferredForRecording) => return Ok(()),
                 Ok(ExportOutcome::Pending) => log(
                     root,
@@ -606,6 +614,17 @@ fn wait_for_editor(
 }
 
 /// Asks the resident to show a completion notice.
+pub(crate) fn notify_uncertain(instance: Option<&str>) {
+    eprintln!("{}", crate::folder_copy::UNCERTAIN);
+    notify(instance, Notice::Failed);
+}
+
+/// The recording's folder is on a network share: it stays in the library only.
+pub(crate) fn notify_network_folder(instance: Option<&str>) {
+    eprintln!("{}", mdcap_library::NETWORK_FOLDER_REFUSED);
+    notify(instance, Notice::NetworkFolder);
+}
+
 fn notify(instance: Option<&str>, notice: Notice) {
     use mdcap::args::Request;
     let _ = request(
@@ -613,6 +632,7 @@ fn notify(instance: Option<&str>, notice: Notice) {
         &match notice {
             Notice::LowSpace => Request::CompletionLowSpace,
             Notice::Failed => Request::CompletionFailed,
+            Notice::NetworkFolder => Request::CompletionNetworkFolder,
         },
     );
 }

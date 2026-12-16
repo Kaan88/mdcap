@@ -227,6 +227,178 @@ function Clear-BatchVhd([string]$RunDirectory, $Entry) {
     if ($issues.Count) { throw ($issues -join '; ') }
 }
 
+
+# The settings row changes three real registry values of this user (the Run entry, Explorer's
+# DisabledHotkeys and the Print Screen value). Its journal entry holds, for each value, the raw
+# original, a sequence number counting the journalled writes, what the latest write may leave
+# (recorded and flushed BEFORE that write), what the last verified write left, and whether its
+# restoration is settled. Restoration writes a value only while the live value is still what
+# the latest write may have left, or what the write before it left when the latest one may not
+# have happened. Anything else, an older result of the run included, belongs to the user or to
+# Windows and is kept.
+$script:BatchSettingsRegistryNames = @('Run\mdcap', 'Explorer\Advanced\DisabledHotkeys', 'Keyboard\PrintScreenKeyForSnippingEnabled')
+
+function ConvertTo-BatchRegistryValue($Value) {
+    if (![bool]$Value.Present) { return [pscustomobject]@{ Present = $false; Kind = [uint32]0; Bytes = '' } }
+    [pscustomobject]@{ Present = $true; Kind = [uint32]$Value.Kind; Bytes = [string]$Value.Bytes }
+}
+
+function Test-BatchRegistryValueEqual($Left, $Right) {
+    if (!$Left -or !$Right) { return $false }
+    if ([bool]$Left.Present -ne [bool]$Right.Present) { return $false }
+    if (![bool]$Left.Present) { return $true }
+    return ([uint32]$Left.Kind -eq [uint32]$Right.Kind) -and ([string]$Left.Bytes -ceq [string]$Right.Bytes)
+}
+
+function Format-BatchRegistryValue($Value) {
+    if (!$Value -or ![bool]$Value.Present) { return 'absent' }
+    "type $([uint32]$Value.Kind) bytes $([string]$Value.Bytes)"
+}
+
+# A REG_SZ as mdcap writes it: UTF-16 with one terminator.
+function New-BatchRegistryText([string]$Text) {
+    [pscustomobject]@{ Present = $true; Kind = [uint32]1; Bytes = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Text + [char]0)) }
+}
+
+function Get-BatchRegistryText($Value) {
+    if (!$Value -or ![bool]$Value.Present -or [uint32]$Value.Kind -ne 1) { return $null }
+    [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String([string]$Value.Bytes)).TrimEnd([char]0)
+}
+
+# What the takeover leaves in DisabledHotkeys: the letters already there, with S and R added.
+function Get-BatchTakeoverHotkeys($Original) {
+    $text = Get-BatchRegistryText $Original
+    if ($null -eq $text) { $text = '' }
+    foreach ($letter in 'S', 'R') { if (!$text.Contains($letter)) { $text += $letter } }
+    New-BatchRegistryText $text
+}
+
+function New-BatchSettingsRegistryJournal([scriptblock]$Read) {
+    [pscustomobject]@{
+        Version = 3
+        Done = $false
+        Values = @(0..2 | ForEach-Object {
+            [pscustomobject]@{
+                Index = $_
+                Original = ConvertTo-BatchRegistryValue (& $Read $_)
+                Sequence = 0
+                Expected = @()
+                Left = $null
+                Restored = $false
+                Outcome = ''
+            }
+        })
+    }
+}
+
+function Get-BatchSettingsRegistryValue($Entry, [int]$Index) {
+    $value = @($Entry.Values)[$Index]
+    if ([int]$value.Index -ne $Index) { throw 'The settings registry journal is out of order.' }
+    $value
+}
+
+# Record what the next write may leave in a value, and flush, before that write is made. Only
+# the latest write's results are kept: a result an earlier write left is the run's only until
+# the next write is journalled, and from then on it is a value the user could choose.
+function Add-BatchSettingsRegistryIntent($Entry, [int]$Index, $Expected, [scriptblock]$Save) {
+    $value = Get-BatchSettingsRegistryValue $Entry $Index
+    if (@($value.Expected).Count) { throw 'The previous journalled write of this value was not completed.' }
+    $known = @()
+    foreach ($candidate in @($Expected)) {
+        $candidate = ConvertTo-BatchRegistryValue $candidate
+        if (!@($known | Where-Object { Test-BatchRegistryValueEqual $_ $candidate }).Count) { $known += $candidate }
+    }
+    if (!$known.Count) { throw 'A journalled write needs at least one result.' }
+    $value.Sequence = [int]$value.Sequence + 1
+    $value.Expected = @($known)
+    $value.Restored = $false
+    $value.Outcome = ''
+    $Entry.Done = $false
+    & $Save
+}
+
+# Record, once a write has returned and been checked, the exact value it left. The pending
+# results are dropped: from now on only this value is the run's, until the next intent.
+function Complete-BatchSettingsRegistryWrite($Entry, [int]$Index, $Left, [scriptblock]$Save) {
+    $value = Get-BatchSettingsRegistryValue $Entry $Index
+    if (![int]$value.Sequence) { throw 'A write was completed that was never journalled.' }
+    $value.Left = ConvertTo-BatchRegistryValue $Left
+    $value.Expected = @()
+    & $Save
+}
+
+# The decisions of a restoration, over any reader and writer. Returns what it has to report.
+function Restore-BatchSettingsRegistryValues($Entry, [scriptblock]$Read, [scriptblock]$Write, [scriptblock]$Save) {
+    $problems = [Collections.Generic.List[string]]::new()
+    if (!$Entry -or $Entry.Done) { return ,$problems }
+    if (!$Entry.PSObject.Properties['Version'] -or $Entry.Version -ne 3) {
+        # An entry from before per-value write sequences says what the values were, or every
+        # value the run ever wrote, not what its latest write left. Nothing can be shown to
+        # be the run's now, so nothing is written.
+        $Entry.Done = $true
+        & $Save
+        $problems.Add('the settings registry journal predates per-value write sequences; no value was written. Compare Run\mdcap, DisabledHotkeys and PrintScreenKeyForSnippingEnabled with the journal by hand')
+        return ,$problems
+    }
+    $values = @($Entry.Values)
+    if ($values.Count -ne 3) { throw 'Expected three journalled Windows registry values.' }
+    foreach ($value in $values) {
+        if ($value.Restored) { continue }
+        $name = $script:BatchSettingsRegistryNames[[int]$value.Index]
+        try {
+            $index = [int]$value.Index
+            # What the latest write may have left, and what the write before it left, since the
+            # latest one may not have happened. Before the first write that is the original.
+            $expected = @($value.Expected)
+            if ($null -ne $value.Left) { $expected += $value.Left }
+            if (![int]$value.Sequence) {
+                # No write was ever journalled for it: the run never got to this value.
+                $value.Outcome = 'never touched'
+            } else {
+                $live = ConvertTo-BatchRegistryValue (& $Read $index)
+                if (Test-BatchRegistryValueEqual $live $value.Original) {
+                    $value.Outcome = 'already original'
+                } elseif (@($expected | Where-Object { Test-BatchRegistryValueEqual $live $_ }).Count) {
+                    & $Write $index $value.Original
+                    $actual = ConvertTo-BatchRegistryValue (& $Read $index)
+                    if (!(Test-BatchRegistryValueEqual $actual $value.Original)) { throw 'the restored value did not verify' }
+                    $value.Outcome = 'restored'
+                } else {
+                    $value.Outcome = 'conflict'
+                    $problems.Add("$name was changed outside the batch and was kept (now $(Format-BatchRegistryValue $live); original $(Format-BatchRegistryValue $value.Original))")
+                }
+            }
+            # Settled, durably, before the next value: a replay never writes this one again.
+            $value.Restored = $true
+            & $Save
+        } catch { $problems.Add("${name}: $($_.Exception.Message)") }
+    }
+    if (!@($values | Where-Object { !$_.Restored }).Count) {
+        $Entry.Done = $true
+        try { & $Save } catch { $problems.Add("settings registry journal: $($_.Exception.Message)") }
+    }
+    return ,$problems
+}
+
+function Restore-BatchSettingsRegistry($Entry, [scriptblock]$Save) {
+    if (!$Entry -or $Entry.Done) { return }
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $lock = [Threading.Mutex]::new($false, "Global\mdcap-windows-settings-$sid")
+    $held = $false
+    try {
+        try { $held = $lock.WaitOne(5000) } catch [Threading.AbandonedMutexException] { $held = $true }
+        if (!$held) { throw 'Could not lock the mdcap registry settings for restoration.' }
+        $problems = Restore-BatchSettingsRegistryValues $Entry `
+            { param($index) [LiveBatchRegistry]::Read($index) } `
+            { param($index, $value) [LiveBatchRegistry]::Write($index, [bool]$value.Present, [uint32]$value.Kind, [string]$value.Bytes) } `
+            $Save
+        if ($problems.Count) { throw ($problems -join '; ') }
+    } finally {
+        if ($held) { $lock.ReleaseMutex() }
+        $lock.Dispose()
+    }
+}
+
 function Restore-BatchRun([string]$RunDirectory, [switch]$StorageOnly, [switch]$OwnRun) {
     $directory = [IO.Path]::GetFullPath($RunDirectory)
     Assert-PlainBatchPath $directory
@@ -259,6 +431,11 @@ function Restore-BatchRun([string]$RunDirectory, [switch]$StorageOnly, [switch]$
     $cursorPending = $cursorMove -and $cursorMove.Value
     $desktopPending = ($null -ne $audioSwitch) -or $cursorPending -or ($product -and $product.Value -and !$product.Value.Done) -or $dataPending
     if (!$StorageOnly) {
+        $settingsRegistry = $state.PSObject.Properties['SettingsRegistry']
+        if ($settingsRegistry) {
+            try { Restore-BatchSettingsRegistry $settingsRegistry.Value { Write-BatchJournal $directory $state } }
+            catch { $issues.Add("settings registry: $($_.Exception.Message)") }
+        }
         # What the product route created in this user's profile (see
         # live-batch-product-profile.ps1). A stage that cleaned up itself marked it done.
         if ($product -and $product.Value -and !$product.Value.Done) {

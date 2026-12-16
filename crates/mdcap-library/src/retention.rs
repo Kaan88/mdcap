@@ -134,10 +134,12 @@ const WORKER_FILE: &str = "retention-worker.lock";
 
 const INTENT_HEAD: &str = "mdcap-retention-intent 1";
 const CLOCK_HEAD: &str = "mdcap-retention-clock 2";
-const STATUS_HEAD: &str = "mdcap-retention-status 2";
-/// The first version, without the held captures. A library keeps the last status it was
-/// given, so this one is still read.
+const STATUS_HEAD: &str = "mdcap-retention-status 3";
+/// The first version, without the held captures, the clock mark or the deferrals. A library
+/// keeps the last status it was given, so this one is still read.
 const STATUS_HEAD_1: &str = "mdcap-retention-status 1";
+/// The second version (0.3.0 and 0.4.0): the first, then the held captures. Still read.
+const STATUS_HEAD_2: &str = "mdcap-retention-status 2";
 /// The most held captures the status names one by one; it counts all of them.
 const MAX_HELD_LISTED: usize = 1000;
 
@@ -371,6 +373,24 @@ fn run(root: &Path, limits: Limits, control: &Control<'_>) -> Report {
         {
             report.outcome = Outcome::Uncertain;
             report.stopped = Some(format!("the cleanup status cannot be written: {error}"));
+        }
+    } else if outcome == Outcome::Foreground {
+        // A pass that made way for foreground work found nothing out, so what the last
+        // pass found stays. Only the holding off itself is counted, in a status this
+        // library already has: cleanup that always has to hold off must not read "ok".
+        let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
+        if let Ok(Some(last)) = read_status(&root) {
+            let status = Status {
+                deferred: last.deferred.saturating_add(1),
+                deferred_since_ms: if last.deferred == 0 {
+                    control.env.now_ms
+                } else {
+                    last.deferred_since_ms
+                },
+                ..last
+            };
+            // Best effort: nothing foreground waits for this, and nothing depends on it.
+            let _ = write_state(&root, STATUS_FILE, &status.encode());
         }
     }
     report
@@ -785,14 +805,30 @@ fn confirm_clock_at(root: &Path, now_ms: u64, uptime_ms: u64) -> io::Result<Stri
     if !Stat::of(&open_directory(&root, 0, ALL)?)?.plain_directory() {
         return Err(io::Error::other("the library is a link, not a directory"));
     }
-    let _worker = lock_worker(&root).map_err(said)?;
-    // The newest capture as far as it can be read; a damaged journal does not stand in the
-    // way of confirming the clock.
-    let journal = match fs::read(root.join("journal.txt")) {
-        Ok(bytes) => journal::replay(&String::from_utf8_lossy(&bytes)).highest_id,
-        Err(error) if not_found(&error) => None,
+    // Only a library gets a clock baseline: a directory with a journal of this version, as
+    // one plain file. Damaged lines further down do not stand in the way of confirming the
+    // clock; a directory that is something else is left without any file of ours.
+    let not_library =
+        || io::Error::other("this directory is not an mdcap library; nothing was written");
+    let journal_file = match open_shared_read(&root.join("journal.txt")) {
+        Ok(file) => file,
+        Err(error) if not_found(&error) => return Err(not_library()),
         Err(error) => return Err(error),
     };
+    if !Stat::of(&journal_file)?.plain_file() {
+        return Err(not_library());
+    }
+    let mut bytes = Vec::new();
+    (&journal_file)
+        .take(MAX_JOURNAL_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    drop(journal_file);
+    let replayed = journal::replay(&String::from_utf8_lossy(&bytes));
+    if replayed.version != Some(journal::VERSION) {
+        return Err(not_library());
+    }
+    let _worker = lock_worker(&root).map_err(said)?;
+    let journal = replayed.highest_id;
     let newest = journal
         .into_iter()
         .chain(high_water(&root).ok().flatten())
@@ -811,12 +847,17 @@ fn confirm_clock_at(root: &Path, now_ms: u64, uptime_ms: u64) -> io::Result<Stri
         "the clock was confirmed; cleanup starts once it has held {} minutes",
         CLOCK_HOLD_MS / 60_000
     );
-    // The interface stops showing the refusal at once. The counts of the last pass stay.
-    if let Ok(Some(last)) = read_status(&root) {
+    // The interface stops showing a clock refusal at once; the counts of the last pass
+    // stay. A pass that stopped for any other reason is not the clock's to clear: that
+    // status is left exactly as it is, and the next pass speaks for itself.
+    if let Ok(Some(last)) = read_status(&root)
+        && (last.outcome != Outcome::Uncertain || last.clock)
+    {
         let status = Status {
             time_ms: now_ms,
             outcome: Outcome::Waiting,
             reason: said.clone(),
+            clock: false,
             ..last
         };
         write_state(&root, STATUS_FILE, &status.encode())?;
@@ -850,6 +891,14 @@ pub struct Status {
     pub still_over: bool,
     /// Whether free space was below the recorder's start guard.
     pub low_disk: bool,
+    /// Whether the pass stopped because the clock is not trusted and a person can confirm
+    /// it ([`confirm_clock`]). Any other stop needs something else.
+    pub clock: bool,
+    /// How many passes since this one have made way for foreground work without getting
+    /// to look at anything. The rest of the status is still the last pass that did.
+    pub deferred: u64,
+    /// When the first of those was, in milliseconds since the Unix epoch; zero for none.
+    pub deferred_since_ms: u64,
     /// How many captures an interrupted drawing save holds.
     pub held: u64,
     /// Those captures, the first [`MAX_HELD_LISTED`] of them, with the file that holds each.
@@ -875,6 +924,9 @@ impl Status {
             orphans: report.orphans as u64,
             still_over: report.still_over,
             low_disk: report.low_disk,
+            clock: report.outcome == Outcome::Uncertain && reason.contains(CONFIRM_HINT),
+            deferred: 0,
+            deferred_since_ms: 0,
             held: report.held.len() as u64,
             held_captures: report.held.iter().take(MAX_HELD_LISTED).cloned().collect(),
         }
@@ -882,6 +934,17 @@ impl Status {
 
     fn encode(&self) -> String {
         let mut text = self.encode_as(STATUS_HEAD);
+        text.push_str(&format!(
+            "clock={}\ndeferred={}\ndeferred_since={}\n",
+            u8::from(self.clock),
+            self.deferred,
+            self.deferred_since_ms
+        ));
+        self.encode_held(text)
+    }
+
+    /// The second version's lines after the first version's: the held captures.
+    fn encode_held(&self, mut text: String) -> String {
         text.push_str(&format!("held={}\n", self.held));
         for held in &self.held_captures {
             text.push_str(&format!(
@@ -917,7 +980,7 @@ impl Status {
     fn parse(body: &str) -> Option<Status> {
         let mut lines = body.lines();
         let head = lines.next()?;
-        if head != STATUS_HEAD && head != STATUS_HEAD_1 {
+        if head != STATUS_HEAD && head != STATUS_HEAD_1 && head != STATUS_HEAD_2 {
             return None;
         }
         let mut field = |key: &str| lines.next()?.strip_prefix(key)?.strip_prefix('=');
@@ -942,11 +1005,39 @@ impl Status {
             orphans: number("orphans")?,
             still_over: number("still_over")? == 1,
             low_disk: number("low_disk")? == 1,
+            clock: false,
+            deferred: 0,
+            deferred_since_ms: 0,
             held: 0,
             held_captures: Vec::new(),
         };
+        // The older versions had no clock mark: it is read from the reason, as a pass of
+        // this version would have set it.
+        let clock_of = |status: &Status| {
+            status.outcome == Outcome::Uncertain && status.reason.contains(CONFIRM_HINT)
+        };
         if head == STATUS_HEAD_1 {
+            status.clock = clock_of(&status);
             return (status.encode_as(STATUS_HEAD_1) == body).then_some(status);
+        }
+        if head == STATUS_HEAD {
+            let mut number = |key: &str| -> Option<u64> {
+                lines
+                    .next()?
+                    .strip_prefix(key)?
+                    .strip_prefix('=')?
+                    .parse()
+                    .ok()
+            };
+            status.clock = match number("clock")? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            status.deferred = number("deferred")?;
+            status.deferred_since_ms = number("deferred_since")?;
+        } else {
+            status.clock = clock_of(&status);
         }
         status.held = lines.next()?.strip_prefix("held=")?.parse().ok()?;
         for line in lines {
@@ -957,7 +1048,12 @@ impl Status {
                 reason: words.next()?.to_owned(),
             });
         }
-        (status.encode() == body).then_some(status)
+        let again = if head == STATUS_HEAD {
+            status.encode()
+        } else {
+            status.encode_held(status.encode_as(STATUS_HEAD_2))
+        };
+        (again == body).then_some(status)
     }
 }
 
@@ -1409,38 +1505,13 @@ fn high_water(root: &Path) -> Result<Option<CaptureId>, Stop> {
 // ---------------------------------------------------------------------------------------
 // Ownership.
 
-/// The fixed names mdcap's writers use, apart from a screenshot's annotation files.
-fn writer_names(kind: &CaptureKind) -> Option<&'static [&'static str]> {
-    match kind {
-        CaptureKind::Screenshot => Some(&[
-            "original.png",
-            "meta.txt",
-            "pointer.png",
-            "exact.png",
-            "original.jxr",
-            "thumb.png",
-        ]),
-        CaptureKind::Recording => Some(&[
-            crate::CLIP_FILE,
-            "meta.txt",
-            "cuts.txt",
-            "cuts.txt.lock",
-            "cuts.txt.corrupt",
-            "strip.png",
-            crate::THUMBNAIL,
-            crate::THUMBNAIL_FAILURES,
-            crate::LEGACY_THUMBNAIL_MARKER,
-            crate::completion::THUMBNAIL_TIMEOUTS,
-            crate::completion::THUMBNAIL_LOCK,
-        ]),
-        CaptureKind::Other(_) => None,
-    }
-}
-
-/// Whether mdcap's writers give a file of a capture of this kind this name. A screenshot's
-/// annotation files come from the one list the annotation store keeps.
+/// Whether mdcap's writers give a file of a capture of this kind this name: the fixed names
+/// are [`crate::owned`]'s, and a screenshot's annotation files come from the one list the
+/// annotation store keeps.
 fn writer_name(kind: &CaptureKind, names: &[&str], name: &str) -> bool {
     names.contains(&name)
+        || crate::owned::is_write_temp(name)
+        || (*kind == CaptureKind::Recording && crate::owned::is_cuts_temp(name))
         || (*kind == CaptureKind::Screenshot && crate::annotations::SIDECARS.contains(&name))
 }
 
@@ -1557,9 +1628,20 @@ struct Owned {
     user_cancelled: bool,
 }
 
+/// Why a recording whose folder still holds `export.pending` is kept.
+const OWED_COPY: &str = "a folder copy of the recording is still owed";
+
+/// Whether a recording's folder still holds the legacy marker of an owed folder copy.
+fn owes_folder_copy(folder: &Folder) -> bool {
+    folder
+        .members
+        .iter()
+        .any(|member| member.name == crate::completion::PENDING)
+}
+
 /// Whether this folder is the capture's, beyond doubt. See the module's "Ownership".
 fn verify(root: &Path, capture: &Capture, folder: &Folder) -> Result<Owned, String> {
-    let names = writer_names(&capture.kind).ok_or("the capture is of an unknown kind")?;
+    let names = crate::owned::names(&capture.kind).ok_or("the capture is of an unknown kind")?;
     if folder.unnamed != 0 {
         return Err("the folder holds an entry whose name is not text".into());
     }
@@ -1584,6 +1666,9 @@ fn verify(root: &Path, capture: &Capture, folder: &Folder) -> Result<Owned, Stri
     if capture.kind == CaptureKind::Screenshot {
         verify_annotations(root, capture, folder)?;
     }
+    if capture.kind == CaptureKind::Recording && owes_folder_copy(folder) {
+        return Err(OWED_COPY.into());
+    }
     let meta = folder
         .members
         .iter()
@@ -1593,7 +1678,7 @@ fn verify(root: &Path, capture: &Capture, folder: &Folder) -> Result<Owned, Stri
         return Err("meta.txt is too large to be mdcap's".into());
     }
     let text = (|| {
-        let mut file = open_shared_read(&rel_path(root, &folder.rel).join("meta.txt"))?;
+        let mut file = open_shared_read(&rel_path(root, &folder.rel).join(crate::owned::META))?;
         if Stat::of(&file)? != meta.stat {
             return Err(io::Error::other("it changed while it was read"));
         }
@@ -1746,7 +1831,7 @@ impl Intent {
         let mut field = |key: &str| lines.next()?.strip_prefix(key)?.strip_prefix('=');
         let id = CaptureId::parse(field("id")?)?;
         let kind = CaptureKind::parse(field("kind")?);
-        let names = writer_names(&kind)?;
+        let names = crate::owned::names(&kind)?;
         let root = parse_pair(field("root")?)?;
         let rel = field("path")?.to_owned();
         reserved_path(&rel, id)?;
@@ -2152,7 +2237,15 @@ fn pass(
                 reason: INTERRUPTED_SAVE.into(),
             });
         }
+        let owes_copy = capture.kind == CaptureKind::Recording
+            && located
+                .as_ref()
+                .is_ok_and(|folder| owes_folder_copy(folder));
+        if owes_copy {
+            report.keep(capture.id, OWED_COPY);
+        }
         let held = index < KEEP_NEWEST
+            || owes_copy
             || marked.contains(&capture.id)
             || journal.replayed.annotation_uncertain.contains(&capture.id)
             || pending.is_some()

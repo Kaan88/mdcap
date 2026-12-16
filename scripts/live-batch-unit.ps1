@@ -369,6 +369,14 @@ Assert-Equal (($product | ForEach-Object Item) -join ',') 'record_picker,product
         [void](ConvertFrom-ProductKeyText (Select-ProductHotkey $defaults $mode).Text)
     }
     Assert-Equal (Select-ProductHotkey $defaults 'record').Text 'Ctrl+Alt+Shift+F10' 'the written table drives Record with a key Windows does not own'
+    # The settings file the route writes: the three records mdcap acts on only when stated,
+    # and the key table carried in it, escaped as the settings store reads it.
+    $table = [Text.Encoding]::UTF8.GetBytes("Ctrl+Alt+Shift+F9 = select`r`n50% = x`r`n")
+    $seed = [Text.Encoding]::UTF8.GetString((Get-ProductSettingsSeed $table))
+    Assert-Equal $seed "version=1`nfolder_copy=all`nwindows_key_takeover=false`nstart_with_windows=false`nkeys=Ctrl+Alt+Shift+F9 = select%0D%0A50%25 = x%0D%0A`n" 'the seeded settings state the copy, keep Windows out and carry the keys'
+    Assert-Equal ([Text.Encoding]::UTF8.GetString((Get-ProductSettingsSeed $null))) "version=1`nfolder_copy=all`nwindows_key_takeover=false`nstart_with_windows=false`n" 'without a key table no keys record is written'
+    Assert-Equal @(Get-ProductSettingsGaps $seed).Count 0 'the seed is fit for the route'
+    Assert-Equal (@(Get-ProductSettingsGaps "version=1`r`nfolder_copy=off`r`nwindows_key_takeover=false`r`n") -join ',') 'folder_copy=all,start_with_windows=false' 'an existing file is checked, not edited'
 }
 
 & {
@@ -857,7 +865,13 @@ try {
             try { [IO.File]::Replace((Join-Path $locked 'old.pending'), (Join-Path $locked 'restore.json'), [NullString]::Value) }
             catch [UnauthorizedAccessException] { $denied = $true }
             catch { $denied = $_.Exception.InnerException -is [UnauthorizedAccessException] }
-            Assert-Equal $denied $true 'File.Replace is denied under the worker ACL (the run A failure)'
+            # The hosted CI runner's account lets the old call through under this ACL, so there
+            # the fixture cannot show the laptop's condition; the rewrite itself is still checked.
+            if ($env:GITHUB_ACTIONS -eq 'true') {
+                Write-Host "CI runner: File.Replace under the worker ACL was $(if ($denied) { 'denied' } else { 'allowed' }); not checked here."
+            } else {
+                Assert-Equal $denied $true 'File.Replace is denied under the worker ACL (the run A failure)'
+            }
         } finally {
             & $icacls $locked /reset /T /C | Out-Null
             [LiveBatchTree]::Remove($locked)
@@ -1399,6 +1413,231 @@ Assert-Equal $manual[0].Phase 'r26' 'Only selects the main window hand check'
     )
     Assert-Equal ((Select-ProductNewIconKeys @('100', '200') $after 'D:\repo\target\release\mdcap.exe') -join ',') '300' 'only a key that is new and names this exact resident'
     Assert-Equal @(Select-ProductNewIconKeys @('100', '200', '300') $after 'D:\repo\target\release\mdcap.exe').Count 0 'a key that was there before is never removed'
+}
+
+& {
+    # The settings row's registry journal, over an in-memory registry. Nothing here reads or
+    # writes HKCU.
+    function New-Value([uint32]$Kind, [string]$Bytes) { [pscustomobject]@{ Present = $true; Kind = $Kind; Bytes = $Bytes } }
+    $absent = [pscustomobject]@{ Present = $false; Kind = [uint32]0; Bytes = '' }
+    $resident = 'D:\batch\release\mdcap.exe'
+    $ours = New-BatchRegistryText ('"' + $resident + '"')
+    $installed = New-BatchRegistryText '"C:\Program Files\mdcap\mdcap.exe"'
+    $one = New-Value 4 'AQAAAA=='
+    $zero = New-Value 4 'AAAAAA=='
+    Assert-Equal (Get-BatchRegistryText (Get-BatchTakeoverHotkeys $absent)) 'SR' 'an absent DisabledHotkeys becomes SR'
+    Assert-Equal (Get-BatchRegistryText (Get-BatchTakeoverHotkeys (New-BatchRegistryText 'XS'))) 'XSR' 'letters already disabled are kept'
+    Assert-Equal (Test-BatchRegistryValueEqual $absent ([pscustomobject]@{ Present = $false; Kind = 7; Bytes = 'x' })) $true 'absence has no type or bytes'
+    Assert-Equal (Test-BatchRegistryValueEqual $one $zero) $false 'bytes are compared exactly'
+
+    function New-Fixture($Run, $Hotkeys, $Print) {
+        $fixture = [pscustomobject]@{
+            Live = @($Run, $Hotkeys, $Print); Writes = [Collections.Generic.List[string]]::new()
+            Saved = $null; Saves = 0; FailWrite = -1; FailSaveAt = 0; Entry = $null
+            Read = $null; Write = $null; Save = $null
+        }
+        $fixture.Read = { param($index) $fixture.Live[$index] }.GetNewClosure()
+        $fixture.Write = {
+            param($index, $value)
+            if ($fixture.FailWrite -eq $index) { throw 'access denied' }
+            $fixture.Writes.Add("$index")
+            $fixture.Live[$index] = $value
+        }.GetNewClosure()
+        # The journal on "disk" is what the last successful save serialised.
+        $fixture.Save = {
+            $fixture.Saves++
+            if ($fixture.FailSaveAt -and $fixture.Saves -ge $fixture.FailSaveAt) { throw 'killed before the journal was flushed' }
+            $fixture.Saved = $fixture.Entry | ConvertTo-Json -Depth 8
+        }.GetNewClosure()
+        $fixture.Entry = New-BatchSettingsRegistryJournal $fixture.Read
+        & $fixture.Save
+        $fixture
+    }
+    function Restart-Fixture($Fixture) {
+        # A new process: only the flushed journal survives.
+        $Fixture.Entry = $Fixture.Saved | ConvertFrom-Json
+        $Fixture.Writes.Clear()
+        $Fixture.FailSaveAt = 0
+        $Fixture.FailWrite = -1
+    }
+    function Invoke-Replay($Fixture) {
+        @(Restore-BatchSettingsRegistryValues $Fixture.Entry $Fixture.Read $Fixture.Write $Fixture.Save | ForEach-Object { $_ })
+    }
+
+    # 1. Killed right after the row deleted the Run entry. The user then changes the two
+    # values the row never reached. The replay restores Run and nothing else.
+    $f = New-Fixture $installed $absent $one
+    Add-BatchSettingsRegistryIntent $f.Entry 0 @($absent) $f.Save
+    $f.Live[0] = $absent
+    $f.Live[1] = New-BatchRegistryText 'X'
+    $f.Live[2] = $zero
+    Restart-Fixture $f
+    $problems = @(Invoke-Replay $f)
+    Assert-Equal $problems.Count 0 'untouched values are not conflicts'
+    Assert-Equal ($f.Writes -join ',') '0' 'only the Run entry is written'
+    Assert-Equal (Test-BatchRegistryValueEqual $f.Live[0] $installed) $true 'the Run entry is back'
+    Assert-Equal (Get-BatchRegistryText $f.Live[1]) 'X' 'a value the row never reached keeps the newer setting'
+    Assert-Equal (Test-BatchRegistryValueEqual $f.Live[2] $zero) $true 'and so does the other'
+    Assert-Equal (($f.Entry.Values | ForEach-Object Outcome) -join ',') 'restored,never touched,never touched' 'each value says how it was settled'
+    Assert-Equal $f.Entry.Done $true 'the entry is done'
+
+    # An intent was journalled but the write never happened: the value is left alone.
+    $f = New-Fixture $absent $absent $one
+    Add-BatchSettingsRegistryIntent $f.Entry 2 @($zero) $f.Save
+    Restart-Fixture $f
+    Assert-Equal @(Invoke-Replay $f).Count 0 'an unexecuted intent is no problem'
+    Assert-Equal $f.Writes.Count 0 'an unexecuted intent writes nothing'
+    Assert-Equal $f.Entry.Values[2].Outcome 'already original' 'the value already holds its original'
+
+    # 2. The user changed a value the row had written. It is kept and reported; the others
+    # are restored. A second replay neither writes nor reports.
+    $f = New-Fixture $absent (New-BatchRegistryText 'X') $one
+    Add-BatchSettingsRegistryIntent $f.Entry 0 @($absent, $ours) $f.Save
+    Add-BatchSettingsRegistryIntent $f.Entry 1 @(Get-BatchTakeoverHotkeys $f.Entry.Values[1].Original) $f.Save
+    Add-BatchSettingsRegistryIntent $f.Entry 2 @($zero) $f.Save
+    $f.Live[0] = $ours
+    $f.Live[1] = New-BatchRegistryText 'XSRQ'
+    $f.Live[2] = $zero
+    Restart-Fixture $f
+    $problems = @(Invoke-Replay $f)
+    Assert-Equal $problems.Count 1 'one conflict is reported'
+    Assert-Equal ($problems[0] -like 'Explorer\Advanced\DisabledHotkeys was changed outside the batch and was kept*') $true 'the report names the value'
+    Assert-Equal ($f.Writes -join ',') '0,2' 'the other two are restored'
+    Assert-Equal (Get-BatchRegistryText $f.Live[1]) 'XSRQ' 'the changed value is preserved'
+    Assert-Equal $f.Live[0].Present $false 'the Run entry the row created is removed'
+    Assert-Equal (Test-BatchRegistryValueEqual $f.Live[2] $one) $true 'Print Screen is back'
+    Restart-Fixture $f
+    Assert-Equal @(Invoke-Replay $f).Count 0 'a settled conflict is not raised again'
+    Assert-Equal $f.Writes.Count 0 'and is never written'
+
+    # 3. A complete replay, then a later cleanup step fails and -Restore runs again. The user
+    # has meanwhile set a value to exactly what the row once wrote: zero writes all the same.
+    $f = New-Fixture $installed $absent $one
+    Add-BatchSettingsRegistryIntent $f.Entry 0 @($absent) $f.Save
+    Add-BatchSettingsRegistryIntent $f.Entry 1 @(Get-BatchTakeoverHotkeys $absent) $f.Save
+    Add-BatchSettingsRegistryIntent $f.Entry 2 @($zero) $f.Save
+    $f.Live = @($absent, (New-BatchRegistryText 'SR'), $zero)
+    Restart-Fixture $f
+    Assert-Equal @(Invoke-Replay $f).Count 0 'the first replay restores everything'
+    Assert-Equal ($f.Writes -join ',') '0,1,2' 'all three were the row''s'
+    Restart-Fixture $f
+    $f.Live[2] = $zero
+    Assert-Equal @(Invoke-Replay $f).Count 0 'the second replay has nothing to report'
+    Assert-Equal $f.Writes.Count 0 'the second replay performs zero writes'
+    Assert-Equal (Test-BatchRegistryValueEqual $f.Live[2] $zero) $true 'a later choice equal to what the row wrote survives'
+
+    # 4. Killed between a restoring write and its durable mark. The replay finds the
+    # original in place and only marks it.
+    $f = New-Fixture $absent $absent $one
+    Add-BatchSettingsRegistryIntent $f.Entry 2 @($zero) $f.Save
+    $f.Live[2] = $zero
+    Restart-Fixture $f
+    $f.FailSaveAt = $f.Saves + 3
+    $problems = @(Invoke-Replay $f)
+    Assert-Equal $problems[0] 'Keyboard\PrintScreenKeyForSnippingEnabled: killed before the journal was flushed' 'the mark was lost'
+    Assert-Equal ($f.Writes -join ',') '2' 'the value itself was restored'
+    Restart-Fixture $f
+    Assert-Equal ($f.Entry.Values[2].Restored) $false 'the flushed journal does not claim it'
+    Assert-Equal @(Invoke-Replay $f).Count 0 'the replay settles it'
+    Assert-Equal $f.Writes.Count 0 'without writing again'
+    Assert-Equal $f.Entry.Values[2].Outcome 'already original' 'because the original is in place'
+    Assert-Equal $f.Entry.Done $true 'and the entry is done'
+
+    # A write that fails leaves the value pending for the next replay; the rest goes on.
+    $f = New-Fixture $installed $absent $one
+    Add-BatchSettingsRegistryIntent $f.Entry 0 @($absent) $f.Save
+    Add-BatchSettingsRegistryIntent $f.Entry 2 @($zero) $f.Save
+    $f.Live[0] = $absent
+    $f.Live[2] = $zero
+    $f.FailWrite = 0
+    $problems = @(Invoke-Replay $f)
+    Assert-Equal ($problems -join '') 'Run\mdcap: access denied' 'a failed write is reported'
+    Assert-Equal ($f.Writes -join ',') '2' 'the next value is still restored'
+    Assert-Equal $f.Entry.Done $false 'the entry stays open'
+    Restart-Fixture $f
+    Assert-Equal @(Invoke-Replay $f).Count 0 'the retry succeeds'
+    Assert-Equal ($f.Writes -join ',') '0' 'and writes only what was left'
+
+    # The Run entry's sequence: the row deletes it, mdcap turns start at sign-in on, then off.
+    # Only the latest write's result is the run's. Afterwards the user turns it on with the
+    # same build: that value is kept and reported, not reverted.
+    function Invoke-RunSequence($Fixture, [int]$Steps) {
+        $writes = @(@($absent), @($ours), @($absent))
+        for ($step = 0; $step -lt $Steps; $step++) {
+            Add-BatchSettingsRegistryIntent $Fixture.Entry 0 $writes[$step] $Fixture.Save
+            $Fixture.Live[0] = $writes[$step][0]
+            Complete-BatchSettingsRegistryWrite $Fixture.Entry 0 $Fixture.Live[0] $Fixture.Save
+        }
+    }
+    $f = New-Fixture $installed $absent $one
+    Invoke-RunSequence $f 3
+    $f.Live[0] = $ours
+    Restart-Fixture $f
+    $problems = @(Invoke-Replay $f)
+    Assert-Equal $problems.Count 1 'an earlier result of the run, set again later, is a conflict'
+    Assert-Equal ($problems[0] -like 'Run\mdcap was changed outside the batch and was kept*') $true 'the report names the Run entry'
+    Assert-Equal $f.Writes.Count 0 'and nothing is written'
+    Assert-Equal (Test-BatchRegistryValueEqual $f.Live[0] $ours) $true 'the user''s value stays'
+
+    # The same sequence with the live value as the last write left it: restored.
+    $f = New-Fixture $installed $absent $one
+    Invoke-RunSequence $f 3
+    Restart-Fixture $f
+    Assert-Equal @(Invoke-Replay $f).Count 0 'what the last write left is restored'
+    Assert-Equal (Test-BatchRegistryValueEqual $f.Live[0] $installed) $true 'to the original'
+
+    # Killed after the last intent, before mdcap turned start at sign-in off: the value the
+    # previous write left is still the run's.
+    $f = New-Fixture $installed $absent $one
+    Invoke-RunSequence $f 2
+    Add-BatchSettingsRegistryIntent $f.Entry 0 @($absent) $f.Save
+    Restart-Fixture $f
+    Assert-Equal @(Invoke-Replay $f).Count 0 'a write that never happened leaves the previous result the run''s'
+    Assert-Equal ($f.Writes -join ',') '0' 'so it is restored'
+    Assert-Equal (Test-BatchRegistryValueEqual $f.Live[0] $installed) $true 'to the original'
+
+    # Killed before turning start at sign-in on: the deleted entry is the run's.
+    $f = New-Fixture $installed $absent $one
+    Invoke-RunSequence $f 1
+    Add-BatchSettingsRegistryIntent $f.Entry 0 @($ours) $f.Save
+    Restart-Fixture $f
+    Assert-Equal @(Invoke-Replay $f).Count 0 'the delete before an unexecuted write is restored'
+    Assert-Equal (Test-BatchRegistryValueEqual $f.Live[0] $installed) $true 'the Run entry is back'
+
+    # A new intent while the previous write was not completed is refused, before any flush.
+    $f = New-Fixture $installed $absent $one
+    Add-BatchSettingsRegistryIntent $f.Entry 0 @($absent) $f.Save
+    $saves = $f.Saves
+    $refused = try { Add-BatchSettingsRegistryIntent $f.Entry 0 @($ours) $f.Save; $false } catch { $true }
+    Assert-Equal $refused $true 'an uncompleted write blocks the next intent'
+    Assert-Equal $f.Saves $saves 'and nothing is flushed'
+
+    # A journal of the previous version lists every value the run ever wrote: it is closed
+    # with a report and no write.
+    $f = New-Fixture $installed $absent $one
+    $f.Entry.Version = 2
+    $f.Entry.Values[0].Expected = @($absent, $ours)
+    $f.Live[0] = $ours
+    $problems = @(Invoke-Replay $f)
+    Assert-Equal ($problems[0] -like '*predates per-value write sequences*') $true 'the previous journal version is reported'
+    Assert-Equal $f.Writes.Count 0 'and nothing is written from it'
+
+    # An entry of the earlier shape (saved values only) proves nothing about what the run
+    # wrote: it is closed with a report and no write.
+    $f = New-Fixture $absent $absent $one
+    $f.Entry = [pscustomobject]@{ Done = $false; Values = @($installed, $absent, $one) }
+    $problems = @(Invoke-Replay $f)
+    Assert-Equal ($problems.Count) 1 'the earlier journal shape is reported'
+    Assert-Equal $f.Writes.Count 0 'and nothing is written from it'
+    Assert-Equal $f.Entry.Done $true 'once'
+
+    # The row journals before it acts, and the run-wide restore flushes each mark.
+    $row = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'live-batch-r26.ps1') -Raw
+    $body = $row.Substring($row.IndexOf('function Invoke-SettingsRegistryAcceptance'))
+    Assert-Equal ($body.IndexOf('Add-BatchSettingsRegistryIntent $entry 0 @($absent)') -lt $body.IndexOf('[LiveBatchRegistry]::Write(0')) $true 'the Run delete is journalled first'
+    Assert-Equal ($body.IndexOf('Add-BatchSettingsRegistryIntent $entry 2') -lt $body.IndexOf("@('--takeover')")) $true 'the takeover is journalled first'
+    $restore = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'live-batch-restore.ps1') -Raw
+    Assert-Equal ($restore.Contains('Restore-BatchSettingsRegistry $settingsRegistry.Value { Write-BatchJournal $directory $state }')) $true '-Restore flushes each mark to the run journal'
 }
 
 "Live batch unit checks passed in PowerShell $($PSVersionTable.PSVersion)."

@@ -9,7 +9,7 @@ const MAX_INTENT_BYTES: usize = 32 * 1024;
 const NAMES: [&str; 4] = [
     PART_FILE,
     crate::CLIP_FILE,
-    "meta.txt",
+    crate::owned::META,
     crate::verified_rewrite::RECEIPT,
 ];
 
@@ -206,8 +206,11 @@ fn collect_cuts(
         check_deadline(deadline)?;
         let entry = entry?;
         let name = entry.file_name();
-        if let Some(name) = name.to_str().filter(|name| is_cuts_artifact(name))
-            && let Ok(Some(file)) = open_for_removal(&entry.path())
+        if let Some(name) = name.to_str().filter(|name| {
+            // Media, record and receipt come only from the verified inventory: a file
+            // with one of those names that the inventory doesn't hold isn't the take's.
+            is_recording_file(name) && !NAMES.contains(name) && !intent.files.contains_key(*name)
+        }) && let Ok(Some(file)) = open_for_removal(&entry.path())
             && let Ok(identity) = OwnedFile::of(&file)
         {
             intent.files.insert(name.to_owned(), identity);
@@ -438,7 +441,7 @@ fn parse_intent(text: &str, id: CaptureId) -> io::Result<Option<Intent>> {
     for line in lines {
         let mut fields = line.split_whitespace();
         let name = fields.next().ok_or_else(bad)?;
-        if !NAMES.contains(&name) && !is_cuts_artifact(name) {
+        if !NAMES.contains(&name) && !is_recording_file(name) {
             return Err(bad());
         }
         let volume = fields.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
@@ -687,18 +690,12 @@ pub(crate) fn remove_owned(path: &Path, expected: OwnedFile) -> io::Result<()> {
     Ok(())
 }
 
-fn is_cuts_artifact(name: &str) -> bool {
-    if matches!(name, "cuts.txt" | "cuts.txt.lock" | "cuts.txt.corrupt") {
-        return true;
-    }
-    name.strip_prefix("cuts.txt.")
-        .and_then(|tail| tail.strip_suffix(".tmp"))
-        .and_then(|sequence| sequence.split_once('.'))
-        .is_some_and(|(pid, serial)| {
-            pid.parse::<u32>()
-                .is_ok_and(|n| n != 0 && n.to_string() == pid)
-                && serial.parse::<u64>().is_ok_and(|n| n.to_string() == serial)
-        })
+/// A name a recording's writers give a file: one of [`crate::owned::RECORDING`], a durable
+/// write's temporary, or a temporary of the trim's writer.
+fn is_recording_file(name: &str) -> bool {
+    crate::owned::RECORDING.contains(&name)
+        || crate::owned::is_write_temp(name)
+        || crate::owned::is_cuts_temp(name)
 }
 
 fn ordinary_file(path: &Path) -> io::Result<bool> {
@@ -721,11 +718,15 @@ mod tests {
 
     const CHILD_ROOT: &str = "MDCAP_R14C_DISCARD_CHILD_ROOT";
     const CHILD_POINT: &str = "MDCAP_R14C_DISCARD_CHILD_POINT";
+    // Files the recording's other writers leave: the trim, the timeline and the thumbnail.
     const CUTS_ARTIFACTS: &[&str] = &[
         "cuts.txt",
         "cuts.txt.lock",
         "cuts.txt.corrupt",
         "cuts.txt.123.0.tmp",
+        "strip.png",
+        "thumb.png",
+        ".mdcap-123-0.tmp",
     ];
     const OTHER_FILES: &[&str] = &[
         "notes.txt",
@@ -880,8 +881,16 @@ mod tests {
             if point == "foreign-after-deleted" {
                 fs::rename(&foreign, capture.join("renamed-original")).unwrap();
                 fs::write(&foreign, b"foreign clip after tombstone").unwrap();
-                fs::rename(capture.join("cuts.txt"), capture.join("renamed-cuts")).unwrap();
-                fs::write(capture.join("cuts.txt"), b"foreign cuts after tombstone").unwrap();
+                fs::rename(
+                    capture.join(crate::owned::CUTS),
+                    capture.join("renamed-cuts"),
+                )
+                .unwrap();
+                fs::write(
+                    capture.join(crate::owned::CUTS),
+                    b"foreign cuts after tombstone",
+                )
+                .unwrap();
             }
             if point == "marker-removed" {
                 assert!(

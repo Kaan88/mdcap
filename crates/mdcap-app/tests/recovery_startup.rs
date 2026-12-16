@@ -18,7 +18,9 @@ use mdcap::sys::{
     child::{Child as RecoveryChild, Job},
     recovery::StartupRecovery,
 };
-use mdcap_library::{CLIP_FILE, RecordingStart, StartedRecording, start_recording};
+use mdcap_library::{
+    CLIP_FILE, CopyDestination, RecordingStart, StartedRecording, start_recording,
+};
 use mdcap_model::{geom::Rect, ids::CaptureId, names::Fields};
 use mdcap_proto::{
     args::RECOVER_RECORDINGS,
@@ -310,6 +312,10 @@ fn a_legacy_resident_can_keep_stdin_open_without_waiting_or_consuming_offers() {
 }
 
 fn take_at(root: &Path, bytes: &[u8], time_ms: u64) -> StartedRecording {
+    take_with_copy(root, bytes, time_ms, "")
+}
+
+fn take_with_copy(root: &Path, bytes: &[u8], time_ms: u64, decision: &str) -> StartedRecording {
     let take = start_recording(
         root,
         &RecordingStart {
@@ -322,7 +328,7 @@ fn take_at(root: &Path, bytes: &[u8], time_ms: u64) -> StartedRecording {
             },
             region: Rect::new(0, 0, 1280, 720),
             source: "wgc",
-            extra_meta: "",
+            extra_meta: decision,
         },
     )
     .unwrap();
@@ -461,7 +467,8 @@ fn resident_handoff_runs_once_and_offers_the_killed_recorders_clip() {
 #[test]
 fn replayed_recovery_spawns_a_detached_completion_that_exports() {
     let root = Library::new();
-    let take = take(&root.path, FIXTURE);
+    let copy = CopyDestination::decide(root.path.join("exports"), "confirmed-{n}".into()).unwrap();
+    let take = take_with_copy(&root.path, FIXTURE, 10, &copy.record());
     let id = take.id;
     take.release();
     // Simulate a startup that recovered the clip and exited before handing it off.
@@ -471,7 +478,13 @@ fn replayed_recovery_spawns_a_detached_completion_that_exports() {
         mdcap_library::pending_recovery_offers(&root.path).unwrap()[0].0,
         id
     );
-    assert!(!root.path.join("exports").exists());
+    // The folder was made when the take's copy was decided; nothing is in it yet.
+    assert_eq!(
+        std::fs::read_dir(root.path.join("exports"))
+            .unwrap()
+            .count(),
+        0
+    );
 
     // The real helper calls completion::spawn and immediately drops the process handle.
     assert_recovered(&root.startup(), id);
@@ -481,7 +494,8 @@ fn replayed_recovery_spawns_a_detached_completion_that_exports() {
 #[test]
 fn startup_retries_a_finished_recording_with_only_a_journal_obligation() {
     let root = Library::new();
-    let take = take(&root.path, FIXTURE);
+    let copy = CopyDestination::decide(root.path.join("exports"), "confirmed-{n}".into()).unwrap();
+    let take = take_with_copy(&root.path, FIXTURE, 10, &copy.record());
     let id = take.id;
     let close = mdcap_library::CloseReport {
         status: mdcap_library::RecFileStatus::default(),
@@ -505,6 +519,24 @@ fn startup_retries_a_finished_recording_with_only_a_journal_obligation() {
     );
     assert!(root.startup().is_empty());
     assert_detached_export(&root, id);
+}
+
+#[test]
+fn recovery_keeps_missing_and_disabled_copy_decisions_inside_the_library() {
+    for decision in ["", "folder-copy=off\n"] {
+        let root = Library::new();
+        let take = take_with_copy(&root.path, FIXTURE, 10, decision);
+        let id = take.id;
+        take.release();
+        assert_recovered(&root.startup(), id);
+        assert!(
+            !mdcap_library::pending_completions(&root.path)
+                .unwrap()
+                .iter()
+                .any(|pending| pending.export)
+        );
+        assert!(!root.path.join("exports").exists());
+    }
 }
 
 fn assert_detached_export(root: &Library, id: CaptureId) {

@@ -965,7 +965,7 @@ fn serve_with_options(library: &Path, instance: Option<&str>, stop_on_picker_los
         Some(&completion),
         instance,
         stop_on_picker_loss,
-        video::Worker::spawn,
+        |root, updates| video::Worker::spawn(root, updates, instance),
         Arc::new(ui::Controls::start),
         Duration::from_secs(5),
     )

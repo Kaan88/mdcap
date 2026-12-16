@@ -9,6 +9,9 @@ mod playback;
 #[path = "ui/reuse.rs"]
 #[allow(unsafe_code)]
 mod reuse;
+#[path = "ui/settings.rs"]
+#[allow(unsafe_code)]
+mod settings;
 #[path = "ui/sound.rs"]
 mod sound;
 #[path = "ui/strip.rs"]
@@ -231,6 +234,8 @@ struct Loaded {
 enum Msg {
     /// The inbox has accepted requests to serve.
     Open,
+    /// A report from one of the Settings page's workers.
+    Settings(settings::Note),
     History(io::Result<mdcap_library::History>),
     /// The Repair library action finished.
     Repaired(Result<mdcap_library::Repair, String>),
@@ -325,6 +330,7 @@ impl SaveProgress {
     }
 }
 struct Shell {
+    settings: settings::PageState,
     id: Option<CaptureId>,
     next_item: Option<CaptureId>,
     generation: u64,
@@ -338,6 +344,8 @@ struct Shell {
     selection_status: Option<reuse::SelectionStatus>,
     /// The history entry the shown state was loaded from; `None` while nothing is loaded.
     shown_from: Option<mdcap_library::HistoryEntry>,
+    /// The capture shown here, marked as in use for the cleaner.
+    in_use: Option<mdcap_library::in_use::Open>,
     /// The resident is another build: the window says so instead of waiting for it.
     restart_notice: bool,
     /// Since when the resident has existed without answering the admission question.
@@ -1332,6 +1340,7 @@ impl Shell {
     fn new(id: impl Into<Option<CaptureId>>, root: io::Result<PathBuf>, pal: Palette) -> Self {
         let id = id.into();
         Self {
+            settings: settings::PageState::new(),
             id,
             next_item: None,
             generation: 0,
@@ -1343,6 +1352,7 @@ impl Shell {
             instance: None,
             selection_status: None,
             shown_from: None,
+            in_use: None,
             restart_notice: false,
             unanswered_since: None,
             deferred_since: None,
@@ -1933,6 +1943,18 @@ fn caption(w: f32, b: WinButton) -> Rect {
         },
     )
 }
+/// Where an export asked for in the editor goes.
+enum ExportTo {
+    /// The recording folder of verified settings (`None`: the system's), named by the
+    /// settings' template.
+    Settings {
+        folder: Option<PathBuf>,
+        template: String,
+    },
+    /// The file the user named in a dialog, because the settings were not certain.
+    Chosen(PathBuf),
+}
+
 impl Shell {
     fn clear_export_result(&mut self) {
         self.export_note = None;
@@ -1969,6 +1991,42 @@ impl Shell {
             Arc::clone(&clip.movie),
             clip.export_name.clone(),
         );
+        let capture = self.shown_from.as_ref().map(|entry| entry.capture.clone());
+        // Where the export goes: the recording folder of settings that were read and leave
+        // no doubt, or a file the user names now. While the settings are still being read,
+        // or are missing or damaged, there is no default to fall back to.
+        let destination = match self.settings.recording_export() {
+            Ok((folder, template)) => {
+                let folder = folder.or_else(|| {
+                    self.instance.as_ref()?;
+                    Some(self.root.as_ref().ok()?.join("exports"))
+                });
+                ExportTo::Settings { folder, template }
+            }
+            Err(why) => {
+                let Some(parent) = reuse::hwnd(cx.window()) else {
+                    return;
+                };
+                match library::choose_export_path(parent, &name) {
+                    Ok(Some(path)) => ExportTo::Chosen(path),
+                    Ok(None) => {
+                        self.export_note = Some(format!(
+                            "Not exported: no folder was chosen, and the recording folder \
+                             is not certain ({why})."
+                        ));
+                        self.export_folder = None;
+                        cx.request_redraw_all();
+                        return;
+                    }
+                    Err(error) => {
+                        self.export_note = Some(error.to_string());
+                        self.export_folder = None;
+                        cx.request_redraw_all();
+                        return;
+                    }
+                }
+            }
+        };
         let validated_end = clip
             .fragmented
             .as_ref()
@@ -1982,22 +2040,44 @@ impl Shell {
         let proxy = self.item_sender(cx);
         std::thread::spawn(move || {
             let result = guarded_export(|| {
-                mdcap_library::recordings_folder().and_then(|folder| {
-                    export::run_validated(
-                        &path,
-                        &folder,
-                        &name,
-                        &movie,
-                        &kept,
-                        full,
-                        validated_end,
-                        resolved,
-                        &cancel,
-                        |p| {
-                            proxy(Msg::ExportProgress(p));
+                let (folder, name) = match destination {
+                    ExportTo::Settings { folder, template } => (
+                        folder.map_or_else(mdcap_library::recordings_folder, Ok)?,
+                        match capture {
+                            Some(capture) => format!(
+                                "{} (trimmed).mp4",
+                                mdcap_library::recording_export_stem_with_template(
+                                    &capture, &template
+                                )?
+                            ),
+                            None => name,
                         },
-                    )
-                })
+                    ),
+                    ExportTo::Chosen(path) => {
+                        let invalid = || io::Error::other("The chosen file has no folder");
+                        (
+                            path.parent().ok_or_else(invalid)?.to_owned(),
+                            path.file_name()
+                                .and_then(|name| name.to_str())
+                                .ok_or_else(invalid)?
+                                .to_owned(),
+                        )
+                    }
+                };
+                export::run_validated(
+                    &path,
+                    &folder,
+                    &name,
+                    &movie,
+                    &kept,
+                    full,
+                    validated_end,
+                    resolved,
+                    &cancel,
+                    |p| {
+                        proxy(Msg::ExportProgress(p));
+                    },
+                )
             });
             proxy(Msg::Exported(result.map_err(|e| e.to_string())));
         });
@@ -2016,12 +2096,7 @@ impl Shell {
             Event::Resize { .. } | Event::Scale(_) if ready => {
                 self.transport.dimensions(cx);
             }
-            Event::Theme { dark } => {
-                self.pal = if dark { DARK } else { LIGHT };
-                cx.set_dark(dark);
-                cx.set_backdrop(Backdrop::Acrylic, &self.pal);
-                cx.request_redraw_all();
-            }
+            Event::Theme { dark } => self.apply_appearance(cx, dark),
             Event::PointerMove { x, y } => {
                 self.pointer = (x, y);
                 if let Some((id, start_x, start_y)) = self.screenshot_strip_drag
@@ -2064,6 +2139,8 @@ impl Shell {
                 {
                     self.pressed = Some(b);
                     cx.request_redraw_all();
+                } else if gear(w).contains(x, y) {
+                    self.open_settings(cx);
                 } else if y < chrome::TITLE_H {
                     if clicks == 2 {
                         cx.title_double_click();
@@ -2440,6 +2517,33 @@ impl Shell {
         self.reload(cx, id);
     }
 
+    /// Marks the capture being opened as in use for the cleaner, and releases the one shown
+    /// before. "Clean now" withdraws this window's foreground announcement for its pass, so
+    /// without this an old capture open here could be deleted under the editor.
+    fn hold_open(&mut self, id: CaptureId) {
+        if self.in_use.as_ref().is_some_and(|open| open.id() == id) {
+            return;
+        }
+        let Ok(root) = self.root.as_ref() else {
+            self.in_use = None;
+            return;
+        };
+        self.in_use = match mdcap_library::in_use::hold(root, id) {
+            Ok(open) => Some(open),
+            Err(error) => {
+                // The scheduled cleaner still yields to this window's announcement;
+                // "Clean now", which withdraws it, refuses to run without the mark.
+                eprintln!("Could not mark {id} as open for cleanup: {error}");
+                None
+            }
+        };
+    }
+
+    /// The capture this window holds open for the cleaner, if any.
+    pub(crate) fn open_capture(&self) -> Option<CaptureId> {
+        self.in_use.as_ref().map(mdcap_library::in_use::Open::id)
+    }
+
     fn reload(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
         self.publish_selection(None);
         self.cancel.store(true, Ordering::Relaxed);
@@ -2622,6 +2726,7 @@ impl Shell {
 
     fn start_load(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
         self.shown_from = None;
+        self.hold_open(id);
         let entry = self.current_entry().cloned();
         let given = entry.clone();
         let proxy = self.item_sender(cx);
@@ -2656,7 +2761,7 @@ impl Shell {
 
     /// Serve the open requests the inbox accepted: the latest named capture is selected and
     /// the window comes up when capture allows.
-    fn serve_opens(&mut self, cx: &mut Cx<'_, Msg>, requests: Vec<Option<CaptureId>>) {
+    fn serve_opens(&mut self, cx: &mut Cx<'_, Msg>, requests: Vec<reuse::Route>) {
         if requests.is_empty() || self.endpoint.is_none() {
             return;
         }
@@ -2664,10 +2769,62 @@ impl Shell {
         self.annotation_close = false;
         cx.cancel_timer(SAVE_DEADLINE);
         self.refresh_history(cx);
-        if let Some(id) = requests.into_iter().flatten().next_back() {
+        let mut capture = None;
+        let mut page = None;
+        for route in requests {
+            match route {
+                reuse::Route::Main => {}
+                reuse::Route::Settings => page = Some(true),
+                reuse::Route::Capture(id) => {
+                    capture = Some(id);
+                    page = Some(false);
+                }
+            }
+        }
+        if let Some(id) = capture {
             self.select(cx, id);
         }
+        match page {
+            Some(true) => self.open_settings(cx),
+            Some(false) => self.settings.shown = false,
+            None => {}
+        }
         self.show_when_admitted(cx);
+    }
+
+    fn open_settings(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.transport.pause(cx);
+        self.settings.opened();
+        self.schedule_hotkey_status(cx);
+        cx.accessibility_changed();
+        cx.request_redraw_all();
+    }
+
+    fn schedule_hotkey_status(&self, cx: &mut Cx<'_, Msg>) {
+        if self.settings.shown {
+            cx.timer_at(
+                "settings-hotkeys",
+                Instant::now() + Duration::from_millis(350),
+            );
+        }
+    }
+
+    fn apply_appearance(&mut self, cx: &mut Cx<'_, Msg>, system_dark: bool) {
+        use mdcap_model::settings::{Backdrop as Style, Theme};
+        let dark = match self.settings.settings.theme {
+            Theme::System => system_dark,
+            Theme::Light => false,
+            Theme::Dark => true,
+        };
+        self.pal = if dark { DARK } else { LIGHT };
+        cx.set_dark(dark);
+        let backdrop = match self.settings.settings.backdrop {
+            Style::Off => Backdrop::Off,
+            Style::Mica => Backdrop::Mica,
+            Style::Acrylic => Backdrop::Acrylic,
+        };
+        cx.set_backdrop(backdrop, &self.pal);
+        cx.request_redraw_all();
     }
 
     fn record_screenshot_output(&mut self, result: &Result<String, String>) {
@@ -3061,7 +3218,10 @@ impl Shell {
 impl App for Shell {
     type Message = Msg;
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
-        cx.set_backdrop(Backdrop::Acrylic, &self.pal);
+        self.settings
+            .start(cx, self.root.as_deref().ok(), self.instance.as_deref());
+        self.schedule_hotkey_status(cx);
+        self.apply_appearance(cx, platform::system_is_dark());
         if let Some(name) = self.endpoint_name.take() {
             match reuse::Endpoint::new(&name, cx.proxy(), self.inbox.clone()) {
                 Ok(endpoint) => self.endpoint = Some(endpoint),
@@ -3115,6 +3275,13 @@ impl App for Shell {
             msg => msg,
         };
         let state = match msg {
+            Msg::Settings(note) => {
+                self.settings.note(note);
+                self.schedule_hotkey_status(cx);
+                self.apply_appearance(cx, platform::system_is_dark());
+                cx.accessibility_changed();
+                return;
+            }
             Msg::Open => {
                 let requests = self.inbox.take();
                 self.serve_opens(cx, requests);
@@ -3403,6 +3570,11 @@ impl App for Shell {
         self.transport.presented(report);
     }
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == "settings-hotkeys" && self.settings.shown {
+            self.settings.refresh_hotkeys(self.instance.as_deref());
+            cx.accessibility_changed();
+            cx.request_redraw_all();
+        }
         if name == PRESENT {
             self.transport.refresh(cx);
             self.kick_thumbs(cx);
@@ -3421,6 +3593,42 @@ impl App for Shell {
         }
     }
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if matches!(&event, Event::Key(k) if k.mods.ctrl && k.name == Some(KeyName::Char(',')))
+            || matches!(&event, Event::Action(action) if action.target_node == mdshared_ui::a11y::id("open-settings"))
+        {
+            self.open_settings(cx);
+            return;
+        }
+        if let Event::PointerMove { x, y } = &event {
+            self.pointer = (*x, *y);
+        }
+        if self.settings.shown {
+            let title = matches!(&event, Event::Press { y, .. } | Event::Release { y, .. } | Event::PointerMove { y, .. } if *y < chrome::TITLE_H)
+                || self.pressed.is_some();
+            if !title
+                && !matches!(
+                    &event,
+                    Event::CloseRequested | Event::Theme { .. } | Event::Contrast(_)
+                )
+            {
+                self.settings.unprotected_open =
+                    self.id.filter(|id| self.open_capture() != Some(*id));
+                if self.settings.event(event, cx.mods(), self.pointer) {
+                    self.apply_appearance(cx, platform::system_is_dark());
+                    cx.accessibility_changed();
+                }
+                if std::mem::take(&mut self.settings.choose_folder)
+                    && let Some(parent) = reuse::hwnd(cx.window())
+                    && let Some(folder) = library::choose_folder(
+                        parent,
+                        "Choose the folder for the recordings that still owe a copy",
+                    )
+                {
+                    self.settings.copy_stuck(Some(folder));
+                }
+                return;
+            }
+        }
         // Coming to the front re-reads the library only when the journal changed since the
         // snapshot: one stat instead of a replay and a walk of every capture directory.
         if matches!(event, Event::Focus(true))
@@ -3437,6 +3645,27 @@ impl App for Shell {
         // Playing may have stopped: the strip's tiles go on.
         self.kick_thumbs(cx);
     }
+    fn accessibility(
+        &mut self,
+        cx: &mut Cx<'_, Msg>,
+        tree: &mut mdshared_ui::a11y::Tree,
+    ) -> mdshared_ui::a11y::accesskit::NodeId {
+        use mdshared_ui::a11y;
+        let root = tree.root();
+        let (children, focus) = if self.settings.shown {
+            self.settings.accessibility(tree)
+        } else {
+            let id = a11y::id("open-settings");
+            tree.add(
+                id,
+                a11y::button("Open settings", "open-settings", gear(cx.size().0), false),
+            );
+            (vec![id], root)
+        };
+        tree.add(root, a11y::window(cx.title(), cx.scale(), children));
+        focus
+    }
+
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, _: Rect) {
         let (w, h) = cx.size();
         let pal = self.pal;
@@ -3447,11 +3676,15 @@ impl App for Shell {
         let restart = self
             .restart_notice
             .then(|| mdcap_proto::RESTART_NOTICE.to_string());
+        let cleanup = self.settings.cleanup_paused();
+        let stuck = self.settings.stuck_copies();
         if let Some(status) = self
             .output_error
             .as_ref()
             .or(restart.as_ref())
             .or(self.history.error.as_ref())
+            .or(cleanup.as_ref())
+            .or(stuck.as_ref())
         {
             p.text(
                 Face::Ui,
@@ -3489,6 +3722,11 @@ impl App for Shell {
             max.h -= window::EDGE;
         }
         cx.set_maximize_button(Some(max));
+        if self.settings.shown {
+            self.settings.draw(p, &pal, w, h);
+            return;
+        }
+        p.text_center(Face::Ui, 19., gear(w), "⚙", pal.text);
         let row = Rect::new(0., chrome::TITLE_H, w, 44.);
         p.fill(row, pal.bar);
         cx.frost(p, row);
@@ -3954,6 +4192,11 @@ impl Drop for Shell {
         }
     }
 }
+fn gear(width: f32) -> Rect {
+    let close = caption(width, WinButton::Min);
+    Rect::new(close.x - 49., 0., 44., chrome::TITLE_H)
+}
+
 pub fn run(args: Vec<OsString>) -> i32 {
     let Some(open) = reuse::Open::parse(&args) else {
         return mdcap_proto::exit::BAD_ARGUMENTS;
@@ -3965,8 +4208,13 @@ pub fn run(args: Vec<OsString>) -> i32 {
             std::fs::create_dir_all(&root)?;
             root.canonicalize()
         });
+    let route = if open.settings {
+        reuse::Route::Settings
+    } else {
+        open.id.into()
+    };
     let launch = match &root {
-        Ok(root) => match reuse::rendezvous(root, open.instance, open.id) {
+        Ok(root) => match reuse::rendezvous(root, open.instance, route) {
             Ok(reuse::Launch::Forwarded) => return mdcap_proto::exit::OK,
             Ok(launch) => Some(launch),
             Err(error) => {
@@ -3979,6 +4227,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     let dark = platform::system_is_dark();
     let mut shell = Shell::new(open.id, root, if dark { DARK } else { LIGHT });
     shell.instance = open.instance.map(str::to_owned);
+    shell.settings.shown = open.settings;
     if let Some(reuse::Launch::Host { name, .. }) = &launch {
         shell.endpoint_name = Some(name.clone());
         shell.selection_status = shell

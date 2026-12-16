@@ -53,6 +53,7 @@ const MAGIC: usize = 0x6d646375;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Open<'a> {
     pub id: Option<CaptureId>,
+    pub settings: bool,
     pub library: Option<PathBuf>,
     pub instance: Option<&'a str>,
 }
@@ -61,6 +62,7 @@ impl<'a> Open<'a> {
     pub fn parse(args: &'a [OsString]) -> Option<Self> {
         let mut open = Self {
             id: None,
+            settings: false,
             library: None,
             instance: None,
         };
@@ -68,6 +70,7 @@ impl<'a> Open<'a> {
             let [flag, value] = pair else { return None };
             match flag.to_str()? {
                 "--open" if open.id.is_none() => open.id = Some(CaptureId::parse(value.to_str()?)?),
+                "--page" if !open.settings && value == "settings" => open.settings = true,
                 "--library" if open.library.is_none() && !value.is_empty() => {
                     open.library = Some(PathBuf::from(value));
                 }
@@ -81,7 +84,7 @@ impl<'a> Open<'a> {
                 _ => return None,
             }
         }
-        Some(open)
+        (open.id.is_none() || !open.settings).then_some(open)
     }
 }
 
@@ -320,7 +323,27 @@ pub(super) struct Inbox(Arc<Mutex<InboxState>>);
 #[derive(Default)]
 struct InboxState {
     closed: bool,
-    pending: VecDeque<Option<CaptureId>>,
+    pending: VecDeque<Route>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    Main,
+    Capture(CaptureId),
+    Settings,
+}
+
+impl From<Option<CaptureId>> for Route {
+    fn from(id: Option<CaptureId>) -> Self {
+        id.map_or(Self::Main, Self::Capture)
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<Option<CaptureId>> for Route {
+    fn eq(&self, other: &Option<CaptureId>) -> bool {
+        *self == Self::from(*other)
+    }
 }
 
 impl Inbox {
@@ -332,12 +355,12 @@ impl Inbox {
 
     /// Queue a request and wake the application with `notify`. False when the host is closing
     /// or cannot be woken; the request is then not queued.
-    fn accept(&self, id: Option<CaptureId>, notify: impl FnOnce() -> bool) -> bool {
+    fn accept(&self, id: impl Into<Route>, notify: impl FnOnce() -> bool) -> bool {
         let mut state = self.state();
         if state.closed {
             return false;
         }
-        state.pending.push_back(id);
+        state.pending.push_back(id.into());
         if !notify() {
             state.pending.pop_back();
             return false;
@@ -346,13 +369,13 @@ impl Inbox {
     }
 
     /// The accepted requests, oldest first.
-    pub fn take(&self) -> Vec<Option<CaptureId>> {
+    pub fn take(&self) -> Vec<Route> {
         self.state().pending.drain(..).collect()
     }
 
     /// Stop accepting. When requests are waiting, the inbox stays open and they are returned:
     /// the caller serves them and does not exit.
-    pub fn close(&self) -> Vec<Option<CaptureId>> {
+    pub fn close(&self) -> Vec<Route> {
         let mut state = self.state();
         let pending: Vec<_> = state.pending.drain(..).collect();
         state.closed = pending.is_empty();
@@ -362,11 +385,15 @@ impl Inbox {
 
 /// The request a launcher sends: this build's token, its process id, the tick count after
 /// which it no longer waits, and the capture to select (empty for a plain Open).
-fn encode(sender: u32, deadline_tick: u64, id: Option<CaptureId>) -> String {
+fn encode(sender: u32, deadline_tick: u64, route: impl Into<Route>) -> String {
     format!(
         "{}\t{sender}\t{deadline_tick}\t{}",
         mdcap_proto::VERSION,
-        id.map_or_else(String::new, CaptureId::to_text)
+        match route.into() {
+            Route::Main => String::new(),
+            Route::Capture(id) => id.to_text(),
+            Route::Settings => "settings".into(),
+        }
     )
 }
 
@@ -375,6 +402,9 @@ enum Incoming {
     Open {
         sender: u32,
         id: Option<CaptureId>,
+    },
+    Settings {
+        sender: u32,
     },
     /// Sent by another build, an older one's `pid:id` form included.
     VersionMismatch,
@@ -402,6 +432,13 @@ fn decode(bytes: &[u8], now_tick: u64) -> Incoming {
     ) else {
         return Incoming::Invalid;
     };
+    if id == "settings" {
+        return if now_tick >= deadline {
+            Incoming::Expired
+        } else {
+            Incoming::Settings { sender }
+        };
+    }
     let id = match id {
         "" => None,
         id => match CaptureId::parse(id) {
@@ -508,7 +545,7 @@ const ACCEPT_MARGIN_MS: u64 = 250;
 pub(super) fn rendezvous(
     root: &Path,
     instance: Option<&str>,
-    id: Option<CaptureId>,
+    route: Route,
 ) -> Result<Launch, LaunchError> {
     let key = library_key(root, mdcap_library::library_identity);
     let name = scope_name(&key, instance);
@@ -517,7 +554,7 @@ pub(super) fn rendezvous(
     let deadline_tick = tick() + (LAUNCH_WAIT.as_millis() as u64 - ACCEPT_MARGIN_MS);
     let pid = std::process::id();
     let ack = Signal::named(&ack_name(pid)).map_err(|e| LaunchError::Failed(e.to_string()))?;
-    let request = encode(pid, deadline_tick, id);
+    let request = encode(pid, deadline_tick, route);
     let claim = claim_or_forward(
         || mdcap::sys::single::claim(&mutex).map_err(LaunchError::Failed),
         || forward(&name, &request, &ack),
@@ -683,10 +720,16 @@ fn answer(
     notify: impl FnOnce() -> bool,
 ) -> (usize, Option<u32>) {
     use mdcap::args::reply;
-    match incoming {
-        Incoming::Open { sender, id } if inbox.accept(id, notify) => (reply::YES, Some(sender)),
-        Incoming::VersionMismatch => (reply::VERSION_MISMATCH, None),
-        Incoming::Open { .. } | Incoming::Expired | Incoming::Invalid => (0, None),
+    let (sender, route) = match incoming {
+        Incoming::Open { sender, id } => (sender, Route::from(id)),
+        Incoming::Settings { sender } => (sender, Route::Settings),
+        Incoming::VersionMismatch => return (reply::VERSION_MISMATCH, None),
+        Incoming::Expired | Incoming::Invalid => return (0, None),
+    };
+    if inbox.accept(route, notify) {
+        (reply::YES, Some(sender))
+    } else {
+        (0, None)
     }
 }
 
@@ -746,6 +789,21 @@ pub(super) fn activate(window: &impl HasWindowHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_settings_launch_uses_the_existing_main_window_inbox() {
+        let open = Open::parse(&["--page".into(), "settings".into()])
+            .is_some_and(|open| open.settings && open.id.is_none());
+        assert!(open);
+        let payload = encode(12, 100, Route::Settings);
+        let inbox = Inbox::default();
+        assert_eq!(
+            answer(decode(payload.as_bytes(), 99), &inbox, || true),
+            (mdcap::args::reply::YES, Some(12))
+        );
+        assert_eq!(inbox.take(), vec![Route::Settings]);
+        assert_eq!(decode(payload.as_bytes(), 100), Incoming::Expired);
+    }
 
     #[test]
     fn open_accepts_an_optional_capture_and_an_isolated_library() {

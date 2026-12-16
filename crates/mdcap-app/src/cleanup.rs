@@ -1,4 +1,5 @@
-//! The one-shot library cleanup role: `mdcap-app clean [--confirm-clock] [--library DIR]`.
+//! The one-shot library cleanup role:
+//! `mdcap-app clean [--confirm-clock] [--library DIR] [--instance NAME]`.
 //!
 //! It runs at background priority, takes the retention limits only from a settings file that
 //! leaves no doubt, and prints what the pass did in a few bounded lines. The rule it follows
@@ -19,6 +20,7 @@ use mdcap_proto::exit;
 
 pub(crate) fn run(args: impl Iterator<Item = OsString>) -> i32 {
     let mut library = None;
+    let mut instance = None;
     let mut confirm_clock = false;
     let mut args = args.peekable();
     while let Some(flag) = args.next() {
@@ -29,9 +31,18 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> i32 {
             if library.is_none() {
                 return exit::BAD_ARGUMENTS;
             }
+        } else if flag == "--instance" && instance.is_none() && args.peek().is_some() {
+            // A named run keeps its settings, and so its limits, in its own library.
+            instance = args.next().and_then(|name| name.into_string().ok());
+            if instance.as_deref().is_none_or(str::is_empty) {
+                return exit::BAD_ARGUMENTS;
+            }
         } else {
             return exit::BAD_ARGUMENTS;
         }
+    }
+    if instance.is_some() && library.is_none() {
+        return exit::BAD_ARGUMENTS;
     }
     let root = library.map(PathBuf::from).map_or_else(default_root, Ok);
     if confirm_clock {
@@ -50,7 +61,11 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> i32 {
     }
     let limits = root.and_then(|root| {
         retention::enter_background()?;
-        let limits = mdcap_settings::Store::per_user()?
+        let store = match &instance {
+            Some(_) => mdcap_settings::Store::for_run(Some(&root), instance.as_deref())?,
+            None => mdcap_settings::Store::per_user()?,
+        };
+        let limits = store
             .retention_for_cleanup()?
             .map_err(|reason| io::Error::other(format!("settings need repair: {reason}")))?;
         Ok((root, limits))

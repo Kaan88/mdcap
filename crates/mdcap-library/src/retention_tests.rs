@@ -225,6 +225,19 @@ fn every_limit_applies_and_every_protection_holds() {
         bytes: 8192,
         extra: vec![],
     });
+    // A recording of an earlier build owes its copy by the marker beside the clip.
+    let marker_owed = lib.add(9, 100, CaptureKind::Recording, 8192);
+    lib.record(Record::Finished {
+        id: marker_owed,
+        duration_ms: 1,
+        bytes: 8192,
+        extra: vec![],
+    });
+    fs::write(
+        folder(&lib.root, marker_owed).join(crate::completion::PENDING),
+        b"",
+    )
+    .unwrap();
     let offered = lib.shot(6, 100, 8192);
     let writing = lib.shot(7, 100, 8192);
     fs::create_dir(lib.root.join("tmp")).unwrap();
@@ -242,7 +255,15 @@ fn every_limit_applies_and_every_protection_holds() {
     let report = sweep(&lib.root, AGE, &PLENTY);
     assert_eq!(report.deleted, [finished, expired], "{report:?}");
     assert_eq!(report.stopped, None);
-    for kept in [starred, unfinished, owed, offered, writing, young] {
+    for kept in [
+        starred,
+        unfinished,
+        owed,
+        marker_owed,
+        offered,
+        writing,
+        young,
+    ] {
         assert!(lib.exists(kept) && lib.live(kept), "{kept}");
     }
     assert!(recent.iter().all(|id| lib.exists(*id)));
@@ -251,6 +272,24 @@ fn every_limit_applies_and_every_protection_holds() {
     // A second pass has nothing left to do and is not confused by the first.
     let again = sweep(&lib.root, AGE, &PLENTY);
     assert_eq!((again.deleted.len(), again.stopped), (0, None));
+}
+
+/// High finding 1 of PR #29: "Clean now" withdraws the main window's announcement, so a
+/// capture open in the editor is kept by the editor's own file in `tmp`, and only for as
+/// long as it is open.
+#[test]
+fn a_capture_open_in_the_editor_is_kept_until_it_is_closed() {
+    let lib = Library::new("retention-open-in-editor");
+    let open = lib.shot(1, 100, 8192);
+    let recent = lib.recent();
+    let held = crate::in_use::hold(&lib.root, open).unwrap();
+    let report = sweep(&lib.root, AGE, &PLENTY);
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert!(lib.exists(open) && lib.live(open));
+    drop(held);
+    let report = sweep(&lib.root, AGE, &PLENTY);
+    assert_eq!(report.deleted, [open], "{report:?}");
+    assert!(recent.iter().all(|id| lib.exists(*id)));
 }
 
 #[test]
@@ -662,6 +701,241 @@ fn only_a_capture_the_writers_recorded_as_cancelled_by_the_user_gets_the_short_l
         assert!(kept.directory.exists());
     }
     assert!(!cancelled.directory.exists());
+}
+
+// ---- The writers and the cleaner agree on a capture's files --------------------------------
+
+/// A screenshot given every file the library's writers give a finished one.
+fn fully_written_shot(root: &Path, time_ms: u64, second: u32) -> crate::Stored {
+    let bounds = Rect::new(0, 0, 2, 2);
+    let pointer = crate::Image::new(1, 1, vec![0xff; 4]).unwrap();
+    let stored = crate::store_fast(
+        root,
+        &crate::Shot {
+            time_ms,
+            fields: Fields {
+                year: 2026,
+                month: 12,
+                day: 4,
+                second,
+                ..Fields::default()
+            },
+            bounds,
+            pointer: Some((1, 1)),
+            displays: "",
+            coverage: &[bounds],
+            cursor: Some(&pointer),
+        },
+        &[0xff00_0000; 4],
+    )
+    .unwrap();
+    let png = fs::read(stored.directory.join(crate::owned::ORIGINAL)).unwrap();
+    // The selection confirmed (exact.png and the final record), the delivered file kept
+    // for "Copy as file" and the quiet thumbnail, and the HDR original.
+    crate::commit_confirmed_picture(
+        root,
+        &stored,
+        bounds,
+        &png,
+        "exact",
+        &[],
+        crate::ConfirmedPicture::Key,
+    )
+    .unwrap();
+    crate::publish_delivery(&stored, &png).unwrap();
+    crate::publish_hdr(&stored, b"jxr").unwrap();
+    stored
+}
+
+/// Astra H7: a screenshot as today's writers leave it must be one cleanup can delete.
+/// Every name in the folder comes from `owned::SCREENSHOT`, which is also all the cleaner
+/// accepts; a writer that names a file itself fails here, not in a user's library.
+#[test]
+fn a_capture_written_by_every_writer_is_cleaned() {
+    let lib = Library::new("retention-writers");
+    let old = fully_written_shot(&lib.root, NOW - 100 * DAY_MS, 1);
+    let mut names: Vec<String> = fs::read_dir(&old.directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    for wanted in [
+        crate::owned::ORIGINAL,
+        crate::owned::META,
+        crate::owned::EXACT,
+        crate::owned::DELIVERY,
+        crate::owned::ORIGINAL_HDR,
+        crate::owned::POINTER,
+    ] {
+        assert!(
+            names.iter().any(|name| name == wanted),
+            "{wanted}: {names:?}"
+        );
+    }
+    for name in &names {
+        assert!(
+            crate::owned::SCREENSHOT.contains(&name.as_str()),
+            "a writer made {name}, which the list does not hold"
+        );
+    }
+    for n in 0..KEEP_NEWEST as u32 {
+        fully_written_shot(&lib.root, NOW - 1000 + u64::from(n), 10 + n);
+    }
+    let report = sweep(&lib.root, AGE, &PLENTY);
+    assert_eq!(report.deleted, [old.id], "{report:?}");
+    assert_eq!(
+        (report.skipped, report.unmanaged, report.stopped.clone()),
+        (0, 0, None),
+        "{report:?}"
+    );
+    assert!(!old.directory.exists());
+}
+
+/// Medium finding 6 of PR #29: a recording as today's writers leave it is one cleanup can
+/// delete. The clip goes through the real file worker and finish (rewrite receipt
+/// included), the thumbnail through its publisher and its failure count, the trim's files
+/// by the names its writer takes from `owned`, and a crash's leftovers of both durable
+/// writers are there too.
+#[test]
+fn a_recording_written_by_every_writer_is_cleaned() {
+    use mdcap_mux::{
+        fragment::{Codec, Cutting, FragmentWriter, VideoFormat, VideoSample},
+        sink::FragmentBatch,
+    };
+    const HEADER: &[u8] = include_bytes!("../../mdcap-mux/tests/fixtures/h264-720.header");
+    const IDR: &[u8] = include_bytes!("../../mdcap-mux/tests/fixtures/h264-720-idr.annexb");
+    const SECOND: i64 = 10_000_000;
+
+    let lib = Library::new("retention-recording-writers");
+    let started = crate::start_recording(
+        &lib.root,
+        &crate::RecordingStart {
+            time_ms: NOW - 100 * DAY_MS,
+            fields: Fields {
+                year: 2026,
+                month: 12,
+                day: 7,
+                ..Fields::default()
+            },
+            region: Rect::new(0, 0, 1280, 720),
+            source: "wgc",
+            extra_meta: "codec=h264\n",
+        },
+    )
+    .unwrap();
+    let (id, directory) = (started.id, started.directory.clone());
+    let limits = crate::QueueLimits {
+        max_bytes: usize::MAX,
+        max_age: Duration::from_secs(3600),
+    };
+    let (mut worker, _events) =
+        crate::RecFileWorker::start(&started, limits, std::sync::Arc::new(PLENTY)).unwrap();
+    let key = [HEADER, IDR].concat();
+    let format = VideoFormat {
+        codec: Codec::H264,
+        colour: Default::default(),
+    };
+    let mut writer = FragmentWriter::new_at(format, None, Cutting::Caller, 0).unwrap();
+    for i in 0..4 {
+        let sample = VideoSample {
+            data: &key,
+            time: i * SECOND,
+            decode_time: None,
+            key: true,
+            cut_here: i > 0,
+        };
+        let bytes = writer.push_video(sample).unwrap();
+        worker
+            .submit(FragmentBatch::take(&mut writer, bytes), i * SECOND)
+            .unwrap();
+    }
+    let bytes = writer.finish(Some(4 * SECOND));
+    worker
+        .submit(FragmentBatch::take(&mut writer, bytes), 4 * SECOND)
+        .unwrap();
+    let close = worker.close(Duration::from_secs(10));
+    assert!(close.finished);
+    crate::finish_recording(&lib.root, started, &close, &PLENTY)
+        .unwrap()
+        .unwrap();
+
+    crate::thumbnail::publish(&lib.root, &directory, id, b"\x89PNG fixture").unwrap();
+    crate::note_thumbnail_failure(&lib.root, &directory, id).unwrap();
+    for name in [
+        crate::owned::CUTS,
+        crate::owned::CUTS_LOCK,
+        crate::owned::CUTS_CORRUPT,
+        // What a kill in the middle of each durable write leaves.
+        "cuts.txt.4242.0.tmp",
+        ".mdcap-4242-7.tmp",
+    ] {
+        fs::write(directory.join(name), b"x").unwrap();
+    }
+    let mut names: Vec<String> = fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    for wanted in [
+        crate::CLIP_FILE,
+        crate::owned::META,
+        crate::THUMBNAIL,
+        crate::THUMBNAIL_FAILURES,
+    ] {
+        assert!(
+            names.iter().any(|name| name == wanted),
+            "{wanted}: {names:?}"
+        );
+    }
+    let recent = lib.recent();
+    let report = sweep(&lib.root, AGE, &PLENTY);
+    assert_eq!(report.deleted, [id], "{names:?} {report:?}");
+    assert_eq!(
+        (report.skipped, report.unmanaged, report.stopped.clone()),
+        (0, 0, None),
+        "{report:?}"
+    );
+    assert!(!directory.exists());
+    assert!(recent.iter().all(|id| lib.exists(*id)));
+}
+
+/// The same under a size limit: an older fully written capture is the first to go, and so
+/// does not stand in the way of the ones after it.
+#[test]
+fn fully_written_captures_do_not_block_the_size_limit() {
+    let lib = Library::new("retention-writers-size");
+    let day = DAY_MS;
+    let first = fully_written_shot(&lib.root, NOW - 10 * day, 1);
+    let second = fully_written_shot(&lib.root, NOW - 9 * day, 2);
+    for n in 0..KEEP_NEWEST as u32 {
+        fully_written_shot(&lib.root, NOW - 1000 + u64::from(n), 10 + n);
+    }
+    // A limit of one byte: everything cleanup may delete goes, oldest first.
+    let report = sweep(&lib.root, Limits::new(0, 1, 1, DAY_MS), &PLENTY);
+    assert_eq!(report.deleted, [first.id, second.id], "{report:?}");
+    assert_eq!((report.skipped, report.unmanaged), (0, 0), "{report:?}");
+}
+
+/// A screenshot of an earlier build of this branch holds a `folder-copy.txt`. It stays
+/// cleanable; a name no writer ever used still keeps a capture.
+#[test]
+fn the_retired_folder_copy_note_is_still_owned() {
+    let lib = Library::new("retention-legacy-note");
+    let old = fully_written_shot(&lib.root, NOW - 100 * DAY_MS, 1);
+    fs::write(
+        old.directory.join(crate::owned::LEGACY_FOLDER_COPY),
+        "folder-copy=off\n",
+    )
+    .unwrap();
+    let foreign = fully_written_shot(&lib.root, NOW - 99 * DAY_MS, 2);
+    fs::write(foreign.directory.join("annotations.bin"), b"?").unwrap();
+    for n in 0..KEEP_NEWEST as u32 {
+        fully_written_shot(&lib.root, NOW - 1000 + u64::from(n), 10 + n);
+    }
+    let report = sweep(&lib.root, AGE, &PLENTY);
+    assert_eq!(report.deleted, [old.id], "{report:?}");
+    assert_eq!(report.skipped, 1, "{report:?}");
+    assert!(foreign.directory.exists());
 }
 
 // ---- Ownership -------------------------------------------------------------------------
@@ -1203,24 +1477,120 @@ fn a_pass_leaves_its_status_and_one_that_yields_leaves_the_last_one() {
             orphans: 0,
             still_over: false,
             low_disk: false,
+            clock: false,
+            deferred: 0,
+            deferred_since_ms: 0,
             held: 0,
             held_captures: vec![],
         }
     );
     assert!(status.unmanaged_bytes >= 64 * 1024);
-    // Making way for foreground work says nothing new.
-    let yielded = clean_in(&lib.root, AGE, &env(&PLENTY, &|| true));
-    assert_eq!(yielded.outcome, Outcome::Foreground);
-    assert_eq!(read_status(&lib.root).unwrap().unwrap(), status);
+    // Making way for foreground work says nothing new about the library, but the holding
+    // off is counted, from the first time on, so that it cannot go on unseen.
+    for (n, now) in [(1, NOW + 5), (2, NOW + 9)] {
+        let yielded = clean_in(
+            &lib.root,
+            AGE,
+            &Env {
+                now_ms: now,
+                ..env(&PLENTY, &|| true)
+            },
+        );
+        assert_eq!(yielded.outcome, Outcome::Foreground);
+        assert_eq!(
+            read_status(&lib.root).unwrap().unwrap(),
+            Status {
+                deferred: n,
+                deferred_since_ms: NOW + 5,
+                ..status.clone()
+            }
+        );
+    }
+    // The next pass that gets to run starts the count again.
+    let ran = sweep(&lib.root, AGE, &PLENTY);
+    assert_eq!(ran.outcome, Outcome::Done);
+    assert_eq!(read_status(&lib.root).unwrap().unwrap().deferred, 0);
     // A refusal is what the interface shows as "Cleanup paused".
     lib.append(b"starred\tbroken\n");
     refused(&sweep(&lib.root, AGE, &PLENTY), "damaged journal lines");
     let paused = read_status(&lib.root).unwrap().unwrap();
     assert_eq!(paused.outcome, Outcome::Uncertain);
     assert!(paused.reason.contains("damaged journal lines"));
+    assert!(!paused.clock);
+    // Confirming the clock does not clear a stop that is not about the clock.
+    confirm_clock_at(&lib.root, NOW, UP).unwrap();
+    assert_eq!(read_status(&lib.root).unwrap().unwrap(), paused);
+    // A status of the first format still reads.
+    let first = sealed(
+        "mdcap-retention-status 1\ntime=5\noutcome=stopped\nreason=the system clock is \
+         behind the newest capture; if the clock is right, confirm it (mdcap-app clean \
+         --confirm-clock)\ndeleted=0\nkept=0\nunmanaged=0\nunmanaged_bytes=0\norphans=0\n\
+         still_over=0\nlow_disk=0\n",
+    );
+    fs::write(lib.root.join(STATUS_FILE), first).unwrap();
+    let old = read_status(&lib.root).unwrap().unwrap();
+    assert!(old.clock && old.deferred == 0 && old.outcome == Outcome::Uncertain);
+    // A status of the second format (0.3.0 and 0.4.0, with held captures) still reads.
+    let id = CaptureId::new(NOW - 5, 77);
+    let second = format!(
+        "mdcap-retention-status 2\ntime=7\noutcome=ok\nreason=\ndeleted=1\nkept=0\n\
+         unmanaged=0\nunmanaged_bytes=0\norphans=0\nstill_over=0\nlow_disk=0\nheld=1\n\
+         held_capture={id} objects.pending interrupted drawing save\n"
+    );
+    fs::write(lib.root.join(STATUS_FILE), sealed(&second)).unwrap();
+    let two = read_status(&lib.root).unwrap().unwrap();
+    assert!(!two.clock && two.deferred == 0 && two.outcome == Outcome::Done);
+    assert_eq!(two.held, 1);
+    assert_eq!(two.held_captures[0].file, "objects.pending");
+    // A deferral counted on a second-format status is written in the third, held kept.
+    let yielded = clean_in(&lib.root, AGE, &env(&PLENTY, &|| true));
+    assert_eq!(yielded.outcome, Outcome::Foreground);
+    let three = read_status(&lib.root).unwrap().unwrap();
+    assert_eq!(three.deferred, 1);
+    assert_eq!(three.held_captures, two.held_captures);
+    // A second-format body with a stray line is refused, not read loosely.
+    let damaged = second.replace("held=1\n", "held=1\nclock=1\n");
+    fs::write(lib.root.join(STATUS_FILE), sealed(&damaged)).unwrap();
+    assert!(read_status(&lib.root).is_err());
     // A status that is not the cleaner's is an error, not "no status".
     fs::write(lib.root.join(STATUS_FILE), b"outcome=ok\n").unwrap();
     assert!(read_status(&lib.root).is_err());
+}
+
+#[test]
+fn a_pass_that_yields_before_any_status_exists_writes_none() {
+    let lib = Library::new("retention-status-none");
+    lib.recent();
+    let yielded = clean_in(&lib.root, AGE, &env(&PLENTY, &|| true));
+    assert_eq!(yielded.outcome, Outcome::Foreground);
+    assert_eq!(read_status(&lib.root).unwrap(), None);
+}
+
+#[test]
+fn the_clock_is_confirmed_only_in_a_library() {
+    let dir = std::env::temp_dir().join(format!(
+        "mdcap-retention-not-library-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let untouched = |dir: &Path| fs::read_dir(dir).unwrap().count();
+    // An empty directory, one with a file named like the journal, one with another
+    // version's journal: nothing of ours is left in any of them.
+    assert!(confirm_clock_at(&dir, NOW, UP).is_err());
+    assert_eq!(untouched(&dir), 0);
+    fs::write(dir.join("journal.txt"), b"notes\n").unwrap();
+    assert!(confirm_clock_at(&dir, NOW, UP).is_err());
+    assert_eq!(untouched(&dir), 1);
+    fs::remove_file(dir.join("journal.txt")).unwrap();
+    fs::create_dir(dir.join("journal.txt")).unwrap();
+    assert!(confirm_clock_at(&dir, NOW, UP).is_err());
+    assert_eq!(untouched(&dir), 1);
+    fs::remove_dir_all(&dir).unwrap();
+    // A library whose journal is damaged further down is still a library.
+    let lib = Library::new("retention-clock-damaged-journal");
+    lib.append(b"starred\tbroken\n");
+    confirm_clock_at(&lib.root, NOW, UP).unwrap();
 }
 
 // ---- Size, and captures cleanup cannot manage ------------------------------------------
