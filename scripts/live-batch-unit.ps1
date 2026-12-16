@@ -1531,6 +1531,70 @@ Assert-Equal $manual[0].Phase 'r26' 'Only selects the main window hand check'
     Assert-Equal @(Invoke-Replay $f).Count 0 'the retry succeeds'
     Assert-Equal ($f.Writes -join ',') '0' 'and writes only what was left'
 
+    # The Run entry's sequence: the row deletes it, mdcap turns start at sign-in on, then off.
+    # Only the latest write's result is the run's. Afterwards the user turns it on with the
+    # same build: that value is kept and reported, not reverted.
+    function Invoke-RunSequence($Fixture, [int]$Steps) {
+        $writes = @(@($absent), @($ours), @($absent))
+        for ($step = 0; $step -lt $Steps; $step++) {
+            Add-BatchSettingsRegistryIntent $Fixture.Entry 0 $writes[$step] $Fixture.Save
+            $Fixture.Live[0] = $writes[$step][0]
+            Complete-BatchSettingsRegistryWrite $Fixture.Entry 0 $Fixture.Live[0] $Fixture.Save
+        }
+    }
+    $f = New-Fixture $installed $absent $one
+    Invoke-RunSequence $f 3
+    $f.Live[0] = $ours
+    Restart-Fixture $f
+    $problems = @(Invoke-Replay $f)
+    Assert-Equal $problems.Count 1 'an earlier result of the run, set again later, is a conflict'
+    Assert-Equal ($problems[0] -like 'Run\mdcap was changed outside the batch and was kept*') $true 'the report names the Run entry'
+    Assert-Equal $f.Writes.Count 0 'and nothing is written'
+    Assert-Equal (Test-BatchRegistryValueEqual $f.Live[0] $ours) $true 'the user''s value stays'
+
+    # The same sequence with the live value as the last write left it: restored.
+    $f = New-Fixture $installed $absent $one
+    Invoke-RunSequence $f 3
+    Restart-Fixture $f
+    Assert-Equal @(Invoke-Replay $f).Count 0 'what the last write left is restored'
+    Assert-Equal (Test-BatchRegistryValueEqual $f.Live[0] $installed) $true 'to the original'
+
+    # Killed after the last intent, before mdcap turned start at sign-in off: the value the
+    # previous write left is still the run's.
+    $f = New-Fixture $installed $absent $one
+    Invoke-RunSequence $f 2
+    Add-BatchSettingsRegistryIntent $f.Entry 0 @($absent) $f.Save
+    Restart-Fixture $f
+    Assert-Equal @(Invoke-Replay $f).Count 0 'a write that never happened leaves the previous result the run''s'
+    Assert-Equal ($f.Writes -join ',') '0' 'so it is restored'
+    Assert-Equal (Test-BatchRegistryValueEqual $f.Live[0] $installed) $true 'to the original'
+
+    # Killed before turning start at sign-in on: the deleted entry is the run's.
+    $f = New-Fixture $installed $absent $one
+    Invoke-RunSequence $f 1
+    Add-BatchSettingsRegistryIntent $f.Entry 0 @($ours) $f.Save
+    Restart-Fixture $f
+    Assert-Equal @(Invoke-Replay $f).Count 0 'the delete before an unexecuted write is restored'
+    Assert-Equal (Test-BatchRegistryValueEqual $f.Live[0] $installed) $true 'the Run entry is back'
+
+    # A new intent while the previous write was not completed is refused, before any flush.
+    $f = New-Fixture $installed $absent $one
+    Add-BatchSettingsRegistryIntent $f.Entry 0 @($absent) $f.Save
+    $saves = $f.Saves
+    $refused = try { Add-BatchSettingsRegistryIntent $f.Entry 0 @($ours) $f.Save; $false } catch { $true }
+    Assert-Equal $refused $true 'an uncompleted write blocks the next intent'
+    Assert-Equal $f.Saves $saves 'and nothing is flushed'
+
+    # A journal of the previous version lists every value the run ever wrote: it is closed
+    # with a report and no write.
+    $f = New-Fixture $installed $absent $one
+    $f.Entry.Version = 2
+    $f.Entry.Values[0].Expected = @($absent, $ours)
+    $f.Live[0] = $ours
+    $problems = @(Invoke-Replay $f)
+    Assert-Equal ($problems[0] -like '*predates per-value write sequences*') $true 'the previous journal version is reported'
+    Assert-Equal $f.Writes.Count 0 'and nothing is written from it'
+
     # An entry of the earlier shape (saved values only) proves nothing about what the run
     # wrote: it is closed with a report and no write.
     $f = New-Fixture $absent $absent $one

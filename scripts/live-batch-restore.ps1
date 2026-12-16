@@ -214,9 +214,12 @@ function Clear-BatchVhd([string]$RunDirectory, $Entry) {
 
 # The settings row changes three real registry values of this user (the Run entry, Explorer's
 # DisabledHotkeys and the Print Screen value). Its journal entry holds, for each value, the raw
-# original, every result a journalled write may leave (recorded and flushed BEFORE that write)
-# and whether its restoration is settled. Restoration writes a value only while the live value
-# is still one the run wrote; anything else belongs to the user or to Windows and is kept.
+# original, a sequence number counting the journalled writes, what the latest write may leave
+# (recorded and flushed BEFORE that write), what the last verified write left, and whether its
+# restoration is settled. Restoration writes a value only while the live value is still what
+# the latest write may have left, or what the write before it left when the latest one may not
+# have happened. Anything else, an older result of the run included, belongs to the user or to
+# Windows and is kept.
 $script:BatchSettingsRegistryNames = @('Run\mdcap', 'Explorer\Advanced\DisabledHotkeys', 'Keyboard\PrintScreenKeyForSnippingEnabled')
 
 function ConvertTo-BatchRegistryValue($Value) {
@@ -256,13 +259,15 @@ function Get-BatchTakeoverHotkeys($Original) {
 
 function New-BatchSettingsRegistryJournal([scriptblock]$Read) {
     [pscustomobject]@{
-        Version = 2
+        Version = 3
         Done = $false
         Values = @(0..2 | ForEach-Object {
             [pscustomobject]@{
                 Index = $_
                 Original = ConvertTo-BatchRegistryValue (& $Read $_)
+                Sequence = 0
                 Expected = @()
+                Left = $null
                 Restored = $false
                 Outcome = ''
             }
@@ -270,15 +275,25 @@ function New-BatchSettingsRegistryJournal([scriptblock]$Read) {
     }
 }
 
-# Record what the next write may leave in a value, and flush, before that write is made.
-function Add-BatchSettingsRegistryIntent($Entry, [int]$Index, $Expected, [scriptblock]$Save) {
+function Get-BatchSettingsRegistryValue($Entry, [int]$Index) {
     $value = @($Entry.Values)[$Index]
     if ([int]$value.Index -ne $Index) { throw 'The settings registry journal is out of order.' }
-    $known = @($value.Expected)
+    $value
+}
+
+# Record what the next write may leave in a value, and flush, before that write is made. Only
+# the latest write's results are kept: a result an earlier write left is the run's only until
+# the next write is journalled, and from then on it is a value the user could choose.
+function Add-BatchSettingsRegistryIntent($Entry, [int]$Index, $Expected, [scriptblock]$Save) {
+    $value = Get-BatchSettingsRegistryValue $Entry $Index
+    if (@($value.Expected).Count) { throw 'The previous journalled write of this value was not completed.' }
+    $known = @()
     foreach ($candidate in @($Expected)) {
         $candidate = ConvertTo-BatchRegistryValue $candidate
         if (!@($known | Where-Object { Test-BatchRegistryValueEqual $_ $candidate }).Count) { $known += $candidate }
     }
+    if (!$known.Count) { throw 'A journalled write needs at least one result.' }
+    $value.Sequence = [int]$value.Sequence + 1
     $value.Expected = @($known)
     $value.Restored = $false
     $value.Outcome = ''
@@ -286,16 +301,27 @@ function Add-BatchSettingsRegistryIntent($Entry, [int]$Index, $Expected, [script
     & $Save
 }
 
+# Record, once a write has returned and been checked, the exact value it left. The pending
+# results are dropped: from now on only this value is the run's, until the next intent.
+function Complete-BatchSettingsRegistryWrite($Entry, [int]$Index, $Left, [scriptblock]$Save) {
+    $value = Get-BatchSettingsRegistryValue $Entry $Index
+    if (![int]$value.Sequence) { throw 'A write was completed that was never journalled.' }
+    $value.Left = ConvertTo-BatchRegistryValue $Left
+    $value.Expected = @()
+    & $Save
+}
+
 # The decisions of a restoration, over any reader and writer. Returns what it has to report.
 function Restore-BatchSettingsRegistryValues($Entry, [scriptblock]$Read, [scriptblock]$Write, [scriptblock]$Save) {
     $problems = [Collections.Generic.List[string]]::new()
     if (!$Entry -or $Entry.Done) { return ,$problems }
-    if (!$Entry.PSObject.Properties['Version'] -or $Entry.Version -ne 2) {
-        # An entry from before per-value intents says what the values were, not what the run
-        # wrote. Nothing can be shown to be the run's, so nothing is written.
+    if (!$Entry.PSObject.Properties['Version'] -or $Entry.Version -ne 3) {
+        # An entry from before per-value write sequences says what the values were, or every
+        # value the run ever wrote, not what its latest write left. Nothing can be shown to
+        # be the run's now, so nothing is written.
         $Entry.Done = $true
         & $Save
-        $problems.Add('the settings registry journal predates per-value intents; no value was written. Compare Run\mdcap, DisabledHotkeys and PrintScreenKeyForSnippingEnabled with the journal by hand')
+        $problems.Add('the settings registry journal predates per-value write sequences; no value was written. Compare Run\mdcap, DisabledHotkeys and PrintScreenKeyForSnippingEnabled with the journal by hand')
         return ,$problems
     }
     $values = @($Entry.Values)
@@ -305,8 +331,11 @@ function Restore-BatchSettingsRegistryValues($Entry, [scriptblock]$Read, [script
         $name = $script:BatchSettingsRegistryNames[[int]$value.Index]
         try {
             $index = [int]$value.Index
+            # What the latest write may have left, and what the write before it left, since the
+            # latest one may not have happened. Before the first write that is the original.
             $expected = @($value.Expected)
-            if (!$expected.Count) {
+            if ($null -ne $value.Left) { $expected += $value.Left }
+            if (![int]$value.Sequence) {
                 # No write was ever journalled for it: the run never got to this value.
                 $value.Outcome = 'never touched'
             } else {

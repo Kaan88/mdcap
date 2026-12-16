@@ -73,18 +73,22 @@ function Invoke-SettingsRegistryAcceptance {
         $resident = [IO.Path]::GetFullPath((Join-Path $targetDir 'release\mdcap.exe'))
         $absent = ConvertTo-BatchRegistryValue ([pscustomobject]@{ Present = $false })
         # Each write, the script's own or one mdcap makes, is journalled with what it may
-        # leave before it happens.
+        # leave before it happens, and completed with what it left once it is checked.
         Add-BatchSettingsRegistryIntent $entry 0 @($absent) $save
         [LiveBatchRegistry]::Write(0, $false, 0, '')
+        Complete-BatchSettingsRegistryWrite $entry 0 ([LiveBatchRegistry]::Read(0)) $save
         Add-BatchSettingsRegistryIntent $entry 0 @(New-BatchRegistryText ('"' + $resident + '"')) $save
         Invoke-BatchCommand $resident @('--configure-startup', 'on') -TimeoutSeconds 15
         $started = [LiveBatchRegistry]::Read(0)
         $command = Get-BatchRegistryText $started
         if ($null -eq $command -or $command.Trim('"') -ine $resident) { throw 'mdcap did not enable start at sign-in.' }
         # The exact bytes mdcap wrote, when they differ from the prediction only in spelling.
-        Add-BatchSettingsRegistryIntent $entry 0 @($started) $save
+        Complete-BatchSettingsRegistryWrite $entry 0 $started $save
+        Add-BatchSettingsRegistryIntent $entry 0 @($absent) $save
         Invoke-BatchCommand $resident @('--configure-startup', 'off') -TimeoutSeconds 15
-        if (([LiveBatchRegistry]::Read(0)).Present) { throw 'mdcap did not disable start at sign-in.' }
+        $stopped = [LiveBatchRegistry]::Read(0)
+        if ($stopped.Present) { throw 'mdcap did not disable start at sign-in.' }
+        Complete-BatchSettingsRegistryWrite $entry 0 $stopped $save
         Add-BatchSettingsRegistryIntent $entry 1 @(Get-BatchTakeoverHotkeys $entry.Values[1].Original) $save
         Add-BatchSettingsRegistryIntent $entry 2 @([pscustomobject]@{ Present = $true; Kind = 4; Bytes = 'AAAAAA==' }) $save
         Invoke-BatchCommand $resident @('--takeover') -TimeoutSeconds 15
@@ -95,12 +99,18 @@ function Invoke-SettingsRegistryAcceptance {
         }
         $disabled = Get-BatchRegistryText $keys
         if (!$disabled.Contains('S') -or !$disabled.Contains('R')) { throw 'Explorer did not receive both shortcut letters.' }
-        Add-BatchSettingsRegistryIntent $entry 1 @($keys) $save
+        Complete-BatchSettingsRegistryWrite $entry 1 $keys $save
+        Complete-BatchSettingsRegistryWrite $entry 2 $print $save
+        for ($index = 1; $index -lt 3; $index++) {
+            Add-BatchSettingsRegistryIntent $entry $index @($entry.Values[$index].Original) $save
+        }
         Invoke-BatchCommand $resident @('--restore') -TimeoutSeconds 15
         for ($index = 1; $index -lt 3; $index++) {
-            if (!(Test-BatchRegistryValueEqual ([LiveBatchRegistry]::Read($index)) $entry.Values[$index].Original)) {
+            $back = [LiveBatchRegistry]::Read($index)
+            if (!(Test-BatchRegistryValueEqual $back $entry.Values[$index].Original)) {
                 throw "mdcap did not restore Windows registry value $index."
             }
+            Complete-BatchSettingsRegistryWrite $entry $index $back $save
         }
         Set-StageOutcome REVIEW 'Registry writes and exact restoration passed. Explorer key behavior requires the operator check in docs/live-batch.md.'
     } finally {

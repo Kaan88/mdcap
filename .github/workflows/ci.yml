@@ -28,6 +28,11 @@ jobs:
           components: rustfmt, clippy
       - uses: ilammy/setup-nasm@v1
       - uses: Swatinem/rust-cache@v2
+      # Batch logic over fixtures only: no input, desktop, disk image, registry, task
+      # scheduler or network operation (see the script's header).
+      - name: live batch unit checks
+        shell: pwsh
+        run: ./scripts/live-batch-unit.ps1
       - name: cargo fmt
         run: cargo fmt --all --check
       - name: cargo clippy
