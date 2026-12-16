@@ -192,6 +192,19 @@ pub fn desired(change: &Change, previous: &Val) -> Val {
     }
 }
 
+/// Whether two `DisabledHotkeys` values disable the same Explorer shortcuts: each letter
+/// counts once and their order does not matter (`RS` is `SR`). Any other value compares
+/// exactly, and absence is never a set of letters.
+pub fn same_letters(live: &Val, other: &Val) -> bool {
+    match (live, other) {
+        (Val::Sz(a), Val::Sz(b)) => {
+            let letters = |text: &str| text.chars().collect::<std::collections::BTreeSet<char>>();
+            letters(a) == letters(b)
+        }
+        _ => live == other,
+    }
+}
+
 /// The two values as a set of [`crate::owned`]: its journal is `takeover-backup.txt`.
 pub fn set() -> crate::owned::Set {
     crate::owned::Set {
@@ -201,6 +214,11 @@ pub fn set() -> crate::owned::Set {
             .map(|change| crate::owned::Target {
                 key: change.key.into(),
                 value: change.value.into(),
+                same: if matches!(change.new, Val::Sz(_)) {
+                    same_letters
+                } else {
+                    crate::owned::exact
+                },
                 plan: Box::new(move |live: &Val| Ok((live.clone(), desired(&change, live)))),
                 adopt: None,
             })

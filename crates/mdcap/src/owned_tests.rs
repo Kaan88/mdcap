@@ -218,6 +218,41 @@ fn a_third_value_is_a_conflict_in_both_directions_and_survives_every_path() {
     assert_eq!(world.pair(), (sz("XSRQ"), Val::Dword(1)));
 }
 
+/// Explorer reads `DisabledHotkeys` as a set of letters: the same letters in another order
+/// are still what mdcap wrote, and giving back restores the original.
+#[test]
+fn the_same_hotkey_letters_in_another_order_are_still_mdcaps() {
+    let set = takeover::set();
+    let mut world = World::with(Val::Absent, Val::Dword(1));
+    world.run(&set, Want::On, false).unwrap();
+    world.set(ADVANCED, HOTKEYS, sz("RS"));
+    world.writes.clear();
+    assert_eq!(world.look(&set, Some(Want::On)), State::On);
+    assert_eq!(world.run(&set, Want::On, false).unwrap().state, State::On);
+    assert!(world.writes.is_empty());
+    assert_eq!(world.run(&set, Want::Off, false).unwrap().state, State::Off);
+    assert_eq!(world.pair(), (Val::Absent, Val::Dword(1)));
+
+    // An original kept in another order counts as the original.
+    let mut world = World::with(sz("XQ"), Val::Dword(1));
+    world.run(&set, Want::On, false).unwrap();
+    world.set(ADVANCED, HOTKEYS, sz("QX"));
+    world.writes.clear();
+    assert_eq!(world.run(&set, Want::Off, false).unwrap().state, State::Off);
+    assert_eq!(world.writes, ["PrintScreenKeyForSnippingEnabled=dword:1"]);
+    assert_eq!(world.get(ADVANCED, HOTKEYS), sz("QX"));
+}
+
+#[test]
+fn hotkey_letters_compare_as_a_set_and_nothing_else_does() {
+    assert!(takeover::same_letters(&sz("SR"), &sz("RS")));
+    assert!(takeover::same_letters(&sz("SRR"), &sz("RS")));
+    assert!(!takeover::same_letters(&sz("SRQ"), &sz("RS")));
+    assert!(!takeover::same_letters(&sz(""), &Val::Absent));
+    assert!(!takeover::same_letters(&sz("s"), &sz("S")));
+    assert!(takeover::same_letters(&Val::Dword(0), &Val::Dword(0)));
+}
+
 #[test]
 fn a_value_set_back_to_the_original_is_given_back_without_a_write() {
     let set = takeover::set();

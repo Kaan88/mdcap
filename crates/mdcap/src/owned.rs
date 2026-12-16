@@ -18,6 +18,9 @@
 //! | `restored` | anything | take again from the live value | nothing |
 //! | any but `restored` | neither | **conflict** | **conflict** |
 //!
+//! "Original" and "written" compare by the target's [`Target::same`]: exactly, except
+//! Explorer's `DisabledHotkeys`, where the same letters in any order are the same value.
+//!
 //! A conflict means the user or Windows changed the value after mdcap did. The automatic
 //! paths (the resident at start, a changed settings file) then write nothing at all, for any
 //! value of the set, and report it; Settings shows it and the user decides. An explicit
@@ -111,6 +114,14 @@ pub struct Target {
     /// and so may be given back: `(original, written)`. Only the `Run` entry has this (the
     /// old installer wrote it).
     pub adopt: Option<Plan>,
+    /// Whether the live value counts as the given one. [`exact`] for most values; Explorer's
+    /// `DisabledHotkeys` is a set of letters, so its order does not matter.
+    pub same: fn(&Val, &Val) -> bool,
+}
+
+/// The values are identical.
+pub fn exact(live: &Val, other: &Val) -> bool {
+    live == other
 }
 
 /// The values that are changed and given back together.
@@ -346,9 +357,9 @@ enum Need {
     Conflict,
 }
 
-fn need(entry: &Entry, live: &Val, want: Want) -> Need {
-    let original = live == &entry.original;
-    let written = live == &entry.written;
+fn need(entry: &Entry, live: &Val, want: Want, same: fn(&Val, &Val) -> bool) -> Need {
+    let original = same(live, &entry.original);
+    let written = same(live, &entry.written);
     match (want, entry.step) {
         (Want::On, Step::Restored) => Need::Replan,
         (Want::On, Step::Applied) if written => Need::Nothing,
@@ -368,12 +379,13 @@ fn need(entry: &Entry, live: &Val, want: Want) -> Need {
     }
 }
 
-fn conflicts(entries: &[Entry], live: &[Val], want: Want) -> Vec<Conflict> {
+fn conflicts(set: &Set, entries: &[Entry], live: &[Val], want: Want) -> Vec<Conflict> {
     entries
         .iter()
         .zip(live)
-        .filter(|(entry, live)| need(entry, live, want) == Need::Conflict)
-        .map(|(entry, live)| Conflict {
+        .zip(&set.targets)
+        .filter(|((entry, live), target)| need(entry, live, want, target.same) == Need::Conflict)
+        .map(|((entry, live), _)| Conflict {
             key: entry.key.clone(),
             value: entry.value.clone(),
             live: live.clone(),
@@ -407,14 +419,15 @@ pub fn inspect(
             Want::On
         }
     });
-    let found = conflicts(&entries, &live, want);
+    let found = conflicts(set, &entries, &live, want);
     if !found.is_empty() {
         return Ok(State::Conflict(found));
     }
     let settled = entries
         .iter()
         .zip(&live)
-        .all(|(entry, live)| need(entry, live, want) == Need::Nothing);
+        .zip(&set.targets)
+        .all(|((entry, live), target)| need(entry, live, want, target.same) == Need::Nothing);
     Ok(match (settled, want) {
         (true, Want::On) => State::On,
         (true, Want::Off) => State::Off,
@@ -496,7 +509,7 @@ pub fn reconcile(
         }
     };
 
-    let found = conflicts(&entries, &live, want);
+    let found = conflicts(set, &entries, &live, want);
     if !found.is_empty() && !decide {
         return done(State::Conflict(found), changed);
     }
@@ -505,7 +518,7 @@ pub fn reconcile(
         let target = &set.targets[index];
         let mut live = live[index].clone();
         loop {
-            match need(&entries[index], &live, want) {
+            match need(&entries[index], &live, want, target.same) {
                 Need::Nothing => break,
                 Need::Mark(step) => {
                     entries[index].step = step;

@@ -54,6 +54,7 @@ pub fn set(executable: &Path) -> Result<Set, String> {
             value: NAME.into(),
             plan: Box::new(take),
             adopt: Some(Box::new(adopt)),
+            same: crate::owned::exact,
         }],
         legacy: None,
     })
