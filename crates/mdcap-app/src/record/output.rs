@@ -170,6 +170,28 @@ impl Output {
         file_events(&self.events, &mut self.durable, notify)
     }
 
+    /// For a test fault that strikes after earlier writes: waits until every queued batch
+    /// is written and its ack taken, so the durable progress reported before the fault is
+    /// complete and the test can count exactly what comes after it.
+    #[cfg(test)]
+    pub(super) fn settle_writes(
+        &mut self,
+        notify: &mut dyn FnMut(WorkerEvent),
+    ) -> Result<(), Reason> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.poll(notify)?;
+            let status = self.file.status();
+            if status.pending_batches == 0 && status.durable_bytes == self.durable.bytes {
+                return Ok(());
+            }
+            if status.failed.is_some() || Instant::now() >= deadline {
+                return Err(diagnostic("settle test writes", format!("{status:?}")));
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     pub(super) fn close(self, notify: &mut dyn FnMut(WorkerEvent), discard: bool) -> CloseReport {
         let Self {
             file,

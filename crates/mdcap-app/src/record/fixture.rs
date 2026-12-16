@@ -176,11 +176,14 @@ impl CapturePipeline for Fixture {
         Ok(())
     }
 
-    fn stop(&mut self, _: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
+    fn stop(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> Result<(), Reason> {
         if !self.started {
             return Ok(());
         }
         if self.stop_before_drain {
+            // The fault strikes once everything written before Stop is durable and reported,
+            // so a test can count exactly what quiesce adds: the drained picture and the tail.
+            self.output.settle_writes(notify)?;
             return Err(diagnostic(
                 "stop capture",
                 "injected fault before encoder drain",
