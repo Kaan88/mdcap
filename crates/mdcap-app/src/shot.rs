@@ -4033,6 +4033,17 @@ mod tests {
         (report, named.into_inner(), want_png)
     }
 
+    /// The folder-copy plan of a run that names its folder on the command line.
+    fn copy_to(folder: &Path) -> crate::folder_copy::Plan {
+        crate::folder_copy::resolve(
+            &crate::folder_copy::scripted(),
+            false,
+            Some(folder),
+            mdcap_library::default_folder,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn copy_as_file_stages_and_publishes_without_the_folder_copy() {
         let outgoing = |directory: &crate::annotation::TestDirectory| {
@@ -4063,6 +4074,7 @@ mod tests {
         let blocked = directory.path().join("exports");
         std::fs::write(&blocked, b"a file where the folder should be").unwrap();
         let options = Options {
+            folder_copy: Some(Ok(copy_to(&blocked))),
             folder: Some(blocked),
             no_gpu: true,
             ..Options::default()
@@ -4081,6 +4093,7 @@ mod tests {
         let blocked = directory.path().join("exports");
         std::fs::write(&blocked, b"a file where the folder should be").unwrap();
         let options = Options {
+            folder_copy: Some(Ok(copy_to(&blocked))),
             folder: Some(blocked),
             no_gpu: true,
             ..Options::default()
