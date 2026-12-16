@@ -705,6 +705,30 @@ rows record REVIEW and send no synthetic input. Use
 | `main-window-annotation-pen-large-selection` | Select across two displays (or the largest single display) and draw long pen and highlighter strokes for thirty seconds. The stroke follows the pointer without visible lag, the process's private bytes stay flat (no growth per stroke beyond the document), and Copy afterwards matches the preview. |
 | `main-window-annotation-hotkey-during-handoff` | While the editor stages a Copy as file of a large capture in a loop (script), press the screenshot hotkey twenty times: every capture opens its overlay; none fails with a journal lock timeout in `log\shot-*.log`. Repeat while the editor saves pen strokes in a loop: the same holds, `log\annotation-save.log` has one line per save, and the row records the largest `lock_held_us`. |
 
+### Element detection hand checks
+
+Element detection (outlines for controls inside a window) was merged from
+PR #31 before these ran. Run them on the laptop at the merged main commit and
+record PASS, or REVIEW with what was seen.
+
+- [ ] Run `-Phase regression -Only '*live_own_window_control_rectangles*'`
+  under `-OnAcOnly` at the merged commit. Both runs must pass and print
+  `elements window=0 offered=1` and `elements window=0 withheld=changed`.
+- [ ] Run the first-frame profile on the merged commit and on the main commit
+  before the merge, on the same desktop, power mode and display. Record median
+  and p95 time to visible for both. PASS if detection adds no reproducible
+  regression within the existing budget.
+- [ ] Take ten screenshots each over File Explorer, Edge, Settings, Notepad and
+  a game or other DirectX window. Count how often a control is outlined after
+  the pointer rests on it, and note any outline that is offset or covers the
+  wrong thing.
+- [ ] Open the Start menu and the notification centre, then press the
+  screenshot hotkey. Controls of the window behind them must not be offered
+  where the menu covers them.
+- [ ] With a maximised window on a second monitor, press Tab for live mode,
+  pick the window, and confirm. The saved picture is cut to that monitor, the
+  same as its outline.
+
 ### Querying the main window selection
 
 A running main window publishes its acknowledged selection in
