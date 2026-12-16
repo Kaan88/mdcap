@@ -1,9 +1,9 @@
 # Toolkit suggestions, 2026-12
 
-> **Status on 2026-12-16 (release 0.4.0).** Written on 2026-12-06 against the M1 code and landed
-> on `main` by cherry-pick from PR #1, whose branch shared no history with `main`. Still true:
-> mdcap pins toolkit `dc78d37` (`Cargo.toml`), and the updater is not written; releases install
-> through mdhub. The `DESIGN.md` line numbers below are those of 2026-12-06 and have moved: the
+> **Status on 2026-12-16 (release 0.4.0).** Written on 2026-12-06 against the M1 code and brought
+> to `main` by cherry-pick from PR #1, whose branch shared no history with `main`. Still true:
+> mdcap pins toolkit `dc78d37` (now three crates, `Cargo.toml:16-18`), and the updater is not
+> written; releases install through mdhub. The `DESIGN.md` line numbers below are those of 2026-12-06 and have moved: the
 > two-executable swap is now near "the updater swaps two files", the toolkit pieces list near
 > "`single` (one instance), `updater`", the installer as open question 10 and M6 in Milestones.
 > The two suggestions still stand for when the updater is built.

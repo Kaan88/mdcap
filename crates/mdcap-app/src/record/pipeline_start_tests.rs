@@ -467,22 +467,31 @@ fn take(name: &str, codec: RecordingCodec, first_after: Duration) {
 
 /// The pictures in the file against the pictures the source delivered, both in 90 kHz
 /// from the gate. They match one for one except where the pacer's own rules apply: a
-/// source that is late by the hold or more past a checkpoint gets a maintenance key (a
-/// repeat of the newest picture at the tick's time), and a picture that then arrives
-/// within one 60 fps slot of that repeat is the ceiling's to skip. On a loaded runner the
-/// source thread is sometimes not scheduled for 60 ms or more, so both happen there.
+/// source that is late by the hold or more past a checkpoint that no earlier picture
+/// reached gets a maintenance key (a repeat of the newest picture at the tick's time), and
+/// a picture that then arrives within one 60 fps slot of that repeat is the ceiling's to
+/// skip. On a loaded runner the source thread is sometimes not scheduled for 60 ms or
+/// more, so both happen there.
 fn assert_pictures_match(samples: &[u64], delivered: &[u64]) {
     let hold = to_timescale(MIN_HOLD);
     let slot = TIMESCALE.div_ceil(60);
-    let first_checkpoint = to_timescale(checkpoint_at(0));
     let context = || format!("file {samples:?}, delivered {delivered:?}");
+    // A checkpoint in (after, at]: the only place the pacer repeats a picture.
+    let checkpoint_between = |after: u64, at: u64| {
+        (0..)
+            .map(|n| to_timescale(checkpoint_at(n)))
+            .take_while(|&checkpoint| checkpoint <= at)
+            .any(|checkpoint| checkpoint > after)
+    };
     // The last sample in the file, and whether it was a repeat.
     let mut previous: Option<(u64, bool)> = None;
     let mut offered = None;
     let mut pending = delivered.iter().copied().peekable();
     let missing = |picture: u64, previous: Option<(u64, bool)>| {
+        let skipped_after_repeat = matches!(previous, Some((repeat, true))
+            if picture.checked_sub(repeat).is_some_and(|gap| gap <= slot));
         assert!(
-            matches!(previous, Some((repeat, true)) if picture - repeat < slot),
+            skipped_after_repeat,
             "picture {picture} is missing: {}",
             context()
         );
@@ -498,8 +507,11 @@ fn assert_pictures_match(samples: &[u64], delivered: &[u64]) {
             continue;
         }
         let since = offered.expect("a repeat before the first picture");
+        let after = previous.map_or(0, |(time, _)| time);
+        // One tick of slack on the hold covers rounding to 90 kHz.
         assert!(
-            sample - since >= hold && sample >= first_checkpoint,
+            sample.checked_sub(since).is_some_and(|gap| gap + 1 >= hold)
+                && checkpoint_between(after, sample),
             "{sample} is neither a delivered picture nor a maintenance key: {}",
             context()
         );
