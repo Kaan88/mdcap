@@ -303,6 +303,38 @@ impl Warm {
         }
     }
 
+    /// Returns the physical bounds of the attached outputs that are certainly SDR, without
+    /// creating a D3D device. Any failure returns nothing, so no output counts as SDR.
+    pub(crate) fn sdr_outputs(keep_going: impl Fn() -> bool) -> Option<Vec<Rect>> {
+        // SAFETY: The factory and output interfaces are local to this thread.
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+            let mut sdr = Vec::new();
+            for i in 0..64 {
+                let Ok(adapter) = factory.EnumAdapters1(i) else {
+                    break;
+                };
+                for j in 0..64 {
+                    if !keep_going() {
+                        return None;
+                    }
+                    let Ok(output) = adapter.EnumOutputs(j) else {
+                        break;
+                    };
+                    let output: IDXGIOutput6 = output.cast().ok()?;
+                    let desc = output.GetDesc1().ok()?;
+                    if desc.AttachedToDesktop.as_bool()
+                        && desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                    {
+                        sdr.push(desktop::physical(desc.DesktopCoordinates));
+                    }
+                }
+            }
+            Some(sdr)
+        }
+    }
+
     /// Opens devices for the attached outputs without creating a window.
     pub fn new(hold_duplication: bool) -> Result<Self, String> {
         Self::new_unless(hold_duplication, &AtomicBool::new(false))
