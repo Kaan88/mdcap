@@ -25,8 +25,8 @@ pub enum Snap {
 }
 
 /// A cut's result: the new file, and the ranges of the recording actually kept after snapping
-/// (in 100 ns units of the recording's time, in order, merged when they touch), for the editor
-/// to show.
+/// (in 100 ns units of the recording's time, in order; runs that share samples are joined, runs
+/// that only touch in time stay separate), for the editor to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cut {
     pub rewrite: Rewrite,
@@ -289,14 +289,82 @@ pub fn cut_frame_end(m: &Movie, start: i64, end: i64) -> Result<Cut, Error> {
 
 /// Build an export using bounds previously resolved against this movie's video track.
 pub fn build_frame_end(m: &Movie, run: (usize, usize, i64, i64)) -> Result<Cut, Error> {
+    build_frame_ends(m, &[run])
+}
+
+/// Bounds of one kept piece: first and one-past-last video sample, and the presentation start
+/// and end it covers, in 100 ns units (as [`FrameBoundaries::bounds`] gives them).
+pub type Run = (usize, usize, i64, i64);
+
+impl FrameBoundaries {
+    /// Resolves several kept ranges, in any order, each as [`bounds`](Self::bounds) does: from
+    /// its preceding key frame to its latest decode-safe frame boundary. A range with no
+    /// decodable picture of its own is left out. Pieces that overlap or touch once snapped (a
+    /// key frame before a cut's end reaches back into the piece before it) are resolved again
+    /// as one span, so its end is safe from the earlier key frame too. The result is in order
+    /// with no sample twice. Nothing left gives [`Error::NothingKept`].
+    pub fn resolve(&self, ranges: &[(i64, i64)]) -> Result<Vec<Run>, Error> {
+        let mut ranges: Vec<(i64, i64)> = ranges.iter().copied().filter(|r| r.1 > r.0).collect();
+        ranges.sort_unstable();
+        // Each piece with the range it was resolved from.
+        let mut joined: Vec<((i64, i64), Run)> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let Ok(run) = self.bounds(range.0, range.1) else {
+                continue;
+            };
+            match joined.last_mut() {
+                Some((span, last)) if run.0 <= last.1 => {
+                    let wider = (span.0, span.1.max(range.1));
+                    // The wider span holds the earlier piece's own pictures, so it resolves.
+                    if let Ok(both) = self.bounds(wider.0, wider.1) {
+                        *span = wider;
+                        *last = both;
+                    }
+                }
+                _ => joined.push((range, run)),
+            }
+        }
+        if joined.is_empty() {
+            Err(Error::NothingKept)
+        } else {
+            Ok(joined.into_iter().map(|(_, run)| run).collect())
+        }
+    }
+}
+
+/// Several kept ranges, each from its preceding key frame to a frame-accurate, decode-safe end,
+/// closed up into one file: the middle of a recording cut out without re-encoding.
+pub fn cut_frame_ends(m: &Movie, ranges: &[(i64, i64)]) -> Result<Cut, Error> {
     let video = m
         .video()
         .filter(|v| !v.samples.is_empty())
         .ok_or(Error::NoVideo)?;
-    if run.0 >= run.1 || run.1 > video.samples.len() || run.3 <= run.2 {
+    let runs = FrameBoundaries::new(video).resolve(ranges)?;
+    build_frame_ends(m, &runs)
+}
+
+/// Build an export of several pieces resolved against this movie's video track (as
+/// [`FrameBoundaries::resolve`] gives them: in order, no sample twice). The pieces follow each
+/// other with no gap; each sound packet stays at its distance from its piece's start.
+pub fn build_frame_ends(m: &Movie, runs: &[Run]) -> Result<Cut, Error> {
+    let video = m
+        .video()
+        .filter(|v| !v.samples.is_empty())
+        .ok_or(Error::NoVideo)?;
+    if runs.is_empty() {
         return Err(Error::NothingKept);
     }
-    build(m, video, &[run], true)
+    let mut previous: Option<&Run> = None;
+    for run in runs {
+        if run.0 >= run.1 || run.1 > video.samples.len() || run.3 <= run.2 {
+            return Err(Error::NothingKept);
+        }
+        if previous.is_some_and(|p| run.0 < p.1 || run.2 < p.3) {
+            return Err(Error::Malformed("kept pieces overlap or are out of order"));
+        }
+        previous = Some(run);
+    }
+    build(m, video, runs, true)
 }
 
 fn build(
@@ -357,7 +425,10 @@ fn build(
     }
     let kept = runs.iter().map(|r| (r.2, r.3)).collect();
     Ok(Cut {
-        rewrite: movie::progressive_limit(&out, limit.then(|| (runs[0].3 - runs[0].2) as u64))?,
+        rewrite: movie::progressive_limit(
+            &out,
+            limit.then(|| runs.iter().map(|r| (r.3 - r.2) as u64).sum()),
+        )?,
         kept,
     })
 }

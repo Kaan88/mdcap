@@ -637,9 +637,10 @@ Assert-Equal (($product | ForEach-Object Item) -join ',') 'record_picker,product
     $Only = @('r26/*hdr*', 'r26/*a_real_wgc_display_frame_converts*')
     $DesignHardware = $false
     $regression = $inventory
-    Assert-Equal @($regression | Where-Object Scope -eq 'hdr').Count 2 'two reference HDR assertions'
+    # The H.264-only release excludes the HDR10 recording row, so one HDR assertion remains.
+    Assert-Equal @($regression | Where-Object Scope -eq 'hdr').Count 1 'one reference HDR assertion'
     $plan = @(Get-BatchStagePlan @('r26') $regression $Only)
-    Assert-Equal $plan.Count 3 'R26 selects the HDR gate and both assertions'
+    Assert-Equal $plan.Count 2 'R26 selects the HDR gate and the assertion'
     $skips = [Collections.Generic.List[string]]::new()
     function Add-BatchRow($Phase, $Item, $Status, $Reason, $Seconds) {
         Assert-Equal $Status 'SKIPPED' 'HDR gate skips on laptop'

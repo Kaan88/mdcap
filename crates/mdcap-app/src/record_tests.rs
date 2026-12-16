@@ -2204,6 +2204,7 @@ fn paused_worker_checkpoints_then_resumes_stops_or_discards() {
 }
 
 #[test]
+#[ignore = "HEVC cannot be requested in the H.264-only release; run again when the codec returns"]
 fn running_is_published_only_after_the_codec_has_settled() {
     // Preparation is busy for `CODEC_SETTLE` while the requested codec fails, then H.264
     // takes over. The worker reports `StartReady` only after that.

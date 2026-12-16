@@ -155,6 +155,92 @@ pub(super) fn remove_identified(path: &Path, expected: (u64, u128)) -> io::Resul
     Ok(true)
 }
 
+/// Open a file for reading so that nobody can write it while the handle lives. Renaming or
+/// deleting it stays allowed: the handle keeps the opened file, whatever its name becomes.
+pub(super) fn open_pinned(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+}
+
+/// Open an outgoing file so that it cannot be deleted or written while the handle lives, and
+/// so that its last-write time can be set.
+pub(super) fn open_pin(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ.0 | FILE_WRITE_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+}
+
+/// Open a file to read it and then delete it through the same handle. It fails while anyone
+/// holds the file without sharing deletion, and nobody can pin or write the file afterwards.
+pub(super) fn open_for_delete(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ.0 | DELETE.0)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+}
+
+pub(super) fn is_sharing_violation(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(32)
+}
+
+/// Delete a small plain file only when `expected` accepts its bytes, through the handle the
+/// bytes were read from. While that handle is open nobody can write the file, and replacing
+/// the pathname cannot redirect the deletion. Returns whether nothing is left at the path:
+/// `true` when the file was absent or deleted, `false` when it was kept.
+pub(super) fn remove_verified(
+    path: &Path,
+    limit: u64,
+    expected: impl FnOnce(&[u8]) -> bool,
+) -> io::Result<bool> {
+    use std::io::Read;
+    let file = match open_for_delete(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || crate::is_reparse_point(&metadata) || metadata.len() > limit {
+        return Ok(false);
+    }
+    let mut bytes = Vec::new();
+    (&file).take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit || !expected(&bytes) {
+        return Ok(false);
+    }
+    delete_now(&file)?;
+    Ok(true)
+}
+
+/// Delete the object opened with DELETE access so that its name is free at once, even
+/// while another program still reads it. Older systems and file systems without that mode
+/// get the ordinary deletion, which frees the name when the last reader closes.
+pub(super) fn delete_now(file: &File) -> io::Result<()> {
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+            FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0,
+        ),
+    };
+    // SAFETY: The live handle has DELETE access and disposition is initialized and sized.
+    let posix = unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfoEx,
+            (&raw const disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    match posix {
+        Ok(()) => Ok(()),
+        Err(_) => delete_on_close(file),
+    }
+}
+
 /// Mark the object already opened with DELETE access for deletion.
 pub(super) fn delete_on_close(file: &File) -> io::Result<()> {
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };

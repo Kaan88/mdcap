@@ -81,14 +81,54 @@ pub fn recover_recordings(
 
 /// Startup recovery uses a durable offer intent. Payload comparison runs on the killable
 /// startup child, outside the journal lock, and can outlast the ordinary pass budget.
+///
+/// It first reconciles unfinished takes whose R1 marker is missing
+/// ([`reconcile_unmarked_recordings`](crate::reconcile_unmarked_recordings)), so the marker
+/// pass recovers and offers them like any other, within a quarter of the budget. The
+/// caller's singleton and pipe probes see recorders of this Windows session only, so
+/// reconciliation keeps its own guard against a live writer.
 pub fn recover_startup_recordings(
     root: &Path,
     space: &dyn FreeSpace,
     budget: Duration,
 ) -> io::Result<RecordingRecovery> {
-    recover_with_options(root, space, deadline_now() + budget, Some(budget), |_| {
-        Ok(())
-    })
+    let deadline = deadline_now() + budget;
+    // Reconciliation walks the capture tree, so it gets a bounded share of the budget: a
+    // slow or large library must never starve the marker pass of takes that kept their marker.
+    let reconcile_by = deadline.min(deadline_now() + budget / 4);
+    let reconciled = crate::reconcile_unmarked_recordings(root, reconcile_by);
+    let mut report = recover_with_options(root, space, deadline, Some(budget), |_| Ok(()))?;
+    merge_reconciliation(&mut report, reconciled);
+    Ok(report)
+}
+
+pub(crate) fn merge_reconciliation(
+    report: &mut RecordingRecovery,
+    reconciled: crate::Reconciliation,
+) {
+    report.diagnostics.extend(
+        reconciled
+            .remarked
+            .iter()
+            .map(|id| format!("{id}: restored a missing recording marker for recovery")),
+    );
+    report.diagnostics.extend(
+        reconciled
+            .deleted
+            .iter()
+            .map(|id| format!("{id}: recorded the deletion of a take with no marker or folder")),
+    );
+    report.retry.extend(reconciled.deferred);
+    // These takes have no marker, which the app's record of warnings already shown keys on,
+    // so a warning would come back at every start. They stay listed by
+    // `unmarked_recordings`, and the log keeps the reason.
+    report.diagnostics.extend(
+        reconciled
+            .unrecoverable
+            .into_iter()
+            .map(|(id, detail)| format!("{id}: cannot recover: {detail}")),
+    );
+    report.timed_out |= reconciled.timed_out;
 }
 
 pub(crate) fn offer_path(root: &Path, id: CaptureId) -> PathBuf {

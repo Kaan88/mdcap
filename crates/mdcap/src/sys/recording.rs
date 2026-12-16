@@ -40,10 +40,15 @@ pub enum Event {
     /// A Stop could not be delivered. Every [`StopOrder`] ends in a delivery, a snapshot that
     /// makes it obsolete, or this. `answered` is whether the recorder was answering at the
     /// time: a recorder that refused is not a recorder that hangs.
-    StopFailed { detail: String, answered: bool },
+    StopFailed {
+        detail: String,
+        answered: bool,
+    },
     ToggleFailed(String),
     /// Reconnecting to a recorder that was recording gave up.
-    ContactLost { stop_undelivered: bool },
+    ContactLost {
+        stop_undelivered: bool,
+    },
     /// The watcher is at rest again after trying to reach the recorder. Sent after every
     /// attachment episode, so nothing waits on an attempt that quietly failed.
     Settled,
@@ -773,8 +778,16 @@ mod tests {
     fn exhausted_recovery_emits_one_appropriate_notice() {
         assert!(!uncertain_recording(Phase::Armed));
         assert!(uncertain_recording(Phase::Running));
-        assert!(matches!(exhausted_event(true, true), Some(Event::ContactLost { stop_undelivered: true })));
-        assert!(matches!(exhausted_event(false, true), Some(Event::StopFailed { .. })));
+        assert!(matches!(
+            exhausted_event(true, true),
+            Some(Event::ContactLost {
+                stop_undelivered: true
+            })
+        ));
+        assert!(matches!(
+            exhausted_event(false, true),
+            Some(Event::StopFailed { .. })
+        ));
         assert!(exhausted_event(false, false).is_none());
     }
 
@@ -1000,7 +1013,9 @@ mod tests {
     }
     fn next_status(watcher: &Watcher) -> Status {
         loop {
-            if let Event::Status(s, _) = watcher.events.recv_timeout(Duration::from_secs(4)).unwrap() {
+            if let Event::Status(s, _) =
+                watcher.events.recv_timeout(Duration::from_secs(4)).unwrap()
+            {
                 return *s;
             }
         }
@@ -1014,11 +1029,22 @@ mod tests {
             fake.ignore_mutations.store(!reject, Ordering::SeqCst);
             let watcher = Watcher::start_pipe(name, up, || {}).unwrap();
             let status = next_status(&watcher);
-            watcher.set_running(Stop { session: status.session, selection: status.selection.unwrap() }, DesiredState::Paused);
+            watcher.set_running(
+                Stop {
+                    session: status.session,
+                    selection: status.selection.unwrap(),
+                },
+                DesiredState::Paused,
+            );
             let deadline = Instant::now() + Duration::from_secs(4);
             loop {
-                let event = watcher.events.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
-                if matches!(event, Event::ToggleFailed(_)) { break; }
+                let event = watcher
+                    .events
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                if matches!(event, Event::ToggleFailed(_)) {
+                    break;
+                }
             }
         }
     }
@@ -1198,7 +1224,10 @@ mod tests {
                     attempt: selection.attempt
                 },
                 Command::SetDesired {
-                    selection: Selection { generation: selection.generation + 1, ..selection },
+                    selection: Selection {
+                        generation: selection.generation + 1,
+                        ..selection
+                    },
                     desired: DesiredState::Stopped
                 }
             ]
@@ -1355,7 +1384,9 @@ mod tests {
         while Instant::now() < deadline {
             if matches!(
                 watcher.events.recv_timeout(Duration::from_millis(100)),
-                Ok(Event::ContactLost { stop_undelivered: false })
+                Ok(Event::ContactLost {
+                    stop_undelivered: false
+                })
             ) {
                 notified = true;
                 break;
@@ -1393,7 +1424,10 @@ mod tests {
             }
         }
         view.contact_lost();
-        assert!(view.take().is_live(), "lost contact is not the end of the take");
+        assert!(
+            view.take().is_live(),
+            "lost contact is not the end of the take"
+        );
         let restored = Fake::new(&name, active.clone());
         let edge = Edge {
             standby_busy: false,
@@ -1787,7 +1821,9 @@ mod tests {
         );
         let deadline = started + Duration::from_secs(6);
         loop {
-            if let Event::ContactLost { stop_undelivered: true } = watcher
+            if let Event::ContactLost {
+                stop_undelivered: true,
+            } = watcher
                 .events
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap()

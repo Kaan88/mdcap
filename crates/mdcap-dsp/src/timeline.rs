@@ -110,6 +110,8 @@ pub struct SampleTimeline {
     scratch: Vec<f32>,
     zeros: Vec<f32>,
     stats: TimelineStats,
+    /// Position and length of the first shifts, for the take's log.
+    gap_log: Vec<(u64, u64)>,
 }
 
 const ERROR_WINDOW: usize = 50;
@@ -131,6 +133,7 @@ impl SampleTimeline {
             scratch: Vec::new(),
             zeros: vec![0.0; limits.chunk as usize * channels],
             stats: TimelineStats::default(),
+            gap_log: Vec::new(),
         }
     }
 
@@ -141,6 +144,11 @@ impl SampleTimeline {
 
     pub fn stats(&self) -> TimelineStats {
         self.stats
+    }
+
+    /// Where the first sixteen holes were written: output position and frames of silence.
+    pub fn gaps(&self) -> &[(u64, u64)] {
+        &self.gap_log
     }
 
     /// Relative step correction in ppm (positive: the source runs fast against the stamps).
@@ -344,6 +352,10 @@ impl SampleTimeline {
                 }
                 self.stats.gaps += 1;
                 self.stats.gap_frames += offset as u64;
+                if self.gap_log.len() < 16 {
+                    self.gap_log
+                        .push((self.cursor().max(0) as u64, offset as u64));
+                }
                 self.feed_zeros(offset as u64, limit, sink)?;
             } else if self.live {
                 // The overlap starts at the first stamped packet: a stampless packet
@@ -681,6 +693,7 @@ mod tests {
         assert!(capture.worst_error() <= EDGE, "{}", capture.worst_error());
         let stats = capture.timeline.stats();
         assert_eq!((stats.gaps, stats.gap_frames), (1, 2_400));
+        assert_eq!(capture.timeline.gaps(), [(960, 2_400)]);
         let onset = capture
             .placed()
             .iter()

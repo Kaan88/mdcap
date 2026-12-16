@@ -17,6 +17,12 @@ and local state are in `%LOCALAPPDATA%\mdcap`. The optional hotkey table is
 See the [beta release notes](docs/release-notes/0.1.0.md) and the
 [release guide](docs/RELEASE.md).
 
+## CI
+
+Every push to any branch builds and tests the workspace on GitHub's `windows-2025`
+runner, including a real GDI screenshot of the runner's desktop. Recording needs a GPU
+and stays with the [live batch](docs/live-batch.md). See [docs/ci.md](docs/ci.md).
+
 ## Hub
 
 This app is installed and updated by Hub (`Kaan88/mdhub`). What a release, the installer and the exe

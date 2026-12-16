@@ -5,6 +5,10 @@ signed in and the desktop unlocked. Close the tray instance of mdcap and wait
 for its standby and recorder children to exit. The batch refuses to start when
 it finds mdcap processes. It does not stop or restart the owner's instance.
 
+CI already runs the ignored tests that pass on GitHub's hosted runner, and can run this
+inventory there for a report; recording, WGC window capture, duplication and HDR cannot
+run there. See [ci.md](ci.md).
+
 ## Checklist
 
 - [ ] Connect AC power, leave the lid open, and keep the desktop unlocked.
@@ -38,7 +42,15 @@ it finds mdcap processes. It does not stop or restart the owner's instance.
   three times in regression. It verifies that the system mix contains the
   selected descendant's 250 Hz tone and the unrelated 1,000 Hz interferer in
   the same click-relative interval examined in the saved track. It checks at
-  least 35 dB of rejection and R15's ±20 ms post-resume A/V limit. The selected
+  least 35 dB of rejection and a ±6 ms post-resume A/V limit against the click's
+  stamp in the test's own process-loopback tap (the clock the recorder places sound
+  by). Two limits that do not depend on that tap bound a fault it would share with
+  the recorder: its stamp within 15 ms of the system mix's stamp, and the clip
+  within 40 ms of the render clock. It prints all three and a `REVIEW:` line if the
+  clip is 20 to 40 ms from the render clock (the endpoint's stamp offset, which no
+  recorder can remove) or if either tap missed the click. The tone must also continue
+  from the resume point, and the recorder's hole log must show no silence written
+  within 200 ms of it. The selected
   root then exits while its renderer keeps playing a 400 Hz tone for 1.5 s: the
   clip must contain that tone before the exit and be quiet for a measured
   interval from 50 ms after it, while the system mix still contains the tone in
@@ -309,6 +321,12 @@ A run in a profile that had no `%LOCALAPPDATA%\mdcap` folder removes the empty `
 and the folder that ordinary `mdcap-app` starts create there, and nothing else.
 
 ### Codec recording rows
+
+**H.264-only release.** The AV1, HEVC and HDR10 rows below, and
+`record::tests::live_forced_codec_fallback_records_h264_with_sound_from_the_gate` (it requests
+HEVC), are marked skipped in `scripts/live-batch-tests.csv` (the `Exclude` column) because the
+recorder now answers a request for those formats with `unsupported`. Only `audio::live_codec_h264`
+runs. Remove the `Exclude` entries when the codecs return.
 
 | Exact test | Hardware | Evidence |
 |---|---|---|
@@ -664,6 +682,28 @@ outcome, or REVIEW with the observed behavior and capture ID. Use
 | `main-window-thumbnail-and-key-edit` | Click a quiet screenshot thumbnail after it appears. Verify the viewer opens the matching capture. Repeat using Ctrl+E after selecting a region and with a per-key Open editor action. Verify wheel zoom, drag pan, Fit and PNG output. |
 | `main-window-foreground-and-deferral` | With another app active, verify an ordinary capture keeps that app in front. Use tray Open and verify the window comes forward. Finish a recording or request Edit while a later capture is active, and verify the editor waits for capture to finish. Verify a recovered clip from the tray selects the same window once capture is idle. |
 | `main-window-trim-switch-reopen-export` | Play a recording with audio, change an edge, and immediately select a screenshot. Reopen the recording and verify the saved range and clean playback state. Export the range and play it in Windows Media Player and Edge. In a disposable copy, force the trim save to fail and verify the recording stays selected with an error when requesting another item. |
+
+### Annotation hand checks
+
+Use a disposable Windows profile for clipboard checks, or save the existing clipboard and
+restore it after the checks. Start the test instance with an explicit disposable `--library`
+and `--folder`. Use only the fixture and drop-target windows started for this run. The batch
+rows record REVIEW and send no synthetic input. Use
+`-Phase r26 -Only 'r26/main-window-annotation-*' -DryRun` to list them.
+
+| Stage | PASS evidence |
+| --- | --- |
+| `main-window-annotation-reopen` | On a test window, add the seven object types in the overlay and open the capture with Ctrl+E. Move, resize, recolour and delete objects. Undo and redo, then crop and sample a colour in the editor. Reopen in a fresh editor process and verify the object list, text and crop. The original PNG hash is identical. |
+| `main-window-annotation-focus-and-ime` | Record the foreground test window before capture. Open the overlay text dialog and use an installed IME to compose and commit text. Verify typing an annotation shortcut enters text, Escape cancels the dialog without closing the overlay, and the foreground returns to the test window after both OK and Cancel. Repeat in the editor and switch voluntarily to a second test window during entry. Verify the dialog does not pull focus back from it. |
+| `main-window-annotation-handoff` | Capture the same static fixture image repeatedly at the same position and scale. Recreate the same selection and marks for each overlay action that closes the capture. Collect clipboard PNG and Copy file PNG, Save and Save As PNGs, and files dragged from the overlay, editor and recent strip into the fixture drop target. Compare their decoded RGBA and dimensions to the matching preview, then check strip and quiet thumbnail scaling. Change the committed revision in the disposable library before dragging a stale thumbnail and verify refusal. Repeat the overlay's Copy file with `--folder` naming a file instead of a folder: the notice reads "Copied as file. Folder save failed", the clipboard's file is in `<library>\handoff\` and pastes with the previewed pixels. Use a rounded window or second display if available. |
+| `main-window-annotation-first-frame` | Run the existing first-frame profile on matching base and annotation builds using the same test desktop, laptop power mode and display. Record median and p95 time to visible and the capture count for both. PASS if both stay within the existing timing budget with no reproducible regression. |
+| `main-window-annotation-copy-file-lifetime` | In the editor use Copy as file on an annotated capture. Verify the clipboard's file is in `<library>\handoff\` and the capture's folder gained no file. Close the editor, run `mdcap-app clean --library <dir>`, then paste into Explorer and into a chat client: the file arrives with the previewed pixels. Copy something else, set the handoff file's last-write time two hours back, run `clean` again and verify the file is gone; repeat with the file still on the clipboard and verify it stays. Put a foreign `notes.txt` in `handoff\` and verify `clean` reports it and leaves it. |
+| `main-window-annotation-drag-lifetime` | Drag from the quiet thumbnail and keep the button down for more than ten seconds before dropping on the fixture target: the file arrives, and the `shot` process and its foreground presence stay until the drop (Task Manager, and `mdcap-app clean` reports "deferred"). Start a drag and press Esc: the process ends promptly. Repeat the long hold from the overlay grip and from the editor's recent strip. |
+| `main-window-annotation-shown-picture` | On an HDR display (the laptop has none: run where one is), aim so that a rebuilt preview appears, move the pointer to another display and back so a second preview is requested, then confirm Copy without annotating. The loupe colour at three points of the selection equals the clipboard PNG's pixel at those points. Repeat with the scripted `repaint` injection, which makes a repaint fail: the log has `repaint skipped`, the display shows the key-time picture, and the clipboard PNG equals that picture, not the earlier preview. |
+| `main-window-annotation-conflict` | Open the same capture in two editor windows (two `--instance` names, one `--library`). Draw and let the first save. Draw in the second: it reports the conflict, keeps the drawing on screen, refuses Copy and switching captures, and offers "Discard my changes and reload" by button and `Ctrl+R`. Close once: the note says closing discards; close again: the window closes. Reopen and verify the first window's revision. |
+| `main-window-annotation-interrupted-save` | In a disposable library, kill the editor process repeatedly while it saves pen strokes (a script that draws and kills at random delays). After each kill reopen the capture: it opens editable with either the last acknowledged revision or the one being saved, never an error, and `objects.pending` is gone after the open unless the save never committed. Run `mdcap-app clean` and verify the capture is not reported as held once it reopened cleanly; a capture whose save never committed is reported as "holds <id>: interrupted drawing save, objects.pending" and listed in `retention-status`. |
+| `main-window-annotation-pen-large-selection` | Select across two displays (or the largest single display) and draw long pen and highlighter strokes for thirty seconds. The stroke follows the pointer without visible lag, the process's private bytes stay flat (no growth per stroke beyond the document), and Copy afterwards matches the preview. |
+| `main-window-annotation-hotkey-during-handoff` | While the editor stages a Copy as file of a large capture in a loop (script), press the screenshot hotkey twenty times: every capture opens its overlay; none fails with a journal lock timeout in `log\shot-*.log`. Repeat while the editor saves pen strokes in a loop: the same holds, `log\annotation-save.log` has one line per save, and the row records the largest `lock_held_us`. |
 
 ### Querying the main window selection
 

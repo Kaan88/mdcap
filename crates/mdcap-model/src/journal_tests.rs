@@ -1,7 +1,7 @@
 use super::{
-    CaptureKind, Finished, LineError, Record, VERSION, compact, decode_line, encode, header,
-    header_version, needs_newline_before_append, repair, replay, with_checksum,
-    without_damage,
+    AnnotationState, CaptureKind, Finished, LineError, Record, VERSION, compact, decode_line,
+    encode, header, header_version, needs_newline_before_append, repair, repair_marking, replay,
+    with_checksum, without_damage,
 };
 use crate::ids::CaptureId;
 use std::collections::HashSet;
@@ -789,7 +789,11 @@ fn repair_drops_only_the_unreadable_lines_and_keeps_deleted_ids() {
     assert_eq!(after.highest_id, Some(id(2)));
     // Every kept line is one of the original's, in order.
     let mut original = text.lines();
-    assert!(repaired.lines().all(|kept| original.any(|line| line == kept)));
+    assert!(
+        repaired
+            .lines()
+            .all(|kept| original.any(|line| line == kept))
+    );
     // A journal with no damage is returned as it was; one without a header gets one.
     assert_eq!(without_damage(&repaired), repaired);
     let headless = without_damage(&encode(&created(1, CaptureKind::Screenshot)));
@@ -1005,4 +1009,185 @@ fn a_torn_header_casts_no_doubt_on_the_captures_after_it() {
     let replayed = replay(&text);
     assert_eq!(replayed.damaged, 1);
     assert!(replayed.uncertain.is_empty());
+}
+
+fn edit(capture: u64, bytes: &[u8], replaces: Option<&[u8]>) -> Record {
+    Record::Annotated {
+        id: id(capture),
+        annotated: true,
+        extra: vec![
+            format!("objects={}", crate::revision::Revision::of(bytes)),
+            format!(
+                "replaces={}",
+                replaces.map_or("none".into(), |bytes| crate::revision::Revision::of(bytes)
+                    .to_string())
+            ),
+        ],
+    }
+}
+
+#[test]
+fn the_latest_intact_record_names_the_annotation_revision_by_content() {
+    use crate::revision::Revision;
+    let initial = format!("initial_objects={}", Revision::of(b"first"));
+    let base = format!(
+        "{}{}{}",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&used(1, &["selection=0,0,1,1", &initial])),
+    );
+    let state = |text: &str| replay(text).get(id(1)).unwrap().annotation_state();
+    assert_eq!(
+        state(&base),
+        AnnotationState::Initial(Revision::of(b"first"))
+    );
+    let saved = format!("{base}{}", encode(&edit(1, b"second", None)));
+    assert_eq!(
+        state(&saved),
+        AnnotationState::Edited {
+            current: Revision::of(b"second"),
+            replaces: None
+        }
+    );
+    let again = format!("{saved}{}", encode(&edit(1, b"third", Some(b"second"))));
+    assert_eq!(
+        state(&again),
+        AnnotationState::Edited {
+            current: Revision::of(b"third"),
+            replaces: Some(Revision::of(b"second"))
+        }
+    );
+    // A compacted journal commits the same revision.
+    assert_eq!(state(&compact(&replay(&again))), state(&again));
+    // A record that says "annotated" without a whole revision names none.
+    for extra in [
+        vec![],
+        vec!["objects=0123456789abcdef".to_owned()],
+        vec![format!("objects={}", Revision::of(b"x"))],
+        vec![
+            format!("objects={}", Revision::of(b"x")),
+            "replaces=".to_owned(),
+        ],
+        vec![
+            format!("objects={}", Revision::of(b"x")),
+            format!("objects={}", Revision::of(b"y")),
+            "replaces=none".to_owned(),
+        ],
+    ] {
+        let text = format!(
+            "{}{}{}{}",
+            header(),
+            encode(&created(1, CaptureKind::Screenshot)),
+            encode(&used(1, &["selection=0,0,1,1"])),
+            encode(&Record::Annotated {
+                id: id(1),
+                annotated: true,
+                extra: extra.clone(),
+            })
+        );
+        assert_eq!(state(&text), AnnotationState::Unreadable, "{extra:?}");
+    }
+    let twice = format!(
+        "{}{}{}",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&used(1, &["selection=0,0,1,1", &initial, &initial])),
+    );
+    assert_eq!(state(&twice), AnnotationState::Unreadable);
+    let none = format!(
+        "{}{}{}",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&used(1, &["selection=0,0,1,1"])),
+    );
+    assert_eq!(state(&none), AnnotationState::None);
+}
+
+#[test]
+fn damage_that_may_hide_an_annotation_record_is_counted_whatever_its_id_reads_as() {
+    let whole = encode(&edit(1, b"second", None));
+    let base = format!(
+        "{}{}{}",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&used(1, &["selection=0,0,1,1"])),
+    );
+    // Torn inside the id: no capture is named.
+    let inside = &whole[..whole.find('\t').unwrap() + 5];
+    let replayed = replay(&format!("{base}{inside}\n"));
+    assert_eq!((replayed.damaged, replayed.stray_damage), (1, 1));
+    assert!(replayed.annotation_uncertain.is_empty());
+    // One digit of the id changed: the line names another capture, and that proves nothing.
+    let other = whole.replacen(&id(1).to_text(), &id(2).to_text(), 1);
+    assert_ne!(other, whole);
+    let replayed = replay(&format!("{base}{other}"));
+    assert_eq!((replayed.damaged, replayed.stray_damage), (1, 1));
+    assert!(replayed.annotation_uncertain.is_empty());
+    // Torn inside the record word, and a line of nothing recognisable.
+    for line in ["annot", "x\ty\tz"] {
+        assert_eq!(replay(&format!("{base}{line}\n")).stray_damage, 1, "{line}");
+    }
+    // A readable annotation record of this capture is both attributed and counted.
+    let torn = after_id(&whole);
+    let replayed = replay(&format!("{base}{torn}\n"));
+    assert_eq!(replayed.stray_damage, 1);
+    assert_eq!(replayed.annotation_uncertain, HashSet::from([id(1)]));
+    // Records that cannot commit annotations, and a torn version line, are not counted.
+    for record in [
+        Record::Starred {
+            id: id(1),
+            starred: true,
+            extra: vec![],
+        },
+        Record::Exported {
+            id: id(1),
+            path: "C:\\out\\a.png".into(),
+            extra: vec![],
+        },
+        Record::Deleted {
+            id: id(1),
+            extra: vec![],
+        },
+    ] {
+        let whole = encode(&record);
+        let torn = &whole[..whole.find('\t').unwrap() + 3];
+        let replayed = replay(&format!("{base}{torn}\n"));
+        assert_eq!((replayed.damaged, replayed.stray_damage), (1, 0), "{torn}");
+    }
+    let replayed = replay(&format!(
+        "#mdcap-jour\n{}",
+        encode(&created(1, CaptureKind::Screenshot))
+    ));
+    assert_eq!((replayed.damaged, replayed.stray_damage), (1, 0));
+}
+
+#[test]
+fn a_repair_keeps_the_doubt_about_captures_the_caller_names() {
+    let whole = encode(&edit(1, b"second", None));
+    let inside = &whole[..whole.find('\t').unwrap() + 5];
+    let text = format!(
+        "{}{}{}{}{}{inside}\n",
+        header(),
+        encode(&created(1, CaptureKind::Screenshot)),
+        encode(&used(1, &["selection=0,0,1,1"])),
+        encode(&created(2, CaptureKind::Screenshot)),
+        encode(&used(2, &["selection=0,0,1,1"])),
+    );
+    // Without a name the repair cannot know which capture the lost record was about.
+    let plain = replay(&repair(&text).text);
+    assert_eq!((plain.damaged, plain.stray_damage), (0, 0));
+    assert!(plain.annotation_uncertain.is_empty());
+    // Named captures stay uncertain; an id that is not live is ignored.
+    let marked = replay(&repair_marking(&text, &[id(1), id(1), id(9)]).text);
+    assert_eq!(marked.damaged, 0);
+    assert_eq!(marked.annotation_uncertain, HashSet::from([id(1)]));
+    // Only an intact revision record settles it, and a second repair keeps it.
+    let again = replay(&repair(&compact(&marked)).text);
+    assert_eq!(again.annotation_uncertain, HashSet::from([id(1)]));
+    let settled = format!(
+        "{}{}",
+        repair_marking(&text, &[id(1)]).text,
+        encode(&edit(1, b"third", Some(b"second")))
+    );
+    assert!(replay(&settled).annotation_uncertain.is_empty());
 }

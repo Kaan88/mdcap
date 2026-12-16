@@ -142,6 +142,44 @@ pub fn publish_clipboard(formats: &[(FormatId, Vec<u8>)]) -> Result<(), Clipboar
     }
 }
 
+/// The files the clipboard advertises now (`CF_HDROP`), in its order; empty when it holds
+/// none. An error means the clipboard could not be read, which is not "no files".
+pub fn clipboard_files() -> Result<Vec<std::path::PathBuf>, ClipboardError> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+    const CF_HDROP: u32 = 15;
+    // SAFETY: The clipboard is opened and closed on this thread, and the drop handle is
+    // only read while it is open.
+    unsafe {
+        let began = Instant::now();
+        while OpenClipboard(None).is_err() {
+            if began.elapsed() >= Duration::from_millis(500) {
+                return Err(ClipboardError::Busy("holder unavailable".into()));
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let _lease = Open;
+        if IsClipboardFormatAvailable(CF_HDROP).is_err() {
+            return Ok(Vec::new());
+        }
+        let drop = HDROP(GetClipboardData(CF_HDROP)?.0);
+        let count = DragQueryFileW(drop, u32::MAX, None);
+        let mut files = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let len = DragQueryFileW(drop, index, None) as usize;
+            let mut name = vec![0u16; len + 1];
+            let written = DragQueryFileW(drop, index, Some(&mut name)) as usize;
+            if written == 0 || written > len {
+                return Err(ClipboardError::Failed(
+                    "The clipboard's file list cannot be read".into(),
+                ));
+            }
+            files.push(std::ffi::OsString::from_wide(&name[..written]).into());
+        }
+        Ok(files)
+    }
+}
+
 fn format_number(id: FormatId) -> Result<u32, ClipboardError> {
     let number = match id {
         FormatId::Dib => 8,

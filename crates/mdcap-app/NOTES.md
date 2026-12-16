@@ -2,7 +2,7 @@
 
 The M5 codec role and its Save As and trim integration are described in the [codec notes](../mdcap-codec/NOTES.md).
 
-The shot role serves one capture. In standby it prints Ready and waits on stdin before creating a window, a bitmap, a font, a painter or a device. The existing v1 protocol uses stdin and stdout. The resident can start it with no test flags, or supply them with MDCAP_TEST_ARGS. This variable accepts whitespace-separated flags and double-quoted paths and requires --no-clipboard plus explicit library and folder overrides. The direct --mode and --after entry point still works. Use `ui --open ID [--library DIR]` to open a recording. Valid `pin --add` requests print “not built yet” and exit successfully.
+The shot role serves one capture. In standby it prints Ready and waits on stdin before creating a window, a bitmap, a font, a painter or a device. The existing v1 protocol uses stdin and stdout. The resident can start it with no test flags, or supply them with MDCAP_TEST_ARGS. This variable accepts whitespace-separated flags and double-quoted paths and requires --no-clipboard plus explicit library and folder overrides. The direct --mode and --after entry point still works. Use `ui --open ID [--library DIR]` to open a recording. The `pin` role is not available in this version: it prints “pin is not available in this version” and exits with status 1.
 
 ## Review fixes
 
@@ -18,7 +18,7 @@ The shot role serves one capture. In standby it prints Ready and waits on stdin 
 
 When registered successfully, the overlay swallows Esc, Shift+Esc, Alt+F4, Enter, Ctrl+C, Ctrl+Shift+C, Ctrl+S, Ctrl+Shift+S, F, Shift+F, W, Backspace, X, 0–9, Space, arrows, Tab, L, O, S, P, A, C, R, E, D, H, T, N, B, G, M, U, I, K, Delete, Ctrl+P, Ctrl+T, Ctrl+E, Ctrl+A, Ctrl+Z, Ctrl+Y, Shift+A, Shift+I and Shift+X. Arrows and Space also register with Shift, Ctrl and Ctrl+Shift. Space is read as a held move modifier, Shift constrains the drag and Ctrl suspends snapping. A lone Alt goes to the underlying program.
 
-Unsupported shortcuts show “Not built yet”. Digits 1–9 also begin typed size input, as the preset keys and literal size entry share those keys. X adds a separator to a size in progress and gives the unbuilt Redact shortcut a tooltip when used alone. Any other key still goes to the application underneath. A registration conflict is logged and Windows retains that key’s existing routing.
+Shortcuts of unbuilt features are swallowed and do nothing; they show no hint. Digits 1–9 begin typed size input. X adds a separator to a size in progress and is ignored when it would be the first character; Shift+X picks Redact. N, B, G, M and U pick Step, Callout, Spotlight, Magnifier and Measure; in the editor plain X picks Redact. Any other key still goes to the application underneath. A registration conflict is logged and Windows retains that key’s existing routing.
 
 ## Library transactions
 
@@ -417,3 +417,30 @@ starts at the preceding keyframe and ends at the latest decode-safe picture boun
 editor shows both bounds and marks the actual start. The worker stages a hidden sibling in
 Videos/Screen Recordings and publishes a unique name after flushing; cancellation removes
 its stage. Closing hides the editor, requests cancellation, and waits up to three seconds for export cleanup; abandoned unlocked stages older than five minutes are reclaimed on a later export. The completed stage is made visible immediately before publication, so a crash cannot leave a hidden published export. AAC packets are selected by packet start, so the first overlapping packet may be omitted; presentation edits limit the trailing packet to the video end.
+
+## Middle cuts (R27)
+
+The trim keeps a sorted list of kept pieces (`mdcap_model::trim::Trim`); `I`/`O` and the
+handles move the outer edges and keep the gaps inside. `Shift+I`/`Shift+O` mark a piece at the
+picture on screen (start at its in edge, end where it stops showing), `X` cuts it (refused if
+less than 10 ms would stay kept), `Shift+X` restores the cut piece under a paused playback
+position, and every change is one undo step. `cuts.txt` is written as `mdcap-cuts 1` for one
+piece, so 0.2.0 still reads it, and `mdcap-cuts 2` with one `keep` line a piece otherwise;
+0.2.0 sets a v2 file aside as corrupt on its next save. On opening, each piece's start is moved
+onto the first picture at or after it (ends are kept as saved; the editor only writes ends on
+picture boundaries), and pieces that then touch are joined.
+
+Playback seeks to the next piece when it reaches a cut, so a moment of the cut sound can play
+before the jump (sound is still muted only outside the outer edges). Export resolves each
+piece to its preceding key frame (`FrameBoundaries::resolve`), so a cut can come out shorter
+than marked and pieces that meet after that are joined; the strip dims what is actually left
+out and marks each piece's real start. Sound packets keep their distance from their piece's
+start; the last packet of a piece is not split, so the next piece's first packet can follow
+it early or late by up to one packet (exact audio splices are deferred). Open-GOP leading
+pictures of a piece after the first are copied with it and can show just before the splice
+(not seen in mdcap's own recordings, which use closed groups).
+
+Checked on Windows CI: the app's unit tests, an export byte-compared with the mux cut, and an
+ffmpeg decode of a two-piece cut of a real recording. Still to check on the owner's PC: the
+keys in the editor, playback over a cut (and how much cut sound is heard), and one export of a
+real recording played in the usual player.

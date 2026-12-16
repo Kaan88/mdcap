@@ -124,7 +124,26 @@ fn repair_journal_with(
     if before.damaged == 0 {
         return Ok(Repair::Clean);
     }
-    let repaired = journal::repair(text);
+    // A damaged line that names no capture may have committed an annotation revision. The
+    // captures whose staged file only that doubt keeps from reading as "never committed"
+    // are marked, so the doubt outlives the lines this repair drops.
+    let mut doubtful = Vec::new();
+    if before.stray_damage != 0 {
+        history::walk_capture_dirs(root, 0, &|| Ok(()), &mut |id, directory| {
+            if let Some(capture) = before.get(id)
+                && capture.kind == CaptureKind::Screenshot
+                && annotations::doubtful_without_damage(
+                    capture,
+                    before.annotation_uncertain.contains(&id),
+                    &directory,
+                )
+            {
+                doubtful.push(id);
+            }
+            Ok(())
+        })?;
+    }
+    let repaired = journal::repair_marking(text, &doubtful);
     let after = journal::replay(&repaired.text);
     let expected: Vec<_> = before
         .captures
@@ -135,6 +154,14 @@ fn repair_journal_with(
         || after.captures.iter().collect::<Vec<_>>() != expected
         || after.highest_id != before.highest_id
         || after.unknown_lines != before.unknown_lines
+        || after.annotation_uncertain
+            != before
+                .annotation_uncertain
+                .iter()
+                .chain(&doubtful)
+                .copied()
+                .filter(|id| !repaired.deleted.contains(id))
+                .collect()
         || after.version.is_none()
     {
         return Err(io::Error::other(

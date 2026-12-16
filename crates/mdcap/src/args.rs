@@ -158,7 +158,7 @@ impl Request {
             ("menu", None) => Some(Request::Menu),
             // Binaries built before safe shutdown used "quit", which could kill a capture.
             ("quit-idle", None) => Some(Request::Quit),
-            ("capture", Some(mode)) => Mode::parse(mode).ok().map(Request::Capture),
+            ("capture", Some(mode)) => Mode::parse_available(mode).ok().map(Request::Capture),
             ("status", Some(path)) if !path.is_empty() => Some(Request::Status(String::from(path))),
             ("completion-low-space", None) => Some(Request::CompletionLowSpace),
             ("completion-failed", None) => Some(Request::CompletionFailed),
@@ -175,7 +175,10 @@ impl Request {
 
 /// A test instance name accepted by the resident, recorder and completion helper.
 pub fn valid_instance(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// Read the arguments after the program's name.
@@ -234,12 +237,14 @@ where
                     (pid != 0 && handle != 0).then_some((pid, handle))
                 });
                 if options.setup_gate.is_none() {
-                    return Err("--setup-gate needs a process ID and handle separated by ':'".into());
+                    return Err(
+                        "--setup-gate needs a process ID and handle separated by ':'".into(),
+                    );
                 }
             }
             "--capture" => {
                 let mode = value("--capture")?;
-                let mode = Mode::parse(&mode)?;
+                let mode = Mode::parse_available(&mode)?;
                 set(&mut command, Command::Send(Request::Capture(mode)))?;
             }
             "--status" => {
@@ -259,7 +264,8 @@ where
     if command.is_none() && options.instance.is_some() && options.library.is_none() {
         return Err("Starting an isolated --instance requires --library".into());
     }
-    if options.wait && (command != Some(Command::Send(Request::Quit)) || options.instance.is_some()) {
+    if options.wait && (command != Some(Command::Send(Request::Quit)) || options.instance.is_some())
+    {
         return Err("--wait requires --quit on the default instance".into());
     }
     if options.setup_exe.is_some() && !options.wait {
@@ -295,7 +301,8 @@ mod tests {
         assert_eq!(options.setup_gate, Some((123, 456)));
         assert!(parse(["--takeover", "--setup-gate", "123:456"]).is_err());
         assert!(parse(["--restore", "--setup-gate", "123:0"]).is_err());
-        let (_, options) = parse(["--quit", "--wait", "--setup-exe", r"C:\mdcap\mdcap.exe"]).unwrap();
+        let (_, options) =
+            parse(["--quit", "--wait", "--setup-exe", r"C:\mdcap\mdcap.exe"]).unwrap();
         assert_eq!(options.setup_exe.as_deref(), Some(r"C:\mdcap\mdcap.exe"));
         assert!(parse(["--quit", "--setup-exe", "mdcap.exe"]).is_err());
     }
@@ -383,6 +390,14 @@ mod tests {
                 .unwrap_err()
                 .contains("unknown mode")
         );
+        for refused in ["delay:5", "preset:Wide"] {
+            assert!(
+                parse(["--capture", refused])
+                    .unwrap_err()
+                    .contains("not available in this version"),
+                "{refused}"
+            );
+        }
         assert!(
             parse(["--frobnicate"])
                 .unwrap_err()
@@ -397,8 +412,8 @@ mod tests {
         for r in [
             Request::Menu,
             Request::Quit,
-            Request::Capture(Mode::SelectAfterDelay(5)),
-            Request::Capture(Mode::Preset(String::from("Wide"))),
+            Request::Capture(Mode::Select),
+            Request::Capture(Mode::Record),
             Request::Status(String::from("C:\\t\\s.txt")),
             Request::CompletionLowSpace,
             Request::CompletionFailed,
@@ -409,12 +424,35 @@ mod tests {
             assert_eq!(Request::decode(&r.encode()), Some(r));
         }
         // An app request of another build is told apart from nonsense; a pid of zero is nonsense.
-        for other in ["editor-admission", "editor-admission\tv1", "editor-ready\t7", "foreground\t7\tv1"] {
-            assert_eq!(Request::decode_checked(other), Decoded::VersionMismatch, "{other}");
+        for other in [
+            "editor-admission",
+            "editor-admission\tv1",
+            "editor-ready\t7",
+            "foreground\t7\tv1",
+        ] {
+            assert_eq!(
+                Request::decode_checked(other),
+                Decoded::VersionMismatch,
+                "{other}"
+            );
         }
         let zero = format!("editor-ready\t0\t{}", mdcap_proto::VERSION);
+        for refused in ["capture\tdelay:5", "capture\tpreset:x"] {
+            assert_eq!(
+                Request::decode_checked(refused),
+                Decoded::Unknown,
+                "{refused}"
+            );
+        }
+        assert_eq!(
+            Request::decode_checked("capture\tselect"),
+            Decoded::Request(Request::Capture(Mode::Select))
+        );
         assert_eq!(Request::decode_checked(&zero), Decoded::Unknown);
-        assert_eq!(Request::decode_checked("menu"), Decoded::Request(Request::Menu));
+        assert_eq!(
+            Request::decode_checked("menu"),
+            Decoded::Request(Request::Menu)
+        );
         for bad in [
             "",
             "menu\tx",

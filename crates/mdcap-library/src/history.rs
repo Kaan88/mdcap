@@ -12,6 +12,11 @@ pub struct HistoryEntry {
     /// A damaged journal line may have changed this capture: see
     /// [`journal::Replayed::uncertain`]. Damage elsewhere in the journal does not set it.
     pub journal_uncertain: bool,
+    pub annotation_uncertain: bool,
+    /// The journal holds a damaged line that may have been an annotation record of any
+    /// capture: see [`journal::Replayed::stray_damage`]. It makes a capture view-only only
+    /// when an annotation file in its folder is explained by no intact record.
+    pub stray_damage: bool,
 }
 
 /// A partial replay can still list captures. Screenshot output requires intact provenance.
@@ -30,6 +35,8 @@ pub fn history(root: &Path) -> io::Result<History> {
     let replay = read_captures(root)?;
     let damaged = replay.damaged;
     let uncertain = replay.uncertain;
+    let annotation_uncertain = replay.annotation_uncertain;
+    let stray_damage = replay.stray_damage != 0;
     let mut captures = replay.captures;
     captures.retain(|capture| match capture.kind {
         CaptureKind::Screenshot => true,
@@ -57,6 +64,8 @@ pub fn history(root: &Path) -> io::Result<History> {
         .map(|capture| HistoryEntry {
             directory: directories.remove(&capture.id).flatten(),
             journal_uncertain: uncertain.contains(&capture.id),
+            annotation_uncertain: annotation_uncertain.contains(&capture.id),
+            stray_damage,
             capture,
         })
         .collect();
@@ -92,6 +101,8 @@ pub fn history_entry(
     check()?;
     Ok(Some(HistoryEntry {
         journal_uncertain: replay.uncertain.contains(&capture.id),
+        annotation_uncertain: replay.annotation_uncertain.contains(&capture.id),
+        stray_damage: replay.stray_damage != 0,
         capture,
         directory,
     }))
@@ -169,7 +180,7 @@ fn field<'a>(lines: impl Iterator<Item = &'a str>, key: &str) -> Option<&'a str>
         .last()
 }
 
-fn ordinary_asset(directory: &Path, name: &str) -> io::Result<File> {
+pub(super) fn ordinary_asset(directory: &Path, name: &str) -> io::Result<File> {
     let path = directory.join(name);
     let metadata = fs::symlink_metadata(&path)
         .map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))?;
@@ -182,7 +193,7 @@ fn ordinary_asset(directory: &Path, name: &str) -> io::Result<File> {
     File::open(path)
 }
 
-fn bounded_asset(directory: &Path, name: &str, limit: u64) -> io::Result<Vec<u8>> {
+pub(super) fn bounded_asset(directory: &Path, name: &str, limit: u64) -> io::Result<Vec<u8>> {
     let file = ordinary_asset(directory, name)?;
     let too_large = || {
         io::Error::new(
@@ -208,7 +219,7 @@ pub fn thumbnail_picture(entry: &HistoryEntry) -> io::Result<Image> {
 }
 
 impl HistoryEntry {
-    fn directory(&self) -> io::Result<&Path> {
+    pub(super) fn directory(&self) -> io::Result<&Path> {
         self.directory.as_deref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -223,6 +234,8 @@ impl HistoryEntry {
         self.capture.kind == CaptureKind::Screenshot
             && other.capture.kind == CaptureKind::Screenshot
             && self.journal_uncertain == other.journal_uncertain
+            && self.annotation_uncertain == other.annotation_uncertain
+            && self.stray_damage == other.stray_damage
             && self.capture.id == other.capture.id
             && self.capture.used == other.capture.used
             && self.capture.extras.used == other.capture.extras.used
@@ -252,6 +265,8 @@ pub enum ViewOnly {
     Unused,
     /// A damaged journal line was a selection or delete record of this very capture.
     JournalDamaged,
+    /// The current object revision cannot be established.
+    AnnotationDamaged,
     /// An older mdcap took it and did not commit the desktop's origin to the journal, so the
     /// place of the crop inside the original rests on a file without a checksum.
     UnverifiedOrigin,
@@ -265,6 +280,9 @@ impl std::fmt::Display for ViewOnly {
             ViewOnly::Unused => "no selection was confirmed for this screenshot",
             ViewOnly::JournalDamaged => {
                 "a damaged journal record may have changed this screenshot's selection"
+            }
+            ViewOnly::AnnotationDamaged => {
+                "a damaged journal record may have changed the screenshot annotations"
             }
             ViewOnly::UnverifiedOrigin => {
                 "taken by an earlier mdcap version; its position can't be verified"
@@ -355,6 +373,7 @@ fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
         "picture",
         "selection_coverage",
         "selection_rounding",
+        "initial_objects",
     ];
     if geometry_keys
         .iter()
@@ -414,9 +433,13 @@ fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
             "the journal and metadata disagree about the original size",
         ));
     }
-    let doubt = entry
-        .journal_uncertain
-        .then_some(Output::ViewOnly(ViewOnly::JournalDamaged));
+    let doubt = if entry.journal_uncertain {
+        Some(Output::ViewOnly(ViewOnly::JournalDamaged))
+    } else if entry.annotation_uncertain {
+        Some(Output::ViewOnly(ViewOnly::AnnotationDamaged))
+    } else {
+        None
+    };
     if selection.is_empty() {
         if exact {
             return Err(uncertain("no dimensions were recorded for the exact PNG"));
@@ -491,6 +514,13 @@ pub struct ScreenshotSource {
 }
 
 impl ScreenshotSource {
+    pub(super) fn confirmed_size(&self) -> (u32, u32) {
+        (
+            self.geometry.selection.w as u32,
+            self.geometry.selection.h as u32,
+        )
+    }
+
     /// Whether a refreshed entry can still describe this image.
     pub fn matches(&self, entry: &HistoryEntry) -> bool {
         self.entry.same_screenshot(entry)
@@ -540,8 +570,20 @@ impl ScreenshotSource {
 /// rectangle the pixels were loaded with, the metadata still agrees, and the capture is
 /// [`Output::Allowed`]. A view-only capture is refused here too, whatever the caller showed.
 pub fn verify_screenshot_output(root: &Path, source: &ScreenshotSource) -> io::Result<()> {
+    verified_entry(root, source).map(|_| ())
+}
+
+pub(super) fn verified_entry(root: &Path, source: &ScreenshotSource) -> io::Result<HistoryEntry> {
+    verified_entry_in(root, &read_captures(root)?, source)
+}
+
+/// [`verified_entry`] against a journal the caller has already replayed.
+pub(super) fn verified_entry_in(
+    root: &Path,
+    replay: &journal::Replayed,
+    source: &ScreenshotSource,
+) -> io::Result<HistoryEntry> {
     let loaded = &source.entry;
-    let replay = read_captures(root)?;
     let capture = replay
         .get(loaded.capture.id)
         .ok_or_else(|| uncertain("the screenshot was removed"))?;
@@ -549,6 +591,8 @@ pub fn verify_screenshot_output(root: &Path, source: &ScreenshotSource) -> io::R
         capture: capture.clone(),
         directory: loaded.directory.clone(),
         journal_uncertain: replay.uncertain.contains(&loaded.capture.id),
+        annotation_uncertain: replay.annotation_uncertain.contains(&loaded.capture.id),
+        stray_damage: replay.stray_damage != 0,
     };
     if !loaded.same_screenshot(&current) {
         return Err(uncertain(
@@ -575,7 +619,51 @@ pub fn verify_screenshot_output(root: &Path, source: &ScreenshotSource) -> io::R
             "original.png"
         },
     )?;
-    Ok(())
+    Ok(current)
+}
+
+/// Loads a just-committed capture without walking the rest of the library.
+pub fn load_stored_screenshot(
+    root: &Path,
+    stored: &crate::Stored,
+) -> io::Result<(Image, ScreenshotSource)> {
+    load_screenshot(&stored_screenshot_entry(root, stored)?, &|| Ok(()))
+}
+
+/// Reads committed provenance for a capture whose directory is already known.
+pub fn stored_screenshot_source(
+    root: &Path,
+    stored: &crate::Stored,
+) -> io::Result<ScreenshotSource> {
+    screenshot_source(&stored_screenshot_entry(root, stored)?)
+}
+
+fn stored_screenshot_entry(root: &Path, stored: &crate::Stored) -> io::Result<HistoryEntry> {
+    let replay = read_captures(root)?;
+    let capture = replay
+        .get(stored.id)
+        .ok_or_else(|| uncertain("the screenshot was removed"))?;
+    Ok(HistoryEntry {
+        capture: capture.clone(),
+        directory: Some(stored.directory.clone()),
+        journal_uncertain: replay.uncertain.contains(&stored.id),
+        annotation_uncertain: replay.annotation_uncertain.contains(&stored.id),
+        stray_damage: replay.stray_damage != 0,
+    })
+}
+
+/// Reads the provenance of a screenshot without decoding its image.
+pub fn screenshot_source(entry: &HistoryEntry) -> io::Result<ScreenshotSource> {
+    Ok(ScreenshotSource {
+        entry: entry.clone(),
+        geometry: screenshot_provenance(entry)?,
+        flat_copy: entry
+            .capture
+            .copied_to
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|copy| copy.is_absolute() && copy.is_file()),
+    })
 }
 
 /// Resolves the screenshot's SDR pixels from the journal commit and durable original.
@@ -588,6 +676,54 @@ pub fn screenshot_picture(
     load_screenshot(entry, check).map(|(image, _)| image)
 }
 
+/// The base image of a verified screenshot, decoded through one handle that stays open.
+///
+/// While the handle is open nobody can write the file it names, so the pixels are those of
+/// that file for as long as this value lives. The file may still be replaced by a rename
+/// (the compressed original replaces the fast one that way); [`PinnedBase::still_named`]
+/// tells whether the name still leads to the file that was decoded.
+pub(super) struct PinnedBase {
+    pub image: Image,
+    path: PathBuf,
+    file: File,
+}
+
+impl PinnedBase {
+    pub(super) fn decode(entry: &HistoryEntry, source: &ScreenshotSource) -> io::Result<Self> {
+        let geometry = &source.geometry;
+        let name = if geometry.exact {
+            "exact.png"
+        } else {
+            "original.png"
+        };
+        let path = entry.directory()?.join(name);
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))?;
+        if !metadata.is_file() || is_reparse_point(&metadata) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid {name}"),
+            ));
+        }
+        let file = disk::open_pinned(&path)?;
+        let mut image = decode_selection(file.try_clone()?, name, geometry, &|| Ok(()))?;
+        if let Some(rounded) = geometry.rounded {
+            rounded.apply(geometry.selection, &mut image.rgba);
+        }
+        Ok(Self { image, path, file })
+    }
+
+    /// Whether the file's name still leads to the file whose pixels were decoded.
+    pub(super) fn still_named(&self) -> io::Result<bool> {
+        let now = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        Ok(disk::named_identity(&now)? == disk::named_identity(&self.file)?)
+    }
+}
+
 /// Loads the displayed pixels and the provenance needed to revalidate them at output time.
 ///
 /// `check` is called before the file is opened and between rows of the decode; an error from
@@ -597,34 +733,23 @@ pub fn load_screenshot(
     check: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<(Image, ScreenshotSource)> {
     check()?;
-    let source = screenshot_provenance(entry)?;
-    let name = if source.exact {
+    let source = screenshot_source(entry)?;
+    let geometry = &source.geometry;
+    let name = if geometry.exact {
         "exact.png"
     } else {
         "original.png"
     };
     let file = ordinary_asset(entry.directory()?, name)?;
-    let mut image = decode_selection(file, name, &source, check)?;
-    if let Some(rounded) = source.rounded {
-        rounded.apply(source.selection, &mut image.rgba);
+    let mut image = decode_selection(file, name, geometry, check)?;
+    if let Some(rounded) = geometry.rounded {
+        rounded.apply(geometry.selection, &mut image.rgba);
     }
     // Detect a metadata-first update that raced the file read.
-    if source != screenshot_provenance(entry)? {
+    if *geometry != screenshot_provenance(entry)? {
         return Err(uncertain("the screenshot changed while it was being read"));
     }
-    Ok((
-        image,
-        ScreenshotSource {
-            entry: entry.clone(),
-            geometry: source,
-            flat_copy: entry
-                .capture
-                .copied_to
-                .as_deref()
-                .map(PathBuf::from)
-                .filter(|copy| copy.is_absolute() && copy.is_file()),
-        },
-    ))
+    Ok((image, source))
 }
 
 fn decode_selection(
@@ -1403,6 +1528,8 @@ mod tests {
             capture: journal::Capture::new(id, 10, CaptureKind::Screenshot),
             directory: Some(directory.clone()),
             journal_uncertain: false,
+            annotation_uncertain: false,
+            stray_damage: false,
         };
         let base = Image::new(
             3,
