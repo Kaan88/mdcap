@@ -56,9 +56,13 @@ pub const SCREENSHOT: &[&str] = &[
     LEGACY_FOLDER_COPY,
 ];
 
-/// Every name a recording's writers use.
+/// Every name a recording's writers use. A folder still holding [`crate::PENDING`] owes a
+/// folder copy, and cleanup keeps it whatever else it holds.
 pub const RECORDING: &[&str] = &[
     crate::CLIP_FILE,
+    crate::recording::PART_FILE,
+    crate::verified_rewrite::RECEIPT,
+    crate::completion::PENDING,
     META,
     CUTS,
     CUTS_LOCK,
@@ -70,6 +74,31 @@ pub const RECORDING: &[&str] = &[
     crate::completion::THUMBNAIL_TIMEOUTS,
     crate::completion::THUMBNAIL_LOCK,
 ];
+
+/// Whether `name` is the temporary a durable write (`write_through`) creates beside the file
+/// it replaces, `.mdcap-<pid>-<n>.tmp`, which a crash can leave behind. Owned by either kind.
+pub fn is_write_temp(name: &str) -> bool {
+    name.strip_prefix(".mdcap-")
+        .and_then(|tail| tail.strip_suffix(".tmp"))
+        .and_then(|numbers| numbers.split_once('-'))
+        .is_some_and(|(pid, n)| canonical_number(pid) && canonical_number(n))
+}
+
+/// Whether `name` is the temporary the trim's writer replaces `cuts.txt` (or writes
+/// `cuts.txt.corrupt`) through, `cuts.txt.<pid>.<serial>.tmp`, which a crash can leave.
+pub fn is_cuts_temp(name: &str) -> bool {
+    name.strip_prefix(CUTS)
+        .and_then(|tail| tail.strip_prefix('.'))
+        .and_then(|tail| tail.strip_suffix(".tmp"))
+        .and_then(|numbers| numbers.split_once('.'))
+        .is_some_and(|(pid, serial)| {
+            canonical_number(pid) && pid != "0" && canonical_number(serial)
+        })
+}
+
+fn canonical_number(text: &str) -> bool {
+    text.parse::<u64>().is_ok_and(|n| n.to_string() == text)
+}
 
 /// Exactly the names mdcap's writers give the files of a capture of this kind; `None` for a
 /// kind this version does not know, whose folders are never cleaned.
@@ -100,5 +129,32 @@ mod tests {
         assert_eq!(names(&CaptureKind::Screenshot), Some(SCREENSHOT));
         assert_eq!(names(&CaptureKind::Recording), Some(RECORDING));
         assert_eq!(names(&CaptureKind::Other("pin".into())), None);
+    }
+
+    #[test]
+    fn only_the_durable_writes_temporary_is_one() {
+        assert!(is_write_temp(".mdcap-1234-0.tmp"));
+        assert!(is_write_temp(".mdcap-1-18.tmp"));
+        for name in [
+            ".mdcap-1234.tmp",
+            ".mdcap-01-0.tmp",
+            ".mdcap--0.tmp",
+            ".mdcap-1-0.tmp.bak",
+            "mdcap-1-0.tmp",
+            ".mdcap-1-x.tmp",
+        ] {
+            assert!(!is_write_temp(name), "{name}");
+        }
+        assert!(is_cuts_temp("cuts.txt.123.0.tmp"));
+        for name in [
+            "cuts.txt.123.tmp",
+            "cuts.txt.0.0.tmp",
+            "cuts.txt.0123.0.tmp",
+            "cuts.txt.123.x.tmp",
+            "cuts.txt.123.0.tmp.bak",
+            "cuts.txt.backup",
+        ] {
+            assert!(!is_cuts_temp(name), "{name}");
+        }
     }
 }

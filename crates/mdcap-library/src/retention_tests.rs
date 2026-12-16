@@ -225,6 +225,19 @@ fn every_limit_applies_and_every_protection_holds() {
         bytes: 8192,
         extra: vec![],
     });
+    // A recording of an earlier build owes its copy by the marker beside the clip.
+    let marker_owed = lib.add(9, 100, CaptureKind::Recording, 8192);
+    lib.record(Record::Finished {
+        id: marker_owed,
+        duration_ms: 1,
+        bytes: 8192,
+        extra: vec![],
+    });
+    fs::write(
+        folder(&lib.root, marker_owed).join(crate::completion::PENDING),
+        b"",
+    )
+    .unwrap();
     let offered = lib.shot(6, 100, 8192);
     let writing = lib.shot(7, 100, 8192);
     fs::create_dir(lib.root.join("tmp")).unwrap();
@@ -242,7 +255,15 @@ fn every_limit_applies_and_every_protection_holds() {
     let report = sweep(&lib.root, AGE, &PLENTY);
     assert_eq!(report.deleted, [finished, expired], "{report:?}");
     assert_eq!(report.stopped, None);
-    for kept in [starred, unfinished, owed, offered, writing, young] {
+    for kept in [
+        starred,
+        unfinished,
+        owed,
+        marker_owed,
+        offered,
+        writing,
+        young,
+    ] {
         assert!(lib.exists(kept) && lib.live(kept), "{kept}");
     }
     assert!(recent.iter().all(|id| lib.exists(*id)));
@@ -768,6 +789,114 @@ fn a_capture_written_by_every_writer_is_cleaned() {
         "{report:?}"
     );
     assert!(!old.directory.exists());
+}
+
+/// Medium finding 6 of PR #29: a recording as today's writers leave it is one cleanup can
+/// delete. The clip goes through the real file worker and finish (rewrite receipt
+/// included), the thumbnail through its publisher and its failure count, the trim's files
+/// by the names its writer takes from `owned`, and a crash's leftovers of both durable
+/// writers are there too.
+#[test]
+fn a_recording_written_by_every_writer_is_cleaned() {
+    use mdcap_mux::{
+        fragment::{Codec, Cutting, FragmentWriter, VideoFormat, VideoSample},
+        sink::FragmentBatch,
+    };
+    const HEADER: &[u8] = include_bytes!("../../mdcap-mux/tests/fixtures/h264-720.header");
+    const IDR: &[u8] = include_bytes!("../../mdcap-mux/tests/fixtures/h264-720-idr.annexb");
+    const SECOND: i64 = 10_000_000;
+
+    let lib = Library::new("retention-recording-writers");
+    let started = crate::start_recording(
+        &lib.root,
+        &crate::RecordingStart {
+            time_ms: NOW - 100 * DAY_MS,
+            fields: Fields {
+                year: 2026,
+                month: 12,
+                day: 7,
+                ..Fields::default()
+            },
+            region: Rect::new(0, 0, 1280, 720),
+            source: "wgc",
+            extra_meta: "codec=h264\n",
+        },
+    )
+    .unwrap();
+    let (id, directory) = (started.id, started.directory.clone());
+    let limits = crate::QueueLimits {
+        max_bytes: usize::MAX,
+        max_age: Duration::from_secs(3600),
+    };
+    let (mut worker, _events) =
+        crate::RecFileWorker::start(&started, limits, std::sync::Arc::new(PLENTY)).unwrap();
+    let key = [HEADER, IDR].concat();
+    let format = VideoFormat {
+        codec: Codec::H264,
+        colour: Default::default(),
+    };
+    let mut writer = FragmentWriter::new_at(format, None, Cutting::Caller, 0).unwrap();
+    for i in 0..4 {
+        let sample = VideoSample {
+            data: &key,
+            time: i * SECOND,
+            decode_time: None,
+            key: true,
+            cut_here: i > 0,
+        };
+        let bytes = writer.push_video(sample).unwrap();
+        worker
+            .submit(FragmentBatch::take(&mut writer, bytes), i * SECOND)
+            .unwrap();
+    }
+    let bytes = writer.finish(Some(4 * SECOND));
+    worker
+        .submit(FragmentBatch::take(&mut writer, bytes), 4 * SECOND)
+        .unwrap();
+    let close = worker.close(Duration::from_secs(10));
+    assert!(close.finished);
+    crate::finish_recording(&lib.root, started, &close, &PLENTY)
+        .unwrap()
+        .unwrap();
+
+    crate::thumbnail::publish(&lib.root, &directory, id, b"\x89PNG fixture").unwrap();
+    crate::note_thumbnail_failure(&lib.root, &directory, id).unwrap();
+    for name in [
+        crate::owned::CUTS,
+        crate::owned::CUTS_LOCK,
+        crate::owned::CUTS_CORRUPT,
+        // What a kill in the middle of each durable write leaves.
+        "cuts.txt.4242.0.tmp",
+        ".mdcap-4242-7.tmp",
+    ] {
+        fs::write(directory.join(name), b"x").unwrap();
+    }
+    let mut names: Vec<String> = fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    for wanted in [
+        crate::CLIP_FILE,
+        crate::owned::META,
+        crate::THUMBNAIL,
+        crate::THUMBNAIL_FAILURES,
+    ] {
+        assert!(
+            names.iter().any(|name| name == wanted),
+            "{wanted}: {names:?}"
+        );
+    }
+    let recent = lib.recent();
+    let report = sweep(&lib.root, AGE, &PLENTY);
+    assert_eq!(report.deleted, [id], "{names:?} {report:?}");
+    assert_eq!(
+        (report.skipped, report.unmanaged, report.stopped.clone()),
+        (0, 0, None),
+        "{report:?}"
+    );
+    assert!(!directory.exists());
+    assert!(recent.iter().all(|id| lib.exists(*id)));
 }
 
 /// The same under a size limit: an older fully written capture is the first to go, and so

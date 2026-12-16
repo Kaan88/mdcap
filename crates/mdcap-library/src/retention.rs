@@ -1510,6 +1510,8 @@ fn high_water(root: &Path) -> Result<Option<CaptureId>, Stop> {
 /// annotation store keeps.
 fn writer_name(kind: &CaptureKind, names: &[&str], name: &str) -> bool {
     names.contains(&name)
+        || crate::owned::is_write_temp(name)
+        || (*kind == CaptureKind::Recording && crate::owned::is_cuts_temp(name))
         || (*kind == CaptureKind::Screenshot && crate::annotations::SIDECARS.contains(&name))
 }
 
@@ -1627,6 +1629,17 @@ struct Owned {
 }
 
 /// Whether this folder is the capture's, beyond doubt. See the module's "Ownership".
+/// Why a recording whose folder still holds `export.pending` is kept.
+const OWED_COPY: &str = "a folder copy of the recording is still owed";
+
+/// Whether a recording's folder still holds the legacy marker of an owed folder copy.
+fn owes_folder_copy(folder: &Folder) -> bool {
+    folder
+        .members
+        .iter()
+        .any(|member| member.name == crate::completion::PENDING)
+}
+
 fn verify(root: &Path, capture: &Capture, folder: &Folder) -> Result<Owned, String> {
     let names = crate::owned::names(&capture.kind).ok_or("the capture is of an unknown kind")?;
     if folder.unnamed != 0 {
@@ -1652,6 +1665,9 @@ fn verify(root: &Path, capture: &Capture, folder: &Folder) -> Result<Owned, Stri
     }
     if capture.kind == CaptureKind::Screenshot {
         verify_annotations(root, capture, folder)?;
+    }
+    if capture.kind == CaptureKind::Recording && owes_folder_copy(folder) {
+        return Err(OWED_COPY.into());
     }
     let meta = folder
         .members
@@ -2221,7 +2237,15 @@ fn pass(
                 reason: INTERRUPTED_SAVE.into(),
             });
         }
+        let owes_copy = capture.kind == CaptureKind::Recording
+            && located
+                .as_ref()
+                .is_ok_and(|folder| owes_folder_copy(folder));
+        if owes_copy {
+            report.keep(capture.id, OWED_COPY);
+        }
         let held = index < KEEP_NEWEST
+            || owes_copy
             || marked.contains(&capture.id)
             || journal.replayed.annotation_uncertain.contains(&capture.id)
             || pending.is_some()
