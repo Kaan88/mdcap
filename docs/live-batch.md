@@ -378,6 +378,30 @@ from the regression phase alone for a focused run.
 
 ### Laptop through SSH
 
+The laptop regression inventory includes
+`shot::tests::live_own_window_control_rectangles`. It opens a small
+nonactivating Win32 fixture: a plain popup with three buttons. A click-through
+label covers one button and another moves after the freeze. The test then opens
+the real screenshot overlay over the fixture window's frame only, starts the
+production scan with the overlay open, and takes its reports as wakes from the
+overlay's own message loop. Hit tests over the whole fixture window must offer
+the unchanged visible button, the window where the freeze shows it, and nothing
+under the label. The outline is checked a second way, by reading the cut-out
+region back from the overlay's shade window. Clicks go to the normal aiming
+reducer as fixture-local points stamped with the real input clock: one made
+right after the button's outline appears must take the window, and one made
+after the outline has been up for 96 ms must take the button. The test then
+runs a second time with a new fixture-owned window placed in front of the
+fixture window after the freeze: no control may be offered, and the window
+itself still is. In both runs the window must be outlined at the first paint,
+before the scan exists. The test prints the facts each rule reads and the
+product's own log lines for the scan (`elements window=0 offered=1` in the
+first run, `elements window=0 withheld=changed` in the second), and requires
+them. The test manipulates only windows it created
+and sends no system input. The fixture requires
+the unlocked interactive desktop and runs under the laptop batch's `-OnAcOnly` option.
+To select it, use `-Phase regression -Only '*live_own_window_control_rectangles*'`.
+
 From the reference PC, use the following after the session is authorized.
 The defaults target `kaank@192.168.1.161`, with
 `desktop-k1f333g\kaank` signed in to the laptop desktop.
@@ -494,7 +518,7 @@ The file in `docs` remains the previous baseline.
 
 When the launcher confirms a main-task failure, including during `-Resume`,
 it cleans up the task and attempts recovery. An on-demand task in the original
-user's interactive session restores audio and cursor independently of VHD
+user's interactive session can restore a recorded audio switch or cursor move independently of VHD
 cleanup over SSH. A failed VHD cleanup leaves the storage journal pending.
 Monitor an already-started restore
 with `-Resume`. Use an explicit `-Restore` to retry a failed recovery.
@@ -506,7 +530,11 @@ with `-Resume`. Use an explicit `-Restore` to retry a failed recovery.
 ```
 
 The launcher rejects a missing request under the supplied remote root.
-A pending `restore.json` records audio roles and the physical cursor.
+A pending `restore.json` references an audio switch journal only while a
+test that switches endpoints runs. Recovery changes the console endpoint only if it is still the
+replacement recorded by the test. The unattended product route records cursor
+moves and restores the pointer only if it is still where the driver left it.
+Legacy journals without a stage change record still support VHD cleanup.
 Standalone VHDs are recorded there too, while the remote host keeps a
 separate protected storage journal. Successful desktop recovery renames the
 run journal to `restored.json`. Standalone startup sweeps stale storage
@@ -686,6 +714,30 @@ rows record REVIEW and send no synthetic input. Use
 | `main-window-annotation-interrupted-save` | In a disposable library, kill the editor process repeatedly while it saves pen strokes (a script that draws and kills at random delays). After each kill reopen the capture: it opens editable with either the last acknowledged revision or the one being saved, never an error, and `objects.pending` is gone after the open unless the save never committed. Run `mdcap-app clean` and verify the capture is not reported as held once it reopened cleanly; a capture whose save never committed is reported as "holds <id>: interrupted drawing save, objects.pending" and listed in `retention-status`. |
 | `main-window-annotation-pen-large-selection` | Select across two displays (or the largest single display) and draw long pen and highlighter strokes for thirty seconds. The stroke follows the pointer without visible lag, the process's private bytes stay flat (no growth per stroke beyond the document), and Copy afterwards matches the preview. |
 | `main-window-annotation-hotkey-during-handoff` | While the editor stages a Copy as file of a large capture in a loop (script), press the screenshot hotkey twenty times: every capture opens its overlay; none fails with a journal lock timeout in `log\shot-*.log`. Repeat while the editor saves pen strokes in a loop: the same holds, `log\annotation-save.log` has one line per save, and the row records the largest `lock_held_us`. |
+
+### Element detection hand checks
+
+Element detection (outlines for controls inside a window) was merged from
+PR #31 before these ran. Run them on the laptop at the merged main commit and
+record PASS, or REVIEW with what was seen.
+
+- [ ] Run `-Phase regression -Only '*live_own_window_control_rectangles*'`
+  under `-OnAcOnly` at the merged commit. Both runs must pass and print
+  `elements window=0 offered=1` and `elements window=0 withheld=changed`.
+- [ ] Run the first-frame profile on the merged commit and on the main commit
+  before the merge, on the same desktop, power mode and display. Record median
+  and p95 time to visible for both. PASS if detection adds no reproducible
+  regression within the existing budget.
+- [ ] Take ten screenshots each over File Explorer, Edge, Settings, Notepad and
+  a game or other DirectX window. Count how often a control is outlined after
+  the pointer rests on it, and note any outline that is offset or covers the
+  wrong thing.
+- [ ] Open the Start menu and the notification centre, then press the
+  screenshot hotkey. Controls of the window behind them must not be offered
+  where the menu covers them.
+- [ ] With a maximised window on a second monitor, press Tab for live mode,
+  pick the window, and confirm. The saved picture is cut to that monitor, the
+  same as its outline.
 
 ### Querying the main window selection
 

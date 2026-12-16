@@ -28,6 +28,7 @@ windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gd
 
 [target.'cfg(windows)'.dev-dependencies]
 mdcap = { path = "../mdcap", features = ["test-hooks"] }
+mdcap-capture = { path = "../mdcap-capture", features = ["test-hooks"] }
 avif-decode = { version = "3.0.0", default-features = false }
 avif-parse = "2.1.0"
 image-webp = "0.2.5"
