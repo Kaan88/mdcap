@@ -927,7 +927,10 @@ impl Session {
                     .enabled(!self.undo.is_empty()),
                 Item::icon(Command::Redo, glyph::REDO, "Redo · Ctrl+Y")
                     .enabled(!self.redo.is_empty()),
-            ]),
+            ])
+            // A narrow row gives up the marking and then the drawing tools first: they have
+            // keys, and an undo with no button is easy to miss.
+            .kept(),
         ]
     }
 

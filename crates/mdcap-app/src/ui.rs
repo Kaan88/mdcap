@@ -2015,7 +2015,11 @@ impl Shell {
     }
 
     fn on_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
-        if matches!(event, Event::Key(_) | Event::Wheel { .. }) && self.tip.shown().is_some() {
+        if matches!(
+            event,
+            Event::Key(_) | Event::Wheel { .. } | Event::Resize { .. } | Event::Scale(_)
+        ) && self.tip.shown().is_some()
+        {
             self.tip.hide();
             cx.request_redraw_all();
         }
@@ -3562,7 +3566,14 @@ impl App for Shell {
             );
         }
         if let State::Screenshot(viewer) = &self.state {
-            viewer.draw(p, &pal, w, h, self.lit);
+            // A key or a resize can move items under a pointer at rest: the fill goes to
+            // what is under the pointer now, never to where the lit item used to be.
+            let lit = self.lit.and_then(|_| {
+                viewer
+                    .over(w, h, self.pointer.0, self.pointer.1)
+                    .map(|o| o.key)
+            });
+            viewer.draw(p, &pal, w, h, lit);
             if let Some(tip) = self.tip.shown() {
                 mdshared_ui::overlay::Bubble::tip(p, &tip.text, tip.anchor, w, h).draw(p, &pal);
             }

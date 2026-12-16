@@ -696,7 +696,8 @@ intended look are `mockups/out/main-editor-*.png` and `mockups/out/overlay-annot
   fits; `Ctrl+-`, `Ctrl+=` (on a Turkish keyboard too, where `=` is Shift+0) and `Ctrl+0` do the
   same; the status text never runs under the zoom controls.
 - [ ] **Narrow editor window.** Make the window as narrow as it goes: Save As and Copy become
-  icons first, then the last tool groups disappear; Copy stays; nothing overlaps.
+  icons first, then the marking and then the drawing tools disappear; Undo, Redo and Copy
+  stay; nothing overlaps and nothing runs past the right edge.
 - [ ] **Save failed.** In the conflict check above, the options row's right side shows "Discard
   my changes and reload" and it works by press and by `Ctrl+R`.
 - [ ] **Overlay panel.** After a selection the two rows appear under it (above it near the bottom
@@ -707,6 +708,10 @@ intended look are `mockups/out/main-editor-*.png` and `mockups/out/overlay-annot
   screen's top edge it goes below the panel. Redact's tip says Shift+X, and Shift+X picks it.
 - [ ] **Overlay press.** A press that starts on one item and ends on another does nothing; a
   press on a disabled item does nothing; keys still work while the pointer is over the panel.
+  Before annotating, click and drag on the panel's empty space and on a greyed Delete: the
+  selection does not change. On a full-screen selection (panel inside it), drawing a stroke that
+  starts on the panel's empty space draws nothing. Press an item, drag off it: it loses the
+  pressed look.
 - [ ] **Trim pane.** Play shows a play icon and turns into Pause while playing; Export is the
   accent button and Cancel while exporting; the recording's title does not run under Export.
 

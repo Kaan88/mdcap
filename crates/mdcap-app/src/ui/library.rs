@@ -443,6 +443,7 @@ pub(super) enum Hit {
 fn edits(group: Group<crate::annotation::Command>, enabled: bool) -> Group<Hit> {
     Group {
         joined: group.joined,
+        kept: group.kept,
         items: group
             .items
             .into_iter()
@@ -622,7 +623,9 @@ impl Viewer {
         } else {
             Vec::new()
         };
-        let output = self.output() == Output::Allowed;
+        // Save As and Copy go through the same edit gate as the tools: a picture whose
+        // annotations failed to load is view-only, though its file itself may be written.
+        let output = edit;
         let right = vec![
             edits(crate::annotation::Session::file_group(), edit),
             Group::new(vec![

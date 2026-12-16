@@ -24,6 +24,8 @@ pub(super) struct Edit {
     dirty: std::cell::Cell<Option<Rect>>,
     note: Option<String>,
     pending: Option<Command>,
+    /// A press on the panel's own surface that is not an item: it and its drag stay here.
+    idle_press: bool,
     last_text: Option<(Pt, std::time::Instant)>,
 }
 
@@ -146,6 +148,7 @@ impl Edit {
             dirty: std::cell::Cell::default(),
             note: None,
             pending: None,
+            idle_press: false,
             last_text: None,
         }
     }
@@ -245,6 +248,12 @@ impl Edit {
         ))
     }
 
+    /// The whole panel, both rows and the gap between them, delivery buttons included.
+    fn panel_area(aim: &Aim<'_>) -> Option<Rect> {
+        let (bar, [options, tools], _) = Self::panel(aim)?;
+        Some(options.union(tools).union(bar.rect()))
+    }
+
     /// The toolbar item at a device-pixel point.
     fn panel_hit(&self, aim: &Aim<'_>, at: Pt) -> Option<Command> {
         let (strips, dpi) = self.strips(aim)?;
@@ -321,6 +330,9 @@ impl Edit {
         if self.blocks_output(event) {
             return Ok(Some(None));
         }
+        if matches!(event, Event::Down(..)) {
+            self.idle_press = false;
+        }
         let panel_hit = |at: Pt| self.panel_hit(aim, at);
         let command = match event {
             Event::Down(at, _) if panel_hit(at).is_some() => {
@@ -331,10 +343,33 @@ impl Edit {
                 }
                 return Ok(Some(None));
             }
-            Event::Move(..) if self.pending.is_some() => return Ok(Some(None)),
+            Event::Move(at, ..) if self.pending.is_some() => {
+                aim.pointer = at;
+                return Ok(Some(None));
+            }
             Event::Up(at, _) if self.pending.is_some() => {
                 let hit = panel_hit(at);
+                aim.pointer = at;
                 self.pending.take().filter(|&command| Some(command) == hit)
+            }
+            // The panel's padding, gaps, captions and greyed items answer nothing, but a press
+            // there must not reach the selection or the picture underneath. The delivery
+            // buttons keep their own handling.
+            Event::Down(at, _)
+                if Self::panel_area(aim).is_some_and(|area| area.contains(at))
+                    && Self::panel(aim).is_some_and(|(bar, _, _)| bar.hit(at).is_none()) =>
+            {
+                self.idle_press = true;
+                return Ok(Some(None));
+            }
+            Event::Move(at, ..) if self.idle_press => {
+                aim.pointer = at;
+                return Ok(Some(None));
+            }
+            Event::Up(at, _) if self.idle_press => {
+                aim.pointer = at;
+                self.idle_press = false;
+                return Ok(Some(None));
             }
             Event::Key(Key::Unavailable(feature)) => match feature {
                 "Select annotation" => Some(Command::Tool(Tool::Select)),

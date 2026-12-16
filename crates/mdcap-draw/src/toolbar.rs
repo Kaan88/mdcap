@@ -145,6 +145,9 @@ impl<K> Item<K> {
 pub struct Group<K> {
     pub items: Vec<Item<K>>,
     pub joined: bool,
+    /// On a row too narrow for every group, this left group goes only after the groups
+    /// that are not kept, though it keeps its place.
+    pub kept: bool,
 }
 
 impl<K> Group<K> {
@@ -152,6 +155,7 @@ impl<K> Group<K> {
         Self {
             items,
             joined: false,
+            kept: false,
         }
     }
 
@@ -160,7 +164,14 @@ impl<K> Group<K> {
         Self {
             items,
             joined: true,
+            kept: false,
         }
+    }
+
+    /// The group stays on a narrow row while groups that are not kept can go.
+    pub fn kept(mut self) -> Self {
+        self.kept = true;
+        self
     }
 
     fn width(&self, compact: bool) -> f32 {
@@ -214,15 +225,18 @@ pub struct Strip<K> {
     items: Vec<(Item<K>, Rect)>,
     frames: Vec<Rect>,
     dividers: Vec<Rect>,
-    /// Groups from the left that did not fit and are not shown.
+    /// Groups on the left that did not fit and are not shown.
     dropped: usize,
 }
 
 impl<K: Copy + PartialEq> Strip<K> {
     /// Lays `row` out in `rect`, every item centred on the row's middle.
     pub fn layout(rect: Rect, row: Row<K>) -> Self {
-        let Row { mut left, right } = row;
-        let total = |left: &[Group<K>], compact: bool| {
+        let Row {
+            mut left,
+            mut right,
+        } = row;
+        let total = |left: &[Group<K>], right: &[Group<K>], compact: bool| {
             let widths = |groups: &[Group<K>]| {
                 let n = groups.iter().filter(|g| g.width(compact) > 0.).count();
                 groups.iter().map(|g| g.width(compact)).sum::<f32>()
@@ -233,12 +247,18 @@ impl<K: Copy + PartialEq> Strip<K> {
             } else {
                 0.
             };
-            PAD * 2. + widths(left) + widths(&right) + gap
+            PAD * 2. + widths(left) + widths(right) + gap
         };
-        let compact = total(&left, false) > rect.w;
+        let compact = total(&left, &right, false) > rect.w;
+        // A group with nothing to show at this size (a caption once the row is compact)
+        // takes no divider or gap either.
+        left.retain(|g| g.width(compact) > 0.);
+        right.retain(|g| g.width(compact) > 0.);
         let mut dropped = 0;
-        while !left.is_empty() && total(&left, compact) > rect.w {
-            left.pop();
+        while !left.is_empty() && total(&left, &right, compact) > rect.w {
+            // The last group that is not kept, else the last one.
+            let at = left.iter().rposition(|g| !g.kept).unwrap_or(left.len() - 1);
+            left.remove(at);
             dropped += 1;
         }
         let mut strip = Self {
@@ -522,6 +542,30 @@ mod tests {
         assert_eq!(tiny.dropped(), 1);
         assert!(tiny.item(100).is_none());
         assert!(tiny.item(200).is_some());
+    }
+
+    #[test]
+    fn a_caption_alone_takes_no_room_once_the_row_is_compact() {
+        let mut r = row(10);
+        r.left
+            .insert(0, Group::new(vec![Item::caption("Rectangle")]));
+        let strip = Strip::layout(Rect::new(0., 0., 480., ROW), r);
+        assert!(strip.compact());
+        assert_eq!(strip.dropped(), 0);
+        // No divider stands before the first item, and the right side stays in the row.
+        let first = strip.items().next().unwrap().1;
+        assert!(strip.dividers.iter().all(|d| d.x > first.x));
+        assert!(strip.item(200).unwrap().1.right() <= 480. - PAD + 0.01);
+    }
+
+    #[test]
+    fn a_kept_group_outlasts_the_groups_before_it() {
+        let mut r = row(10);
+        r.left[1] = r.left[1].clone().kept();
+        let tiny = Strip::layout(Rect::new(0., 0., 400., ROW), r);
+        assert_eq!(tiny.dropped(), 1);
+        assert!(tiny.item(0).is_none());
+        assert!(tiny.item(100).is_some());
     }
 
     #[test]
