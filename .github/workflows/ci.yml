@@ -63,6 +63,37 @@ jobs:
             ${{ runner.temp }}\runner
           if-no-files-found: ignore
 
+  # Two budgets from DESIGN.md measured on release executables, beside the check job:
+  # executable size, and processor time and memory of the idle resident and its standby
+  # child over ten minutes. See docs/ci.md.
+  budgets:
+    name: size and idle (budgets)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: release build
+        env:
+          CARGO_TERM_COLOR: never
+        run: cargo build --release --locked -p mdcap -p mdcap-app
+      - name: measure
+        shell: pwsh
+        run: >-
+          ./.github/ci/budgets.ps1 -Resident target/release/mdcap.exe
+          -App target/release/mdcap-app.exe -Out "${{ runner.temp }}\budgets"
+      - name: keep the measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: budgets
+          path: ${{ runner.temp }}\budgets
+          if-no-files-found: ignore
+
   # The live inventory (scripts/live-batch-tests.csv) needs a GPU H.264 encoder and audio
   # endpoints that hosted runners mostly lack. This job only reports how far each test gets,
   # so it runs on main and on demand (Actions > CI > Run workflow), not on every branch.
