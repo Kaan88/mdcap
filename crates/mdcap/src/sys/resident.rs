@@ -814,12 +814,7 @@ impl App {
                             open: None,
                         });
                     }
-                    // A pass that could not read the registry leaves the keys as they are.
-                    let holds = if profile.takeover.state.is_ok() {
-                        profile.takeover.holds_keys()
-                    } else {
-                        self.capture_keys
-                    };
+                    let holds = capture_keys_after(&profile.takeover, self.capture_keys);
                     let attention = profile.attention();
                     self.profile = Some(profile);
                     self.windows_attention_changed(attention);
@@ -1305,17 +1300,18 @@ impl App {
             if id == 0 {
                 continue;
             }
-            // The Windows capture keys are held only while the takeover is verified.
-            if !self.capture_keys && super::settings::windows_capture_key(state.row.key) {
-                // SAFETY: any registration being removed belongs to this resident window.
-                unsafe {
-                    let _ = UnregisterHotKey(Some(self.hwnd), id);
+            let capture_key = super::settings::windows_capture_key(state.row.key);
+            match key_step(&state.held, capture_key, self.capture_keys, why) {
+                KeyStep::Keep => continue,
+                KeyStep::Release => {
+                    // SAFETY: any registration being removed belongs to this resident window.
+                    unsafe {
+                        let _ = UnregisterHotKey(Some(self.hwnd), id);
+                    }
+                    state.held = Held::Paused;
+                    continue;
                 }
-                state.held = Held::Paused;
-                continue;
-            }
-            if why == "settings" && matches!(state.held, Held::Yes) {
-                continue;
+                KeyStep::Register => {}
             }
             let (mods, vk) = keys::hotkey_numbers(&state.row.key);
             // SAFETY: registrations on our own window.
@@ -2908,6 +2904,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// What a registration pass does with one row it may ask Windows for.
+#[derive(Debug, PartialEq, Eq)]
+enum KeyStep {
+    /// Leave the row as it is.
+    Keep,
+    /// Let go of the key and mark it paused.
+    Release,
+    /// Ask Windows for it (again).
+    Register,
+}
+
+/// The Windows capture keys are held only while the takeover is verified; a pass made because
+/// the settings changed leaves a key that is already held alone.
+fn key_step(held: &Held, capture_key: bool, capture_keys: bool, why: &str) -> KeyStep {
+    if capture_key && !capture_keys {
+        KeyStep::Release
+    } else if why == "settings" && matches!(held, Held::Yes) {
+        KeyStep::Keep
+    } else {
+        KeyStep::Register
+    }
+}
+
+/// Whether the Windows capture keys are held after a settings pass. A pass that could not read
+/// the registry leaves them as they are.
+fn capture_keys_after(takeover: &super::settings::SetReport, now: bool) -> bool {
+    if takeover.state.is_ok() {
+        takeover.holds_keys()
+    } else {
+        now
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3001,6 +3030,67 @@ mod tests {
             version_noticed: false,
             editor_block_noticed: false,
         }
+    }
+
+    /// The tray takes the capture keys only from a verified takeover, and keeps what it holds
+    /// when a pass could not read the registry.
+    #[test]
+    fn a_settings_pass_moves_the_capture_keys_only_on_a_verified_state() {
+        use crate::owned::State;
+        let report = |decision, state| super::super::settings::SetReport {
+            decision,
+            undecided: None,
+            state,
+            changed: Vec::new(),
+            journal: Vec::new(),
+        };
+        for now in [false, true] {
+            assert!(capture_keys_after(&report(Some(true), Ok(State::On)), now));
+            assert!(!capture_keys_after(
+                &report(Some(false), Ok(State::On)),
+                now
+            ));
+            assert!(!capture_keys_after(
+                &report(Some(true), Ok(State::Off)),
+                now
+            ));
+            assert!(!capture_keys_after(
+                &report(Some(true), Ok(State::Unfinished)),
+                now
+            ));
+            assert_eq!(
+                capture_keys_after(&report(Some(true), Err("busy".into())), now),
+                now
+            );
+        }
+    }
+
+    /// A capture key is let go of while the takeover is not verified, whatever the pass; other
+    /// keys are asked for again except by a settings pass that finds them held.
+    #[test]
+    fn a_registration_pass_lets_go_of_the_capture_keys_while_windows_holds_them() {
+        for why in ["start", "settings", "resume from pause"] {
+            for held in [Held::Yes, Held::Paused, Held::Unknown] {
+                assert_eq!(key_step(&held, true, false, why), KeyStep::Release);
+            }
+        }
+        assert_eq!(
+            key_step(&Held::Paused, true, true, "settings"),
+            KeyStep::Register
+        );
+        assert_eq!(key_step(&Held::Yes, true, true, "settings"), KeyStep::Keep);
+        assert_eq!(
+            key_step(&Held::Yes, false, false, "settings"),
+            KeyStep::Keep
+        );
+        assert_eq!(
+            key_step(&Held::Yes, false, false, "start"),
+            KeyStep::Register
+        );
+        assert_eq!(
+            key_step(&Held::Refused("taken".into()), false, true, "settings"),
+            KeyStep::Register
+        );
     }
 
     #[test]

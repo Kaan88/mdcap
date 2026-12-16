@@ -139,6 +139,15 @@ pub fn withdraw_process() {
     }
 }
 
+/// Run a cleanup pass its user asked for from this very process: this process's announcement
+/// is withdrawn for the pass and made again after it, whatever the pass returns.
+pub fn without_process<T>(pass: impl FnOnce() -> T) -> T {
+    withdraw_process();
+    let done = pass();
+    announce_process();
+    done
+}
+
 /// Whether any foreground role of this user is announced. Unknown counts as yes.
 pub fn active() -> bool {
     active_in(&scope())
@@ -165,6 +174,22 @@ pub fn active_in(scope: &OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settings' Clean Now: the process stands back for the pass and is announced again after.
+    #[test]
+    fn a_pass_run_from_this_process_withdraws_its_announcement_only_for_the_pass() {
+        use std::sync::atomic::Ordering;
+        announce_process();
+        assert_ne!(PROCESS.load(Ordering::Acquire), 0);
+        let during = without_process(|| PROCESS.load(Ordering::Acquire));
+        assert_eq!(during, 0, "the process was still announced during the pass");
+        assert_ne!(
+            PROCESS.load(Ordering::Acquire),
+            0,
+            "the process was not announced again"
+        );
+        withdraw_process();
+    }
 
     #[test]
     fn presence_lasts_exactly_as_long_as_any_holder() {

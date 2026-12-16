@@ -2060,10 +2060,8 @@ fn run_cleaner(root: &Path, instance: Option<&str>) -> String {
             lines.join(". ")
         })
     };
-    mdcap_library::presence::withdraw_process();
-    let said = run().unwrap_or_else(|error| format!("Cleanup could not be started: {error}"));
-    mdcap_library::presence::announce_process();
-    said
+    mdcap_library::presence::without_process(run)
+        .unwrap_or_else(|error| format!("Cleanup could not be started: {error}"))
 }
 
 fn clock_question() -> String {
