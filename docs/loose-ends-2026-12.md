@@ -1,6 +1,6 @@
 # Loose ends, December 2026
 
-State on 2026-12-16, after release 0.4.0 (`main` at 93eca1e). This is a plan, not work done:
+State on 2026-12-16, after release 0.4.0 and the merge of element detection (`main` at f2b7a77). This is a plan, not work done:
 nothing below has been started. Sizes are rough: **S** is under a day of session work, **M** one
 to three days, **L** more. "CI" means the `windows-2025` job in [ci.md](ci.md) can check it;
 "PC" means it needs the owner's PC (a GPU, a real display, sound, sign-in or eyes).
@@ -19,9 +19,8 @@ Each runs Windows CI once it carries `.github/workflows/ci.yml` and `.github/ci/
 | # | Step | Where | Size | Done when |
 |---|---|---|---|---|
 | 1.1 | **PR #1, toolkit suggestions.** Cherry-pick 1e4bc7b and 95af701 onto `main` (one new file, `docs/toolkit-suggestions-2026-12.md`), then close #1. The branch is 506 commits behind, so a merge is the wrong tool. | CI | S | The file is on `main`; #1 closed |
-| 1.2 | **PR #31, element detection: catch up.** Merge `main` into `element-detect` (11 ahead, 80 behind). Conflicts expected in `shot.rs`, `shot/live.rs` and `mdcap-capture/src/lib.rs`. | CI | M | Branch builds and tests green on CI |
-| 1.3 | **PR #31: review 6ca65f2.** Its commit answers review items 1 to 5 of the 8a8444e review (settling after live mode, live-mode clicks, the 8 ms geometry budget, refreeze geometry, stuck scan slot) but has not been reviewed. Independent review, fix to no medium finding left. | CI | M | Review comment on #31 with no open medium item |
-| 1.4 | **PR #31: measure.** Laptop fixture `live_own_window_control_rectangles` at the final head; overlay time with detection on against `main`; how often controls are offered in real apps. | PC | S (owner: about 30 min) | Numbers in the PR and in `DESIGN.md` |
+| 1.2 | **PR #31, element detection.** Done: merged into `main` on 2026-12-16 (f2b7a77) with further fixes after 6ca65f2. | | | |
+| 1.3 | **Element detection hand checks.** The five new boxes under "Element detection hand checks" in `live-batch.md`: the laptop fixture `live_own_window_control_rectangles` at the merged commit, first-frame timing before and after the merge, outline rates over five real apps, Start menu and notification centre, live mode on a second monitor. | PC | S (owner: about 45 min) | Boxes ticked or marked REVIEW |
 | 1.5 | **PR #29, settings page: fix the review findings at e5702ae.** ChatGPT Pro: 2 high (Clean now can delete a capture open in the editor; the restore journal keeps every old expected value), 4 medium (takeover conflict gives no warning; owed exports from before the branch never finish or report; a deferred destination is silent; only the screenshot writer tested against the cleaner), 1 to verify (Explorer may normalise `DisabledHotkeys`). z.ai: 2 medium (a hung Windows-settings pass gives no sign and tray clicks queue silently; recording writer names missing from the owned-file list), 3 low (registry read on the tray thread; a draft made before the file existed; tests that must fail with the wiring reverted). The decided limitations stay as decided. | CI | L | Both comments answered item by item; second review finds no medium |
 | 1.6 | **PR #29: catch up.** Merge `main` into `settings-ui` (13 ahead, 75 behind, about 12 conflicting files). Do after 1.5, so the fixes are reviewed on the code they were found in, or before it if the conflicts turn out to touch the same files; decide when 1.5 starts. | CI | M | Green on CI |
 | 1.7 | **PR #29: live rows.** The laptop live rows for the settings page and one real run of the registry write and its restore (takeover on, off, uninstall path). Takeover ties in with 3.1 below. | PC | M (owner: about 1 h) | Rows recorded in `live-batch.md` |
@@ -36,8 +35,8 @@ Each runs Windows CI once it carries `.github/workflows/ci.yml` and `.github/ci/
 
 ## 3. Hand checks (PC)
 
-`live-batch.md` has 25 unticked boxes plus the R26 main-window and annotation tables. Grouped so
-they can be done in sittings:
+`live-batch.md` has 30 unticked boxes plus the R26 main-window and annotation tables. The five
+element detection boxes are item 1.3; the rest, grouped so they can be done in sittings:
 
 | # | Sitting | Covers | Size (owner) |
 |---|---|---|---|
@@ -72,7 +71,7 @@ Four are listed in [ci.md](ci.md): two pipeline start tests (the late-first-pict
 `quiesce_drains_the_encoder_after_stop_fails`, and a discard test in `record_tests.rs`. For each: rerun it in a loop on CI to get a failure
 rate, find the timing it depends on, and fix the test or the code. Remove it from the list once
 fifty runs pass. Size M for all four. This makes every later CI result in this plan easier to
-trust, so it can run beside 1.1 to 1.3.
+trust, so it can run beside 1.1.
 
 ## 7. Decisions only the owner can make
 
@@ -87,7 +86,7 @@ trust, so it can run beside 1.1 to 1.3.
 ## Suggested order
 
 1. 1.1 (PR #1) and 6 (flaky tests) in parallel; 4.1 alongside, it is small.
-2. 1.2 and 1.3 (element detection catch-up and review), then the owner's 1.4.
+2. The owner's 1.3 (element detection hand checks); #31 itself is merged.
 3. 1.5 and 1.6 (settings fixes and catch-up), then the owner's 1.7 together with 3.1.
 4. 2 (doc drift) any time; best after #29 lands, since that changes Release scope.
 5. Owner sittings 3.2 to 3.5 and 4.2 to 4.6 in whatever order suits; a session can prepare the
