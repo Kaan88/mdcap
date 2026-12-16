@@ -28,11 +28,6 @@ jobs:
           components: rustfmt, clippy
       - uses: ilammy/setup-nasm@v1
       - uses: Swatinem/rust-cache@v2
-      # Batch logic over fixtures only: no input, desktop, disk image, registry, task
-      # scheduler or network operation (see the script's header).
-      - name: live batch unit checks
-        shell: pwsh
-        run: ./scripts/live-batch-unit.ps1
       - name: cargo fmt
         run: cargo fmt --all --check
       - name: cargo clippy
@@ -45,6 +40,13 @@ jobs:
         env:
           CARGO_TERM_COLOR: never
         run: cargo test --workspace --locked --no-fail-fast
+      # Batch logic over fixtures only: no input, desktop, disk image, registry, task
+      # scheduler or network operation (see the script's header). It runs after the tests,
+      # and even when they failed, so one run reports both.
+      - name: live batch unit checks
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./scripts/live-batch-unit.ps1
       - name: FFmpeg
         run: choco install ffmpeg --no-progress -y
       # The runner has an interactive desktop, so the GDI screenshot path and the other
