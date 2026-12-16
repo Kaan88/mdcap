@@ -356,7 +356,10 @@ fn stuck_rows(stuck: &Stuck, folder: &Result<PathBuf, String>) -> Vec<Item> {
     if list.len() > SHOWN {
         text.push_str(&format!("; and {} more", list.len() - SHOWN));
     }
-    text.push_str(". Nothing is copied until you choose.");
+    text.push_str(
+        ". A folder that comes back (a drive plugged in again) gets its copy then; otherwise \
+         nothing is copied until you choose.",
+    );
     if !stuck.said.is_empty() {
         text.push_str(&format!(" {}", stuck.said));
     }
@@ -377,15 +380,20 @@ fn stuck_rows(stuck: &Stuck, folder: &Result<PathBuf, String>) -> Vec<Item> {
             Item::new(Row::action(STUCK_COPY_NOW, "Copy them now", "Copy now")).disabled(why)
         }
     };
+    let choose = Item::new(Row::action(
+        STUCK_CHOOSE,
+        "Or copy them to another folder",
+        "Choose folder\u{2026}",
+    ));
+    // The name template comes from the same settings, so another folder needs them too.
+    let choose = match folder {
+        Ok(_) => busy(choose),
+        Err(why) => choose.disabled(why),
+    };
     vec![
         Item::new(Row::action(STUCK_STATUS, text, "Refresh")).stacked(),
         copy_now.stacked(),
-        busy(Item::new(Row::action(
-            STUCK_CHOOSE,
-            "Or copy them to another folder",
-            "Choose folder\u{2026}",
-        )))
-        .stacked(),
+        choose.stacked(),
     ]
 }
 
@@ -907,19 +915,24 @@ impl PageState {
         }
         self.refresh_form();
         std::thread::spawn(move || {
+            use mdcap_library::StuckCopied;
             let mut copied = 0;
+            let mut already = Vec::new();
             let mut waiting = Vec::new();
-            let mut failed = None;
+            let mut failed = Vec::new();
             for stuck in &list {
                 match mdcap_library::copy_stuck_now(&root, stuck, folder.clone(), template.clone())
                 {
-                    Ok(mdcap_library::ExportOutcome::Exported(_)) => copied += 1,
-                    Ok(mdcap_library::ExportOutcome::NotPending) => {}
-                    Ok(other) => waiting.push(format!("{} ({other:?})", stuck.id)),
-                    Err(error) => {
-                        failed = Some(error.to_string());
-                        break;
+                    Ok(StuckCopied::Now(_)) => copied += 1,
+                    Ok(StuckCopied::Already(path)) => {
+                        already.push(format!("{} (in {})", stuck.id, path.display()));
                     }
+                    Ok(StuckCopied::Not(mdcap_library::ExportOutcome::NotPending)) => {}
+                    Ok(StuckCopied::Not(other)) => {
+                        waiting.push(format!("{} ({other:?})", stuck.id));
+                    }
+                    // One recording that can't be copied doesn't hold the others back.
+                    Err(error) => failed.push(format!("{} ({error})", stuck.id)),
                 }
             }
             let mut said = format!(
@@ -927,11 +940,14 @@ impl PageState {
                 plural(copied, "recording"),
                 folder.display()
             );
+            if !already.is_empty() {
+                said.push_str(&format!(" Already copied: {}.", already.join(", ")));
+            }
             if !waiting.is_empty() {
                 said.push_str(&format!(" Still waiting: {}.", waiting.join(", ")));
             }
-            if let Some(error) = failed {
-                said.push_str(&format!(" Stopped: {error}"));
+            if !failed.is_empty() {
+                said.push_str(&format!(" Not copied: {}.", failed.join(", ")));
             }
             proxy.send(Msg::Settings(Note::StuckDone(said)));
             let list = mdcap_library::stuck_copies(&root).map_err(|error| error.to_string());
@@ -1212,7 +1228,7 @@ impl PageState {
                     .edit(&base, edited_fields(id), |settings| {
                         apply(settings, id, value)
                     })
-                    .map(|_| ())
+                    .map(|loaded| loaded.baseline())
                     .map_err(|error| error.to_string());
                 let saved = result.is_ok();
                 proxy.send(Msg::Settings(Note::Edited(EditReply { id, draft, result })));
@@ -1231,7 +1247,12 @@ impl PageState {
     fn edited(&mut self, reply: EditReply) {
         self.saving = false;
         match reply.result {
-            Ok(()) => {
+            Ok(saved) => {
+                // The page's own first save created the file: until the watch reads it, the
+                // next draft is made against the file this edit left, not against no file.
+                if self.base.as_ref().is_some_and(|base| !base.present()) {
+                    self.base = Some(saved);
+                }
                 if reply.id == ADD_KEY && reply.draft.as_ref() == Some(&self.new_key) {
                     self.new_key.clear();
                 }
@@ -1977,7 +1998,8 @@ fn edited_fields(id: u32) -> &'static [&'static str] {
 pub(super) struct EditReply {
     id: u32,
     draft: Option<String>,
-    result: Result<(), String>,
+    /// The reading the edit left, when it was saved.
+    result: Result<mdcap_settings::Baseline, String>,
 }
 
 /// What the page's workers report.
@@ -2426,7 +2448,7 @@ mod tests {
         page.edited(EditReply {
             id: BACKDROP,
             draft: None,
-            result: Ok(()),
+            result: Ok(page.base.clone().unwrap()),
         });
         assert_eq!(page.settings, shown);
         assert!(!page.saving);
@@ -2458,6 +2480,36 @@ mod tests {
         });
         assert_eq!(page.draft[&RECORDINGS].0, "D:\\mine");
         assert!(page.status.contains("changed somewhere else"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The page's first save creates the file; a second change made before the watch reads it
+    /// is made against the file that save left, so it is not refused as "just created".
+    #[test]
+    fn a_second_change_right_after_the_first_save_is_not_refused() {
+        let (store, dir) = scratch("first-save");
+        let mut page = PageState::new();
+        page.loaded(store.load());
+        assert!(!page.base.as_ref().unwrap().present());
+        let first = store
+            .edit(
+                page.base.as_ref().unwrap(),
+                edited_fields(THEME),
+                |settings| apply(settings, THEME, Value::Choice(1)),
+            )
+            .unwrap();
+        page.saving = true;
+        page.edited(EditReply {
+            id: THEME,
+            draft: None,
+            result: Ok(first.baseline()),
+        });
+        let second = store.edit(
+            page.base.as_ref().unwrap(),
+            edited_fields(BACKDROP),
+            |settings| apply(settings, BACKDROP, Value::Choice(1)),
+        );
+        assert!(second.is_ok(), "{second:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

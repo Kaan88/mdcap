@@ -61,6 +61,11 @@ pub struct Baseline {
 }
 
 impl Baseline {
+    /// Whether the reading found a file.
+    pub fn present(&self) -> bool {
+        self.present
+    }
+
     fn of(loaded: &Loaded) -> Self {
         Self {
             present: loaded.present,

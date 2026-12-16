@@ -1628,7 +1628,6 @@ struct Owned {
     user_cancelled: bool,
 }
 
-/// Whether this folder is the capture's, beyond doubt. See the module's "Ownership".
 /// Why a recording whose folder still holds `export.pending` is kept.
 const OWED_COPY: &str = "a folder copy of the recording is still owed";
 
@@ -1640,6 +1639,7 @@ fn owes_folder_copy(folder: &Folder) -> bool {
         .any(|member| member.name == crate::completion::PENDING)
 }
 
+/// Whether this folder is the capture's, beyond doubt. See the module's "Ownership".
 fn verify(root: &Path, capture: &Capture, folder: &Folder) -> Result<Owned, String> {
     let names = crate::owned::names(&capture.kind).ok_or("the capture is of an unknown kind")?;
     if folder.unnamed != 0 {

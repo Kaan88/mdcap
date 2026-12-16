@@ -1652,4 +1652,19 @@ fn a_copy_no_retry_will_make_is_listed_and_can_be_made_to_a_folder_decided_now()
     );
     assert!(!f.dest.exists(), "the old folder is not made again");
     assert!(crate::stuck_copies(&f.root).unwrap().is_empty());
+    // A marker left behind after the copy is not a copy owed, and pressing Copy now from a
+    // list read before the copy says where it already is instead of claiming a new one.
+    fs::write(f.dir.join(PENDING), "pending\n").unwrap();
+    assert!(crate::stuck_copies(&f.root).unwrap().is_empty());
+    let later = f.root.join("chosen later");
+    let again = crate::copy_stuck_now(&f.root, &stuck[0], later.clone(), "{title}".into()).unwrap();
+    assert!(
+        matches!(&again, crate::StuckCopied::Already(path) if path.starts_with(f.root.join("chosen now"))),
+        "{again:?}"
+    );
+    assert_eq!(
+        fs::read_dir(&later).unwrap().count(),
+        0,
+        "nothing is copied there"
+    );
 }

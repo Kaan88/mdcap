@@ -2583,7 +2583,7 @@ pub use completion::{
 #[cfg(windows)]
 pub use copy_destination::copy_stuck_now;
 pub use copy_destination::{
-    CopyDestination, FolderIdentity, NETWORK_FOLDER_REFUSED, StuckCopy, StuckReason,
+    CopyDestination, FolderIdentity, NETWORK_FOLDER_REFUSED, StuckCopied, StuckCopy, StuckReason,
     is_network_folder, stuck_copies,
 };
 #[cfg(windows)]

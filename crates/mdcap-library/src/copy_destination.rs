@@ -33,10 +33,16 @@ pub fn is_network_folder(folder: &Path) -> bool {
         return false;
     };
     let unc = |rest: &str| rest.len() >= 3 && !rest.starts_with(['\\', '/']);
-    if let Some(rest) = text
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| text.strip_prefix(r"\\?\unc\"))
-    {
+    let after = |prefix: &str| {
+        text.get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &text[prefix.len()..])
+    };
+    if let Some(rest) = after(r"\\?\UNC\") {
+        return unc(rest);
+    }
+    // The multiple UNC provider's device: every share is under it.
+    if let Some(rest) = after(r"\\?\GLOBALROOT\Device\Mup\") {
         return unc(rest);
     }
     // `\\?\C:\…` and `\\.\…` are local device paths, not shares.
@@ -110,6 +116,10 @@ pub fn stuck_copies(root: &Path) -> io::Result<Vec<StuckCopy>> {
         if !pending.export {
             continue;
         }
+        // A marker left behind by a copy the journal already records is not a copy owed.
+        if already_copied(root, pending.id)?.is_some() {
+            continue;
+        }
         let reason = match CopyDestination::read(&pending.directory) {
             Ok(None) => StuckReason::NoDecision,
             Ok(Some(destination)) => match destination.verify() {
@@ -155,6 +165,15 @@ impl CopyDestination {
             ));
         }
         std::fs::create_dir_all(&folder)?;
+        // A local folder can be a link to a share: look at where it really is.
+        if let Ok(real) = std::fs::canonicalize(&folder)
+            && is_network_folder(&real)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                NETWORK_FOLDER_REFUSED,
+            ));
+        }
         let identity = crate::completion::folder_identity(&folder)?;
         Ok(Self {
             folder,
@@ -261,9 +280,14 @@ pub fn copy_stuck_now(
     stuck: &StuckCopy,
     folder: PathBuf,
     template: String,
-) -> io::Result<crate::ExportOutcome> {
+) -> io::Result<StuckCopied> {
     let destination = CopyDestination::decide(folder, template)?;
     let lock = crate::ExportLock::acquire(root)?;
+    // Copied since the list was read (a drive came back and the retry ran), or the marker
+    // outlived a copy: say where it is instead of claiming a copy to this folder.
+    if let Some(path) = already_copied(root, stuck.id)? {
+        return Ok(StuckCopied::Already(path));
+    }
     let capture = crate::capture_by_id(root, stuck.id)?
         .ok_or_else(|| io::Error::other("Recording missing from the journal"))?;
     let stem = crate::recording_export_stem_with_template(&capture, &destination.template)?;
@@ -284,7 +308,32 @@ pub fn copy_stuck_now(
             destination.folder.display()
         ),
     );
-    Ok(outcome)
+    Ok(match outcome {
+        crate::ExportOutcome::Exported(path) if path.parent() == Some(&destination.folder) => {
+            StuckCopied::Now(path)
+        }
+        crate::ExportOutcome::Exported(path) => StuckCopied::Already(path),
+        other => StuckCopied::Not(other),
+    })
+}
+
+/// What [`copy_stuck_now`] did with one recording.
+#[derive(Debug)]
+pub enum StuckCopied {
+    /// Copied to the folder chosen now, at this path.
+    Now(PathBuf),
+    /// The journal already records a copy, at this path; nothing was copied now.
+    Already(PathBuf),
+    /// Not copied, with the export's reason.
+    Not(crate::ExportOutcome),
+}
+
+/// Where the journal says the recording was copied, if it was.
+fn already_copied(root: &Path, id: CaptureId) -> io::Result<Option<PathBuf>> {
+    Ok(crate::capture_by_id(root, id)?
+        .and_then(|capture| capture.copied_to)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from))
 }
 
 #[cfg(test)]
@@ -308,6 +357,9 @@ mod tests {
             (r"\\server\share", true),
             ("//server/share", true),
             (r"\\?\UNC\server\share\Videos", true),
+            (r"\\?\Unc\server\share", true),
+            (r"\\?\GLOBALROOT\Device\Mup\server\share", true),
+            (r"\\?\globalroot\device\mup\server\share", true),
             (r"\\?\C:\Users\me\Videos", false),
             (r"\\.\pipe\x", false),
             (r"\\\\x", false),

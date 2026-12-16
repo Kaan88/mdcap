@@ -1115,10 +1115,13 @@ the process that took it, with no later identity check, so its folder may be a s
 
 **A copy no retry will make waits for the user.** A recording whose copy is owed but has no
 decision, whose decided folder no longer verifies, or whose record cannot be read is listed
-in Settings › Library (and the main window says how many there are). Nothing is copied
-until the user chooses there: **Copy now** decides the current recording folder at that
+in Settings › Library (and the main window says how many there are). A decided folder
+that comes back as the same directory (a drive plugged in again) gets its copy from the
+usual retry; otherwise nothing is copied until the user chooses there: **Copy now** decides the current recording folder at that
 moment (its identity is taken then), **Choose folder…** decides a folder they pick. The old
-folder is never created again.
+folder is never created again. A marker left behind by a copy the journal already records is not a copy owed:
+such a recording is not listed, and a press on a list read before the retry made the copy
+says where it already is. A folder that is a link to a share counts as a share.
 
 The editor's Export uses the recording folder only from settings that were read and leave no
 doubt. While they are still being read, or are missing or damaged, it asks for a file name
