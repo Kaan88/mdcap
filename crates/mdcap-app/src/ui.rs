@@ -2018,10 +2018,13 @@ impl Shell {
         if matches!(
             event,
             Event::Key(_) | Event::Wheel { .. } | Event::Resize { .. } | Event::Scale(_)
-        ) && self.tip.shown().is_some()
-        {
+        ) {
+            // A waiting tip goes too: it would show the old item's words at its old place.
+            let shown = self.tip.shown().is_some();
             self.tip.hide();
-            cx.request_redraw_all();
+            if shown {
+                cx.request_redraw_all();
+            }
         }
         if self.screenshot_input(cx, &event) {
             cx.request_redraw_all();

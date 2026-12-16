@@ -403,10 +403,11 @@ selected. The tools row has the tools as icons in groups, Undo and Redo, Copy as
 drag grip; Copy, Save and Close sit at its right. Hovering an item shows its name and key on a
 small plate above the panel, no wider than its words, at the item's left edge; a reason that
 something cannot be done (a display whose picture is unknown) shows in the same place. When the
-panel is narrower than the screen allows, captions and button labels go first, then the last
+panel is narrower than the screen allows, captions and button labels go first, then items
+and gaps get smaller, then the last
 groups of the left side (on the tools row the marking and drawing tools, before Undo and Redo),
 never the delivery buttons. A press anywhere on the panel that is not on an item, a greyed one
-included, does nothing: it never reaches the selection or the picture underneath. Today Pin, Text and Save As are not built,
+included, does nothing: it never reaches the selection or the picture underneath. Today Pin, Recognise text and Save as are not built,
 so they are not on the bar.
 
 - `Enter`, `Ctrl+C` or **Copy**: the finished picture goes to the clipboard and the overlay
@@ -1326,7 +1327,8 @@ has "Discard my changes and reload" instead. Every item has a tooltip with its n
 after a short hover (the toolkit's `tooltip`, drawn as its tip bubble). Zoom out, the zoom
 percentage (a press fits the picture to the window) and zoom in are at the right of the status
 line; `Ctrl+-`, `Ctrl+=` and `Ctrl+0` do the same. A narrow window drops the labels of Save As
-and Copy to icons first, then the marking tools and then the drawing tools, which have keys;
+and Copy to icons first, then draws the items and the gaps between groups smaller (so a window
+snapped to half of a 1920 px screen keeps every tool), then drops the marking tools and then the drawing tools, which have keys;
 Undo and Redo stay longest. On the options row the last option groups go, and those without a
 key (such as Shows or Dim) are then out of reach until the window is wider. A view-only picture shows the tools row
 with its delivery buttons disabled and no options row. The trim pane's Play and Export are the

@@ -18,6 +18,32 @@ pub const ITEM: f32 = 32.;
 const GAP: f32 = 13.;
 const SPACE: f32 = 2.;
 const PAD: f32 = 4.;
+/// The tight sizes, for a row that is still too narrow once compact.
+const TIGHT_ITEM: f32 = 28.;
+const TIGHT_GAP: f32 = 9.;
+
+/// How much a row was squeezed to fit: labels and captions go first, then items and the gaps
+/// between groups shrink, and only then do groups go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fit {
+    Full,
+    Compact,
+    Tight,
+}
+
+impl Fit {
+    fn compact(self) -> bool {
+        self != Fit::Full
+    }
+
+    fn item(self) -> f32 {
+        if self == Fit::Tight { TIGHT_ITEM } else { ITEM }
+    }
+
+    fn gap(self) -> f32 {
+        if self == Fit::Tight { TIGHT_GAP } else { GAP }
+    }
+}
 const CHAR: f32 = 6.6;
 
 /// What an item shows.
@@ -114,12 +140,17 @@ impl<K> Item<K> {
         self
     }
 
-    fn width(&self, compact: bool) -> f32 {
+    fn width(&self, fit: Fit) -> f32 {
         let chars = |s: &str| s.chars().count() as f32 * CHAR;
+        let compact = fit.compact();
+        let tight = fit == Fit::Tight;
         match &self.art {
-            Art::Icon(_) => ITEM,
+            Art::Icon(_) => fit.item(),
+            Art::Swatch(_) if tight => 24.,
             Art::Swatch(_) => 28.,
+            Art::Weight(_) if tight => 26.,
             Art::Weight(_) => 30.,
+            Art::Text(label) if tight => (chars(label) + 10.).max(26.),
             Art::Text(label) => (chars(label) + 14.).max(30.),
             Art::Button {
                 icon,
@@ -127,7 +158,7 @@ impl<K> Item<K> {
                 primary,
             } => {
                 if compact && icon.is_some() {
-                    ITEM
+                    fit.item()
                 } else {
                     let w = chars(label) + 26. + if icon.is_some() { 22. } else { 0. };
                     if *primary { w.max(76.) } else { w }
@@ -174,15 +205,15 @@ impl<K> Group<K> {
         self
     }
 
-    fn width(&self, compact: bool) -> f32 {
+    fn width(&self, fit: Fit) -> f32 {
         let widths: Vec<f32> = self
             .items
             .iter()
-            .map(|item| item.width(compact))
+            .map(|item| item.width(fit))
             .filter(|&w| w > 0.)
             .collect();
         let space = if self.joined { 0. } else { SPACE };
-        let caption = self.caption_gap(compact);
+        let caption = self.caption_gap(fit.compact());
         widths.iter().sum::<f32>() + space * widths.len().saturating_sub(1) as f32 + caption
     }
 
@@ -221,7 +252,7 @@ impl<K> Default for Row<K> {
 #[derive(Clone, Debug)]
 pub struct Strip<K> {
     rect: Rect,
-    compact: bool,
+    fit: Fit,
     items: Vec<(Item<K>, Rect)>,
     frames: Vec<Rect>,
     dividers: Vec<Rect>,
@@ -236,34 +267,39 @@ impl<K: Copy + PartialEq> Strip<K> {
             mut left,
             mut right,
         } = row;
-        let total = |left: &[Group<K>], right: &[Group<K>], compact: bool| {
+        // A group with nothing to show at a size (a caption once the row is compact) takes
+        // no divider or gap either.
+        let total = |left: &[Group<K>], right: &[Group<K>], fit: Fit| {
             let widths = |groups: &[Group<K>]| {
-                let n = groups.iter().filter(|g| g.width(compact) > 0.).count();
-                groups.iter().map(|g| g.width(compact)).sum::<f32>()
-                    + GAP * n.saturating_sub(1) as f32
+                let n = groups.iter().filter(|g| g.width(fit) > 0.).count();
+                groups.iter().map(|g| g.width(fit)).sum::<f32>()
+                    + fit.gap() * n.saturating_sub(1) as f32
             };
-            let gap = if !left.is_empty() && !right.is_empty() {
-                GAP
+            let shown = |groups: &[Group<K>]| groups.iter().any(|g| g.width(fit) > 0.);
+            let gap = if shown(left) && shown(right) {
+                fit.gap()
             } else {
                 0.
             };
             PAD * 2. + widths(left) + widths(right) + gap
         };
-        let compact = total(&left, &right, false) > rect.w;
-        // A group with nothing to show at this size (a caption once the row is compact)
-        // takes no divider or gap either.
-        left.retain(|g| g.width(compact) > 0.);
-        right.retain(|g| g.width(compact) > 0.);
+        let fit = [Fit::Full, Fit::Compact]
+            .into_iter()
+            .find(|&fit| total(&left, &right, fit) <= rect.w)
+            .unwrap_or(Fit::Tight);
+        left.retain(|g| g.width(fit) > 0.);
+        right.retain(|g| g.width(fit) > 0.);
         let mut dropped = 0;
-        while !left.is_empty() && total(&left, &right, compact) > rect.w {
+        while !left.is_empty() && total(&left, &right, fit) > rect.w {
             // The last group that is not kept, else the last one.
             let at = left.iter().rposition(|g| !g.kept).unwrap_or(left.len() - 1);
             left.remove(at);
             dropped += 1;
         }
+        let gap = fit.gap();
         let mut strip = Self {
             rect,
-            compact,
+            fit,
             items: Vec::new(),
             frames: Vec::new(),
             dividers: Vec::new(),
@@ -273,20 +309,20 @@ impl<K: Copy + PartialEq> Strip<K> {
         for (i, group) in left.into_iter().enumerate() {
             if i > 0 {
                 strip.divider(x);
-                x += GAP;
+                x += gap;
             }
             x = strip.place(group, x);
         }
-        let width: f32 = right.iter().map(|g| g.width(compact)).sum::<f32>()
-            + GAP * right.len().saturating_sub(1) as f32;
-        let mut x = (rect.right() - PAD - width).max(x + GAP);
+        let width: f32 = right.iter().map(|g| g.width(fit)).sum::<f32>()
+            + gap * right.len().saturating_sub(1) as f32;
+        let mut x = (rect.right() - PAD - width).max(x + gap);
         if !strip.items.is_empty() && !right.is_empty() {
-            strip.divider(x - GAP);
+            strip.divider(x - gap);
         }
         for (i, group) in right.into_iter().enumerate() {
             if i > 0 {
                 strip.divider(x);
-                x += GAP;
+                x += gap;
             }
             x = strip.place(group, x);
         }
@@ -294,9 +330,9 @@ impl<K: Copy + PartialEq> Strip<K> {
     }
 
     fn divider(&mut self, x: f32) {
-        let h = (ITEM - 12.).min(self.rect.h);
+        let h = (self.fit.item() - 12.).min(self.rect.h);
         self.dividers.push(Rect::new(
-            (x + GAP / 2.).floor(),
+            (x + self.fit.gap() / 2.).floor(),
             self.rect.cy() - h / 2.,
             1.,
             h,
@@ -304,14 +340,14 @@ impl<K: Copy + PartialEq> Strip<K> {
     }
 
     fn place(&mut self, group: Group<K>, mut x: f32) -> f32 {
-        let h = ITEM.min(self.rect.h - 4.).max(0.);
+        let h = self.fit.item().min(self.rect.h - 4.).max(0.);
         let y = self.rect.cy() - h / 2.;
         let space = if group.joined { 0. } else { SPACE };
-        let caption_gap = group.caption_gap(self.compact);
+        let caption_gap = group.caption_gap(self.fit.compact());
         let mut frame: Option<Rect> = None;
         let mut first = true;
         for item in group.items {
-            let w = item.width(self.compact);
+            let w = item.width(self.fit);
             if w <= 0. {
                 continue;
             }
@@ -337,9 +373,9 @@ impl<K: Copy + PartialEq> Strip<K> {
         self.rect
     }
 
-    /// Whether labels and captions were left out to fit.
+    /// Whether labels and captions were left out to fit (and perhaps items shrunk too).
     pub fn compact(&self) -> bool {
-        self.compact
+        self.fit.compact()
     }
 
     /// How many groups from the left did not fit and are not shown.
@@ -394,7 +430,7 @@ impl<K: Copy + PartialEq> Strip<K> {
                 disabled: !item.enabled,
                 ..Default::default()
             };
-            draw_item(p, pal, item, *r, look, self.compact);
+            draw_item(p, pal, item, *r, look, self.fit.compact());
         }
     }
 }
@@ -556,6 +592,16 @@ mod tests {
         let first = strip.items().next().unwrap().1;
         assert!(strip.dividers.iter().all(|d| d.x > first.x));
         assert!(strip.item(200).unwrap().1.right() <= 480. - PAD + 0.01);
+    }
+
+    #[test]
+    fn a_row_too_narrow_once_compact_shrinks_items_before_it_drops_a_group() {
+        // Ten icons, two weights and Copy: 464 px compact, 404 px tight.
+        let tight = Strip::layout(Rect::new(0., 0., 460., ROW), row(10));
+        assert_eq!(tight.dropped(), 0);
+        assert_eq!(tight.item(0).unwrap().1.w, TIGHT_ITEM);
+        assert_eq!(tight.item(200).unwrap().1.w, TIGHT_ITEM);
+        assert!(tight.item(200).unwrap().1.right() <= 460. - PAD + 0.01);
     }
 
     #[test]

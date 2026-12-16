@@ -325,12 +325,19 @@ impl Edit {
         coverage: &[Rect],
     ) -> ResultBox<Option<Option<Action>>> {
         let Some(rect) = aim.selection.rect().filter(|_| !aim.dragging()) else {
+            // A press held while the selection went (Esc) or a drag began ends here, so its
+            // release never leaves a stale press behind.
+            if matches!(event, Event::Up(..)) {
+                self.pending = None;
+                self.idle_press = false;
+            }
             return Ok(None);
         };
         if self.blocks_output(event) {
             return Ok(Some(None));
         }
         if matches!(event, Event::Down(..)) {
+            self.pending = None;
             self.idle_press = false;
         }
         let panel_hit = |at: Pt| self.panel_hit(aim, at);
