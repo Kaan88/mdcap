@@ -1,5 +1,13 @@
 # Toolkit suggestions, 2026-12
 
+> **Status on 2026-12-16 (release 0.4.0).** Written on 2026-12-06 against the M1 code and landed
+> on `main` by cherry-pick from PR #1, whose branch shared no history with `main`. Still true:
+> mdcap pins toolkit `dc78d37` (`Cargo.toml`), and the updater is not written; releases install
+> through mdhub. The `DESIGN.md` line numbers below are those of 2026-12-06 and have moved: the
+> two-executable swap is now near "the updater swaps two files", the toolkit pieces list near
+> "`single` (one instance), `updater`", the installer as open question 10 and M6 in Milestones.
+> The two suggestions still stand for when the updater is built.
+
 ## 2026-12-06: pieces merged in f24bc83..010ac7e
 
 Toolkit main 010ac7e (merge of #311); pieces read from the merged PR bodies, `docs/CATALOGUE.md` and `docs/features/*.md` of markdown-shared-rs. mdcap pins dc78d37 (`Cargo.toml:16-17`, main of 2026-12-04), which is older than every piece below, so each needs a re-pin; one bump covers all. mdcap is at M1 and the updater (milestone M6) is not written yet, so the places below are the design's, not code. Nothing was built or run here.
