@@ -310,9 +310,15 @@ pub fn copy_stuck_now(
             destination.folder.display()
         ),
     );
-    // Not copied before, under the same lock: any copy is the one made now.
+    // An interrupted earlier copy can be finished where it was (found by its file id), so
+    // only a copy in the folder chosen now is reported as made there. The export compares
+    // the absolute form of the folder.
+    let chosen = std::path::absolute(&destination.folder)?;
     Ok(match outcome {
-        crate::ExportOutcome::Exported(path) => StuckCopied::Now(path),
+        crate::ExportOutcome::Exported(path) if path.parent() == Some(chosen.as_path()) => {
+            StuckCopied::Now(path)
+        }
+        crate::ExportOutcome::Exported(path) => StuckCopied::Already(path),
         other => StuckCopied::Not(other),
     })
 }
