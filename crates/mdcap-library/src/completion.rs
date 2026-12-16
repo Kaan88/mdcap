@@ -373,6 +373,26 @@ pub fn export_recording(
     )
 }
 
+/// Retire what a recording that is already exported or discarded left behind (its marker and
+/// receipt), whatever its folder-copy record says, so a marker that outlived its copy is not
+/// kept for ever. `None` when the copy is still owed and nothing was touched.
+pub fn retire_inactive(
+    exporting: &ExportLock,
+    root: &Path,
+    directory: &Path,
+    id: CaptureId,
+) -> io::Result<Option<ExportOutcome>> {
+    exporting.check_root(root)?;
+    let standing = {
+        let _journal = lock(root, LOCK_WAIT)?;
+        standing(root, id)?
+    };
+    match standing {
+        Standing::Owed(_) => Ok(None),
+        inactive => finish_inactive(inactive, root, directory, id).map(Some),
+    }
+}
+
 /// The export to a plain path, for tests of everything but the destination's identity.
 #[cfg(test)]
 pub(crate) fn export_unverified(

@@ -354,6 +354,11 @@ fn export(
     directory: &Path,
     id: CaptureId,
 ) -> io::Result<ExportOutcome> {
+    // Copied or discarded already: retire the marker even when the folder-copy record is
+    // missing or can't be read, or the recording would be kept for ever.
+    if let Some(done) = mdcap_library::retire_inactive(lock, root, directory, id)? {
+        return Ok(done);
+    }
     let Some(destination) = mdcap_library::CopyDestination::read(directory)? else {
         return Ok(ExportOutcome::NotPending);
     };

@@ -1662,9 +1662,22 @@ fn a_copy_no_retry_will_make_is_listed_and_can_be_made_to_a_folder_decided_now()
         matches!(&again, crate::StuckCopied::Already(path) if path.starts_with(f.root.join("chosen now"))),
         "{again:?}"
     );
-    assert_eq!(
-        fs::read_dir(&later).unwrap().count(),
-        0,
-        "nothing is copied there"
-    );
+    assert!(!later.exists(), "no folder is made for a copy already made");
+    assert!(!f.dir.join(PENDING).exists(), "the stale marker is retired");
+    // A recording with no folder-copy record whose marker outlived its copy is retired too.
+    fs::write(f.dir.join(PENDING), "pending\n").unwrap();
+    let meta = fs::read_to_string(f.dir.join(crate::owned::META)).unwrap();
+    let kept: String = meta
+        .lines()
+        .filter(|line| !line.starts_with("folder-copy"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(f.dir.join(crate::owned::META), kept).unwrap();
+    assert!(crate::CopyDestination::read(&f.dir).unwrap().is_none());
+    let lock = ExportLock::acquire(&f.root).unwrap();
+    assert!(matches!(
+        crate::retire_inactive(&lock, &f.root, &f.dir, f.id).unwrap(),
+        Some(ExportOutcome::Exported(_))
+    ));
+    assert!(!f.dir.join(PENDING).exists());
 }

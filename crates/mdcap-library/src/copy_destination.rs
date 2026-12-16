@@ -116,7 +116,8 @@ pub fn stuck_copies(root: &Path) -> io::Result<Vec<StuckCopy>> {
         if !pending.export {
             continue;
         }
-        // A marker left behind by a copy the journal already records is not a copy owed.
+        // A marker left behind by a copy the journal already records is not a copy owed; the
+        // next retry retires it.
         if already_copied(root, pending.id)?.is_some() {
             continue;
         }
@@ -281,13 +282,14 @@ pub fn copy_stuck_now(
     folder: PathBuf,
     template: String,
 ) -> io::Result<StuckCopied> {
-    let destination = CopyDestination::decide(folder, template)?;
     let lock = crate::ExportLock::acquire(root)?;
     // Copied since the list was read (a drive came back and the retry ran), or the marker
-    // outlived a copy: say where it is instead of claiming a copy to this folder.
+    // outlived a copy: retire the marker and say where the copy is, without making a folder.
     if let Some(path) = already_copied(root, stuck.id)? {
+        crate::retire_inactive(&lock, root, &stuck.directory, stuck.id)?;
         return Ok(StuckCopied::Already(path));
     }
+    let destination = CopyDestination::decide(folder, template)?;
     let capture = crate::capture_by_id(root, stuck.id)?
         .ok_or_else(|| io::Error::other("Recording missing from the journal"))?;
     let stem = crate::recording_export_stem_with_template(&capture, &destination.template)?;
@@ -308,11 +310,9 @@ pub fn copy_stuck_now(
             destination.folder.display()
         ),
     );
+    // Not copied before, under the same lock: any copy is the one made now.
     Ok(match outcome {
-        crate::ExportOutcome::Exported(path) if path.parent() == Some(&destination.folder) => {
-            StuckCopied::Now(path)
-        }
-        crate::ExportOutcome::Exported(path) => StuckCopied::Already(path),
+        crate::ExportOutcome::Exported(path) => StuckCopied::Now(path),
         other => StuckCopied::Not(other),
     })
 }

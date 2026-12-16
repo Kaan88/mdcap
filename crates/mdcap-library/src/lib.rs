@@ -2578,7 +2578,8 @@ pub use completion::{
     ExportLock, ExportOutcome, LEGACY_THUMBNAIL_MARKER, PENDING, PendingCompletion, THUMBNAIL,
     THUMBNAIL_ATTEMPTS, THUMBNAIL_FAILURES, claim_thumbnail, completion_log, export_recording,
     has_export_receipts, mark_export_pending, note_thumbnail_failure, note_thumbnail_timeout,
-    pending_completions, recording_in_progress, sweep_export_stages, thumbnail_needed,
+    pending_completions, recording_in_progress, retire_inactive, sweep_export_stages,
+    thumbnail_needed,
 };
 #[cfg(windows)]
 pub use copy_destination::copy_stuck_now;
