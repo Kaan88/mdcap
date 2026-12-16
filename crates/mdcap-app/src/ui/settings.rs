@@ -177,6 +177,15 @@ pub(super) struct PageState {
 }
 
 const UNAVAILABLE: &str = "Not yet available";
+
+// Release scope (DESIGN.md, "Release scope"): what is built but not offered stays in the code and
+// only its rows are left off the page, so nothing on it says "Not yet available".
+/// Rows for settings this release does not act on yet (save format, presets, pins, updates).
+const OFFER_UNBUILT: bool = false;
+/// The AV1/HEVC codec choice and Keep HDR: this release records H.264 without HDR only.
+const OFFER_CODECS: bool = false;
+/// The cleanup limits and "Clean now": this release deletes no capture.
+const OFFER_CLEANUP: bool = false;
 const NOT_DECIDED: &str = "Not decided yet";
 
 fn unavailable(id: u32, label: &str, value: &str) -> Item {
@@ -564,45 +573,51 @@ fn pages(view: &View<'_>) -> Vec<Page> {
             .help("{yyyy} {MM} {dd} {HH} {mm} {ss} {program} {title} {w} {h} {n}"),
         )
         .stacked(),
-        item(
-            Row::text(
-                RETENTION_AGE,
-                "Delete captures older than (days)",
-                s.retention.max_age_days.to_string(),
-            )
-            .help("0 keeps captures however old. Starred captures are never cleaned."),
-        ),
-        item(
-            Row::text(
-                RETENTION_SIZE,
-                "Library size limit (GB)",
-                (s.retention.max_bytes / GB).to_string(),
-            )
-            .help("0 sets no size limit. The oldest captures go first."),
-        ),
-        item(
-            Row::text(
-                RETENTION_UNUSED,
-                "Delete cancelled screenshots after (days)",
-                s.retention.unused_age_days.to_string(),
-            )
-            .help("Only a screenshot you cancelled yourself. 0 treats it like any other."),
-        ),
     ]);
-    library.extend(cleanup_rows(view.cleanup));
+    if OFFER_CLEANUP {
+        library.extend([
+            item(
+                Row::text(
+                    RETENTION_AGE,
+                    "Delete captures older than (days)",
+                    s.retention.max_age_days.to_string(),
+                )
+                .help("0 keeps captures however old. Starred captures are never cleaned."),
+            ),
+            item(
+                Row::text(
+                    RETENTION_SIZE,
+                    "Library size limit (GB)",
+                    (s.retention.max_bytes / GB).to_string(),
+                )
+                .help("0 sets no size limit. The oldest captures go first."),
+            ),
+            item(
+                Row::text(
+                    RETENTION_UNUSED,
+                    "Delete cancelled screenshots after (days)",
+                    s.retention.unused_age_days.to_string(),
+                )
+                .help("Only a screenshot you cancelled yourself. 0 treats it like any other."),
+            ),
+        ]);
+        library.extend(cleanup_rows(view.cleanup));
+    }
     library.extend(stuck_rows(view.stuck, &view.copy_folder));
-    library.extend([
-        unavailable(
-            112,
-            "Exclude pins from captures",
-            if s.exclude_pins { "On" } else { "Off" },
-        ),
-        unavailable(
-            113,
-            "Restore pins at startup",
-            if s.restore_pins { "On" } else { "Off" },
-        ),
-    ]);
+    if OFFER_UNBUILT {
+        library.extend([
+            unavailable(
+                112,
+                "Exclude pins from captures",
+                if s.exclude_pins { "On" } else { "Off" },
+            ),
+            unavailable(
+                113,
+                "Restore pins at startup",
+                if s.restore_pins { "On" } else { "Off" },
+            ),
+        ]);
+    }
 
     let mut appearance = vec![
         item(Row::choice(
@@ -660,112 +675,121 @@ fn pages(view: &View<'_>) -> Vec<Page> {
         )));
     }
 
+    let mut screenshots = vec![item(Row::choice(
+        AFTER,
+        "After a screenshot",
+        &["Annotate in place", "Quiet", "Open editor"],
+        match s.screenshot_after {
+            ScreenshotAfter::Annotate => 0,
+            ScreenshotAfter::Quiet => 1,
+            ScreenshotAfter::Editor => 2,
+        },
+    ))];
+    if OFFER_UNBUILT {
+        screenshots.extend([
+            unavailable(101, "Save format", &format!("{:?}", s.picture_format)),
+            unavailable(102, "Image encoding", &format!("{:?}", s.picture_encoding)),
+            unavailable(
+                103,
+                "Picture quality",
+                &s.picture_quality
+                    .map_or_else(|| "Encoder default".into(), |q| q.to_string()),
+            ),
+            unavailable(
+                104,
+                "Size presets",
+                &format!("{} configured", s.presets.len()),
+            ),
+        ]);
+    }
+
+    let mut recording = vec![
+        item(Row::choice(
+            RATE,
+            "Frame rate",
+            &["30 fps", "60 fps", "120 fps", "Display"],
+            match s.recording.frame_rate {
+                FrameRate::Fps30 => 0,
+                FrameRate::Fps60 => 1,
+                FrameRate::Fps120 => 2,
+                FrameRate::Display => 3,
+            },
+        )),
+        item(Row::choice(
+            SOUND,
+            "Sound source",
+            &["Off", "System", "One application"],
+            match s.recording.sound {
+                RecordingSound::Off => 0,
+                RecordingSound::System => 1,
+                RecordingSound::Application => 2,
+            },
+        )),
+        item(Row::toggle(
+            POINTER,
+            "Capture the pointer",
+            s.recording.cursor,
+        )),
+        item(Row::toggle(COUNTDOWN, "Countdown", s.recording.countdown)),
+        item(Row::toggle(
+            SILENT,
+            "Stop without opening the editor",
+            s.silent_recording_stop,
+        )),
+    ];
+    if OFFER_CODECS {
+        recording.push(item(Row::choice(
+            CODEC,
+            "Video codec",
+            &["H.264", "AV1", "HEVC"],
+            match s.recording.codec {
+                Codec::H264 => 0,
+                Codec::Av1 => 1,
+                Codec::Hevc => 2,
+            },
+        )));
+    }
+    if OFFER_UNBUILT {
+        recording.push(unavailable(106, "Frame rate mode", "Variable"));
+    }
+    if OFFER_CODECS {
+        recording.push(item(Row::toggle(
+            KEEP_HDR,
+            "Keep HDR (AV1 or HEVC)",
+            s.recording.keep_hdr,
+        )));
+    }
+    if OFFER_UNBUILT {
+        recording.push(unavailable(108, "Recording quality", "High"));
+    }
+
+    let mut about = vec![item(Row::action(
+        OPEN_FILE,
+        format!("mdcap {}", env!("CARGO_PKG_VERSION")),
+        "Open settings file",
+    ))];
+    if OFFER_UNBUILT {
+        about.extend([
+            unavailable(
+                114,
+                "Check for updates at startup",
+                if s.check_updates_at_start {
+                    "On"
+                } else {
+                    "Off"
+                },
+            ),
+            Item::new(Row::action(302, "Updates", "Check now")).disabled(UNAVAILABLE),
+        ]);
+    }
+
     vec![
         Page::new("Keys", keys).help_under(),
-        Page::new(
-            "Screenshots",
-            vec![
-                item(Row::choice(
-                    AFTER,
-                    "After a screenshot",
-                    &["Annotate in place", "Quiet", "Open editor"],
-                    match s.screenshot_after {
-                        ScreenshotAfter::Annotate => 0,
-                        ScreenshotAfter::Quiet => 1,
-                        ScreenshotAfter::Editor => 2,
-                    },
-                )),
-                unavailable(101, "Save format", &format!("{:?}", s.picture_format)),
-                unavailable(102, "Image encoding", &format!("{:?}", s.picture_encoding)),
-                unavailable(
-                    103,
-                    "Picture quality",
-                    &s.picture_quality
-                        .map_or_else(|| "Encoder default".into(), |q| q.to_string()),
-                ),
-                unavailable(
-                    104,
-                    "Size presets",
-                    &format!("{} configured", s.presets.len()),
-                ),
-            ],
-        ),
-        Page::new(
-            "Recording",
-            vec![
-                item(Row::choice(
-                    RATE,
-                    "Frame rate",
-                    &["30 fps", "60 fps", "120 fps", "Display"],
-                    match s.recording.frame_rate {
-                        FrameRate::Fps30 => 0,
-                        FrameRate::Fps60 => 1,
-                        FrameRate::Fps120 => 2,
-                        FrameRate::Display => 3,
-                    },
-                )),
-                item(Row::choice(
-                    SOUND,
-                    "Sound source",
-                    &["Off", "System", "One application"],
-                    match s.recording.sound {
-                        RecordingSound::Off => 0,
-                        RecordingSound::System => 1,
-                        RecordingSound::Application => 2,
-                    },
-                )),
-                item(Row::toggle(
-                    POINTER,
-                    "Capture the pointer",
-                    s.recording.cursor,
-                )),
-                item(Row::toggle(COUNTDOWN, "Countdown", s.recording.countdown)),
-                item(Row::toggle(
-                    SILENT,
-                    "Stop without opening the editor",
-                    s.silent_recording_stop,
-                )),
-                item(Row::choice(
-                    CODEC,
-                    "Video codec",
-                    &["H.264", "AV1", "HEVC"],
-                    match s.recording.codec {
-                        Codec::H264 => 0,
-                        Codec::Av1 => 1,
-                        Codec::Hevc => 2,
-                    },
-                )),
-                unavailable(106, "Frame rate mode", "Variable"),
-                item(Row::toggle(
-                    KEEP_HDR,
-                    "Keep HDR (AV1 or HEVC)",
-                    s.recording.keep_hdr,
-                )),
-                unavailable(108, "Recording quality", "High"),
-            ],
-        ),
+        Page::new("Screenshots", screenshots),
+        Page::new("Recording", recording),
         Page::new("Library", library).help_under(),
         Page::new("Appearance", appearance),
-        Page::new(
-            "About",
-            vec![
-                item(Row::action(
-                    OPEN_FILE,
-                    format!("mdcap {}", env!("CARGO_PKG_VERSION")),
-                    "Open settings file",
-                )),
-                unavailable(
-                    114,
-                    "Check for updates at startup",
-                    if s.check_updates_at_start {
-                        "On"
-                    } else {
-                        "Off"
-                    },
-                ),
-                Item::new(Row::action(302, "Updates", "Check now")).disabled(UNAVAILABLE),
-            ],
-        ),
+        Page::new("About", about),
     ]
 }
 
@@ -2534,6 +2558,46 @@ mod tests {
         page.loaded(store.load());
         assert!(page.settings.recording.keep_hdr);
         assert_eq!(page.settings.recording.codec, Codec::Hevc);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Release scope: no codec or HDR choice, no cleanup, nothing "Not yet available".
+    #[test]
+    fn the_page_offers_nothing_outside_the_release_scope() {
+        let (store, dir) = scratch("release-scope");
+        let mut page = PageState::new();
+        page.loaded(store.load());
+        let ids: Vec<u32> = page
+            .form
+            .pages()
+            .iter()
+            .flat_map(|group| &group.items)
+            .filter_map(|item| item.row().id())
+            .collect();
+        for hidden in [
+            CODEC,
+            KEEP_HDR,
+            RETENTION_AGE,
+            RETENTION_SIZE,
+            RETENTION_UNUSED,
+            CLEAN_NOW,
+            CLEANUP_STATUS,
+            CONFIRM_CLOCK,
+            CLEANUP_HELD,
+            101,
+            102,
+            103,
+            104,
+            106,
+            108,
+            112,
+            113,
+            114,
+            302,
+        ] {
+            assert!(!ids.contains(&hidden), "row {hidden} is offered");
+        }
+        assert!(ids.contains(&RATE) && ids.contains(&COPY) && ids.contains(&OPEN_FILE));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

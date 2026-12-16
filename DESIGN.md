@@ -28,6 +28,11 @@ user can reach fails or says "Not built yet":
   `unsupported`. Existing HEVC and AV1 clips still play and recover.
 - `mdcap-app pin` prints "pin is not available in this version" and exits 1; no capture ends
   as pinned.
+- Settings page (0.5.0): the rows for what this release does not act on are left off the page
+  (`OFFER_UNBUILT`, `OFFER_CODECS`, `OFFER_CLEANUP` in `ui/settings.rs`): save format, image
+  encoding, picture quality, size presets, frame rate mode, recording quality, the video codec,
+  Keep HDR, the cleanup limits with Clean now, the two pin rows and updates. A `settings.txt`
+  that asks for AV1, HEVC or Keep HDR records H.264 without HDR (the picker loads it that way).
 - `mdcap-app clean` prints "cleanup is not available in this version" and exits 1 without opening
   the library: the first release deletes no capture, on its own or on command. `delay:` and
   `preset:` are also refused in the resident's `capture` request and in the screenshot child's
