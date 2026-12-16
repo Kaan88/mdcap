@@ -130,7 +130,7 @@ try {
     Pop-Location
 }
 
-$revision = 'dc78d37ae378ccb4079315b2b2731093a3ace912'
+$revision = '1e060a6a6628e37201f7759f872ef1187f1c3d88'
 $vendored = [pscustomobject]@{
     source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=$revision#$revision"
     manifest_path = (Join-Path $root 'vendor/mdshared-app-0.1.0/Cargo.toml')
