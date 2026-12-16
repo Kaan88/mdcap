@@ -283,8 +283,9 @@ fn check_hdr() -> ResultBox<()> {
             if !durable_first || delivery > enhancement {
                 return Err("HDR publication stages were out of order".into());
             }
-            let changed =
-                measured(decision, "corrected_tiles=")? + measured(decision, "uncorrected_tiles=")?;
+            let changed = measured(decision, "corrected_tiles=")?
+                + measured(decision, "uncorrected_tiles=")?
+                + measured(decision, "late_tiles=")?;
             png_matches && (!animate || changed > 0) && inject != Some("panic-in-rebuild")
         } else if decision.contains("GDI copy used") {
             let data = mdshared_text::image::decode(

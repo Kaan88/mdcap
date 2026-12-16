@@ -15,6 +15,9 @@ pub struct Counts {
     pub corrected_tiles: usize,
     /// Key-time tiles without a calibrated region.
     pub uncorrected_tiles: usize,
+    /// Changed tiles taken from the late GPU frame, because GDI's colours there are known to be
+    /// off and no table corrects them.
+    pub late_tiles: usize,
     /// Saturated GDI channels retained at 255 in calibrated regions.
     pub clipped_kept: usize,
 }
@@ -51,6 +54,7 @@ pub(crate) enum TileKind {
     Gpu,
     Corrected,
     Uncorrected,
+    Late,
 }
 
 impl Rebuilt {
@@ -77,6 +81,7 @@ impl Counts {
             TileKind::Gpu => self.gpu_tiles += 1,
             TileKind::Corrected => self.corrected_tiles += 1,
             TileKind::Uncorrected => self.uncorrected_tiles += 1,
+            TileKind::Late => self.late_tiles += 1,
         }
     }
 }
@@ -301,21 +306,31 @@ pub fn rebuild(
                 rebuilt.tiles.push(TileKind::Gpu);
                 continue;
             }
-            let mut corrected = false;
+            let (mut corrected, mut kept) = (false, false);
             for i in rows().flatten() {
                 let src = rgb(at_key[i]);
-                rebuilt.rgb[i] = if let Some(table) = &regions[usize::from(owner[i])].mapping {
+                let region = &regions[usize::from(owner[i])];
+                rebuilt.rgb[i] = if let Some(table) = &region.mapping {
                     corrected = true;
                     rebuilt.clipped[i] = src.iter().filter(|&&value| value == 255).count() as u8;
                     pack(std::array::from_fn(|c| table[c][usize::from(src[c])]))
-                } else {
+                } else if matches!(region.profile, Distortion::Identity | Distortion::Unknown) {
+                    // GDI's colours are right here (or nothing says otherwise): the key's pixels.
+                    kept = true;
                     at_key[i] & MASK
+                } else {
+                    // GDI's colours are known to be off and no table corrects them: the key's
+                    // pixels would sit as a pale or dark block among GPU tiles (an animation on
+                    // an HDR display). The later GPU frame has the right colours.
+                    gpu[i] & MASK
                 };
             }
             rebuilt.tiles.push(if corrected {
                 TileKind::Corrected
-            } else {
+            } else if kept {
                 TileKind::Uncorrected
+            } else {
+                TileKind::Late
             });
         }
     }
@@ -625,7 +640,9 @@ mod tests {
         ] {
             let rebuilt = rebuild(r, &a, &b, &gpu, &[r], 3.0, || true).unwrap();
             assert_eq!(rebuilt.profiles[0], Distortion::Rejected);
-            assert_eq!(rebuilt.rgb, a);
+            // No table: the changed tile takes the GPU frame rather than GDI's wrong colours.
+            assert_eq!(rebuilt.rgb, gpu);
+            assert_eq!(rebuilt.counts().late_tiles, 1);
         }
         let calls = std::cell::Cell::new(0);
         assert!(
@@ -634,6 +651,38 @@ mod tests {
                 calls.get() < 3
             })
             .is_none()
+        );
+    }
+
+    /// Owner's report, 2026-12-15: on an HDR display GDI sees Edge 40 to 55 levels too bright,
+    /// the window's table is rejected, and an animated 2x2-tile patch came out as a pale box.
+    #[test]
+    fn an_animated_patch_in_a_rejected_window_takes_the_gpu_frame_and_leaves_no_box() {
+        let r = Rect::new(0, 0, 192, 64);
+        let n = 192 * 64;
+        // Unchanged everywhere, GDI lifted; two GDI values disagree about their GPU value,
+        // so the window's table is rejected.
+        let mut gpu: Vec<u32> = (0..n).map(|i| grey(40 + (i % 7) as u8 * 10)).collect();
+        let mut a: Vec<u32> = gpu.iter().map(|&p| lift(rgb(p)[0])).collect();
+        gpu[1] = grey(rgb(gpu[1])[0] + 9);
+        let mut b = a.clone();
+        // The animation: the middle tile changed between the key and the later GDI copy.
+        for y in 0..64 {
+            for x in 64..128 {
+                a[y * 192 + x] = grey(250);
+                b[y * 192 + x] = grey(30);
+            }
+        }
+        let rebuilt = rebuild(r, &a, &b, &gpu, &[r], 3.0, || true).unwrap();
+        assert_eq!(rebuilt.profiles[0], Distortion::Rejected);
+        assert_eq!(rebuilt.rgb, gpu);
+        assert_eq!(
+            rebuilt.counts(),
+            Counts {
+                gpu_tiles: 2,
+                late_tiles: 1,
+                ..Counts::default()
+            }
         );
     }
 }

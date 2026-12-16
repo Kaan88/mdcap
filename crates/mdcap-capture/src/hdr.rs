@@ -311,7 +311,7 @@ impl Reconstruction {
                             exact.counts.tile(r.tiles[tile]);
                         }
                         exact.counts.clipped_kept += usize::from(r.clipped[i]);
-                        if r.tiles[tile] == TileKind::Gpu
+                        if matches!(r.tiles[tile], TileKind::Gpu | TileKind::Late)
                             && let Some(f) = float
                         {
                             let peak = peak(&f.rgba[i * 4..i * 4 + 3]);
@@ -354,8 +354,9 @@ impl Reconstruction {
                     for x in rect.x..rect.right() {
                         let i = offset(display, x, y);
                         let to = offset(selection, x, y) * 4;
-                        if rebuilt.is_some_and(|r| r.tiles[r.tile(i)] == TileKind::Gpu)
-                            && let Some(f) = float
+                        if rebuilt.is_some_and(|r| {
+                            matches!(r.tiles[r.tile(i)], TileKind::Gpu | TileKind::Late)
+                        }) && let Some(f) = float
                         {
                             let source = &f.rgba[i * 4..i * 4 + 4];
                             if f.white == reference {

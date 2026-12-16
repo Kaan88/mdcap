@@ -509,10 +509,11 @@ fn choose(
         .collect::<Vec<_>>()
         .join(";");
     let detail = format!(
-        "GPU frame used: gpu_tiles={} corrected_tiles={} uncorrected_tiles={} clipped_kept={} differing_pixels={} compared_pixels={} missing_displays={} above_white={} max_scrgb={:.4} distortion=[{distortion}] {diagnostic}",
+        "GPU frame used: gpu_tiles={} corrected_tiles={} uncorrected_tiles={} late_tiles={} clipped_kept={} differing_pixels={} compared_pixels={} missing_displays={} above_white={} max_scrgb={:.4} distortion=[{distortion}] {diagnostic}",
         c.gpu_tiles,
         c.corrected_tiles,
         c.uncorrected_tiles,
+        c.late_tiles,
         c.clipped_kept,
         exact.different,
         exact.compared,

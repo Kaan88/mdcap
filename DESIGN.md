@@ -1380,8 +1380,12 @@ picture can be had as well.
        takes the float frame. In an HDR-presenting window a GDI channel at 255 in such a tile is
        trusted only when the float frame there is at least that clipping point; otherwise the
        tile counts as changed. A changed tile keeps A, passed through its window's table where
-       there is one, with channels at 255 kept at 255 ("clipped kept"); where there is no table,
-       A as it is.
+       there is one, with channels at 255 kept at 255 ("clipped kept"); where there is no table
+       and the window was classed unchanged by GDI or unknown, A as it is; where there is no
+       table because the window's table was rejected or not used, the float frame (later, but in
+       the right colours). Before 0.5.0 that last case kept A too, and an animation on an HDR
+       display came out as a pale block of tiles among the rebuilt ones (owner's report,
+       2026-12-15: Edge, every table rejected, GDI 40 to 55 levels too bright).
     3. **Limits.** The rebuild has 150 ms; when the time runs out, or it fails, the picture is A.
        So it is when no frame came by the deadline. Which picture was used, and why, is recorded
        with the capture (`meta.txt` and the journal): the number of tiles taken from the GPU
