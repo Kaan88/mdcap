@@ -18,6 +18,7 @@
 //! - **Nothing here waits on the window's thread**: reads, saves, registry work and cleanup
 //!   run on workers and come back as messages.
 
+use mdcap_model::ids::CaptureId;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -147,6 +148,9 @@ pub(super) struct PageState {
     new_key: String,
     hotkeys: Vec<(String, String)>,
     pub(super) shown: bool,
+    /// A capture the editor shows but could not mark as in use for the cleaner, which
+    /// "Clean now" then refuses to run beside. The window sets it before each event.
+    pub(super) unprotected_open: Option<CaptureId>,
 }
 
 const UNAVAILABLE: &str = "Not yet available";
@@ -660,6 +664,7 @@ impl PageState {
             cleanup: Cleanup::default(),
             status_bounds: Rect::new(0., 0., 0., 0.),
             shown: false,
+            unprotected_open: None,
         };
         page.refresh_form();
         page
@@ -839,6 +844,17 @@ impl PageState {
         let (Some(proxy), Some(root)) = (self.proxy.clone(), self.root.clone()) else {
             return;
         };
+        // The pass withdraws this window's announcement, so a capture open in the editor is
+        // kept only by its mark in the library. Without one, the pass does not start.
+        if let Some(id) = self.unprotected_open {
+            self.cleanup.said = format!(
+                "Clean now did not run: the capture open in the editor ({id}) could not be \
+                 marked as in use. Switch to another capture or close the window, then try \
+                 again."
+            );
+            self.refresh_form();
+            return;
+        }
         if std::mem::replace(&mut self.cleanup.busy, true) {
             return;
         }

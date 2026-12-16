@@ -253,6 +253,24 @@ fn every_limit_applies_and_every_protection_holds() {
     assert_eq!((again.deleted.len(), again.stopped), (0, None));
 }
 
+/// High finding 1 of PR #29: "Clean now" withdraws the main window's announcement, so a
+/// capture open in the editor is kept by the editor's own file in `tmp`, and only for as
+/// long as it is open.
+#[test]
+fn a_capture_open_in_the_editor_is_kept_until_it_is_closed() {
+    let lib = Library::new("retention-open-in-editor");
+    let open = lib.shot(1, 100, 8192);
+    let recent = lib.recent();
+    let held = crate::in_use::hold(&lib.root, open).unwrap();
+    let report = sweep(&lib.root, AGE, &PLENTY);
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert!(lib.exists(open) && lib.live(open));
+    drop(held);
+    let report = sweep(&lib.root, AGE, &PLENTY);
+    assert_eq!(report.deleted, [open], "{report:?}");
+    assert!(recent.iter().all(|id| lib.exists(*id)));
+}
+
 #[test]
 fn the_five_newest_are_kept_even_when_every_capture_is_over_the_age() {
     let lib = Library::new("retention-newest");

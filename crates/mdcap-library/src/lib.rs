@@ -2582,6 +2582,8 @@ pub use completion::{
 };
 pub use copy_destination::{CopyDestination, FolderIdentity};
 #[cfg(windows)]
+pub mod in_use;
+#[cfg(windows)]
 pub mod presence;
 mod recording;
 #[cfg(windows)]

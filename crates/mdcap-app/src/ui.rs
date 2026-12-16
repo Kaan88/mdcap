@@ -344,6 +344,8 @@ struct Shell {
     selection_status: Option<reuse::SelectionStatus>,
     /// The history entry the shown state was loaded from; `None` while nothing is loaded.
     shown_from: Option<mdcap_library::HistoryEntry>,
+    /// The capture shown here, marked as in use for the cleaner.
+    in_use: Option<mdcap_library::in_use::Open>,
     /// The resident is another build: the window says so instead of waiting for it.
     restart_notice: bool,
     /// Since when the resident has existed without answering the admission question.
@@ -1350,6 +1352,7 @@ impl Shell {
             instance: None,
             selection_status: None,
             shown_from: None,
+            in_use: None,
             restart_notice: false,
             unanswered_since: None,
             deferred_since: None,
@@ -2514,6 +2517,33 @@ impl Shell {
         self.reload(cx, id);
     }
 
+    /// Marks the capture being opened as in use for the cleaner, and releases the one shown
+    /// before. "Clean now" withdraws this window's foreground announcement for its pass, so
+    /// without this an old capture open here could be deleted under the editor.
+    fn hold_open(&mut self, id: CaptureId) {
+        if self.in_use.as_ref().is_some_and(|open| open.id() == id) {
+            return;
+        }
+        let Ok(root) = self.root.as_ref() else {
+            self.in_use = None;
+            return;
+        };
+        self.in_use = match mdcap_library::in_use::hold(root, id) {
+            Ok(open) => Some(open),
+            Err(error) => {
+                // The scheduled cleaner still yields to this window's announcement;
+                // "Clean now", which withdraws it, refuses to run without the mark.
+                eprintln!("Could not mark {id} as open for cleanup: {error}");
+                None
+            }
+        };
+    }
+
+    /// The capture this window holds open for the cleaner, if any.
+    pub(crate) fn open_capture(&self) -> Option<CaptureId> {
+        self.in_use.as_ref().map(mdcap_library::in_use::Open::id)
+    }
+
     fn reload(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
         self.publish_selection(None);
         self.cancel.store(true, Ordering::Relaxed);
@@ -2696,6 +2726,7 @@ impl Shell {
 
     fn start_load(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
         self.shown_from = None;
+        self.hold_open(id);
         let entry = self.current_entry().cloned();
         let given = entry.clone();
         let proxy = self.item_sender(cx);
@@ -3580,6 +3611,8 @@ impl App for Shell {
                     Event::CloseRequested | Event::Theme { .. } | Event::Contrast(_)
                 )
             {
+                self.settings.unprotected_open =
+                    self.id.filter(|id| self.open_capture() != Some(*id));
                 if self.settings.event(event, cx.mods(), self.pointer) {
                     self.apply_appearance(cx, platform::system_is_dark());
                     cx.accessibility_changed();
