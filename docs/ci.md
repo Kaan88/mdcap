@@ -92,8 +92,8 @@ Four recorder tests failed now and then on the hosted runner. Each had a cause, 
 is fixed without retries or longer waits:
 
 - `record::pipeline_start_tests::a_late_first_picture_does_not_move_the_gate_or_trim_the_sound_before_it`
-  and `record::pipeline_start_tests::h264_opens_its_gate_at_once`. The runner sometimes does not schedule the test's
-  picture source for 60 ms or more. The pacer then correctly repeats the newest picture
+  and `record::pipeline_start_tests::h264_opens_its_gate_at_once`. The runner sometimes
+  does not schedule the test's picture source for 60 ms or more. The pacer then correctly repeats the newest picture
   past a checkpoint and skips a picture that arrives within one slot of it, which the
   test's exact list did not allow. One failure was a real pacer bug: after flushing a
   held picture, the next slot was counted from the tick's time rather than the
