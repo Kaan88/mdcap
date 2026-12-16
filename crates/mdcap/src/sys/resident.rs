@@ -1790,7 +1790,7 @@ impl App {
         for (out, unit) in data
             .szInfoTitle
             .iter_mut()
-            .zip("mdcap recording".encode_utf16().take(63))
+            .zip("mdcap".encode_utf16().take(63))
         {
             *out = unit;
         }

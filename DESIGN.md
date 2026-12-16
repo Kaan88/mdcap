@@ -28,6 +28,11 @@ user can reach fails or says "Not built yet":
   `unsupported`. Existing HEVC and AV1 clips still play and recover.
 - `mdcap-app pin` prints "pin is not available in this version" and exits 1; no capture ends
   as pinned.
+- Settings page (0.5.0): the rows for what this release does not act on are left off the page
+  (`OFFER_UNBUILT`, `OFFER_CODECS`, `OFFER_CLEANUP` in `ui/settings.rs`): save format, image
+  encoding, picture quality, size presets, frame rate mode, recording quality, the video codec,
+  Keep HDR, the cleanup limits with Clean now, the two pin rows and updates. A `settings.txt`
+  that asks for AV1, HEVC or Keep HDR records H.264 without HDR (the picker loads it that way).
 - `mdcap-app clean` prints "cleanup is not available in this version" and exits 1 without opening
   the library: the first release deletes no capture, on its own or on command. `delay:` and
   `preset:` are also refused in the resident's `capture` request and in the screenshot child's
@@ -171,7 +176,7 @@ Answers the owner gave on 2026-12-04, in the order asked.
 | History | Everything, cleaned by age and total size; starred captures are never cleaned |
 | Recording uses | Short bug clips; smooth high-frame-rate footage |
 | Video formats | MP4 in H.264, AV1 or HEVC. Animated WebP is post-v1. |
-| Sound | System sound in v1. Per-app sound is post-v1. |
+| Sound | System sound or one application's sound. Microphone is post-v1. |
 | Recording extras | Trim and export only |
 | HDR | Used. Correct SDR output, and the HDR original is kept and exportable |
 | Storage | A private library, plus a flat copy of each capture in an ordinary folder (can be turned off) |
@@ -222,7 +227,7 @@ installed one before the first release) and what mdcap does about it.
 | Edit window shows the last capture | The main window shows all of them: strip, grid, search by date, application and window title |
 | Automatic save to `Pictures\Screenshots` | The library keeps everything; a flat copy goes to a folder of the owner's choice |
 | Screen recording to MP4, with pause | Region, window or screen with GPU H.264, AV1 or HEVC, up to the display's rate, pause, and crash-safe files. |
-| Microphone and system sound | System sound in v1. Per-app sound is post-v1. |
+| Microphone and system sound | System sound or one application's sound. Microphone is post-v1. |
 | Trim; export as GIF | Start/end trim, middle cuts and H.264 MP4 export (keyframe, no re-encode). Animated WebP is post-v1. |
 | HDR screenshots (often wrong) | HDR captured as HDR, converted to SDR by the rule in [Colour and HDR](#colour-and-hdr), original kept |
 | "Perfect screenshot" (Copilot+ PCs) | Element detection does the same job without a model |
@@ -1221,7 +1226,9 @@ values, do nothing outside the library, and change nothing in Windows.**
 - **A new installation gets its defaults as records, once.** The choices of a new
   installation (folder copy for every capture, the keys taken, start at sign-in, the last as
   answered in the installer) are written into a new settings file by the installer's
-  `--configure-startup` or by the resident's first start, and only when the profile shows no
+  `--configure-startup` or by the resident's first start (which writes start at sign-in off:
+  without the installer it is the portable build, which does not add itself to sign-in), and
+  only when the profile shows no
   trace of earlier use: no settings file or key table, nothing in `%LOCALAPPDATA%\mdcap` but
   the installer's lock file, nothing in `%APPDATA%\mdcap`, no `Run` value named mdcap. An
   upgrade therefore decides nothing by itself: a user who declined the `Run` entry in the
@@ -1375,12 +1382,17 @@ picture can be had as well.
        takes the float frame. In an HDR-presenting window a GDI channel at 255 in such a tile is
        trusted only when the float frame there is at least that clipping point; otherwise the
        tile counts as changed. A changed tile keeps A, passed through its window's table where
-       there is one, with channels at 255 kept at 255 ("clipped kept"); where there is no table,
-       A as it is.
+       there is one, with channels at 255 kept at 255 ("clipped kept"); where there is no table
+       and the window was classed unchanged by GDI or unknown, A as it is; where there is no
+       table because the window's table was rejected or not used, the float frame (later, but in
+       the right colours). Before 0.5.0 that last case kept A too, and an animation on an HDR
+       display came out as a pale block of tiles among the rebuilt ones (owner's report,
+       2026-12-15: Edge, every table rejected, GDI 40 to 55 levels too bright).
     3. **Limits.** The rebuild has 150 ms; when the time runs out, or it fails, the picture is A.
        So it is when no frame came by the deadline. Which picture was used, and why, is recorded
        with the capture (`meta.txt` and the journal): the number of tiles taken from the GPU
-       frame, corrected and not corrected, the clipped channels kept, and each window's class.
+       frame, corrected and not corrected, changed but taken from the GPU frame (`late_tiles`),
+       the clipped channels kept, and each window's class.
     `original.png` (the GDI copy at the key) is always kept; the rebuilt selection is `exact.png`
     and is what goes to the clipboard and the folder.
   - **What this cannot do:** colours GDI clipped cannot be recovered in changed tiles and stay at
@@ -1762,7 +1774,9 @@ first frame with GDI (decision of 2026-12-04, which the owner can overturn).
   after it closed, `WM_MOUSEMOVE` came 6 ms later and a new `WM_MOUSEHOVER` 83 ms later. A layered
   click-through cover kept the hit underneath and sent no leave. The picture is not affected: it
   is taken before the overlay shows, and the tiles where the hover went away count as changed
-  and keep the pixels from the key. The product is unchanged for now ([open question
+  and keep the pixels from the key, except in a window on an HDR display whose GDI table was
+  rejected: there they take the later GPU frame (0.5.0), which may already show the window
+  without its hover. The product is unchanged for now ([open question
   22](#open-questions)).
 - **The GPU composition path of draft 2** (the capture as a texture, dimming in a shader,
   controls as small textures) becomes an optional later step, for the overlay's later frames once

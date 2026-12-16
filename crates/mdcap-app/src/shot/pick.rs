@@ -465,6 +465,11 @@ fn load_choices(store: &mdcap_settings::Store, root: &Path) -> Options {
         });
     let application = recording.sound == RecordingSound::Application;
     let mut recording = recording;
+    // Release scope: H.264 without HDR. A settings file that asks for AV1, HEVC or Keep HDR
+    // (written by hand or by a later version) loads as H.264 / off instead of making every
+    // pick end in `Reject::Options`.
+    recording.codec = mdcap_model::recording::Codec::H264;
+    recording.keep_hdr = false;
     if application {
         recording.sound = RecordingSound::Off;
     }
@@ -1618,5 +1623,30 @@ mod tests {
         aim.event(Event::Up(Pt::new(800, 800), modifiers));
         session.retarget(&aim, &alive, &mut link);
         assert_eq!(link.0.len(), sent);
+    }
+}
+
+#[cfg(test)]
+mod release_scope_tests {
+    use super::*;
+
+    #[test]
+    fn a_settings_file_asking_for_hevc_and_hdr_loads_as_h264_without_hdr() {
+        let dir =
+            std::env::temp_dir().join(format!("mdcap-pick-release-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = mdcap_settings::Store::new(&dir);
+        store
+            .update(|s| {
+                s.recording.codec = mdcap_model::recording::Codec::Hevc;
+                s.recording.keep_hdr = true;
+            })
+            .unwrap();
+        let options = load_choices(&store, &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(options.codec, mdcap_model::recording::Codec::H264);
+        assert!(!options.keep_hdr);
+        assert!(options.is_release_format());
     }
 }

@@ -86,6 +86,9 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             WM_INITDIALOG => {
                 let input = &*(l.0 as *const Input<'_>);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, l.0);
+                // Like every overlay window, the prompt stays out of screen captures: a GPU
+                // frame or GDI copy still being taken for the capture must not contain it.
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
                 let value: Vec<_> = words(input.initial).collect();
                 let _ = SetDlgItemTextW(hwnd, EDIT, PCWSTR(value.as_ptr()));
                 if input.topmost {
