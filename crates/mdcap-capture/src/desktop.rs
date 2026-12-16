@@ -1759,8 +1759,11 @@ fn read_windows(
                     frame: (cloak == Some(false)).then_some(extended).flatten(),
                     plain: surface_plain(hwnd),
                     clip: maximised_on(hwnd),
+                    // Another mdcap process's window left out of the copy (the
+                    // recording bar) is not in the picture either.
                     covers_picks: !layered_click_through(ex)
-                        && (extended.is_some() || outer.is_some()),
+                        && (extended.is_some() || outer.is_some())
+                        && !(ours && capture_excluded(hwnd)),
                 });
             }
             let Some(frame) = extended.or(outer) else {

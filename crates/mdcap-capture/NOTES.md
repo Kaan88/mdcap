@@ -28,8 +28,9 @@ stacking record has in front of it. Where a window that is no pick covers the
 point, nothing is offered, not the window behind either. Two kinds of record
 do not hide a whole window (`VisualWindow::covers_picks` is false): a
 click-through layered window, which may draw nothing there (a GPU overlay, a
-highlighter, a share border), and one whose rectangle could not be read and
-is recorded over the whole desktop. Both still cut every control region
+highlighter, a share border), one whose rectangle could not be read and
+is recorded over the whole desktop, and another mdcap process's window that is
+left out of the copy (the recording bar), which the frozen picture does not show. Both still cut every control region
 behind them. Where what the freeze shows of a pick is not known, because it is
 past the first 128 picks or its region fragments past the limit,
 `window_shows` holds wherever the window list has it: the list decides for

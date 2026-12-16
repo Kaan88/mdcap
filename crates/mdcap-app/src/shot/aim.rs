@@ -302,8 +302,7 @@ impl<'a> Aim<'a> {
         self.geometry = None;
         self.live = true;
         self.seen = None;
-        // A press held across the change was aimed at a picture no longer on screen.
-        self.latch = None;
+        self.cancel_press();
         self.hover = self.listed_target_at(self.pointer);
     }
 
@@ -317,8 +316,16 @@ impl<'a> Aim<'a> {
         self.geometry = geometry;
         self.live = false;
         self.seen = None;
-        self.latch = None;
+        self.cancel_press();
         self.hover = self.target_at(self.pointer);
+    }
+
+    /// A press held across a change of picture was aimed at one no longer on screen: its
+    /// release takes nothing.
+    fn cancel_press(&mut self) {
+        if self.latch.is_some() {
+            self.latch = Some(Latch::Nothing);
+        }
     }
 
     /// Whether the last picture change was to the live desktop.
@@ -337,7 +344,7 @@ impl<'a> Aim<'a> {
         self.geometry = geometry;
         self.live = false;
         self.seen = None;
-        self.latch = None;
+        self.cancel_press();
         self.hover = self.target_at(self.pointer);
     }
 
@@ -1380,12 +1387,18 @@ mod tests {
         let (mut aim, _feed) = frozen(&windows, at);
         aim.stamp(Some(1100));
         aim.event(Event::Down(at, MODS));
-        assert!(aim.latch.is_some());
         aim.picture_live();
-        assert!(aim.latch.is_none());
+        aim.event(Event::Up(at, MODS));
+        assert_eq!(aim.selection.rect(), None);
         aim.event(Event::Down(at, MODS));
         refreeze(&mut aim, &[], &windows, Duration::from_secs(1));
-        assert!(aim.latch.is_none());
+        aim.event(Event::Up(at, MODS));
+        assert_eq!(aim.selection.rect(), None);
+        aim.event(Event::Down(at, MODS));
+        aim.picture_live();
+        aim.back_to_key();
+        aim.event(Event::Up(at, MODS));
+        assert_eq!(aim.selection.rect(), None);
     }
 
     #[test]
