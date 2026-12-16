@@ -3617,6 +3617,15 @@ impl App for Shell {
                     self.apply_appearance(cx, platform::system_is_dark());
                     cx.accessibility_changed();
                 }
+                if std::mem::take(&mut self.settings.choose_folder)
+                    && let Some(parent) = reuse::hwnd(cx.window())
+                    && let Some(folder) = library::choose_folder(
+                        parent,
+                        "Choose the folder for the recordings that still owe a copy",
+                    )
+                {
+                    self.settings.copy_stuck(Some(folder));
+                }
                 return;
             }
         }
@@ -3668,12 +3677,14 @@ impl App for Shell {
             .restart_notice
             .then(|| mdcap_proto::RESTART_NOTICE.to_string());
         let cleanup = self.settings.cleanup_paused();
+        let stuck = self.settings.stuck_copies();
         if let Some(status) = self
             .output_error
             .as_ref()
             .or(restart.as_ref())
             .or(self.history.error.as_ref())
             .or(cleanup.as_ref())
+            .or(stuck.as_ref())
         {
             p.text(
                 Face::Ui,

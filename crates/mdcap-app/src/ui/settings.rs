@@ -93,6 +93,9 @@ const CLEAN_NOW: u32 = 301;
 const CLEANUP_STATUS: u32 = 303;
 const CONFIRM_CLOCK: u32 = 304;
 const CLEANUP_HELD: u32 = 305;
+const STUCK_STATUS: u32 = 306;
+const STUCK_COPY_NOW: u32 = 307;
+const STUCK_CHOOSE: u32 = 308;
 const KEY_FIRST: u32 = 1000;
 const REMOVE_FIRST: u32 = 100_000;
 
@@ -120,6 +123,17 @@ struct Cleanup {
     said: String,
 }
 
+/// Recordings whose folder copy no retry will make, as the page shows them.
+#[derive(Default)]
+struct Stuck {
+    /// The list, or why it cannot be read. `None` until first read.
+    list: Option<Result<Vec<mdcap_library::StuckCopy>, String>>,
+    /// "Copy now" is running.
+    busy: bool,
+    /// What the last "Copy now" said.
+    said: String,
+}
+
 pub(super) struct PageState {
     form: Form,
     /// What the page shows: the last reading, with earlier values kept for damaged fields.
@@ -142,7 +156,16 @@ pub(super) struct PageState {
     capturing: bool,
     proxy: Option<Proxy<Msg>>,
     windows: Option<Result<Profile, String>>,
+    /// Looks at the Windows settings asked for and answered: a look that is not answered
+    /// after [`mdcap::sys::WINDOWS_STUCK`] means Windows is not answering.
+    windows_asked: std::cell::Cell<u64>,
+    windows_answered: u64,
+    windows_slow: bool,
     cleanup: Cleanup,
+    stuck: Stuck,
+    /// "Choose folder" was pressed: the window asks for a folder (it owns the dialog's
+    /// parent) and hands it to [`PageState::copy_stuck`].
+    pub(super) choose_folder: bool,
     status_bounds: Rect,
     watch: Option<Watch>,
     new_key: String,
@@ -171,9 +194,17 @@ fn keep_off(id: u32, what: &str, why: &str) -> Item {
 }
 
 /// What the page says about one of the two things in Windows.
-fn windows_text(which: Which, windows: &Option<Result<Profile, String>>, profile: bool) -> String {
+fn windows_text(
+    which: Which,
+    windows: &Option<Result<Profile, String>>,
+    slow: bool,
+    profile: bool,
+) -> String {
     if !profile {
         return "A named instance changes nothing in Windows.".into();
+    }
+    if slow {
+        return "Windows is not answering. A change you make waits until it does.".into();
     }
     match windows {
         None => "Checking the registry\u{2026}".into(),
@@ -284,6 +315,84 @@ fn cleanup_rows(cleanup: &Cleanup) -> Vec<Item> {
     rows
 }
 
+/// The recordings whose folder copy waits for the user, with "Copy now" and "Choose
+/// folder". Nothing is shown while there are none.
+fn stuck_rows(stuck: &Stuck, folder: &Result<PathBuf, String>) -> Vec<Item> {
+    const SHOWN: usize = 3;
+    let list = match &stuck.list {
+        None => return Vec::new(),
+        Some(Ok(list)) if list.is_empty() => {
+            return if stuck.said.is_empty() {
+                Vec::new()
+            } else {
+                vec![Item::new(Row::text(STUCK_STATUS, "Folder copies", &stuck.said)).stacked()]
+            };
+        }
+        Some(Err(why)) => {
+            return vec![
+                Item::new(Row::action(
+                    STUCK_STATUS,
+                    format!("Recordings that still owe a folder copy can't be listed: {why}"),
+                    "Refresh",
+                ))
+                .stacked(),
+            ];
+        }
+        Some(Ok(list)) => list,
+    };
+    let mut text = format!(
+        "{} still owe{} a folder copy: ",
+        plural(list.len(), "recording"),
+        if list.len() == 1 { "s" } else { "" }
+    );
+    text.push_str(
+        &list
+            .iter()
+            .take(SHOWN)
+            .map(|stuck| format!("{} ({})", stuck.id, stuck.reason.text()))
+            .collect::<Vec<_>>()
+            .join("; "),
+    );
+    if list.len() > SHOWN {
+        text.push_str(&format!("; and {} more", list.len() - SHOWN));
+    }
+    text.push_str(". Nothing is copied until you choose.");
+    if !stuck.said.is_empty() {
+        text.push_str(&format!(" {}", stuck.said));
+    }
+    let busy = |item: Item| {
+        if stuck.busy {
+            item.disabled("Copying")
+        } else {
+            item
+        }
+    };
+    let copy_now = match folder {
+        Ok(folder) => busy(Item::new(Row::action(
+            STUCK_COPY_NOW,
+            format!("Copy them to {}", folder.display()),
+            "Copy now",
+        ))),
+        Err(why) => {
+            Item::new(Row::action(STUCK_COPY_NOW, "Copy them now", "Copy now")).disabled(why)
+        }
+    };
+    vec![
+        Item::new(Row::action(STUCK_STATUS, text, "Refresh")).stacked(),
+        copy_now.stacked(),
+        busy(Item::new(Row::action(
+            STUCK_CHOOSE,
+            "Or copy them to another folder",
+            "Choose folder\u{2026}",
+        )))
+        .stacked(),
+    ]
+}
+
+fn plural(count: usize, what: &str) -> String {
+    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
+}
+
 /// The cleaner's last status in one line. A stop is a pause the user has to know about;
 /// waiting is plain information; passes that keep making way are said, not hidden as "ok".
 pub(super) fn cleanup_text(status: &retention::Status) -> String {
@@ -325,8 +434,12 @@ struct View<'a> {
     new_key: &'a str,
     hotkeys: &'a [(String, String)],
     windows: &'a Option<Result<Profile, String>>,
+    windows_slow: bool,
     profile: bool,
     cleanup: &'a Cleanup,
+    stuck: &'a Stuck,
+    /// Where "Copy now" copies, or why it can't.
+    copy_folder: Result<PathBuf, String>,
 }
 
 fn pages(view: &View<'_>) -> Vec<Page> {
@@ -347,7 +460,12 @@ fn pages(view: &View<'_>) -> Vec<Page> {
     keys.push(
         item(Row::action(
             RETRY_KEYS,
-            windows_text(Which::Takeover, view.windows, view.profile),
+            windows_text(
+                Which::Takeover,
+                view.windows,
+                view.windows_slow,
+                view.profile,
+            ),
             "Check again",
         ))
         .stacked(),
@@ -464,6 +582,7 @@ fn pages(view: &View<'_>) -> Vec<Page> {
         ),
     ]);
     library.extend(cleanup_rows(view.cleanup));
+    library.extend(stuck_rows(view.stuck, &view.copy_folder));
     library.extend([
         unavailable(
             112,
@@ -510,7 +629,12 @@ fn pages(view: &View<'_>) -> Vec<Page> {
     appearance.push(
         item(Row::action(
             RETRY_STARTUP,
-            windows_text(Which::Startup, view.windows, view.profile),
+            windows_text(
+                Which::Startup,
+                view.windows,
+                view.windows_slow,
+                view.profile,
+            ),
             "Check again",
         ))
         .stacked(),
@@ -661,7 +785,12 @@ impl PageState {
             capturing: false,
             proxy: None,
             windows: None,
+            windows_asked: Default::default(),
+            windows_answered: 0,
+            windows_slow: false,
             cleanup: Cleanup::default(),
+            stuck: Stuck::default(),
+            choose_folder: false,
             status_bounds: Rect::new(0., 0., 0., 0.),
             shown: false,
             unprotected_open: None,
@@ -682,6 +811,7 @@ impl PageState {
         self.instance = instance.map(str::to_owned);
         self.request_windows_state();
         self.request_cleanup_status();
+        self.request_stuck_copies();
         match Store::for_run(root, instance) {
             Ok(store) => {
                 match Watch::start(store.clone(), cx.proxy()) {
@@ -705,11 +835,108 @@ impl PageState {
         }
     }
 
+    /// The notice for the main window while recordings wait for the user's "Copy now".
+    pub(super) fn stuck_copies(&self) -> Option<String> {
+        match &self.stuck.list {
+            Some(Ok(list)) if !list.is_empty() => Some(format!(
+                "{} still owe{} a folder copy. See Settings, Library.",
+                plural(list.len(), "recording"),
+                if list.len() == 1 { "s" } else { "" }
+            )),
+            _ => None,
+        }
+    }
+
     /// The page was opened: look at Windows and the cleanup again.
     pub(super) fn opened(&mut self) {
         self.shown = true;
         self.request_windows_state();
         self.request_cleanup_status();
+        self.request_stuck_copies();
+    }
+
+    fn request_stuck_copies(&self) {
+        if let (Some(proxy), Some(root)) = (self.proxy.clone(), self.root.clone()) {
+            std::thread::spawn(move || {
+                let list = mdcap_library::stuck_copies(&root).map_err(|error| error.to_string());
+                proxy.send(Msg::Settings(Note::Stuck(list)));
+            });
+        }
+    }
+
+    /// Where "Copy now" copies: the recording folder the settings name now, verified, with
+    /// their name template.
+    fn copy_target(&self) -> Result<(PathBuf, String), String> {
+        let copy = self.recording_copy.as_ref().map_err(Clone::clone)?;
+        let folder = match &copy.recordings_folder {
+            Some(folder) => PathBuf::from(folder),
+            None if self.instance.is_some() => self
+                .root
+                .as_ref()
+                .map(|root| root.join("exports"))
+                .ok_or("the library is unavailable")?,
+            None => mdcap_library::recordings_folder().map_err(|error| error.to_string())?,
+        };
+        Ok((folder, copy.filename_template.clone()))
+    }
+
+    /// The user's "Copy now" (`folder` `None`) or "Choose folder": copy every recording that
+    /// waits for the user, deciding the folder now. Nothing else copies them.
+    pub(super) fn copy_stuck(&mut self, folder: Option<PathBuf>) {
+        let target = match folder {
+            Some(folder) => self.copy_target().map(|(_, template)| (folder, template)),
+            None => self.copy_target(),
+        };
+        let (folder, template) = match target {
+            Ok(target) => target,
+            Err(why) => {
+                self.stuck.said = format!("Not copied: {why}.");
+                self.refresh_form();
+                return;
+            }
+        };
+        let (Some(proxy), Some(root), Some(Ok(list))) = (
+            self.proxy.clone(),
+            self.root.clone(),
+            self.stuck.list.clone(),
+        ) else {
+            return;
+        };
+        if list.is_empty() || std::mem::replace(&mut self.stuck.busy, true) {
+            return;
+        }
+        self.refresh_form();
+        std::thread::spawn(move || {
+            let mut copied = 0;
+            let mut waiting = Vec::new();
+            let mut failed = None;
+            for stuck in &list {
+                match mdcap_library::copy_stuck_now(&root, stuck, folder.clone(), template.clone())
+                {
+                    Ok(mdcap_library::ExportOutcome::Exported(_)) => copied += 1,
+                    Ok(mdcap_library::ExportOutcome::NotPending) => {}
+                    Ok(other) => waiting.push(format!("{} ({other:?})", stuck.id)),
+                    Err(error) => {
+                        failed = Some(error.to_string());
+                        break;
+                    }
+                }
+            }
+            let mut said = format!(
+                "Copied {} to {}.",
+                plural(copied, "recording"),
+                folder.display()
+            );
+            if !waiting.is_empty() {
+                said.push_str(&format!(" Still waiting: {}.", waiting.join(", ")));
+            }
+            if let Some(error) = failed {
+                said.push_str(&format!(" Stopped: {error}"));
+            }
+            proxy.send(Msg::Settings(Note::StuckDone(said)));
+            let list = mdcap_library::stuck_copies(&root).map_err(|error| error.to_string());
+            proxy.send(Msg::Settings(Note::Stuck(list)));
+        });
     }
 
     /// The folder and name template for an export the user asks for in the editor, only
@@ -776,8 +1003,16 @@ impl PageState {
             }
             Note::Edited(reply) => self.edited(reply),
             Note::Windows(state) => {
-                if self.windows.as_ref() != Some(&state) {
+                self.windows_answered = self.windows_asked.get();
+                let was_slow = std::mem::replace(&mut self.windows_slow, false);
+                if was_slow || self.windows.as_ref() != Some(&state) {
                     self.windows = Some(state);
+                    self.refresh_form();
+                }
+            }
+            Note::WindowsSlow(asked) => {
+                if self.windows_answered < asked && !self.windows_slow {
+                    self.windows_slow = true;
                     self.refresh_form();
                 }
             }
@@ -794,6 +1029,15 @@ impl PageState {
                     Err(error) => format!("{}: {error}", which.name()),
                 };
             }
+            Note::Stuck(list) => {
+                self.stuck.list = Some(list);
+                self.refresh_form();
+            }
+            Note::StuckDone(said) => {
+                self.stuck.busy = false;
+                self.stuck.said = said;
+                self.refresh_form();
+            }
             Note::Cleanup(note) => {
                 match note {
                     CleanupNote::Status(status) => self.cleanup.status = Some(status),
@@ -808,10 +1052,23 @@ impl PageState {
         }
     }
 
+    /// Count a look at the Windows settings, and have it reported as slow if no answer has
+    /// come by [`mdcap::sys::WINDOWS_STUCK`].
+    fn watch_windows(&self, proxy: &Proxy<Msg>) {
+        let asked = self.windows_asked.get() + 1;
+        self.windows_asked.set(asked);
+        let proxy = proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(mdcap::sys::WINDOWS_STUCK);
+            proxy.send(Msg::Settings(Note::WindowsSlow(asked)));
+        });
+    }
+
     fn request_windows_state(&self) {
         if let Some(proxy) = self.proxy.clone()
             && self.profile
         {
+            self.watch_windows(&proxy);
             std::thread::spawn(move || {
                 proxy.send(Msg::Settings(Note::Windows(mdcap::sys::inspect_profile())));
             });
@@ -832,6 +1089,7 @@ impl PageState {
             return;
         }
         if let Some(proxy) = self.proxy.clone() {
+            self.watch_windows(&proxy);
             std::thread::spawn(move || {
                 let result = mdcap::sys::apply_windows_setting(which, decide);
                 proxy.send(Msg::Settings(Note::Applied(which, result)));
@@ -898,8 +1156,11 @@ impl PageState {
             new_key: &self.new_key,
             hotkeys: &self.hotkeys,
             windows: &self.windows,
+            windows_slow: self.windows_slow,
             profile: self.profile,
             cleanup: &self.cleanup,
+            stuck: &self.stuck,
+            copy_folder: self.copy_target().map(|(folder, _)| folder),
         });
         self.form.set_pages(pages);
         for (&id, (text, _)) in &self.draft {
@@ -936,6 +1197,9 @@ impl PageState {
         // against the same legacy-aware reading as it is then.
         apply(&mut self.settings.clone(), id, value.clone())?;
         let then = then.filter(|_| self.profile);
+        if then.is_some() {
+            self.watch_windows(&proxy);
+        }
         std::thread::Builder::new()
             .name("ui-settings-edit".into())
             .spawn(move || {
@@ -983,8 +1247,14 @@ impl PageState {
                     watch.refresh();
                 }
             }
-            // The draft stays as the user left it.
-            Err(error) => self.status = error,
+            // The draft stays as the user left it, and the page reads the file again: it may
+            // have been created or changed since the draft began.
+            Err(error) => {
+                self.status = error;
+                if let Some(watch) = &self.watch {
+                    watch.refresh();
+                }
+            }
         }
         self.refresh_form();
     }
@@ -1075,6 +1345,19 @@ impl PageState {
             }
             Outcome::Action(CLEANUP_STATUS) => {
                 self.request_cleanup_status();
+                return true;
+            }
+            Outcome::Action(STUCK_STATUS) => {
+                self.stuck.said.clear();
+                self.request_stuck_copies();
+                return true;
+            }
+            Outcome::Action(STUCK_COPY_NOW) => {
+                self.copy_stuck(None);
+                return true;
+            }
+            Outcome::Action(STUCK_CHOOSE) => {
+                self.choose_folder = true;
                 return true;
             }
             Outcome::Action(CLEAN_NOW) => {
@@ -1547,7 +1830,18 @@ fn apply(settings: &mut Settings, id: u32, value: Value) -> io::Result<()> {
             ][index]
         }
         (SCREENSHOTS, Value::Text(text)) => settings.folder_copy.screenshots_folder = folder(text)?,
-        (RECORDINGS, Value::Text(text)) => settings.folder_copy.recordings_folder = folder(text)?,
+        (RECORDINGS, Value::Text(text)) => {
+            let folder = folder(text)?;
+            // A recording's copy is checked against its folder's identity later, which a
+            // network share does not keep.
+            if folder
+                .as_deref()
+                .is_some_and(|folder| mdcap_library::is_network_folder(Path::new(folder)))
+            {
+                return Err(io::Error::other(mdcap_library::NETWORK_FOLDER_REFUSED));
+            }
+            settings.folder_copy.recordings_folder = folder
+        }
         (TEMPLATE, Value::Text(text)) if mdcap_model::names::valid_template(&text) => {
             settings.folder_copy.filename_template = text
         }
@@ -1695,6 +1989,12 @@ pub(super) enum Note {
     Windows(Result<Profile, String>),
     /// The outcome of bringing Windows to a decision.
     Applied(Which, Result<SetReport, String>),
+    /// The look with this number may not have been answered yet.
+    WindowsSlow(u64),
+    /// The recordings whose folder copy waits for the user.
+    Stuck(Result<Vec<mdcap_library::StuckCopy>, String>),
+    /// "Copy now" ended, with what it said.
+    StuckDone(String),
     Cleanup(CleanupNote),
 }
 
@@ -1892,6 +2192,51 @@ mod tests {
         assert_eq!(now.keys.len(), before.keys.len() + 1);
         assert!(apply(&mut now, REMOVE_FIRST + 99, Value::Bool(false)).is_err());
         assert_eq!(now.keys.len(), before.keys.len() + 1);
+    }
+
+    /// z.ai medium 1: a look at the Windows settings that is not answered in time shows
+    /// "Windows is not answering" until an answer comes; a late timer for an answered look
+    /// changes nothing.
+    #[test]
+    fn an_unanswered_look_at_windows_says_windows_is_not_answering() {
+        let mut page = PageState::new();
+        page.windows_asked.set(1);
+        page.note(Note::WindowsSlow(1));
+        assert!(page.windows_slow);
+        assert!(
+            windows_text(Which::Takeover, &page.windows, page.windows_slow, true)
+                .starts_with("Windows is not answering")
+        );
+        page.note(Note::Windows(Err("busy".into())));
+        assert!(!page.windows_slow);
+        assert_eq!(page.windows_answered, 1);
+        // The timer of a look that was answered comes later and is ignored.
+        page.note(Note::WindowsSlow(1));
+        assert!(!page.windows_slow);
+        // A named instance never looks.
+        assert!(!windows_text(Which::Takeover, &None, true, false).starts_with("Windows is not"));
+    }
+
+    /// A recording folder on a network share is refused when it is typed; a screenshot
+    /// folder there is kept, since a screenshot is copied at once.
+    #[test]
+    fn a_recording_folder_on_a_network_share_is_refused() {
+        let mut settings = Settings::default();
+        let error = apply(
+            &mut settings,
+            RECORDINGS,
+            Value::Text(r"\\server\share\Videos".into()),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), mdcap_library::NETWORK_FOLDER_REFUSED);
+        assert_eq!(settings.folder_copy.recordings_folder, None);
+        apply(
+            &mut settings,
+            SCREENSHOTS,
+            Value::Text(r"\\server\share\Pictures".into()),
+        )
+        .unwrap();
+        apply(&mut settings, RECORDINGS, Value::Text(r"C:\Videos".into())).unwrap();
     }
 
     #[test]

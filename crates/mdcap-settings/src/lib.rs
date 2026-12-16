@@ -89,6 +89,9 @@ pub enum EditError {
     Disappeared,
     /// This field was changed by someone else after the draft's baseline was read.
     Changed(&'static str),
+    /// The draft was made when there was no settings file, and one was created since (the
+    /// installer, the resident's first run, another window). Its choices have not been seen.
+    Created,
     Io(io::Error),
 }
 
@@ -99,6 +102,7 @@ impl std::fmt::Display for EditError {
                 "The settings file is missing. Nothing was saved and your change is kept here. \
                  Restore the file, or quit and start mdcap again to begin a new one.",
             ),
+            Self::Created => f.write_str("Settings were just created; check them and try again."),
             Self::Changed(field) => write!(
                 f,
                 "{field} was changed somewhere else. Nothing was saved; check the new value \
@@ -590,6 +594,11 @@ impl Store {
         self.transaction(|snapshot| {
             if base.present && snapshot.original.bytes.is_none() {
                 return Err(EditError::Disappeared);
+            }
+            // Fields a new file leaves out read as defaults in both readings, so the field
+            // check below would let the draft land on choices it never saw.
+            if !base.present && snapshot.original.bytes.is_some() {
+                return Err(EditError::Created);
             }
             let before = snapshot.view.loaded.settings.clone();
             let mut settings = before.clone();
@@ -2973,6 +2982,28 @@ mod tests {
             })
             .unwrap();
         assert_eq!(fs::read(store.path()).unwrap(), b"version=1\ntheme=dark\n");
+    }
+
+    /// A draft made when there was no file never lands on one created since.
+    #[test]
+    fn an_edit_made_without_a_file_is_refused_once_one_was_created() {
+        let f = Fixture::new();
+        let store = f.store();
+        let none = store.load().unwrap().baseline();
+        let created = "version=1\nfolder_copy=off\nwindows_key_takeover=false\n";
+        fs::write(store.path(), created).unwrap();
+        let error = store
+            .edit(&none, &["theme"], |s| {
+                s.theme = Theme::Dark;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(error, EditError::Created), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "Settings were just created; check them and try again."
+        );
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), created);
     }
 
     #[test]

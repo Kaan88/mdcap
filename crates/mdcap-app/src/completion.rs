@@ -48,6 +48,8 @@ pub(crate) enum Notice {
     LowSpace,
     /// The copy failed for another reason, which is in the completion log.
     Failed,
+    /// The recording's folder is on a network share, which gets no copies.
+    NetworkFolder,
 }
 
 enum Job {
@@ -325,9 +327,15 @@ fn coordinate(
         Ok(
             ExportOutcome::Exported(_)
             | ExportOutcome::NotPending
-            | ExportOutcome::DeferredForRecording
-            | ExportOutcome::DeferredDestination,
+            | ExportOutcome::DeferredForRecording,
         ) => None,
+        // Listed in the main window and Settings, with "Copy now": no balloon of its own.
+        Ok(ExportOutcome::DeferredDestination) => {
+            log(
+                "folder copy: the folder chosen when it was recorded can't be verified; it waits for you in Settings",
+            );
+            None
+        }
         Ok(ExportOutcome::Pending) => {
             log("not copied to the Videos folder: not enough space; it will be tried again");
             Some(Notice::LowSpace)
@@ -606,6 +614,12 @@ pub(crate) fn notify_uncertain(instance: Option<&str>) {
     notify(instance, Notice::Failed);
 }
 
+/// The recording's folder is on a network share: it stays in the library only.
+pub(crate) fn notify_network_folder(instance: Option<&str>) {
+    eprintln!("{}", mdcap_library::NETWORK_FOLDER_REFUSED);
+    notify(instance, Notice::NetworkFolder);
+}
+
 fn notify(instance: Option<&str>, notice: Notice) {
     use mdcap::args::Request;
     let _ = request(
@@ -613,6 +627,7 @@ fn notify(instance: Option<&str>, notice: Notice) {
         &match notice {
             Notice::LowSpace => Request::CompletionLowSpace,
             Notice::Failed => Request::CompletionFailed,
+            Notice::NetworkFolder => Request::CompletionNetworkFolder,
         },
     );
 }

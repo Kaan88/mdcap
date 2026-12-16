@@ -2580,7 +2580,12 @@ pub use completion::{
     has_export_receipts, mark_export_pending, note_thumbnail_failure, note_thumbnail_timeout,
     pending_completions, recording_in_progress, sweep_export_stages, thumbnail_needed,
 };
-pub use copy_destination::{CopyDestination, FolderIdentity};
+#[cfg(windows)]
+pub use copy_destination::copy_stuck_now;
+pub use copy_destination::{
+    CopyDestination, FolderIdentity, NETWORK_FOLDER_REFUSED, StuckCopy, StuckReason,
+    is_network_folder, stuck_copies,
+};
 #[cfg(windows)]
 pub mod in_use;
 #[cfg(windows)]

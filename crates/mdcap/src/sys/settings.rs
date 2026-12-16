@@ -18,7 +18,7 @@
 use std::{
     io,
     path::PathBuf,
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
@@ -194,9 +194,76 @@ impl SetReport {
 pub struct Profile {
     pub takeover: SetReport,
     pub startup: SetReport,
+    /// The capture keys' values as the pass read them, for the tray's "Take the Windows
+    /// screenshot keys…" box, so the message thread never reads the registry itself.
+    pub takeover_live: Vec<Result<takeover::Val, takeover::Unreadable>>,
+}
+
+/// Something in the Windows settings that the user has to look at: mdcap writes nothing
+/// there until they decide, or it could not finish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attention {
+    /// Values were changed outside mdcap.
+    Conflict(Which),
+    /// mdcap's record of what it wrote cannot be read.
+    Damaged(Which),
+    /// A change was started and is not finished.
+    Unfinished(Which),
+    /// The decision is off, but mdcap's values are still in place.
+    StillHeld(Which),
+}
+
+impl Attention {
+    /// The tray balloon. Clicking it opens Settings.
+    pub fn text(self) -> String {
+        match self {
+            Attention::Conflict(Which::Takeover) => "The Windows capture keys were changed \
+                 outside mdcap, so mdcap changed nothing. Click to open Settings and choose."
+                .into(),
+            Attention::Conflict(Which::Startup) => "Start at sign-in was changed outside \
+                 mdcap, so mdcap changed nothing. Click to open Settings and choose."
+                .into(),
+            Attention::Damaged(which) => format!(
+                "mdcap can't read its record of {}, so it changed nothing. Click to open \
+                 Settings.",
+                which.name()
+            ),
+            Attention::Unfinished(which) => format!(
+                "A change to {} isn't finished. Click to open Settings.",
+                which.name()
+            ),
+            Attention::StillHeld(Which::Takeover) => "Print Screen and Win+Shift+S are still \
+                 mdcap's though the takeover is off in Settings. Click to open Settings."
+                .into(),
+            Attention::StillHeld(Which::Startup) => "mdcap still starts at sign-in though \
+                 that's off in Settings. Click to open Settings."
+                .into(),
+        }
+    }
+}
+
+impl SetReport {
+    fn attention(&self, which: Which) -> Option<Attention> {
+        match &self.state {
+            Ok(State::Conflict(_)) => Some(Attention::Conflict(which)),
+            Ok(State::Damaged(_)) => Some(Attention::Damaged(which)),
+            Ok(State::Unfinished) => Some(Attention::Unfinished(which)),
+            Ok(State::On) if self.decision == Some(false) => Some(Attention::StillHeld(which)),
+            // Not verified yet: the worker tries again, and a pass that never comes back is
+            // reported by the resident (`Worker::stuck`).
+            Ok(State::On | State::Off) | Err(_) => None,
+        }
+    }
 }
 
 impl Profile {
+    /// What the user has to look at, the capture keys first.
+    pub fn attention(&self) -> Option<Attention> {
+        self.takeover
+            .attention(Which::Takeover)
+            .or_else(|| self.startup.attention(Which::Startup))
+    }
+
     /// Whether a later attempt may get further.
     fn unfinished(&self) -> bool {
         [&self.takeover, &self.startup]
@@ -290,6 +357,7 @@ pub fn reconcile_profile() -> Result<Profile, String> {
         Ok(Profile {
             takeover: follow(Which::Takeover, &loaded, false, false),
             startup: follow(Which::Startup, &loaded, false, false),
+            takeover_live: registry::current(),
         })
     })
 }
@@ -301,6 +369,7 @@ pub fn inspect_profile() -> Result<Profile, String> {
         Ok(Profile {
             takeover: follow(Which::Takeover, &loaded, false, true),
             startup: follow(Which::Startup, &loaded, false, true),
+            takeover_live: registry::current(),
         })
     })
 }
@@ -429,15 +498,65 @@ enum Job {
     },
 }
 
+/// What the worker runs: the registry and the settings file for the resident, something
+/// that can be made to hang or fail in tests.
+pub(super) struct Backend {
+    /// Once, first: give a new installation its default choices; a line for the log.
+    pub first_run: Box<dyn FnOnce() -> Option<String> + Send>,
+    /// An automatic pass ([`reconcile_profile`]).
+    pub reconcile: Box<dyn FnMut() -> Result<Profile, String> + Send>,
+    /// An explicit decision ([`decide`]) and, when asked, restarting Explorer after it.
+    #[allow(clippy::type_complexity)]
+    pub decide: Box<
+        dyn FnMut(Which, bool, bool) -> (Result<SetReport, String>, Option<Result<(), String>>)
+            + Send,
+    >,
+}
+
+impl Backend {
+    /// The real thing. `prior_state` is what the caller found of earlier use.
+    fn windows(prior_state: bool) -> Self {
+        Self {
+            first_run: Box::new(move || {
+                match Store::per_user()
+                    .and_then(|store| store.initialize_fresh_install(prior_state, None))
+                {
+                    Ok(true) => {
+                        Some("settings: new installation, the default choices were written".into())
+                    }
+                    Ok(false) => None,
+                    Err(error) => Some(format!("settings: first-run check: {error}")),
+                }
+            }),
+            reconcile: Box::new(reconcile_profile),
+            decide: Box::new(|which, enabled, restart_explorer| {
+                let result = decide(which, enabled);
+                let explorer = (restart_explorer
+                    && matches!(&result, Ok(report) if report.state.is_ok()))
+                .then(registry::restart_explorer);
+                (result, explorer)
+            }),
+        }
+    }
+}
+
+/// How long the worker may be in one call before the resident says Windows is not
+/// answering.
+pub const STUCK: Duration = Duration::from_secs(10);
+
 /// The thread that does everything in this module for the resident.
 ///
 /// The message thread sends jobs and reads reports; it never waits for the worker. A pass
 /// that could not finish (another process holds the mutex, a value could not be read, a
 /// step was interrupted) is kept and tried again with a growing pause, up to half a minute.
+/// A call that does not come back at all (a registry read that hangs) is seen by
+/// [`Worker::busy_for`]: jobs sent meanwhile stay queued and run once it returns.
 pub(super) struct Worker {
     jobs: mpsc::Sender<Job>,
     done: mpsc::Receiver<Done>,
     ready: Owned,
+    /// When the call under way started; `None` between calls.
+    busy: Arc<Mutex<Option<Instant>>>,
 }
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -448,15 +567,31 @@ impl Worker {
     /// new installation (`prior_state` is what the caller found of earlier use); then it
     /// makes a first pass.
     pub(super) fn start(prior_state: bool) -> io::Result<Self> {
+        Self::with(Backend::windows(prior_state))
+    }
+
+    pub(super) fn with(backend: Backend) -> io::Result<Self> {
+        let Backend {
+            first_run,
+            mut reconcile,
+            decide: mut decide_with,
+        } = backend;
         let (jobs, received) = mpsc::channel();
         let (send, done) = mpsc::channel();
         // SAFETY: an unnamed auto-reset event, owned here and by the worker's copy below.
         let ready =
             Owned(unsafe { CreateEventW(None, false, false, None) }.map_err(io::Error::other)?);
         let signal = ready.raw().0 as isize;
+        let busy = Arc::new(Mutex::new(None));
+        let clock = Arc::clone(&busy);
         std::thread::Builder::new()
             .name("windows-settings".into())
             .spawn(move || {
+                let set_busy = |on: bool| {
+                    *clock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = on.then(Instant::now);
+                };
                 let tell = |done: Done| {
                     let sent = send.send(done).is_ok();
                     // SAFETY: the event outlives the worker: the resident keeps it until the
@@ -466,18 +601,11 @@ impl Worker {
                     }
                     sent
                 };
-                match Store::per_user()
-                    .and_then(|store| store.initialize_fresh_install(prior_state, None))
-                {
-                    Ok(true) => {
-                        tell(Done::Note(
-                            "settings: new installation, the default choices were written".into(),
-                        ));
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        tell(Done::Note(format!("settings: first-run check: {error}")));
-                    }
+                set_busy(true);
+                let note = first_run();
+                set_busy(false);
+                if let Some(note) = note {
+                    tell(Done::Note(note));
                 }
                 let mut due = Some(Instant::now());
                 let mut pause = FIRST_RETRY;
@@ -501,10 +629,11 @@ impl Worker {
                             enabled,
                             restart_explorer,
                         }) => {
-                            let result = decide(which, enabled);
-                            let explorer = (restart_explorer
-                                && matches!(&result, Ok(report) if report.state.is_ok()))
-                            .then(registry::restart_explorer);
+                            set_busy(true);
+                            let (result, explorer) = decide_with(which, enabled, restart_explorer);
+                            // Not busy before the report: the message thread reads both
+                            // together.
+                            set_busy(false);
                             if !tell(Done::Decided {
                                 which,
                                 enabled,
@@ -524,7 +653,9 @@ impl Worker {
                         }
                         None => {}
                     }
-                    let result = reconcile_profile();
+                    set_busy(true);
+                    let result = reconcile();
+                    set_busy(false);
                     let again = result.as_ref().map_or(true, Profile::unfinished);
                     if !tell(Done::Profile(result)) {
                         return;
@@ -537,7 +668,12 @@ impl Worker {
                     };
                 }
             })?;
-        Ok(Self { jobs, done, ready })
+        Ok(Self {
+            jobs,
+            done,
+            ready,
+            busy,
+        })
     }
 
     /// Signalled when a report is waiting; for the resident's wait set.
@@ -564,6 +700,19 @@ impl Worker {
     /// The reports that have arrived, without waiting.
     pub(super) fn poll(&self) -> Vec<Done> {
         self.done.try_iter().collect()
+    }
+
+    /// How long the call under way has taken; `None` when the worker is not in one.
+    pub(super) fn busy_for(&self) -> Option<Duration> {
+        self.busy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .map(|since| since.elapsed())
+    }
+
+    /// Whether one call has been under way for [`STUCK`] or longer.
+    pub(super) fn stuck(&self) -> bool {
+        self.busy_for().is_some_and(|busy| busy >= STUCK)
     }
 }
 
@@ -619,6 +768,7 @@ mod tests {
         let settled = Profile {
             takeover: report(Some(true), Ok(State::On)),
             startup: report(None, Ok(State::Off)),
+            takeover_live: Vec::new(),
         };
         assert!(!settled.unfinished());
         for state in [Err("busy".into()), Ok(State::Unfinished)] {
@@ -634,6 +784,192 @@ mod tests {
             ..settled
         };
         assert!(!waiting.unfinished());
+    }
+
+    /// Medium 3: a state the user has to settle raises a notice; a verified one does not.
+    #[test]
+    fn a_state_only_the_user_can_settle_asks_for_attention() {
+        let quiet = Profile {
+            takeover: report(Some(true), Ok(State::On)),
+            startup: report(Some(false), Ok(State::Off)),
+            takeover_live: Vec::new(),
+        };
+        assert_eq!(quiet.attention(), None);
+        // Still being verified: the worker tries again, and a hang has its own notice.
+        let retrying = Profile {
+            takeover: report(Some(true), Err("busy".into())),
+            ..quiet.clone()
+        };
+        assert_eq!(retrying.attention(), None);
+        for (takeover, startup, wanted) in [
+            (
+                report(Some(true), Ok(State::Conflict(Vec::new()))),
+                quiet.startup.clone(),
+                Attention::Conflict(Which::Takeover),
+            ),
+            (
+                report(None, Ok(State::Damaged("journal".into()))),
+                quiet.startup.clone(),
+                Attention::Damaged(Which::Takeover),
+            ),
+            (
+                report(None, Ok(State::Unfinished)),
+                quiet.startup.clone(),
+                Attention::Unfinished(Which::Takeover),
+            ),
+            // Off in Settings while the journalled values (Print Screen 0) stay.
+            (
+                report(Some(false), Ok(State::On)),
+                quiet.startup.clone(),
+                Attention::StillHeld(Which::Takeover),
+            ),
+            (
+                quiet.takeover.clone(),
+                report(Some(true), Ok(State::Conflict(Vec::new()))),
+                Attention::Conflict(Which::Startup),
+            ),
+            (
+                quiet.takeover.clone(),
+                report(Some(false), Ok(State::On)),
+                Attention::StillHeld(Which::Startup),
+            ),
+        ] {
+            let profile = Profile {
+                takeover,
+                startup,
+                takeover_live: Vec::new(),
+            };
+            assert_eq!(profile.attention(), Some(wanted), "{profile:?}");
+            let text = wanted.text();
+            assert!(text.contains("Click to open Settings"), "{text}");
+            // A balloon takes 255 UTF-16 units at most.
+            assert!(text.encode_utf16().count() <= 255, "{text}");
+        }
+    }
+
+    fn settled() -> Profile {
+        Profile {
+            takeover: report(Some(true), Ok(State::On)),
+            startup: report(None, Ok(State::Off)),
+            takeover_live: Vec::new(),
+        }
+    }
+
+    fn next(worker: &Worker, within: Duration) -> Option<Done> {
+        let until = Instant::now() + within;
+        loop {
+            if let Ok(done) = worker.done.try_recv() {
+                return Some(done);
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// z.ai medium 1: a registry call that does not come back shows as busy, a decision sent
+    /// meanwhile stays queued, and it runs once the call returns.
+    #[test]
+    fn a_hung_call_is_seen_and_a_decision_waits_for_it() {
+        let (release, hold) = mpsc::channel::<()>();
+        let (decided, decisions) = mpsc::channel();
+        let mut first = true;
+        let worker = Worker::with(Backend {
+            first_run: Box::new(|| None),
+            reconcile: Box::new(move || {
+                if std::mem::take(&mut first) {
+                    let _ = hold.recv();
+                }
+                Ok(settled())
+            }),
+            decide: Box::new(move |which, enabled, restart| {
+                decided.send((which, enabled, restart)).unwrap();
+                (Ok(report(Some(enabled), Ok(State::On))), None)
+            }),
+        })
+        .unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while worker
+            .busy_for()
+            .is_none_or(|busy| busy < Duration::from_millis(50))
+        {
+            assert!(Instant::now() < until, "the worker never started its pass");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!worker.stuck(), "not stuck before {STUCK:?}");
+        assert!(worker.decide(Which::Takeover, true, false));
+        // Queued, not run, while the pass hangs.
+        assert!(next(&worker, Duration::from_millis(200)).is_none());
+        assert!(decisions.try_recv().is_err());
+        assert!(worker.busy_for().is_some());
+        release.send(()).unwrap();
+        assert!(matches!(
+            next(&worker, Duration::from_secs(5)),
+            Some(Done::Profile(Ok(_)))
+        ));
+        assert!(matches!(
+            next(&worker, Duration::from_secs(5)),
+            Some(Done::Decided {
+                which: Which::Takeover,
+                enabled: true,
+                result: Ok(_),
+                explorer: None,
+            })
+        ));
+        assert_eq!(
+            decisions.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (Which::Takeover, true, false)
+        );
+        // A decision is followed by a fresh pass.
+        assert!(matches!(
+            next(&worker, Duration::from_secs(5)),
+            Some(Done::Profile(Ok(_)))
+        ));
+        assert!(worker.busy_for().is_none());
+    }
+
+    /// A pass that failed is tried again after a pause; one that settled is not.
+    #[test]
+    fn a_failed_pass_is_tried_again_after_a_pause() {
+        let (calls, called) = mpsc::channel();
+        let mut count = 0;
+        let worker = Worker::with(Backend {
+            first_run: Box::new(|| Some("first".into())),
+            reconcile: Box::new(move || {
+                count += 1;
+                calls.send(Instant::now()).unwrap();
+                if count == 1 {
+                    Err("the registry could not be read".into())
+                } else {
+                    Ok(settled())
+                }
+            }),
+            decide: Box::new(|_, _, _| (Err("not used".into()), None)),
+        })
+        .unwrap();
+        assert!(matches!(
+            next(&worker, Duration::from_secs(5)),
+            Some(Done::Note(line)) if line == "first"
+        ));
+        assert!(matches!(
+            next(&worker, Duration::from_secs(5)),
+            Some(Done::Profile(Err(_)))
+        ));
+        assert!(matches!(
+            next(&worker, Duration::from_secs(5)),
+            Some(Done::Profile(Ok(_)))
+        ));
+        let first = called.recv().unwrap();
+        let second = called.recv().unwrap();
+        assert!(second - first >= FIRST_RETRY, "{:?}", second - first);
+        // Settled: no further pass until asked.
+        assert!(next(&worker, FIRST_RETRY * 2).is_none());
+        worker.request();
+        assert!(matches!(
+            next(&worker, Duration::from_secs(5)),
+            Some(Done::Profile(Ok(_)))
+        ));
     }
 
     #[test]

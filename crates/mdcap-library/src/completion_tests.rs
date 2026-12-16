@@ -1600,3 +1600,56 @@ fn a_real_clip_gets_a_real_frame_through_a_verbatim_library_path() {
     assert!(!f.dir.join(THUMBNAIL_TEMP).exists());
     assert_eq!(f.owed(), [(true, false)]);
 }
+
+/// Medium 4 and 5: a copy that no retry will make (no folder recorded by an earlier mdcap, or
+/// the folder chosen then is gone) is listed with why, and the user's "Copy now" to a folder
+/// decided now makes it.
+#[test]
+fn a_copy_no_retry_will_make_is_listed_and_can_be_made_to_a_folder_decided_now() {
+    let f = Fixture::new();
+    // The fixture's recording records no folder, as one made by an earlier mdcap.
+    assert_eq!(
+        crate::stuck_copies(&f.root).unwrap(),
+        [crate::StuckCopy {
+            id: f.id,
+            directory: f.dir.clone(),
+            reason: crate::StuckReason::NoDecision,
+        }]
+    );
+    // A verified decision is retried by itself, so it is not listed.
+    let decided = crate::CopyDestination::decide(f.dest.clone(), "{title}".into()).unwrap();
+    let meta = f.dir.join(crate::owned::META);
+    let mut text = fs::read_to_string(&meta).unwrap();
+    text.push_str(&decided.record());
+    fs::write(&meta, text).unwrap();
+    assert!(crate::stuck_copies(&f.root).unwrap().is_empty());
+    // The folder is removed: the copy waits for the user.
+    fs::remove_dir(&f.dest).unwrap();
+    let stuck = crate::stuck_copies(&f.root).unwrap();
+    assert!(
+        matches!(
+            &stuck[..],
+            [crate::StuckCopy { id, reason: crate::StuckReason::FolderChanged { folder, .. }, .. }]
+                if *id == f.id && *folder == f.dest
+        ),
+        "{stuck:?}"
+    );
+    // "Copy now" decides the current folder, taking its identity then, and copies there.
+    let now = crate::CopyDestination::decide(f.root.join("chosen now"), "{title}".into()).unwrap();
+    let outcome = export_recording(
+        &ExportLock::acquire(&f.root).unwrap(),
+        &f.root,
+        &f.dir,
+        f.id,
+        &now,
+        "clip",
+        &Space(PLENTY, true),
+    )
+    .unwrap();
+    assert!(
+        matches!(&outcome, ExportOutcome::Exported(path) if path.starts_with(f.root.join("chosen now"))),
+        "{outcome:?}"
+    );
+    assert!(!f.dest.exists(), "the old folder is not made again");
+    assert!(crate::stuck_copies(&f.root).unwrap().is_empty());
+}

@@ -834,6 +834,43 @@ pub(super) fn chosen(path: PathBuf) -> io::Result<(PathBuf, bool)> {
     Ok((path, replace))
 }
 
+/// Ask for a folder: the Settings page's "Choose folder" for copies that wait for the user.
+/// `None` when the dialog was dismissed or no file-system folder was picked.
+pub(super) fn choose_folder(parent: HWND, title: &str) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::{
+        Win32::UI::Shell::{
+            BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, ILFree, SHBrowseForFolderW,
+            SHGetPathFromIDListW,
+        },
+        core::PCWSTR,
+    };
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let mut name = [0u16; 260];
+    let info = BROWSEINFOW {
+        hwndOwner: parent,
+        pszDisplayName: PWSTR(name.as_mut_ptr()),
+        lpszTitle: PCWSTR(title.as_ptr()),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+        ..Default::default()
+    };
+    // SAFETY: the modal dialog runs on the UI thread (OLE is initialised there), with a live
+    // owner and buffers that outlive the call.
+    let picked = unsafe { SHBrowseForFolderW(&info) };
+    if picked.is_null() {
+        return None;
+    }
+    let mut path = [0u16; 260];
+    // SAFETY: `picked` came from the dialog above and is freed once, here.
+    let ok = unsafe { SHGetPathFromIDListW(picked, &mut path) }.as_bool();
+    unsafe { ILFree(Some(picked)) };
+    let len = path
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(path.len());
+    (ok && len > 0).then(|| PathBuf::from(std::ffi::OsString::from_wide(&path[..len])))
+}
+
 /// Ask where to export a recording, for the editor when no verified recording folder is
 /// known. `None` when the dialog was dismissed.
 pub(super) fn choose_export_path(parent: HWND, name: &str) -> io::Result<Option<PathBuf>> {

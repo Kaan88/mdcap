@@ -79,6 +79,9 @@ pub enum Request {
     CompletionLowSpace,
     /// A recording is safe in the library but something in its completion failed.
     CompletionFailed,
+    /// A recording is safe in the library; its folder is on a network share, which gets no
+    /// copies.
+    CompletionNetworkFolder,
     /// Let this process (a just-started editor) come to the front. The resident holds that
     /// right after the stop hotkey; the completion process that starts the editor does not.
     Foreground(u32),
@@ -129,6 +132,7 @@ impl Request {
             Request::Status(path) => format!("status\t{path}"),
             Request::CompletionLowSpace => String::from("completion-low-space"),
             Request::CompletionFailed => String::from("completion-failed"),
+            Request::CompletionNetworkFolder => String::from("completion-network-folder"),
             Request::Foreground(pid) => format!("foreground\t{pid}\t{version}"),
             Request::EditorReady(pid) => format!("editor-ready\t{pid}\t{version}"),
             Request::EditorAdmission => format!("editor-admission\t{version}"),
@@ -167,6 +171,7 @@ impl Request {
             ("status", Some(path)) if !path.is_empty() => Some(Request::Status(String::from(path))),
             ("completion-low-space", None) => Some(Request::CompletionLowSpace),
             ("completion-failed", None) => Some(Request::CompletionFailed),
+            ("completion-network-folder", None) => Some(Request::CompletionNetworkFolder),
             ("hotkey-status", _) => {
                 return versioned(1, &|f| Some(Request::HotkeyStatus(f[0].into())));
             }
@@ -434,6 +439,7 @@ mod tests {
             Request::Status(String::from("C:\\t\\s.txt")),
             Request::CompletionLowSpace,
             Request::CompletionFailed,
+            Request::CompletionNetworkFolder,
             Request::Foreground(4242),
             Request::EditorReady(4242),
             Request::EditorAdmission,

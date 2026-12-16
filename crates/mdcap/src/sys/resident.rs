@@ -71,7 +71,7 @@ use crate::args::Request;
 use crate::icon;
 use crate::keys::{self, Held, RowState};
 use crate::menu::{self, Command, Item, MenuState};
-use crate::recovery::{Balloon, Balloons};
+use crate::recovery::{Balloon, Balloons, Open};
 use crate::standby::{Action, ChildId, Event, Role, Shot, Standby};
 use crate::status::Status;
 use crate::take::{Effect, RecordAction, Take};
@@ -290,6 +290,12 @@ struct App {
     profile: Option<super::settings::Profile>,
     /// What was last logged about the Windows settings, so a retried pass is logged once.
     windows_said: String,
+    /// What in the Windows settings the user has to look at, as last reported; a balloon is
+    /// shown when it changes to something.
+    windows_attention: Option<super::settings::Attention>,
+    /// The worker has been in one call for [`super::settings::STUCK`]: Windows is not
+    /// answering.
+    windows_stuck: bool,
     /// Whether the Windows capture keys may be registered: the worker verified the takeover.
     capture_keys: bool,
     /// The answer to a tray command, shown once no other box is open.
@@ -457,6 +463,8 @@ impl Resident {
             windows,
             profile: None,
             windows_said: String::new(),
+            windows_attention: None,
+            windows_stuck: false,
             // A named or test resident changes nothing in Windows and holds its own keys.
             capture_keys: !profile_settings,
             decided: None,
@@ -740,6 +748,14 @@ impl App {
             self.standby.deadline(),
             self.settings_sub.deadline(),
             self.decided.is_some().then(now_ms),
+            self.windows
+                .as_ref()
+                .and_then(super::settings::Worker::busy_for)
+                .filter(|_| !self.windows_stuck)
+                .map(|busy| {
+                    let left = super::settings::STUCK.saturating_sub(busy).as_millis();
+                    now_ms().saturating_add(u64::try_from(left).unwrap_or(u64::MAX))
+                }),
             self.recording.take().deadline(),
             self.record_probe_at,
             waiting.then(|| now_ms().saturating_add(HEARTBEAT_MS)),
@@ -804,7 +820,9 @@ impl App {
                     } else {
                         self.capture_keys
                     };
+                    let attention = profile.attention();
                     self.profile = Some(profile);
+                    self.windows_attention_changed(attention);
                     if std::mem::replace(&mut self.capture_keys, holds) != holds {
                         self.register_all("settings");
                     }
@@ -826,6 +844,46 @@ impl App {
                 }
             }
         }
+        let stuck = self
+            .windows
+            .as_ref()
+            .is_some_and(super::settings::Worker::stuck);
+        if std::mem::replace(&mut self.windows_stuck, stuck) != stuck {
+            self.log.line(if stuck {
+                "Windows settings: Windows is not answering; changes wait until it does"
+            } else {
+                "Windows settings: Windows is answering again"
+            });
+            self.tray(false);
+        }
+    }
+
+    /// A Windows setting the user has to look at: one balloon each time it becomes
+    /// something new, and the tray's warning mark while it lasts.
+    fn windows_attention_changed(&mut self, attention: Option<super::settings::Attention>) {
+        if attention == self.windows_attention {
+            return;
+        }
+        self.windows_attention = attention;
+        if let Some(attention) = attention {
+            let text = attention.text();
+            self.log.line(&format!("Windows settings: {text}"));
+            self.queue_balloon(Balloon {
+                text,
+                warning: true,
+                open: Some(Open::Settings),
+            });
+        }
+        self.tray(false);
+    }
+
+    /// Whether the tray shows its warning mark.
+    fn warned(&self) -> bool {
+        keys::refused(&self.rows) > 0
+            || self.standby.warned()
+            || self.settings_warning
+            || self.windows_attention.is_some()
+            || self.windows_stuck
     }
 
     fn poll_settings(&mut self) {
@@ -922,7 +980,7 @@ impl App {
         if update.ready {
             self.recorder_events();
             if let Some(mut offer) = update.offer(self.recording.live_capture()) {
-                let open = offer.clips.first().map(|(id, _)| *id);
+                let open = offer.clips.first().map(|(id, _)| Open::Recovered(*id));
                 self.recovered = offer.clips;
                 if offer.warning {
                     let location = format!(" See {}.", self.log.path().display());
@@ -1293,8 +1351,7 @@ impl App {
     /// Add the tray icon (`add`, or when it is not there) or bring its picture and tooltip up to
     /// date.
     fn tray(&mut self, add: bool) {
-        let warning =
-            keys::refused(&self.rows) > 0 || self.standby.warned() || self.settings_warning;
+        let warning = self.warned();
         let tip = self.recording.tip().map(str::to_owned).unwrap_or_else(|| {
             keys::tooltip(&self.rows, self.paused, self.standby.word() == "stopped")
         });
@@ -1758,8 +1815,10 @@ impl App {
             // SAFETY: the confirmation ends the wait on our own window's timer.
             let _ = unsafe { KillTimer(Some(self.hwnd), HELD_BALLOON_TIMER) };
         } else if event == NIN_BALLOONUSERCLICK {
-            if let Some(id) = self.balloons.click() {
-                self.open_recovered(id);
+            match self.balloons.click() {
+                Some(Open::Recovered(id)) => self.open_recovered(id),
+                Some(Open::Settings) => self.start_role(Role::Settings),
+                None => {}
             }
             // A notice held back for the clicked balloon can be shown now.
             self.present_balloon();
@@ -1903,9 +1962,7 @@ impl App {
         Status {
             pid: std::process::id(),
             paused: self.paused,
-            warning: keys::refused(&self.rows) > 0
-                || self.standby.warned()
-                || self.settings_warning,
+            warning: self.warned(),
             rows: self
                 .rows
                 .iter()
@@ -2038,7 +2095,9 @@ fn on_request(hwnd: HWND, request: Request, stamp: u64) -> bool {
         | Request::EditorReady(_)
         | Request::EditorAdmission
         | Request::HotkeyStatus(_) => false, // Handled synchronously in WM_COPYDATA.
-        Request::CompletionLowSpace | Request::CompletionFailed => with_app(|app| {
+        Request::CompletionLowSpace
+        | Request::CompletionFailed
+        | Request::CompletionNetworkFolder => with_app(|app| {
             if let Some(text) = crate::recording::completion_text(&request) {
                 app.completion_notice(text);
             }
@@ -2351,7 +2410,17 @@ fn ask(hwnd: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
 
 /// The menu's "Take the Windows screenshot keys…": explain, and act only on Yes or No.
 fn take_keys(hwnd: HWND) {
-    let text = takeover::take_text(&super::registry::current());
+    // The values as the worker last read them: this thread never reads the registry.
+    let Some(now) = with_app(|a| a.profile.as_ref().map(|p| p.takeover_live.clone())).flatten()
+    else {
+        ask(
+            hwnd,
+            "The Windows settings are still being checked. Try again in a moment.",
+            MB_OK | MB_ICONINFORMATION,
+        );
+        return;
+    };
+    let text = takeover::take_text(&now);
     let answer = ask(
         hwnd,
         &text,
@@ -2377,6 +2446,19 @@ fn send_decision(hwnd: HWND, enabled: bool, restart: bool) {
             hwnd,
             "Not done: the Windows settings are not available in this mdcap.",
             MB_OK | MB_ICONWARNING,
+        );
+        return;
+    }
+    // The job stays queued behind the call that hangs and runs once it returns.
+    if with_app(|a| a.windows_stuck).unwrap_or(false) {
+        with_app(|a| {
+            a.log
+                .line("Windows settings: a decision waits for Windows to answer")
+        });
+        ask(
+            hwnd,
+            "Windows isn't answering. The change will be made once it does.",
+            MB_OK | MB_ICONINFORMATION,
         );
     }
 }
@@ -2886,6 +2968,8 @@ mod tests {
             windows: None,
             profile: None,
             windows_said: String::new(),
+            windows_attention: None,
+            windows_stuck: false,
             capture_keys: true,
             decided: None,
             next_hotkey: 1,

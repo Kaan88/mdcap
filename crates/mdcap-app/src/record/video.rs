@@ -587,7 +587,11 @@ impl Session {
                         Ok(destination) => destination,
                         Err(error) => {
                             crate::completion::log(&self.root, &format!("Folder copy: {error}"));
-                            crate::completion::notify_uncertain(instance.as_deref());
+                            if error == mdcap_library::NETWORK_FOLDER_REFUSED {
+                                crate::completion::notify_network_folder(instance.as_deref());
+                            } else {
+                                crate::completion::notify_uncertain(instance.as_deref());
+                            }
                             None
                         }
                     }

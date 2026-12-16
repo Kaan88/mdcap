@@ -59,7 +59,10 @@ pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-pub use settings::{Profile, SetReport, Which, apply as apply_windows_setting, inspect_profile};
+pub use settings::{
+    Profile, STUCK as WINDOWS_STUCK, SetReport, Which, apply as apply_windows_setting,
+    inspect_profile,
+};
 
 /// Whether this profile shows any trace of earlier mdcap use, looked for before this process
 /// creates anything. Only a profile with none gets the choices of a new installation

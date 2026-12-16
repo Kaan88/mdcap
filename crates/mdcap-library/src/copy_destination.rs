@@ -12,8 +12,124 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use mdcap_model::ids::CaptureId;
+
 /// A folder's volume serial number and its file id on that volume.
 pub type FolderIdentity = (u64, u128);
+
+/// Why a recording's folder can't be on a network share. Shown at capture time, in Settings
+/// and in the log.
+pub const NETWORK_FOLDER_REFUSED: &str =
+    "Network folders can't receive copies: mdcap can't verify that it's still the same folder.";
+
+/// Whether `folder` is on a network share: a UNC path (`\\server\share`,
+/// `\\?\UNC\server\share`), or a drive letter Windows reports as remote (a mapped drive).
+///
+/// The identity a recording's copy is checked against is the folder's file id on its volume,
+/// and a share does not promise one that stays the folder's: a server can hand the same id to
+/// another directory, or give the share a new one. So no recording's copy goes to a share.
+pub fn is_network_folder(folder: &Path) -> bool {
+    let Some(text) = folder.to_str() else {
+        return false;
+    };
+    let unc = |rest: &str| rest.len() >= 3 && !rest.starts_with(['\\', '/']);
+    if let Some(rest) = text
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| text.strip_prefix(r"\\?\unc\"))
+    {
+        return unc(rest);
+    }
+    // `\\?\C:\…` and `\\.\…` are local device paths, not shares.
+    if let Some(rest) = text.strip_prefix(r"\\").or_else(|| text.strip_prefix("//")) {
+        return !rest.starts_with(['?', '.']) && unc(rest);
+    }
+    let local = text.strip_prefix(r"\\?\").unwrap_or(text);
+    let mut chars = local.chars();
+    match (chars.next(), chars.next()) {
+        (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => remote_drive(letter),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn remote_drive(letter: char) -> bool {
+    use windows::{Win32::Storage::FileSystem::GetDriveTypeW, core::PCWSTR};
+    const DRIVE_REMOTE: u32 = 4;
+    let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated string that outlives the call.
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_REMOTE }
+}
+
+#[cfg(not(windows))]
+fn remote_drive(_: char) -> bool {
+    false
+}
+
+/// Why a recording's folder copy is owed and no automatic retry will make it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StuckReason {
+    /// Taken by an mdcap that did not record where its copy goes.
+    NoDecision,
+    /// The folder chosen when it was taken cannot be verified: it was removed or replaced,
+    /// or its drive is not there.
+    FolderChanged { folder: PathBuf, why: String },
+    /// The recorded decision cannot be read.
+    Unreadable(String),
+}
+
+impl StuckReason {
+    /// A few words for a list.
+    pub fn text(&self) -> String {
+        match self {
+            StuckReason::NoDecision => {
+                "made by an earlier mdcap that didn't record a folder".into()
+            }
+            StuckReason::FolderChanged { folder, .. } => format!(
+                "{} is missing or isn't the folder chosen then",
+                folder.display()
+            ),
+            StuckReason::Unreadable(why) => format!("its copy settings can't be read ({why})"),
+        }
+    }
+}
+
+/// A recording whose folder copy is owed and waits for the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StuckCopy {
+    pub id: CaptureId,
+    pub directory: PathBuf,
+    pub reason: StuckReason,
+}
+
+/// The finished recordings whose folder copy is owed and that no automatic retry will copy:
+/// the folder chosen when each was taken is gone or was never recorded. Copies that wait for
+/// space or for a recording to end are left out; they are made by themselves.
+pub fn stuck_copies(root: &Path) -> io::Result<Vec<StuckCopy>> {
+    let mut stuck = Vec::new();
+    for pending in crate::pending_completions(root)? {
+        if !pending.export {
+            continue;
+        }
+        let reason = match CopyDestination::read(&pending.directory) {
+            Ok(None) => StuckReason::NoDecision,
+            Ok(Some(destination)) => match destination.verify() {
+                Ok(()) => continue,
+                Err(error) => StuckReason::FolderChanged {
+                    folder: destination.folder.clone(),
+                    why: error.to_string(),
+                },
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => StuckReason::Unreadable(error.to_string()),
+        };
+        stuck.push(StuckCopy {
+            id: pending.id,
+            directory: pending.directory,
+            reason,
+        });
+    }
+    Ok(stuck)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CopyDestination {
@@ -32,6 +148,12 @@ impl CopyDestination {
     /// folder-copy folder is created for a capture that is published later.
     pub fn decide(folder: PathBuf, template: String) -> io::Result<Self> {
         Self::check(&folder, &template)?;
+        if is_network_folder(&folder) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                NETWORK_FOLDER_REFUSED,
+            ));
+        }
         std::fs::create_dir_all(&folder)?;
         let identity = crate::completion::folder_identity(&folder)?;
         Ok(Self {
@@ -130,6 +252,41 @@ impl CopyDestination {
     }
 }
 
+/// The user's "Copy now" for a copy no retry will make: the folder is decided now (the
+/// current settings' folder, or one the user just chose), its identity taken now, and the
+/// recording copied there. Nothing else calls this: such a copy is made only when asked.
+#[cfg(windows)]
+pub fn copy_stuck_now(
+    root: &Path,
+    stuck: &StuckCopy,
+    folder: PathBuf,
+    template: String,
+) -> io::Result<crate::ExportOutcome> {
+    let destination = CopyDestination::decide(folder, template)?;
+    let lock = crate::ExportLock::acquire(root)?;
+    let capture = crate::capture_by_id(root, stuck.id)?
+        .ok_or_else(|| io::Error::other("Recording missing from the journal"))?;
+    let stem = crate::recording_export_stem_with_template(&capture, &destination.template)?;
+    let outcome = crate::export_recording(
+        &lock,
+        root,
+        &stuck.directory,
+        stuck.id,
+        &destination,
+        &stem,
+        &crate::SystemFreeSpace,
+    )?;
+    crate::completion_log(
+        root,
+        &format!(
+            "{}: copied when asked to {}: {outcome:?}",
+            stuck.id,
+            destination.folder.display()
+        ),
+    );
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +299,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn a_share_is_a_network_folder_and_a_local_path_is_not() {
+        for (path, network) in [
+            (r"\\server\share\Videos", true),
+            (r"\\server\share", true),
+            ("//server/share", true),
+            (r"\\?\UNC\server\share\Videos", true),
+            (r"\\?\C:\Users\me\Videos", false),
+            (r"\\.\pipe\x", false),
+            (r"\\\\x", false),
+            ("relative", false),
+        ] {
+            assert_eq!(is_network_folder(Path::new(path)), network, "{path}");
+        }
+    }
+
+    // A UNC path is absolute only on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn a_recording_is_never_given_a_network_folder() {
+        let error = CopyDestination::decide(PathBuf::from(r"\\server\share\out"), "{title}".into())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(error.to_string(), NETWORK_FOLDER_REFUSED);
     }
 
     #[test]
