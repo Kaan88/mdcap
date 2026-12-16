@@ -92,7 +92,7 @@ impl LiveAim {
             }
             View::Live => {
                 if let Some(service) = &self.service {
-                    self.view = View::Freezing(service.sample(displays.to_vec()));
+                    self.view = View::Freezing(service.sample_to_freeze(displays.to_vec()));
                 }
             }
             View::Freezing(_) => self.view = View::Live,
@@ -195,6 +195,13 @@ impl LiveAim {
         Err(error)
     }
 
+    /// The sample frozen on `Tab` when that is the picture on screen.
+    pub(super) fn refrozen(&self) -> Option<&LiveSample> {
+        match &self.view {
+            View::Refrozen(sample) => Some(sample),
+            _ => None,
+        }
+    }
     pub(super) fn pick(&self, pieces: &[Rect], window: bool, displays: &[Rect]) -> PickedPicture {
         if pieces.is_empty() {
             return PickedPicture::Key;
@@ -252,7 +259,21 @@ pub(super) fn picture(
                 .iter()
                 .find(|w| w.identity == identity)
                 .ok_or("The selected window was no longer visible in the live frame")?;
-            (window.rect, window.rounded)
+            // A maximised window is outlined cut to its monitor; the picture is cut alike.
+            match frames
+                .stacking
+                .as_ref()
+                .and_then(|stacking| stacking.clip_of(identity))
+            {
+                Some(monitor) => (
+                    window
+                        .rect
+                        .intersect(monitor)
+                        .ok_or("The selected window is off its monitor in the live frame")?,
+                    None,
+                ),
+                None => (window.rect, window.rounded),
+            }
         }
         None => (rect, None),
     };
@@ -332,6 +353,7 @@ mod tests {
         let frame = Arc::new(LiveSample {
             frames: Vec::new(),
             windows: Vec::new(),
+            stacking: None,
         });
         live.view = View::Refrozen(Arc::clone(&frame));
         assert!(!live.accepts_key_preview());
@@ -363,6 +385,7 @@ mod tests {
                 rounded: Some(rounded),
                 pass_through: None,
             }],
+            stacking: None,
         });
         let result = picture(
             PickedPicture::Refrozen(Arc::clone(&sample)),
@@ -388,6 +411,47 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_maximised_window_is_taken_cut_to_its_monitor_as_it_was_outlined() {
+        let left = Rect::new(0, 0, 30, 30);
+        let right = Rect::new(30, 0, 30, 30);
+        // Maximised on the left monitor: its frame overhangs onto the right one.
+        let zoomed = mdcap_capture::Window {
+            identity: (12, 15),
+            rect: Rect::new(0, 0, 34, 30),
+            rounded: None,
+            pass_through: None,
+        };
+        let frame = |bounds: Rect| LiveFrame {
+            hdr: false,
+            bounds,
+            bgra: vec![128; 30 * 30 * 4],
+            rgba: vec![0; 30 * 30 * 4],
+            white: 1.0,
+        };
+        let sample = Arc::new(LiveSample {
+            frames: vec![frame(left), frame(right)],
+            windows: vec![zoomed.clone()],
+            stacking: Some(mdcap_capture::elements::test_support::stacking_maximised(
+                std::slice::from_ref(&zoomed),
+                left,
+                &[left, right],
+            )),
+        });
+        let result = picture(
+            PickedPicture::Refrozen(sample),
+            left,
+            &[left, right],
+            Instant::now(),
+            Some(zoomed.identity),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.rect, left);
+        assert_eq!(result.picture.image.width, 30);
     }
 
     #[test]
