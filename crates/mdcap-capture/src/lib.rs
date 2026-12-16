@@ -5,6 +5,7 @@
 
 mod clipboard;
 mod desktop;
+pub mod elements;
 mod flip;
 mod gdi_bench;
 mod gpu;
@@ -19,7 +20,7 @@ mod warm;
 pub use clipboard::{ClipboardError, clipboard_files, publish_clipboard};
 pub use desktop::{
     BackgroundThread, Capture, Clock, Cursor, Display, FrozenPixels, Metadata, Snapshot, Source,
-    Window, display_bounds, displays, foreground, foreground_source, pointer_position,
+    Stacking, Window, display_bounds, displays, foreground, foreground_source, pointer_position,
     process_usage, recording_display_mode, recording_monitor_id, recording_region_owner,
     recording_window_bounds, window_process_created,
 };
@@ -42,7 +43,7 @@ pub use mdcap_recorder_ipc::{
 pub use overlay::{
     EarlyKeys, Event, HINT_COUNTDOWN, HINT_POINTER, HINT_RATE, HINT_SOUND, HiddenSurfaces, Key,
     Modifiers, Notice, Overlay, PreviewLayer, Raster, Shown, Tile, Wake, Witness, activation_count,
-    close_requested, drag_file, next_event, work_area,
+    close_requested, drag_file, input_tick, next_event, tick_now, work_area,
 };
 pub use rebuild::{Counts, Distortion, Rebuilt, TileHashes, rebuild, tile_hashes};
 pub use warm::{KeyFrame, KeyFrameError, Unproven, Warm, fp16_fixture};

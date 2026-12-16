@@ -150,7 +150,7 @@ function ConvertTo-ProductAbsolute([int]$X, [int]$Y, [int[]]$Virtual) {
 
 function Get-ProductMoveStep([int]$X, [int]$Y, [int[]]$Virtual) {
     $at = ConvertTo-ProductAbsolute $X $Y $Virtual
-    New-ProductStep 'move' @{ X = $at.X; Y = $at.Y }
+    New-ProductStep 'move' @{ X = $at.X; Y = $at.Y; SX = $X; SY = $Y }
 }
 
 # A click: check, move, settle, press, release. Button 0 is left, 1 is right. The check
@@ -367,7 +367,21 @@ function Invoke-ProductInputStep($One) {
     switch ($One.Kind) {
         'key' { [LiveBatchInput]::Key($One.Vk, $One.Up) }
         'keydown' { [LiveBatchInput]::KeyDown($One.Vk, $One.Expect) }
-        'move' { [LiveBatchInput]::Move($One.X, $One.Y) }
+        'move' {
+            $before = [LiveBatchDesktop]::Cursor()
+            [LiveBatchInput]::Move($One.X, $One.Y)
+            $after = [LiveBatchDesktop]::Cursor()
+            if (($after.X -ne $before.X -or $after.Y -ne $before.Y) -and
+                $after.X -eq $One.SX -and $after.Y -eq $One.SY) {
+                $state = Get-Variable -Name journalState -ValueOnly -ErrorAction SilentlyContinue
+                if ($state) {
+                    $prior = $state.CursorMove
+                    $origin = if ($prior -and $before.X -eq $prior.LastX -and $before.Y -eq $prior.LastY) { $prior } else { $before }
+                    $state.CursorMove = [pscustomobject]@{ X = $origin.X; Y = $origin.Y; LastX = $after.X; LastY = $after.Y }
+                    Write-BatchJournal $run $state
+                }
+            }
+        }
         'check' { [LiveBatchInput]::Check($One.SX, $One.SY, $One.Expect) }
         'press' { [LiveBatchInput]::Press($One.Button, $One.SX, $One.SY, $One.Expect) }
         'button' {
