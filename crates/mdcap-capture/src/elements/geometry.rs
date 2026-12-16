@@ -250,7 +250,9 @@ impl FreezeGeometry {
         match self.shown.get(window) {
             Some(Some(pieces)) => pieces.iter().any(|piece| piece.contains(at)),
             // Not known: the window list decides.
-            _ => true,
+            Some(None) => true,
+            // No such window in this freeze.
+            None => false,
         }
     }
 
