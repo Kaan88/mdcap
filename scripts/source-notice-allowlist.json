@@ -287,8 +287,15 @@
     "lines": [
       "icu_properties@2.4.0|src/unicodeset_parse/parse.rs|(c) else {",
       "mdshared-text@0.1.0|testdata/fonts/gen.py|(c) in \"ABx\":",
+      "mdshared-ui@0.1.0|src/controls/stackbar.rs|(c) if list.is_empty() => c.to_string(),",
       "mdshared-ui@0.1.0|src/datepicker.rs|(c) if c.is_ascii_digit() => {",
       "mdshared-ui@0.1.0|src/dropdown.rs|(c) if !mods.ctrl && !mods.alt && !mods.control => {",
+      "mdshared-ui@0.1.0|src/menu_strip.rs|(c) if mods.alt && plain && !mods.shift => match self.title_for(*c) {",
+      "mdshared-ui@0.1.0|src/menu_strip.rs|(c) if mods.alt && plain => match self.title_for(*c) {",
+      "mdshared-ui@0.1.0|src/menu_strip.rs|(c) if plain => match self.title_for(*c) {",
+      "mdshared-ui@0.1.0|src/richtext/block/compose.rs|(c) if c.plen > 0 && (c.start..=c.replace.end).contains(&caret.offset) => Caret {",
+      "mdshared-ui@0.1.0|src/search_tests.rs|(c) if !self.dis[c] => self.acts[c],",
+      "mdshared-ui@0.1.0|src/search_tests.rs|(c) if self.dis[c] || self.acts[c] == 0 => Outcome::Taken,",
       "mdshared-ui@0.1.0|src/seltext.rs|(c) else {",
       "mdshared-ui@0.1.0|src/seltext.rs|(c) if is_break(c) => &piece[..piece.len() - c.len_utf8()],",
       "mdshared-ui@0.1.0|src/settings.rs|(c) else {",
@@ -299,7 +306,8 @@
       "mdshared-ui@0.1.0|src/textarea/layout.rs|(c) if c >= old.end => Some(c - old.len() + new),",
       "mdshared-ui@0.1.0|src/textarea/layout.rs|(c) if c >= old.start => None,",
       "rav1d@1.1.0|src/thread_task.rs|(c) as c_int;",
-      "read-fonts@0.41.0|src/tables/name.rs|(c) as u32"
+      "read-fonts@0.41.0|src/tables/name.rs|(c) as u32",
+      "unicode-normalization@0.1.26|scripts/unicode.py|(c) or self.canon_fully_decomp[c]"
     ]
   },
   {
