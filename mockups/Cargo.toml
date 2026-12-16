@@ -8,9 +8,9 @@ publish = false
 # Nothing here opens a window or takes input: `cargo run` writes PNGs under `out/`.
 
 [dependencies]
-# The toolkit, pinned to one commit of main (2026-12-04), as every application pins it.
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "dc78d37ae378ccb4079315b2b2731093a3ace912" }
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "dc78d37ae378ccb4079315b2b2731093a3ace912" }
+# The toolkit, pinned to one commit of main (2026-12-16), as every application pins it.
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1e060a6a6628e37201f7759f872ef1187f1c3d88" }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1e060a6a6628e37201f7759f872ef1187f1c3d88" }
 
 # The painter is software: unoptimised it is slow on a 3440 px wide picture.
 [profile.dev]

@@ -2101,7 +2101,7 @@ dependencies = [
 [[package]]
 name = "mdshared-app"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=dc78d37ae378ccb4079315b2b2731093a3ace912#dc78d37ae378ccb4079315b2b2731093a3ace912"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1e060a6a6628e37201f7759f872ef1187f1c3d88#1e060a6a6628e37201f7759f872ef1187f1c3d88"
 dependencies = [
  "libc",
  "notify",
@@ -2111,7 +2111,7 @@ dependencies = [
 [[package]]
 name = "mdshared-text"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=dc78d37ae378ccb4079315b2b2731093a3ace912#dc78d37ae378ccb4079315b2b2731093a3ace912"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1e060a6a6628e37201f7759f872ef1187f1c3d88#1e060a6a6628e37201f7759f872ef1187f1c3d88"
 dependencies = [
  "parley",
  "png",
@@ -2125,18 +2125,22 @@ dependencies = [
 [[package]]
 name = "mdshared-ui"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=dc78d37ae378ccb4079315b2b2731093a3ace912#dc78d37ae378ccb4079315b2b2731093a3ace912"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1e060a6a6628e37201f7759f872ef1187f1c3d88#1e060a6a6628e37201f7759f872ef1187f1c3d88"
 dependencies = [
  "arboard",
+ "block2 0.6.2",
+ "icu_properties",
  "mdshared-app",
  "mdshared-text",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "parley",
  "rfd",
  "rustix 1.1.6",
  "softbuffer",
+ "unicode-normalization",
  "unicode-segmentation",
  "wayland-backend",
  "wayland-client",
@@ -2541,6 +2545,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
  "dispatch2",
  "objc2 0.6.5",
 ]

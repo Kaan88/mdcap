@@ -1,0 +1,24 @@
+name: Regenerate notices (temporary)
+
+# Temporary: writes THIRD-PARTY-NOTICES.txt from the locked dependencies on Windows, where the
+# script's paths work, and keeps it as an artifact. Removed once the file is committed.
+on:
+  push:
+    branches: ['ui-redesign']
+
+jobs:
+  notices:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo fetch --locked
+      - shell: pwsh
+        env:
+          CARGO_TERM_COLOR: never
+        run: ./scripts/third-party-notices.ps1
+      - run: git diff --stat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notices
+          path: THIRD-PARTY-NOTICES.txt
