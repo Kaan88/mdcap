@@ -18,7 +18,7 @@ Each runs Windows CI once it carries `.github/workflows/ci.yml` and `.github/ci/
 
 | # | Step | Where | Size | Done when |
 |---|---|---|---|---|
-| 1.1 | **PR #1, toolkit suggestions.** Cherry-pick 1e4bc7b and 95af701 onto `main` (one new file, `docs/toolkit-suggestions-2026-12.md`), then close #1. The branch is 506 commits behind, so a merge is the wrong tool. | CI | S | The file is on `main`; #1 closed |
+| 1.1 | **PR #1, toolkit suggestions.** Cherry-pick 1e4bc7b and 95af701 onto `main` (one new file, `docs/toolkit-suggestions-2026-12.md`), then close #1. The branch is 506 commits behind, so a merge is the wrong tool. | CI | S | The file is on `main`; #1 closed. **Done 2026-12-16**, with a status note at the top of the file |
 | 1.2 | **PR #31, element detection.** Done: merged into `main` on 2026-12-16 (f2b7a77) with further fixes after 6ca65f2. | | | |
 | 1.3 | **Element detection hand checks.** The five new boxes under "Element detection hand checks" in `live-batch.md`: the laptop fixture `live_own_window_control_rectangles` at the merged commit, first-frame timing before and after the merge, outline rates over five real apps, Start menu and notification centre, live mode on a second monitor. | PC | S (owner: about 45 min) | Boxes ticked or marked REVIEW |
 | 1.5 | **PR #29, settings page: fix the review findings at e5702ae.** ChatGPT Pro: 2 high (Clean now can delete a capture open in the editor; the restore journal keeps every old expected value), 4 medium (takeover conflict gives no warning; owed exports from before the branch never finish or report; a deferred destination is silent; only the screenshot writer tested against the cleaner), 1 to verify (Explorer may normalise `DisabledHotkeys`). z.ai: 2 medium (a hung Windows-settings pass gives no sign and tray clicks queue silently; recording writer names missing from the owned-file list), 3 low (registry read on the tray thread; a draft made before the file existed; tests that must fail with the wiring reverted). The decided limitations stay as decided. | CI | L | Both comments answered item by item; second review finds no medium |
@@ -50,8 +50,8 @@ element detection boxes are item 1.3; the rest, grouped so they can be done in s
 
 | # | Target | How | Where | Size |
 |---|---|---|---|---|
-| 4.1 | Executables under 6 MB together | Add a step to CI that builds release and records the size of `mdcap.exe` and `mdcap-app.exe`; fail above the target once the number is known | CI | S |
-| 4.2 | Ten idle minutes at zero processor time | A script that starts the resident and standby child and samples their processor time for ten minutes. The no-GPU standby can run on CI; the warm standby (held device) needs the PC | CI + PC | S |
+| 4.1 | Executables under 6 MB together | Add a step to CI that builds release and records the size of `mdcap.exe` and `mdcap-app.exe`; fail above the target once the number is known. **CI part done 2026-12-16**: the budgets job in [ci.md](ci.md) measures 24.48 MB together, with the encoders; the target leaves them out, so it sets no limit until the size without them is known | CI | S |
+| 4.2 | Ten idle minutes at zero processor time | A script that starts the resident and standby child and samples their processor time for ten minutes. The no-GPU standby can run on CI; the warm standby (held device) needs the PC. **CI part done 2026-12-16**: resident 0 ms, no-GPU standby child 15.6 ms (one clock tick) over ten minutes; the warm standby is left for the PC | CI + PC | S |
 | 4.3 | Start at sign-in to hotkeys live under 300 ms | Log a timestamp at first successful `RegisterHotKey` against the session's sign-in time; owner signs in three times | PC | S |
 | 4.4 | Selection released to clipboard filled, 100 ms for a 3440 x 1440 PNG | Timing in the existing first-frame profile | PC | S |
 | 4.5 | Muxer output in real players | The FFprobe tests already run on CI; the open part is playing the matrix in Windows Media Player, Edge and VLC | PC | S (owner: 20 min) |
@@ -66,12 +66,9 @@ element detection boxes are item 1.3; the rest, grouped so they can be done in s
 
 ## 6. Flaky tests (CI)
 
-Four are listed in [ci.md](ci.md): two pipeline start tests (the late-first-picture one and
-`h264_opens_its_gate_at_once`, which fail at the same sample-time check, so start there),
-`quiesce_drains_the_encoder_after_stop_fails`, and a discard test in `record_tests.rs`. For each: rerun it in a loop on CI to get a failure
-rate, find the timing it depends on, and fix the test or the code. Remove it from the list once
-fifty runs pass. Size M for all four. This makes every later CI result in this plan easier to
-trust, so it can run beside 1.1.
+**Done 2026-12-16.** Each had a cause and is fixed, one of them in the pacer itself; fifty runs
+of the `mdcap-app` suite on the runner went from 42 failures across five tests on `main` to none.
+Causes, fixes and the counts are in [ci.md](ci.md) under "Flaky tests, fixed on 2026-12-16".
 
 ## 7. Decisions only the owner can make
 
