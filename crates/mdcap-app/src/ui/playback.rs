@@ -498,14 +498,29 @@ fn serve(
 }
 
 /// On a refresh, only the newest due picture is useful.
+#[cfg(test)]
 pub(super) fn latest_due<T>(
     queue: &mut std::collections::VecDeque<T>,
     wanted: i64,
     pts: impl Fn(&T) -> i64,
 ) -> Option<T> {
+    latest_kept_due(queue, wanted, pts, |_| true)
+}
+
+/// The newest due picture that `keep` accepts: a picture in a cut piece that comes due with
+/// the last one before the cut does not take its place.
+pub(super) fn latest_kept_due<T>(
+    queue: &mut std::collections::VecDeque<T>,
+    wanted: i64,
+    pts: impl Fn(&T) -> i64,
+    keep: impl Fn(i64) -> bool,
+) -> Option<T> {
     let mut latest = None;
     while queue.front().is_some_and(|frame| pts(frame) <= wanted) {
-        latest = queue.pop_front();
+        let frame = queue.pop_front();
+        if frame.as_ref().is_some_and(|frame| keep(pts(frame))) {
+            latest = frame;
+        }
     }
     latest
 }
@@ -1068,6 +1083,17 @@ impl<'a> Preview<'a> {
 mod tests {
     use super::*;
     use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn the_last_kept_picture_is_shown_when_cut_pictures_come_due_with_it() {
+        let mut queue: std::collections::VecDeque<i64> = [10, 20, 30, 40, 50].into();
+        // 30 and 40 are cut; 20 is the last picture before the cut.
+        let kept = |pts: i64| !(25..45).contains(&pts);
+        assert_eq!(latest_kept_due(&mut queue, 42, |p| *p, kept), Some(20));
+        assert_eq!(queue, [50]);
+        assert_eq!(latest_kept_due(&mut queue, 49, |p| *p, kept), None);
+        assert_eq!(latest_due(&mut queue, 50, |p| *p), Some(50));
+    }
 
     #[test]
     fn dropping_a_video_worker_cancels_without_waiting_for_the_driver() {

@@ -10,12 +10,18 @@ fn live_batch_editor_child() {
     let instance = std::env::var("MDCAP_EDITOR_INSTANCE").unwrap();
     let id = CaptureId::parse(&std::env::var("MDCAP_EDITOR_ID").unwrap()).unwrap();
     let launched = editor_with(&root, id, Some(&instance), &app, || {
-        std::fs::write(marker.with_extension("waiting"), "resident registered the deferred editor").unwrap();
-    }).unwrap();
+        std::fs::write(
+            marker.with_extension("waiting"),
+            "resident registered the deferred editor",
+        )
+        .unwrap();
+    })
+    .unwrap();
     std::fs::write(
         marker.with_extension("result"),
         launched.map_or_else(|| "suppressed".into(), |pid| pid.to_string()),
-    ).unwrap();
+    )
+    .unwrap();
 }
 
 fn words(line: &[&str]) -> Vec<OsString> {
@@ -27,19 +33,40 @@ fn instance_requires_one_valid_value() {
     for args in [
         words(&["--library", "lib", "--retry", "--instance"]),
         words(&["--library", "lib", "--retry", "--instance", ""]),
-        words(&["--library", "lib", "--retry", "--instance", "one", "--instance", "two"]),
-    ] { assert!(parse(args).is_err()); }
+        words(&[
+            "--library",
+            "lib",
+            "--retry",
+            "--instance",
+            "one",
+            "--instance",
+            "two",
+        ]),
+    ] {
+        assert!(parse(args).is_err());
+    }
 }
 
 #[test]
 fn only_an_explicit_busy_answer_defers_the_editor() {
-    for answer in [None, Some(0), Some(1), Some(99)] { assert!(!editor_is_busy(answer)); }
+    for answer in [None, Some(0), Some(1), Some(99)] {
+        assert!(!editor_is_busy(answer));
+    }
     assert!(editor_is_busy(Some(2)));
     for answer in [None, Some(0)] {
-        assert_eq!(wait_for_editor(|| answer, || panic!("legacy tray must not wait")).unwrap(), Some(false));
+        assert_eq!(
+            wait_for_editor(|| answer, || panic!("legacy tray must not wait")).unwrap(),
+            Some(false)
+        );
     }
-    assert_eq!(wait_for_editor(|| Some(2), || Ok(Some(false))).unwrap(), None);
-    assert_eq!(wait_for_editor(|| Some(2), || Ok(None)).unwrap(), Some(true));
+    assert_eq!(
+        wait_for_editor(|| Some(2), || Ok(Some(false))).unwrap(),
+        None
+    );
+    assert_eq!(
+        wait_for_editor(|| Some(2), || Ok(None)).unwrap(),
+        Some(true)
+    );
 }
 #[test]
 fn newer_finished_recording_supersedes_only_an_older_editor() {

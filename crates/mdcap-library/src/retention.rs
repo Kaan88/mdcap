@@ -134,8 +134,18 @@ const WORKER_FILE: &str = "retention-worker.lock";
 
 const INTENT_HEAD: &str = "mdcap-retention-intent 1";
 const CLOCK_HEAD: &str = "mdcap-retention-clock 2";
-const STATUS_HEAD: &str = "mdcap-retention-status 2";
+const STATUS_HEAD: &str = "mdcap-retention-status 3";
+/// The first version, without the held captures, the clock mark or the deferrals. A library
+/// keeps the last status it was given, so this one is still read.
 const STATUS_HEAD_1: &str = "mdcap-retention-status 1";
+/// The second version (0.3.0 and 0.4.0): the first, then the held captures. Still read.
+const STATUS_HEAD_2: &str = "mdcap-retention-status 2";
+/// The most held captures the status names one by one; it counts all of them.
+const MAX_HELD_LISTED: usize = 1000;
+
+/// Why a capture is held for an annotation file that a drawing save left: the editor's
+/// staging slot is in use, or the overlay's objects wait for their selection record.
+pub const INTERRUPTED_SAVE: &str = "interrupted drawing save";
 
 const ALL: u32 = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0;
 const NO_FOLLOW: u32 = FILE_FLAG_OPEN_REPARSE_POINT.0;
@@ -179,6 +189,20 @@ pub enum Outcome {
     Uncertain,
 }
 
+/// A capture cleanup keeps for good until something settles it, and the file that keeps it.
+///
+/// Nothing expires it: cleanup never deletes a file it cannot prove mdcap wrote, and an
+/// annotation file no record commits may be the only copy of a drawing. Settings lists these
+/// so that the user can open the capture (which settles a committed save) or delete it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub id: CaptureId,
+    /// The file in the capture's folder that holds it.
+    pub file: String,
+    /// Why, in words for the user: [`INTERRUPTED_SAVE`].
+    pub reason: String,
+}
+
 /// What one pass did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
@@ -192,6 +216,8 @@ pub struct Report {
     pub kept: Vec<String>,
     /// How many captures were kept for a reason in `kept`.
     pub skipped: usize,
+    /// Every capture held by an interrupted drawing save.
+    pub held: Vec<Held>,
     /// How many captures cleanup cannot manage because their folder is not provably theirs.
     /// Their bytes are not part of the size the limit applies to.
     pub unmanaged: usize,
@@ -337,7 +363,8 @@ fn run(root: &Path, limits: Limits, control: &Control<'_>) -> Report {
     };
     report.outcome = outcome;
     report.stopped = why;
-    // What the pass found is kept for the user interface.
+    // What the pass found is kept for the user interface. A pass that made way for
+    // foreground work does nothing more, and leaves the last status as it is.
     if report.examined && outcome != Outcome::Foreground {
         let status = Status::of(&report, control.env.now_ms);
         let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
@@ -872,6 +899,10 @@ pub struct Status {
     pub deferred: u64,
     /// When the first of those was, in milliseconds since the Unix epoch; zero for none.
     pub deferred_since_ms: u64,
+    /// How many captures an interrupted drawing save holds.
+    pub held: u64,
+    /// Those captures, the first [`MAX_HELD_LISTED`] of them, with the file that holds each.
+    pub held_captures: Vec<Held>,
 }
 
 impl Status {
@@ -896,10 +927,35 @@ impl Status {
             clock: report.outcome == Outcome::Uncertain && reason.contains(CONFIRM_HINT),
             deferred: 0,
             deferred_since_ms: 0,
+            held: report.held.len() as u64,
+            held_captures: report.held.iter().take(MAX_HELD_LISTED).cloned().collect(),
         }
     }
 
     fn encode(&self) -> String {
+        let mut text = self.encode_as(STATUS_HEAD);
+        text.push_str(&format!(
+            "clock={}\ndeferred={}\ndeferred_since={}\n",
+            u8::from(self.clock),
+            self.deferred,
+            self.deferred_since_ms
+        ));
+        self.encode_held(text)
+    }
+
+    /// The second version's lines after the first version's: the held captures.
+    fn encode_held(&self, mut text: String) -> String {
+        text.push_str(&format!("held={}\n", self.held));
+        for held in &self.held_captures {
+            text.push_str(&format!(
+                "held_capture={} {} {}\n",
+                held.id, held.file, held.reason
+            ));
+        }
+        text
+    }
+
+    fn encode_as(&self, head: &str) -> String {
         let outcome = match self.outcome {
             Outcome::Done | Outcome::Foreground => "ok",
             Outcome::OutOfBudget => "deferred",
@@ -907,9 +963,8 @@ impl Status {
             Outcome::Uncertain => "stopped",
         };
         format!(
-            "{STATUS_HEAD}\ntime={}\noutcome={outcome}\nreason={}\ndeleted={}\nkept={}\n\
-             unmanaged={}\nunmanaged_bytes={}\norphans={}\nstill_over={}\nlow_disk={}\n\
-             clock={}\ndeferred={}\ndeferred_since={}\n",
+            "{head}\ntime={}\noutcome={outcome}\nreason={}\ndeleted={}\nkept={}\n\
+             unmanaged={}\nunmanaged_bytes={}\norphans={}\nstill_over={}\nlow_disk={}\n",
             self.time_ms,
             self.reason,
             self.deleted,
@@ -918,21 +973,16 @@ impl Status {
             self.unmanaged_bytes,
             self.orphans,
             u8::from(self.still_over),
-            u8::from(self.low_disk),
-            u8::from(self.clock),
-            self.deferred,
-            self.deferred_since_ms
+            u8::from(self.low_disk)
         )
     }
 
     fn parse(body: &str) -> Option<Status> {
         let mut lines = body.lines();
-        // The first format had no clock mark and no count of deferrals.
-        let first_format = match lines.next()? {
-            STATUS_HEAD => false,
-            STATUS_HEAD_1 => true,
-            _ => return None,
-        };
+        let head = lines.next()?;
+        if head != STATUS_HEAD && head != STATUS_HEAD_1 && head != STATUS_HEAD_2 {
+            return None;
+        }
         let mut field = |key: &str| lines.next()?.strip_prefix(key)?.strip_prefix('=');
         let time_ms = field("time")?.parse().ok()?;
         let outcome = match field("outcome")? {
@@ -944,7 +994,7 @@ impl Status {
         };
         let reason = field("reason")?.to_owned();
         let mut number = |key: &str| -> Option<u64> { field(key)?.parse().ok() };
-        let status = Status {
+        let mut status = Status {
             time_ms,
             outcome,
             reason,
@@ -958,26 +1008,52 @@ impl Status {
             clock: false,
             deferred: 0,
             deferred_since_ms: 0,
+            held: 0,
+            held_captures: Vec::new(),
         };
-        if first_format {
-            let status = Status {
-                clock: status.outcome == Outcome::Uncertain && status.reason.contains(CONFIRM_HINT),
-                ..status
-            };
-            let same = status.encode().replacen(STATUS_HEAD, STATUS_HEAD_1, 1);
-            let tail = format!(
-                "clock={}\ndeferred=0\ndeferred_since=0\n",
-                u8::from(status.clock)
-            );
-            return (same.strip_suffix(&tail) == Some(body)).then_some(status);
+        // The older versions had no clock mark: it is read from the reason, as a pass of
+        // this version would have set it.
+        let clock_of = |status: &Status| {
+            status.outcome == Outcome::Uncertain && status.reason.contains(CONFIRM_HINT)
+        };
+        if head == STATUS_HEAD_1 {
+            status.clock = clock_of(&status);
+            return (status.encode_as(STATUS_HEAD_1) == body).then_some(status);
         }
-        let status = Status {
-            clock: number("clock")? == 1,
-            deferred: number("deferred")?,
-            deferred_since_ms: number("deferred_since")?,
-            ..status
+        if head == STATUS_HEAD {
+            let mut number = |key: &str| -> Option<u64> {
+                lines
+                    .next()?
+                    .strip_prefix(key)?
+                    .strip_prefix('=')?
+                    .parse()
+                    .ok()
+            };
+            status.clock = match number("clock")? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            status.deferred = number("deferred")?;
+            status.deferred_since_ms = number("deferred_since")?;
+        } else {
+            status.clock = clock_of(&status);
+        }
+        status.held = lines.next()?.strip_prefix("held=")?.parse().ok()?;
+        for line in lines {
+            let mut words = line.strip_prefix("held_capture=")?.splitn(3, ' ');
+            status.held_captures.push(Held {
+                id: CaptureId::parse(words.next()?)?,
+                file: words.next()?.to_owned(),
+                reason: words.next()?.to_owned(),
+            });
+        }
+        let again = if head == STATUS_HEAD {
+            status.encode()
+        } else {
+            status.encode_held(status.encode_as(STATUS_HEAD_2))
         };
-        (status.encode() == body).then_some(status)
+        (again == body).then_some(status)
     }
 }
 
@@ -1429,6 +1505,107 @@ fn high_water(root: &Path) -> Result<Option<CaptureId>, Stop> {
 // ---------------------------------------------------------------------------------------
 // Ownership.
 
+/// Whether mdcap's writers give a file of a capture of this kind this name: the fixed names
+/// are [`crate::owned`]'s, and a screenshot's annotation files come from the one list the
+/// annotation store keeps.
+fn writer_name(kind: &CaptureKind, names: &[&str], name: &str) -> bool {
+    names.contains(&name)
+        || (*kind == CaptureKind::Screenshot && crate::annotations::SIDECARS.contains(&name))
+}
+
+/// The folder's annotation files as the annotation store's rule sees them. A file that
+/// cannot be read exactly as it was listed is an error: nothing is decided from it.
+fn sidecars(root: &Path, folder: &Folder) -> Result<crate::annotations::Sidecars, String> {
+    use crate::annotations::{MAX_BYTES, Seen};
+    let seen = |name: &str| -> Result<Option<Seen>, String> {
+        let Some(member) = folder.members.iter().find(|member| member.name == name) else {
+            return Ok(None);
+        };
+        if !member.stat.plain_file() || member.stat.size > MAX_BYTES {
+            return Ok(Some(Seen::Unverifiable));
+        }
+        let bytes = read_member(root, folder, member, MAX_BYTES)
+            .map_err(|error| format!("{name} cannot be verified: {error}"))?;
+        Ok(Some(Seen::Is(mdcap_model::revision::Revision::of(&bytes))))
+    };
+    let [objects, pending, initial] = crate::annotations::SIDECARS else {
+        unreachable!("the annotation store names three files");
+    };
+    Ok(crate::annotations::Sidecars {
+        initial: seen(initial)?,
+        objects: seen(objects)?,
+        pending: seen(pending)?,
+    })
+}
+
+/// Why a screenshot is held back for its annotations, if it is.
+///
+/// Its staging slot is in use: either a committed revision awaits promotion (the next open
+/// or start promotes it) or an edit was never committed, and then the file is the only copy
+/// of that edit. Or the overlay's objects are staged and no selection record commits them
+/// yet. A held capture is not a candidate at all, so it does not stop the size rule for the
+/// captures after it the way a folder with a foreign file does.
+fn annotation_held(capture: &Capture, folder: &Folder) -> Option<(&'static str, String)> {
+    use crate::annotations::{INITIAL, PENDING};
+    if capture.kind != CaptureKind::Screenshot {
+        return None;
+    }
+    let has = |name: &str| folder.members.iter().any(|member| member.name == name);
+    if has(PENDING) {
+        return Some((
+            PENDING,
+            format!("{PENDING} holds annotations that are not promoted"),
+        ));
+    }
+    let committed = capture
+        .extras
+        .used
+        .iter()
+        .any(|field| field.starts_with("initial_objects="));
+    (has(INITIAL) && !committed).then(|| {
+        (
+            INITIAL,
+            format!("{INITIAL} awaits the selection record that commits it"),
+        )
+    })
+}
+
+fn read_member(root: &Path, folder: &Folder, member: &Member, limit: u64) -> io::Result<Vec<u8>> {
+    if member.stat.size > limit {
+        return Err(io::Error::other("the file is too large"));
+    }
+    let mut file = open_shared_read(&rel_path(root, &folder.rel).join(&member.name))?;
+    if Stat::of(&file)? != member.stat {
+        return Err(io::Error::other("it changed before it could be read"));
+    }
+    let mut bytes = Vec::new();
+    (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != member.stat.size || Stat::of(&file)? != member.stat {
+        return Err(io::Error::other("it changed while it was read"));
+    }
+    Ok(bytes)
+}
+
+/// Every annotation file in the folder must hold exactly the bytes a committed record of
+/// this capture names. The same rule decides what the reader uses, so cleanup never deletes
+/// a file the reader would call foreign, and never calls foreign a file the reader uses.
+fn verify_annotations(root: &Path, capture: &Capture, folder: &Folder) -> Result<(), String> {
+    let files = sidecars(root, folder)?;
+    let verdict = crate::annotations::classify(capture, false, false, &files);
+    if let Some(name) = verdict.strays.first() {
+        return Err(format!(
+            "the folder holds {name}, which no committed annotation revision explains"
+        ));
+    }
+    if verdict.pending != crate::annotations::Pending::Absent {
+        return Err(format!(
+            "{} holds annotations that are not promoted",
+            crate::annotations::PENDING
+        ));
+    }
+    Ok(())
+}
+
 /// The one value of `key` among `lines`; an error when the key is there twice.
 fn single<'a>(
     lines: impl Iterator<Item = &'a str>,
@@ -1458,7 +1635,7 @@ fn verify(root: &Path, capture: &Capture, folder: &Folder) -> Result<Owned, Stri
     let mut identities = BTreeSet::new();
     for member in &folder.members {
         let name = &member.name;
-        if !names.contains(&name.as_str()) {
+        if !writer_name(&capture.kind, names, name) {
             return Err(format!(
                 "the folder holds {name:?}, which mdcap did not write"
             ));
@@ -1472,6 +1649,9 @@ fn verify(root: &Path, capture: &Capture, folder: &Folder) -> Result<Owned, Stri
         if member.stat.identity.0 != folder.dirs[3].0 || !identities.insert(member.stat.identity) {
             return Err(format!("{name} is not a file of this folder alone"));
         }
+    }
+    if capture.kind == CaptureKind::Screenshot {
+        verify_annotations(root, capture, folder)?;
     }
     let meta = folder
         .members
@@ -1652,7 +1832,10 @@ impl Intent {
                 return None;
             };
             let identity = parse_pair(identity)?;
-            if !names.contains(name) || !seen.insert(*name) || !identities.insert(identity) {
+            if !writer_name(&kind, names, name)
+                || !seen.insert(*name)
+                || !identities.insert(identity)
+            {
                 return None;
             }
             members.push(Expected {
@@ -2026,8 +2209,22 @@ fn pass(
             }
         }
         let time_ms = capture.time_ms.max(capture.id.time_ms());
+        let pending = located
+            .as_ref()
+            .ok()
+            .and_then(|folder| annotation_held(capture, folder));
+        if let Some((file, reason)) = &pending {
+            report.keep(capture.id, reason);
+            report.held.push(Held {
+                id: capture.id,
+                file: (*file).into(),
+                reason: INTERRUPTED_SAVE.into(),
+            });
+        }
         let held = index < KEEP_NEWEST
             || marked.contains(&capture.id)
+            || journal.replayed.annotation_uncertain.contains(&capture.id)
+            || pending.is_some()
             || time_ms > now
             || (capture.kind == CaptureKind::Recording
                 && (capture.finished.is_none()

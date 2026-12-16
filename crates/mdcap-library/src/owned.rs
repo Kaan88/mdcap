@@ -29,8 +29,6 @@ pub const EXACT: &str = "exact.png";
 pub const DELIVERY: &str = "capture.png";
 /// The selection's HDR pixels.
 pub const ORIGINAL_HDR: &str = "original.jxr";
-/// The annotations.
-pub const OBJECTS: &str = "objects.txt";
 /// The screenshot's thumbnail.
 pub const SCREENSHOT_THUMB: &str = "thumb.png";
 /// A screenshot's folder-copy note. No build writes it any more (nothing ever read it); it
@@ -44,7 +42,9 @@ pub const CUTS_CORRUPT: &str = "cuts.txt.corrupt";
 /// Frames for the timeline.
 pub const STRIP: &str = "strip.png";
 
-/// Every name a screenshot's writers use.
+/// Every fixed name a screenshot's writers use. Its annotation files are not here: they are
+/// the annotation store's (`annotations::SIDECARS`), and cleanup checks what each holds,
+/// not only its name.
 pub const SCREENSHOT: &[&str] = &[
     ORIGINAL,
     META,
@@ -52,7 +52,6 @@ pub const SCREENSHOT: &[&str] = &[
     EXACT,
     DELIVERY,
     ORIGINAL_HDR,
-    OBJECTS,
     SCREENSHOT_THUMB,
     LEGACY_FOLDER_COPY,
 ];

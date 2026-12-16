@@ -590,7 +590,11 @@ impl Render {
                 frames as usize * usize::from(RENDER_CHANNELS),
             );
             let current = current();
-            let flags = if current { 0 } else { AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 };
+            let flags = if current {
+                0
+            } else {
+                AUDCLNT_BUFFERFLAGS_SILENT.0 as u32
+            };
             render.ReleaseBuffer(frames, flags)?;
             Ok(current)
         }
@@ -856,6 +860,9 @@ mod tests {
                 }
             }
         }
-        assert!(peak.into_iter().all(|amplitude| amplitude > 0.2), "{peak:?}");
+        assert!(
+            peak.into_iter().all(|amplitude| amplitude > 0.2),
+            "{peak:?}"
+        );
     }
 }

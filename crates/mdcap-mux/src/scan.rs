@@ -363,7 +363,10 @@ impl Scan {
 
     pub(crate) fn has_fragment_defaults(&self) -> bool {
         self.movie.as_ref().is_some_and(|movie| {
-            movie.tracks.iter().all(|track| self.trex.iter().any(|entry| entry.id == track.id))
+            movie
+                .tracks
+                .iter()
+                .all(|track| self.trex.iter().any(|entry| entry.id == track.id))
         })
     }
 

@@ -70,3 +70,8 @@ The library tombstones an unfinished recording whose named folder is gone. Recov
 The `56930bc` golden files were generated with the committed writer at `56930bc`. The on-grid and 619-unit cases are byte-identical to HEAD. In the 521-unit case the current writer moves two AAC starts forward by one tick and writes four 1,024-sample durations. HEAD wrote durations of 1,023, 1,024, 1,025 and 1,025. The current writer preserves the media payload bytes and video index in that case.
 
 The index reader (`reader::Reader`, for trim and export) accepts a `moov` of up to 512 MiB (`reader::MAX_MOOV`), about 90 hours at 143 fps with sound, and at most 64 Mi samples per track (`reader::MAX_SAMPLES`, about 130 hours at 143 fps). Fragment headers keep the separate 64 MiB `scan::MAX_HEADER_BOX` cap. The first video sample of a read file need not be a sync sample. The per-sample `mdat` bounds check is linear in the number of `mdat` boxes; finished files have one.
+
+Several kept pieces (`cut::cut_frame_ends`, `build_frame_ends`) are placed back to back: each
+run starts at the key frame before its piece and ends on a decode-safe frame, runs that
+overlap after snapping are joined by the wider span, and sound packets are placed at their
+distance from their own run's start. The edit list limits the movie to the sum of the runs.

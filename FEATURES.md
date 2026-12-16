@@ -5,6 +5,9 @@ State on 2026-12-04, after the owner's edit of this file.
 - `[x]` selected: in the design.
 - `[ ]` not selected: listed under "Future, maybe" in `DESIGN.md`, not designed further.
 
+The first release offers a subset (screenshots and H.264 recording): see "Release scope" in
+`DESIGN.md`. The list below is the design, not the first release.
+
 Only choices that were put to the owner are listed. The details added while writing the design
 (aiming aids, pins, how the recorder and the library are built, and the like) were accepted as a
 whole and are described in `DESIGN.md`; one of them the owner left out (the ready-made instant

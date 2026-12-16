@@ -91,6 +91,7 @@ const RETENTION_UNUSED: u32 = 111;
 const CLEAN_NOW: u32 = 301;
 const CLEANUP_STATUS: u32 = 303;
 const CONFIRM_CLOCK: u32 = 304;
+const CLEANUP_HELD: u32 = 305;
 const KEY_FIRST: u32 = 1000;
 const REMOVE_FIRST: u32 = 100_000;
 
@@ -188,6 +189,34 @@ fn conflict(which: Which, windows: &Option<Result<Profile, String>>) -> bool {
     matches!(windows, Some(Ok(profile)) if matches!(report(which, profile).state, Ok(State::Conflict(_))))
 }
 
+/// The captures an interrupted drawing save holds back from cleanup, each with the file
+/// that holds it; `None` when there are none.
+fn held_text(status: &retention::Status) -> Option<(String, String)> {
+    const SHOWN: usize = 3;
+    if status.held == 0 {
+        return None;
+    }
+    let label = format!(
+        "Held: interrupted drawing save ({} capture{})",
+        status.held,
+        if status.held == 1 { "" } else { "s" }
+    );
+    let mut value = status
+        .held_captures
+        .iter()
+        .take(SHOWN)
+        .map(|held| format!("{} ({})", held.id, held.file))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = status
+        .held
+        .saturating_sub(SHOWN.min(status.held_captures.len()) as u64);
+    if more != 0 {
+        value.push_str(&format!(" and {more} more"));
+    }
+    Some((label, value))
+}
+
 fn cleanup_rows(cleanup: &Cleanup) -> Vec<Item> {
     let mut rows = Vec::new();
     let mut size = match cleanup.bytes {
@@ -195,6 +224,7 @@ fn cleanup_rows(cleanup: &Cleanup) -> Vec<Item> {
         None => "Library size: counting\u{2026}".into(),
     };
     let mut clock = false;
+    let mut held = None;
     let state = match &cleanup.status {
         None => "Cleanup: reading its status\u{2026}".to_owned(),
         Some(Err(why)) => format!("Cleanup status cannot be read: {why}"),
@@ -214,10 +244,14 @@ fn cleanup_rows(cleanup: &Cleanup) -> Vec<Item> {
                 ));
             }
             clock = status.outcome == retention::Outcome::Uncertain && status.clock;
+            held = held_text(status);
             cleanup_text(status)
         }
     };
     rows.push(Item::new(Row::action(CLEANUP_STATUS, state, "Refresh")).stacked());
+    if let Some((label, value)) = held {
+        rows.push(Item::new(Row::text(CLEANUP_HELD, label, value)).stacked());
+    }
     if clock {
         rows.push(
             Item::new(Row::action(
@@ -2136,6 +2170,8 @@ mod tests {
             clock: false,
             deferred,
             deferred_since_ms: 0,
+            held: 0,
+            held_captures: Vec::new(),
         };
         assert_eq!(
             cleanup_text(&status(

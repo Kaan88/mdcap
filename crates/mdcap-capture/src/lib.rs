@@ -16,14 +16,14 @@ mod overlay;
 mod rebuild;
 mod warm;
 
-pub use clipboard::{ClipboardError, publish_clipboard};
-pub use desktop::{REGION_CENTRE_EMPTY, REGION_CENTRE_SHELL, REGION_CENTRE_UNDECIDED};
+pub use clipboard::{ClipboardError, clipboard_files, publish_clipboard};
 pub use desktop::{
     BackgroundThread, Capture, Clock, Cursor, Display, FrozenPixels, Metadata, Snapshot, Source,
     Window, display_bounds, displays, foreground, foreground_source, pointer_position,
     process_usage, recording_display_mode, recording_monitor_id, recording_region_owner,
     recording_window_bounds, window_process_created,
 };
+pub use desktop::{REGION_CENTRE_EMPTY, REGION_CENTRE_SHELL, REGION_CENTRE_UNDECIDED};
 pub use gdi_bench::benchmark_gdi;
 pub use gpu::{GpuCancel, GpuJob, RecordingDisplay, RecordingDisplaySample, display_idle_ms};
 pub use hdr::{Exact, FrameDecision, LateFrame, PrepareError, Reconstruction};
@@ -35,16 +35,14 @@ pub use live::{
 };
 pub use mdcap_recorder_ipc::{
     PipeConn, PipeServer, PipeStop, RecorderOwner, RecorderProcess, RecorderSingleton, Signal,
-    claim_recorder,
-    connect_recorder, current_session_id, current_user_sid, process_identity,
-    process_identity_is_alive, process_identity_of, process_user_sid,
-    publish_recorder_identity, recorder_exists,
-    recorder_names, recorder_signal_name, start_recorder_process,
+    claim_recorder, connect_recorder, current_session_id, current_user_sid, process_identity,
+    process_identity_is_alive, process_identity_of, process_user_sid, publish_recorder_identity,
+    recorder_exists, recorder_names, recorder_signal_name, start_recorder_process,
 };
 pub use overlay::{
     EarlyKeys, Event, HINT_COUNTDOWN, HINT_POINTER, HINT_RATE, HINT_SOUND, HiddenSurfaces, Key,
-    Modifiers, Notice, Overlay, Tile, Wake, Witness, activation_count, close_requested, drag_file,
-    next_event, work_area,
+    Modifiers, Notice, Overlay, PreviewLayer, Raster, Shown, Tile, Wake, Witness, activation_count,
+    close_requested, drag_file, next_event, work_area,
 };
 pub use rebuild::{Counts, Distortion, Rebuilt, TileHashes, rebuild, tile_hashes};
 pub use warm::{KeyFrame, KeyFrameError, Unproven, Warm, fp16_fixture};
