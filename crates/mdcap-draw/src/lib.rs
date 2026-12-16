@@ -587,9 +587,12 @@ impl Draw {
                 Art::Toolbar(hover, look.pressed),
             );
             if let Some(button) = hover {
+                // The buttons sit on the panel's lower row (`Bar::with_rows`); the tip goes
+                // above the options row, where the tools' tips are, not over its controls.
+                let options_gap = bar.rect.h + (6.0 * scale(look.dpi)).round() as i32;
                 let rect = label_rect(
                     look.bounds,
-                    Pt::new(look.pointer.x, bar.rect.y),
+                    Pt::new(look.pointer.x, bar.rect.y.saturating_sub(options_gap)),
                     look.dpi,
                     true,
                 );

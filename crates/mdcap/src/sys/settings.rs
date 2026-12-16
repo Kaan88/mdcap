@@ -519,7 +519,10 @@ impl Backend {
         Self {
             first_run: Box::new(move || {
                 match Store::per_user()
-                    .and_then(|store| store.initialize_fresh_install(prior_state, None))
+                    // The installer writes the first settings itself (`--configure-startup`)
+                    // with the user's answer about starting at sign-in, so a first start that
+                    // finds none is the portable build: it does not add itself to sign-in.
+                    .and_then(|store| store.initialize_fresh_install(prior_state, Some(false)))
                 {
                     Ok(true) => {
                         Some("settings: new installation, the default choices were written".into())

@@ -859,6 +859,9 @@ impl PageState {
     /// The notice for the main window while cleanup is paused: the cleaner stopped because
     /// something is wrong, and says why. Waiting and making way are not shown there.
     pub(super) fn cleanup_paused(&self) -> Option<String> {
+        if !OFFER_CLEANUP {
+            return None;
+        }
         match &self.cleanup.status {
             Some(Ok(Some(status))) if status.outcome == retention::Outcome::Uncertain => {
                 Some(format!("{}. See Settings, Library.", cleanup_text(status)))
@@ -1059,10 +1062,16 @@ impl PageState {
             Note::Applied(which, result) => {
                 self.status = match result {
                     Ok(report) => match &report.state {
-                        Ok(State::On | State::Off) if !report.changed.is_empty() => format!(
-                            "{}: changed. Restart Explorer or sign out and in for the keys.",
-                            which.name()
-                        ),
+                        Ok(State::On | State::Off) if !report.changed.is_empty() => {
+                            if which == Which::Takeover {
+                                format!(
+                                    "{}: changed. Restart Explorer or sign out and in for the keys.",
+                                    which.name()
+                                )
+                            } else {
+                                format!("{}: changed.", which.name())
+                            }
+                        }
                         Ok(State::On | State::Off) => String::new(),
                         _ => report.text(which),
                     },
@@ -1116,6 +1125,10 @@ impl PageState {
     }
 
     fn request_cleanup_status(&self) {
+        // Without the cleanup rows nothing shows the status: no walk of the library for it.
+        if !OFFER_CLEANUP {
+            return;
+        }
         if let (Some(proxy), Some(root)) = (self.proxy.clone(), self.root.clone()) {
             std::thread::spawn(move || post_cleanup_state(&proxy, &root));
         }
@@ -1746,10 +1759,13 @@ impl PageState {
                 node.add_action(a11y::accesskit::Action::Decrement);
                 node.add_action(a11y::accesskit::Action::SetValue);
             }
+            // Rows for what is not built are left off the page (`OFFER_UNBUILT`), so a disabled
+            // item is busy or blocked, not "not yet available": it keeps its help like the rest.
             if item.is_disabled() {
                 node.set_disabled();
-                node.set_description(UNAVAILABLE);
-            } else if let Row::Text { help, .. } = row
+            }
+            if let Row::Toggle { help, .. } | Row::Choice { help, .. } | Row::Text { help, .. } =
+                row
                 && !help.is_empty()
             {
                 node.set_description(help.as_str());
