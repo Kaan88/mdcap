@@ -203,13 +203,8 @@ fn remove_discarded(root: &Path, directory: &Path) -> io::Result<()> {
     if !safe_capture_directory(root, directory)? {
         return Ok(());
     }
-    for name in [
-        "original.png",
-        "pointer.png",
-        "meta.txt",
-        "exact.png",
-        "original.jxr",
-    ] {
+    // A discarded screenshot loses every file a screenshot's writers may have given it.
+    for name in owned::SCREENSHOT {
         remove(&directory.join(name))?;
     }
     annotations::remove_sidecars(directory)?;
@@ -246,7 +241,7 @@ fn fast_png(picture: &Image) -> io::Result<Vec<u8>> {
 
 /// Replaces the already durable PNG atomically with the compressed edition.
 pub fn compress_original(stored: &Stored, image: &Image) -> io::Result<()> {
-    let path = stored.directory.join("original.png");
+    let path = stored.directory.join(crate::owned::ORIGINAL);
     let durable = fs::read(&path)?;
     let before = decode_original(&durable)?;
     replace_compressed_original(&stored.directory, &durable, &before, image, None)
@@ -304,7 +299,7 @@ fn replace_compressed_original(
     if candidate != durable {
         write_through(
             directory,
-            &directory.join("original.png"),
+            &directory.join(crate::owned::ORIGINAL),
             &candidate,
             true,
             false,
@@ -730,7 +725,7 @@ pub fn describe(
     displays: &str,
     cursor: Option<&Image>,
 ) -> io::Result<()> {
-    let path = stored.directory.join("meta.txt");
+    let path = stored.directory.join(crate::owned::META);
     let existing = fs::read_to_string(&path)?;
     let mut lines: Vec<_> = existing.lines().collect();
     let origin = provenance(source, title, position);
@@ -765,7 +760,7 @@ pub fn describe(
         sync_dir(&stored.directory)?;
     }
     if let Some(cursor) = cursor {
-        replace_small(&stored.directory.join("pointer.png"), &png(cursor)?)?;
+        replace_small(&stored.directory.join(crate::owned::POINTER), &png(cursor)?)?;
         sync_dir(&stored.directory)?;
     }
     Ok(())
@@ -831,13 +826,13 @@ fn store_with(
         provenance(&f.app, &f.title, shot.pointer),
         shot.displays
     );
-    write_new(&directory.join("original.png"), &png)?;
+    write_new(&directory.join(crate::owned::ORIGINAL), &png)?;
     checkpoint(Stage::Original)?;
     if let Some(cursor) = shot.cursor {
-        write_new(&directory.join("pointer.png"), &crate::png(cursor)?)?;
+        write_new(&directory.join(crate::owned::POINTER), &crate::png(cursor)?)?;
     }
     checkpoint(Stage::Pointer)?;
-    write_new(&directory.join("meta.txt"), data.as_bytes())?;
+    write_new(&directory.join(crate::owned::META), data.as_bytes())?;
     checkpoint(Stage::Metadata)?;
     sync_capture_dirs(root, &directory)?;
     checkpoint(Stage::Flushed)?;
@@ -1223,7 +1218,7 @@ fn adopted_creation(
     id: CaptureId,
     (width, height): (u32, u32),
 ) -> io::Result<Record> {
-    let path = directory.join("meta.txt");
+    let path = directory.join(crate::owned::META);
     let meta = match fs::read(&path) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1307,7 +1302,7 @@ enum Original {
 }
 
 fn open_original(directory: &Path) -> io::Result<Option<File>> {
-    let path = directory.join("original.png");
+    let path = directory.join(crate::owned::ORIGINAL);
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1753,7 +1748,7 @@ fn remove_orphan(path: &Path) -> io::Result<()> {
     if !path.is_dir() {
         return Ok(());
     }
-    match fs::symlink_metadata(path.join("original.png")) {
+    match fs::symlink_metadata(path.join(crate::owned::ORIGINAL)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
         Ok(_) => return Err(io::Error::other("orphan folder still holds original.png")),
@@ -1894,7 +1889,7 @@ impl InstalledExact {
 
 /// Installs the selected SDR PNG. An existing exact image is never touched.
 pub fn publish_exact(stored: &Stored, png: &[u8]) -> io::Result<InstalledExact> {
-    let path = stored.directory.join("exact.png");
+    let path = stored.directory.join(crate::owned::EXACT);
     let installed = InstalledExact {
         identity: write_owned(&path, png, |_| Ok(()))?,
         path,
@@ -1906,9 +1901,17 @@ pub fn publish_exact(stored: &Stored, png: &[u8]) -> io::Result<InstalledExact> 
     Ok(installed)
 }
 
+/// Keeps the delivered selection available for clipboard file and thumbnail drag.
+pub fn publish_delivery(stored: &Stored, png: &[u8]) -> io::Result<PathBuf> {
+    let path = stored.directory.join(crate::owned::DELIVERY);
+    write_new(&path, png)?;
+    sync_dir(&stored.directory)?;
+    Ok(path)
+}
+
 /// Adds the lossless half-float original without replacing the hotkey PNG.
 pub fn publish_hdr(stored: &Stored, jxr: &[u8]) -> io::Result<()> {
-    write_new(&stored.directory.join("original.jxr"), jxr)?;
+    write_new(&stored.directory.join(crate::owned::ORIGINAL_HDR), jxr)?;
     sync_dir(&stored.directory)
 }
 
@@ -1976,7 +1979,7 @@ pub fn finish(
     .into_iter()
     .chain(provenance_update.iter().cloned())
     .collect();
-    let path = stored.directory.join("meta.txt");
+    let path = stored.directory.join(crate::owned::META);
     let existing = fs::read_to_string(&path)?;
     let keys = extras
         .iter()
@@ -2068,12 +2071,23 @@ pub fn save_png_as(path: &Path, image: &Image) -> io::Result<()> {
 
 /// Writes a flat PNG without replacing existing files. Uses the model's default name template.
 pub fn save(root: &Path, folder: &Path, fields: &Fields, png: &[u8]) -> io::Result<PathBuf> {
+    save_with_template(root, folder, fields, png, TEMPLATE)
+}
+
+/// Writes the flat screenshot copy with the configured template.
+pub fn save_with_template(
+    root: &Path,
+    folder: &Path,
+    fields: &Fields,
+    png: &[u8],
+    template: &str,
+) -> io::Result<PathBuf> {
     fs::create_dir_all(folder)?;
     let tmp = root.join("tmp");
     fs::create_dir_all(&tmp)?;
     let shared_volume = same_volume(&tmp, folder);
     let temp_dir = if shared_volume { &tmp } else { folder };
-    let stem = names::render(TEMPLATE, fields);
+    let stem = names::render_or_fallback(template, fields);
     let mut seen = fs::read_dir(folder)?
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
@@ -2558,12 +2572,23 @@ pub use unmarked::{
     reconcile_unmarked_recordings, unmarked_recordings,
 };
 mod completion;
+mod copy_destination;
+pub mod owned;
 pub use completion::{
     ExportLock, ExportOutcome, LEGACY_THUMBNAIL_MARKER, PENDING, PendingCompletion, THUMBNAIL,
     THUMBNAIL_ATTEMPTS, THUMBNAIL_FAILURES, claim_thumbnail, completion_log, export_recording,
     has_export_receipts, mark_export_pending, note_thumbnail_failure, note_thumbnail_timeout,
-    pending_completions, recording_in_progress, sweep_export_stages, thumbnail_needed,
+    pending_completions, recording_in_progress, retire_inactive, sweep_export_stages,
+    thumbnail_needed,
 };
+#[cfg(windows)]
+pub use copy_destination::copy_stuck_now;
+pub use copy_destination::{
+    CopyDestination, FolderIdentity, NETWORK_FOLDER_REFUSED, StuckCopied, StuckCopy, StuckReason,
+    is_network_folder, stuck_copies,
+};
+#[cfg(windows)]
+pub mod in_use;
 #[cfg(windows)]
 pub mod presence;
 mod recording;
@@ -2659,7 +2684,10 @@ mod disk {
 #[cfg(not(windows))]
 use disk::{create_temp, reveal, same_volume, sync_dir, volumes_share};
 #[cfg(windows)]
-pub use paths::{default_folder, local_fields, recording_export_stem, recordings_folder};
+pub use paths::{
+    default_folder, local_fields, recording_export_stem, recording_export_stem_with_template,
+    recordings_folder,
+};
 
 /// Looks up a live capture and its kind in the journal. Deleted IDs are absent.
 pub fn capture_by_id(root: &Path, id: CaptureId) -> io::Result<Option<journal::Capture>> {
@@ -2809,7 +2837,7 @@ mod tests {
         let live = Image::new(1, 1, vec![14, 21, 170, 255]).unwrap();
         let png = png(&live).unwrap();
         let provenance = ["picture_file=exact.png".into()];
-        let path = stored.directory.join("exact.png");
+        let path = stored.directory.join(crate::owned::EXACT);
         fs::create_dir(&path).unwrap();
         assert!(
             commit_confirmed_picture(
@@ -2852,7 +2880,7 @@ mod tests {
             &provenance,
         )
         .unwrap();
-        let meta = fs::read_to_string(stored.directory.join("meta.txt")).unwrap();
+        let meta = fs::read_to_string(stored.directory.join(crate::owned::META)).unwrap();
         assert_eq!(meta.matches("outcome=").count(), 1);
         assert!(meta.contains("outcome=saved"));
         fs::remove_dir_all(root).unwrap();
@@ -2863,7 +2891,7 @@ mod tests {
         let root = test_root("key-commit");
         let rect = Rect::new(0, 0, 1, 1);
         let stored = store_fast(&root, &sample(rect, &[rect]), &[0]).unwrap();
-        let original = stored.directory.join("original.png");
+        let original = stored.directory.join(crate::owned::ORIGINAL);
         let before = fs::read(&original).unwrap();
         let image = Image::new(1, 1, vec![2, 4, 6, 255]).unwrap();
         commit_confirmed_picture(
@@ -2877,7 +2905,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(original).unwrap(), before);
-        verify_image(&stored.directory.join("exact.png"), &image).unwrap();
+        verify_image(&stored.directory.join(crate::owned::EXACT), &image).unwrap();
         let state = journal::replay(&fs::read_to_string(root.join("journal.txt")).unwrap());
         let entry = state.get(stored.id).unwrap();
         assert!(entry.used);
@@ -2911,7 +2939,7 @@ mod tests {
             &["picture_file=original.png".into()],
         )
         .unwrap();
-        let meta = fs::read_to_string(stored.directory.join("meta.txt")).unwrap();
+        let meta = fs::read_to_string(stored.directory.join(crate::owned::META)).unwrap();
         assert!(meta.contains("picture_file=original.png"));
         assert!(!meta.contains("picture_file=exact.png"));
         let state = journal::replay(&fs::read_to_string(root.join("journal.txt")).unwrap());
@@ -2943,7 +2971,7 @@ mod tests {
                 .join(format!("{}.discard", stored.id))
                 .exists()
         );
-        assert!(kept.directory.join("original.png").is_file());
+        assert!(kept.directory.join(crate::owned::ORIGINAL).is_file());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3003,7 +3031,7 @@ mod tests {
         let stored = store_fast(&root, &shot, &pixels).unwrap();
         let replay = journal::replay(&std::fs::read_to_string(root.join("journal.txt")).unwrap());
         assert!(!replay.get(stored.id).unwrap().used);
-        let path = stored.directory.join("original.png");
+        let path = stored.directory.join(crate::owned::ORIGINAL);
         verify(&path, &pixels, bounds, bounds, &coverage).unwrap();
         let fast = std::fs::read(&path).unwrap();
         recover(&root, None).unwrap();
@@ -3031,7 +3059,7 @@ mod tests {
         shot.fields.app = "Edge".into();
         shot.pointer = None;
         let stored = store_fast(&root, &shot, &[0, 0]).unwrap();
-        let path = stored.directory.join("meta.txt");
+        let path = stored.directory.join(crate::owned::META);
         let before = fs::read_to_string(&path).unwrap();
         assert!(before.contains("source=Edge\n"));
         assert!(!before.contains("title="));
@@ -3077,7 +3105,7 @@ mod tests {
         let coverage = [Rect::new(-1, 0, 1, 1)];
         let pixels = [0x112233, 0xabcdef];
         let stored = store_fast(&root, &sample(bounds, &coverage), &pixels).unwrap();
-        let path = stored.directory.join("original.png");
+        let path = stored.directory.join(crate::owned::ORIGINAL);
         let before = fs::read(&path).unwrap();
         let incorrect = picture(&pixels, bounds, bounds, &[bounds]).unwrap();
         assert!(
@@ -3124,7 +3152,7 @@ mod tests {
         recover(&root, None).unwrap();
         assert!(old.iter().all(|path| !path.exists()));
         assert!(kept.iter().chain(&foreign).all(|path| path.exists()));
-        assert!(stored.directory.join("original.png").is_file());
+        assert!(stored.directory.join(crate::owned::ORIGINAL).is_file());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3150,13 +3178,13 @@ mod tests {
         old_file(&marker(stored.id));
         File::options()
             .write(true)
-            .open(stored.directory.join("original.png"))
+            .open(stored.directory.join(crate::owned::ORIGINAL))
             .unwrap()
             .set_modified(ancient)
             .unwrap();
         File::options()
             .write(true)
-            .open(stored.directory.join("meta.txt"))
+            .open(stored.directory.join(crate::owned::META))
             .unwrap()
             .set_modified(ancient)
             .unwrap();
@@ -3172,9 +3200,9 @@ mod tests {
             let dir = orphan_dir(id);
             fs::create_dir(&dir).unwrap();
             if id == recent_id {
-                fs::write(dir.join("original.png"), b"recent").unwrap();
+                fs::write(dir.join(crate::owned::ORIGINAL), b"recent").unwrap();
             } else {
-                old_file(&dir.join("original.png"));
+                old_file(&dir.join(crate::owned::ORIGINAL));
             }
             if id == recent_marker_id {
                 fs::write(marker(id), b"recent").unwrap();
@@ -3186,9 +3214,9 @@ mod tests {
         assert!(!orphan_dir(orphan_id).exists());
         assert!(!marker(orphan_id).exists());
         assert!(!marker(stored.id).exists());
-        assert!(stored.directory.join("original.png").is_file());
+        assert!(stored.directory.join(crate::owned::ORIGINAL).is_file());
         for id in [recent_id, recent_marker_id] {
-            assert!(orphan_dir(id).join("original.png").is_file());
+            assert!(orphan_dir(id).join(crate::owned::ORIGINAL).is_file());
             assert!(marker(id).is_file());
         }
         fs::remove_dir_all(root).unwrap();
@@ -3203,7 +3231,7 @@ mod tests {
             .join(format!("{}.quarantine", id.to_text()));
         fs::create_dir_all(&dir).unwrap();
         fs::create_dir_all(marker.parent().unwrap()).unwrap();
-        for path in [dir.join("original.png"), marker.clone()] {
+        for path in [dir.join(crate::owned::ORIGINAL), marker.clone()] {
             File::create(path)
                 .unwrap()
                 .set_modified(std::time::SystemTime::now() - Duration::from_secs(25 * 3600))
@@ -3264,14 +3292,14 @@ mod tests {
             let lock = OpenOptions::new()
                 .read(true)
                 .share_mode(0)
-                .open(locked.join("original.png"))
+                .open(locked.join(crate::owned::ORIGINAL))
                 .unwrap();
             (locked, marker, lock)
         };
         fs::write(root.join("journal.txt"), journal::header()).unwrap();
         recover(&root, None).unwrap();
         assert!(unexpected.is_file());
-        assert!(blocked.join("original.png").is_file());
+        assert!(blocked.join(crate::owned::ORIGINAL).is_file());
         assert!(blocked_marker.is_file());
         assert!(!orphan.exists());
         assert!(!marker.exists());
@@ -3295,15 +3323,19 @@ mod tests {
         let image = Image::new(1, 1, vec![3, 4, 5, 255]).unwrap();
         let fast = fast_png(&image).unwrap();
         for directory in [&dir, &torn_dir, &deleted_dir, &mismatch_dir] {
-            fs::write(directory.join("original.png"), &fast).unwrap();
+            fs::write(directory.join(crate::owned::ORIGINAL), &fast).unwrap();
         }
         fs::write(&marker, b"invalid reservation").unwrap(); // A fresh marker can be adopted.
         fs::write(
-            dir.join("meta.txt"),
+            dir.join(crate::owned::META),
             format!("id={adopted}\ntime_ms=42\nsource=Edge\ntitle=A page\n"),
         )
         .unwrap();
-        fs::write(mismatch_dir.join("meta.txt"), format!("id={adopted}\n")).unwrap();
+        fs::write(
+            mismatch_dir.join(crate::owned::META),
+            format!("id={adopted}\n"),
+        )
+        .unwrap();
         let journal = root.join("journal.txt");
         let deletion = journal::encode(&Record::Deleted {
             id: deleted,
@@ -3328,7 +3360,10 @@ mod tests {
         assert!(torn_marker.is_file());
         assert!(mismatch_marker.is_file());
         for directory in [dir, torn_dir, deleted_dir, mismatch_dir] {
-            assert_eq!(fs::read(directory.join("original.png")).unwrap(), fast);
+            assert_eq!(
+                fs::read(directory.join(crate::owned::ORIGINAL)).unwrap(),
+                fast
+            );
         }
         assert!(
             root.join("tmp")
@@ -3372,7 +3407,7 @@ mod tests {
         let path = test_root("gaps");
         let stored = store(&path, &sample(bounds, &displays), &pixels).unwrap();
         verify(
-            &stored.directory.join("original.png"),
+            &stored.directory.join(crate::owned::ORIGINAL),
             &pixels,
             bounds,
             bounds,
@@ -3450,7 +3485,7 @@ mod tests {
             if preserved {
                 assert!(!replay.get(original_id).unwrap().used);
                 verify(
-                    &orphan.join("original.png"),
+                    &orphan.join(crate::owned::ORIGINAL),
                     &[0x123456],
                     bounds,
                     bounds,
@@ -3489,7 +3524,7 @@ mod tests {
                 .split_inclusive(|&byte| byte == b'\n')
                 .next()
                 .unwrap();
-            let source = fs::read(stored.directory.join("original.png")).unwrap();
+            let source = fs::read(stored.directory.join(crate::owned::ORIGINAL)).unwrap();
             for cut in 0..=creation.len() {
                 let run = root.join(format!("{fast}-{cut}"));
                 let dir = run.join(relative);
@@ -3497,8 +3532,12 @@ mod tests {
                 fs::create_dir_all(&dir).unwrap();
                 fs::create_dir_all(run.join("tmp")).unwrap();
                 fs::write(&pending, relative.to_string_lossy().as_bytes()).unwrap();
-                fs::copy(stored.directory.join("meta.txt"), dir.join("meta.txt")).unwrap();
-                fs::write(dir.join("original.png"), &source).unwrap();
+                fs::copy(
+                    stored.directory.join(crate::owned::META),
+                    dir.join(crate::owned::META),
+                )
+                .unwrap();
+                fs::write(dir.join(crate::owned::ORIGINAL), &source).unwrap();
                 let bytes = [header.as_bytes(), &creation[..cut]].concat();
                 fs::write(run.join("journal.txt"), bytes).unwrap();
                 for _ in 0..2 {
@@ -3514,7 +3553,7 @@ mod tests {
                     assert_eq!(found.app, shot.fields.app);
                     assert_eq!(found.title, shot.fields.title);
                     assert!(!pending.exists());
-                    assert_eq!(fs::read(dir.join("original.png")).unwrap(), source);
+                    assert_eq!(fs::read(dir.join(crate::owned::ORIGINAL)).unwrap(), source);
                 }
             }
         }
@@ -3526,7 +3565,7 @@ mod tests {
         let root = test_root("pending-torn-id");
         let id = CaptureId::new(11, 21);
         let (dir, _) = expired_quarantine(&root, id);
-        fs::remove_file(dir.join("original.png")).unwrap();
+        fs::remove_file(dir.join(crate::owned::ORIGINAL)).unwrap();
         let pending = root.join("tmp").join(format!("{id}.pending"));
         fs::write(
             &pending,
@@ -3562,8 +3601,8 @@ mod tests {
         let img = Image::new(1, 1, vec![1, 2, 3, 255]).unwrap();
         let mut truncated = png(&img).unwrap();
         truncated.truncate(truncated.len() - 12); // IEND has not arrived.
-        fs::write(dir.join("original.png"), &truncated).unwrap();
-        fs::write(dir.join("meta.txt"), b"capture metadata").unwrap();
+        fs::write(dir.join(crate::owned::ORIGINAL), &truncated).unwrap();
+        fs::write(dir.join(crate::owned::META), b"capture metadata").unwrap();
         assert_eq!(inspect_original(&dir).unwrap(), Original::Damaged);
         let pending = root.join("tmp").join(format!("{id}.pending"));
         fs::write(
@@ -3576,7 +3615,11 @@ mod tests {
         .unwrap();
         let previously_damaged = root.join("damaged").join(dir.file_name().unwrap());
         fs::create_dir_all(&previously_damaged).unwrap();
-        fs::write(previously_damaged.join("original.png"), b"previous capture").unwrap();
+        fs::write(
+            previously_damaged.join(crate::owned::ORIGINAL),
+            b"previous capture",
+        )
+        .unwrap();
         let journal = root.join("journal.txt");
         let torn = format!("{}created\t{id}", journal::header());
         fs::write(&journal, &torn).unwrap();
@@ -3589,13 +3632,16 @@ mod tests {
             "{}-1",
             previously_damaged.file_name().unwrap().to_str().unwrap()
         ));
-        assert_eq!(fs::read(moved.join("original.png")).unwrap(), truncated);
         assert_eq!(
-            fs::read(moved.join("meta.txt")).unwrap(),
+            fs::read(moved.join(crate::owned::ORIGINAL)).unwrap(),
+            truncated
+        );
+        assert_eq!(
+            fs::read(moved.join(crate::owned::META)).unwrap(),
             b"capture metadata"
         );
         assert_eq!(
-            fs::read(previously_damaged.join("original.png")).unwrap(),
+            fs::read(previously_damaged.join(crate::owned::ORIGINAL)).unwrap(),
             b"previous capture"
         );
         fs::remove_dir_all(root).unwrap();
@@ -3640,16 +3686,16 @@ mod tests {
         for (id, pending, dir) in &captures {
             assert!(!pending.exists());
             assert!(root.join("tmp").join(format!("{id}.compress")).is_file());
-            assert_eq!(fs::read(dir.join("original.png")).unwrap(), fast);
+            assert_eq!(fs::read(dir.join(crate::owned::ORIGINAL)).unwrap(), fast);
         }
         compress_one_adopted(&root, Instant::now() + Duration::from_secs(3)).unwrap();
         let done: Vec<_> = captures
             .iter()
-            .filter(|(_, _, dir)| fs::read(dir.join("original.png")).unwrap() != fast)
+            .filter(|(_, _, dir)| fs::read(dir.join(crate::owned::ORIGINAL)).unwrap() != fast)
             .collect();
         assert_eq!(done.len(), 1);
         let (id, _, dir) = done[0];
-        let original = dir.join("original.png");
+        let original = dir.join(crate::owned::ORIGINAL);
         let compressed = fs::read(&original).unwrap();
         assert!(compressed.len() < fast.len());
         assert!(
@@ -3672,7 +3718,7 @@ mod tests {
         );
         for (id, _, dir) in &captures {
             assert!(!root.join("tmp").join(format!("{id}.compress")).exists());
-            verify_image(&dir.join("original.png"), &expected).unwrap();
+            verify_image(&dir.join(crate::owned::ORIGINAL), &expected).unwrap();
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -3684,7 +3730,7 @@ mod tests {
         let stored = store_fast(root, &sample(bounds, &coverage), &pixels).unwrap();
         compression_request(root, &stored.directory, stored.id).unwrap();
         let pending = root.join("tmp").join(format!("{}.compress", stored.id));
-        let fast = fs::read(stored.directory.join("original.png")).unwrap();
+        let fast = fs::read(stored.directory.join(crate::owned::ORIGINAL)).unwrap();
         (stored, pending, fast)
     }
 
@@ -3694,7 +3740,7 @@ mod tests {
         let timeout = || Err(io::Error::new(io::ErrorKind::TimedOut, "simulated timeout"));
         for killed in [false, true] {
             let (stored, request, fast) = queued_fast_original(&root);
-            let original = stored.directory.join("original.png");
+            let original = stored.directory.join(crate::owned::ORIGINAL);
             compress_one_adopted_with(&root, Instant::now() + Duration::from_secs(3), |_, _, _| {
                 std::thread::sleep(Duration::from_millis(300));
                 timeout()
@@ -3755,10 +3801,10 @@ mod tests {
         let (_, invalid, _) = queued_fast_original(&root);
         fs::write(&invalid, "../wrong-directory").unwrap();
         let (short_capture, short, _) = queued_fast_original(&root);
-        let short_original = short_capture.directory.join("original.png");
+        let short_original = short_capture.directory.join(crate::owned::ORIGINAL);
         fs::write(&short_original, b"short read").unwrap();
         let (wrong_capture, wrong, _) = queued_fast_original(&root);
-        let wrong_original = wrong_capture.directory.join("original.png");
+        let wrong_original = wrong_capture.directory.join(crate::owned::ORIGINAL);
         let wrong_image = Image::new(1, 1, vec![0, 1, 2, 255]).unwrap();
         let wrong_bytes = fast_png(&wrong_image).unwrap();
         fs::write(&wrong_original, &wrong_bytes).unwrap();
@@ -3771,7 +3817,7 @@ mod tests {
         assert_eq!(fs::read(short_original).unwrap(), b"short read");
         assert_eq!(fs::read(wrong_original).unwrap(), wrong_bytes);
         verify_image(
-            &valid_capture.directory.join("original.png"),
+            &valid_capture.directory.join(crate::owned::ORIGINAL),
             &decode_original(&valid_bytes).unwrap(),
         )
         .unwrap();
@@ -3811,7 +3857,7 @@ mod tests {
         assert!(!missing.exists());
         assert!(active.exists());
         assert_eq!(
-            fs::read(deleted.directory.join("original.png")).unwrap(),
+            fs::read(deleted.directory.join(crate::owned::ORIGINAL)).unwrap(),
             fast
         );
         fs::remove_dir_all(root).unwrap();
@@ -3857,7 +3903,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(stored.directory.join("original.png").is_file());
+        assert!(stored.directory.join(crate::owned::ORIGINAL).is_file());
         assert_eq!(fs::read_dir(root.join("tmp")).unwrap().count(), 0);
         fs::remove_dir_all(root).unwrap();
     }
@@ -3968,9 +4014,9 @@ mod tests {
         });
         assert_ne!(a.id, b.id);
         let folder = path.join("flat");
-        let bytes = fs::read(a.directory.join("original.png")).unwrap();
+        let bytes = fs::read(a.directory.join(crate::owned::ORIGINAL)).unwrap();
         verify(
-            &a.directory.join("original.png"),
+            &a.directory.join(crate::owned::ORIGINAL),
             &[0xff11ee],
             bounds,
             bounds,
@@ -3979,7 +4025,7 @@ mod tests {
         .unwrap();
         assert!(
             verify(
-                &a.directory.join("original.png"),
+                &a.directory.join(crate::owned::ORIGINAL),
                 &[0],
                 bounds,
                 bounds,
@@ -3992,11 +4038,17 @@ mod tests {
         publish_exact(&a, &bytes).unwrap();
         publish_hdr(&a, b"encoded image").unwrap();
         assert_eq!(
-            fs::read(a.directory.join("original.jxr")).unwrap(),
+            fs::read(a.directory.join(crate::owned::ORIGINAL_HDR)).unwrap(),
             b"encoded image"
         );
-        assert_eq!(fs::read(a.directory.join("original.png")).unwrap(), bytes);
-        assert_eq!(fs::read(a.directory.join("exact.png")).unwrap(), bytes);
+        assert_eq!(
+            fs::read(a.directory.join(crate::owned::ORIGINAL)).unwrap(),
+            bytes
+        );
+        assert_eq!(
+            fs::read(a.directory.join(crate::owned::EXACT)).unwrap(),
+            bytes
+        );
         finish(
             &path,
             &a,

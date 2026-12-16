@@ -91,6 +91,26 @@ pub fn render(template: &str, fields: &Fields) -> String {
     sanitize(&filled)
 }
 
+/// Reject templates with no usable literal or field, before a capture is published.
+pub fn valid_template(template: &str) -> bool {
+    let sample = Fields {
+        app: "Program".into(),
+        title: "Window".into(),
+        ..Fields::default()
+    };
+    !render(template, &sample).is_empty() && !template.chars().any(char::is_control)
+}
+
+/// A usable final stem even when optional source fields are empty.
+pub fn render_or_fallback(template: &str, fields: &Fields) -> String {
+    let stem = render(template, fields);
+    if stem.is_empty() {
+        "mdcap".into()
+    } else {
+        stem
+    }
+}
+
 /// Sanitize a literal filename without interpreting template placeholders.
 pub fn sanitize(filled: &str) -> String {
     let mut name = String::with_capacity(filled.len());
@@ -107,7 +127,7 @@ pub fn sanitize(filled: &str) -> String {
         name = name.chars().take(MAX_LEN).collect();
         trim_end(&mut name);
     }
-    name
+    avoid_reserved(&name)
 }
 
 /// Remove the trailing spaces and dots Windows would remove anyway.
@@ -268,7 +288,7 @@ fn is_reserved(stem: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fields, MAX_LEN, render, unique};
+    use super::{Fields, MAX_LEN, render, render_or_fallback, sanitize, unique};
 
     fn fields() -> Fields {
         Fields {
@@ -284,6 +304,15 @@ mod tests {
             height: 460,
             n: 3,
         }
+    }
+
+    #[test]
+    fn final_names_survive_empty_fields_and_truncation_to_a_device_name() {
+        let mut long = "CON".to_owned();
+        long.push_str(&" ".repeat(MAX_LEN));
+        long.push('x');
+        assert_eq!(sanitize(&long), "CON_");
+        assert_eq!(render_or_fallback("{title}", &Fields::default()), "mdcap");
     }
 
     #[test]

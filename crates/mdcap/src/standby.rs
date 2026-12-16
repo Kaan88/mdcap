@@ -80,6 +80,7 @@ pub struct Shot {
 pub enum Role {
     /// The main window without an explicit selection.
     Main,
+    Settings,
     /// The main window, opened on this capture id: `mdcap-app ui --open <id>`.
     Editor(String),
     /// Opens a recovered recording from an isolated resident's library.
@@ -93,6 +94,11 @@ impl Role {
     pub fn args(&self) -> Vec<String> {
         match self {
             Role::Main => vec![String::from(mdcap_proto::args::UI)],
+            Role::Settings => vec![
+                mdcap_proto::args::UI.into(),
+                "--page".into(),
+                "settings".into(),
+            ],
             Role::Editor(id) => vec![
                 String::from(mdcap_proto::args::UI),
                 String::from("--open"),

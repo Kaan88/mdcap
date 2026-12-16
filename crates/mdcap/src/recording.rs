@@ -29,6 +29,9 @@ pub fn completion_text(request: &Request) -> Option<&'static str> {
         Request::CompletionFailed => Some(
             "Saved in mdcap. Could not copy the recording to Videos\\Screen Recordings. mdcap will try again next time you record.",
         ),
+        Request::CompletionNetworkFolder => Some(
+            "Saved in mdcap only. Network folders can't receive copies: mdcap can't verify that it's still the same folder. Choose a local folder in Settings.",
+        ),
         _ => None,
     }
 }

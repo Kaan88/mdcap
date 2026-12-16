@@ -183,14 +183,25 @@ pub struct Settings {
     pub check_updates_at_start: bool,
 }
 
+/// The fields whose value lets mdcap act outside its library: copy files to other folders or
+/// change Windows (two registry values, the Run entry).
+///
+/// Only an explicit, verified record in the settings file decides them. A reader that finds no
+/// such record holds the value of [`Settings::default`], which is the one that does nothing.
+pub const SAFETY_FIELDS: [&str; 3] = ["folder_copy", "windows_key_takeover", "start_with_windows"];
+
 impl Default for Settings {
+    /// What a reader holds for every field the file does not state. For the fields that act
+    /// outside the library ([`SAFETY_FIELDS`]) this is the value that does nothing: an
+    /// omitted, misspelt or damaged record can never turn a copy or a Windows change on.
+    /// The product's defaults for a new installation are [`Settings::fresh_install`].
     fn default() -> Self {
         Self {
             keys: KeyTable::defaults(),
-            windows_key_takeover: true,
+            windows_key_takeover: false,
             screenshot_after: ScreenshotAfter::Annotate,
             folder_copy: FolderCopy {
-                mode: FolderCopyMode::All,
+                mode: FolderCopyMode::Off,
                 screenshots_folder: None,
                 recordings_folder: None,
                 filename_template: "{yyyy}-{MM}-{dd} {HH}.{mm}.{ss} {program}".into(),
@@ -206,13 +217,30 @@ impl Default for Settings {
             retention: Limits::new(90, 20_000_000_000, 1, DAY_MS),
             theme: Theme::System,
             backdrop: Backdrop::Acrylic,
-            start_with_windows: true,
+            start_with_windows: false,
             check_updates_at_start: true,
         }
     }
 }
 
 impl Settings {
+    /// The choices DESIGN.md gives a new installation: the folder copy for every capture, the
+    /// Windows capture keys taken, started at sign-in. The settings store writes them into
+    /// the file once, when it finds a profile mdcap has never used; nothing reads them as a
+    /// fallback.
+    pub fn fresh_install() -> Self {
+        let unstated = Self::default();
+        Self {
+            windows_key_takeover: true,
+            folder_copy: FolderCopy {
+                mode: FolderCopyMode::All,
+                ..unstated.folder_copy
+            },
+            start_with_windows: true,
+            ..unstated
+        }
+    }
+
     /// Resolve the inherited screenshot action at dispatch time.
     pub const fn resolve_after(&self, after: After) -> After {
         self.screenshot_after.resolve(after)
@@ -225,9 +253,13 @@ mod tests {
 
     #[test]
     fn defaults_and_inherited_after() {
-        let settings = Settings::default();
+        let unstated = Settings::default();
+        assert!(!unstated.windows_key_takeover && !unstated.start_with_windows);
+        assert_eq!(unstated.folder_copy.mode, FolderCopyMode::Off);
+        let settings = Settings::fresh_install();
         assert!(settings.windows_key_takeover);
         assert!(settings.start_with_windows);
+        assert_eq!(settings.folder_copy.mode, FolderCopyMode::All);
         assert_eq!(settings.keys.len(), 4);
         assert!(settings.keys.check().is_empty());
         assert_eq!(

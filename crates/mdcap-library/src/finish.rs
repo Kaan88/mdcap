@@ -178,14 +178,8 @@ pub fn finish_active_recording(
     require_drained(root, started, close)?;
     let (scan, len) = scan_finished_part(started, close)?;
     let scanned = movie_of(scan, len).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    finish_scanned(
-        root,
-        started,
-        &scanned,
-        space,
-        drops.journal_fields(),
-        |_| Ok(()),
-    )
+    let fields = drops.journal_fields();
+    finish_scanned(root, started, &scanned, space, fields, |_| Ok(()))
 }
 
 fn scan_finished_part(
@@ -338,7 +332,19 @@ pub(crate) fn append_finished(
     finish: &Finish,
     mut extra: Vec<String>,
 ) -> io::Result<()> {
-    extra.push(crate::completion::EXPORT_OWED.into());
+    let directory = finish
+        .path
+        .parent()
+        .ok_or_else(|| io::Error::other("Recording path has no directory"))?;
+    extra.retain(|field| field != crate::completion::EXPORT_OWED);
+    match crate::CopyDestination::read(directory) {
+        Ok(Some(_)) => extra.push(crate::completion::EXPORT_OWED.into()),
+        Ok(None) => {}
+        Err(error) => crate::completion_log(
+            root,
+            &format!("{id}: saved to library only; folder copy decision: {error}"),
+        ),
+    }
     // The receipt is created by completion after the take's lease is settled. Finished
     // alone is enough to rediscover the obligation if the handoff fails.
     let (mut file, tail) = journal_tail(root)?;

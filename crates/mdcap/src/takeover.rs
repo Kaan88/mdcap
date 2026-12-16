@@ -175,6 +175,127 @@ pub fn changes() -> Vec<Change> {
     ]
 }
 
+/// What the takeover writes for a change, given the value that is there: the letters are
+/// added to any other Explorer shortcuts the user had already disabled.
+pub fn desired(change: &Change, previous: &Val) -> Val {
+    match (&change.new, previous) {
+        (Val::Sz(want), Val::Sz(existing)) => {
+            let mut merged = existing.clone();
+            for letter in want.chars() {
+                if !merged.contains(letter) {
+                    merged.push(letter);
+                }
+            }
+            Val::Sz(merged)
+        }
+        _ => change.new.clone(),
+    }
+}
+
+/// Whether two `DisabledHotkeys` values disable the same Explorer shortcuts: each letter
+/// counts once and their order does not matter (`RS` is `SR`). Any other value compares
+/// exactly, and absence is never a set of letters.
+pub fn same_letters(live: &Val, other: &Val) -> bool {
+    match (live, other) {
+        (Val::Sz(a), Val::Sz(b)) => {
+            let letters = |text: &str| text.chars().collect::<std::collections::BTreeSet<char>>();
+            letters(a) == letters(b)
+        }
+        _ => live == other,
+    }
+}
+
+/// The two values as a set of [`crate::owned`]: its journal is `takeover-backup.txt`.
+pub fn set() -> crate::owned::Set {
+    crate::owned::Set {
+        name: "Windows capture keys",
+        targets: changes()
+            .into_iter()
+            .map(|change| crate::owned::Target {
+                key: change.key.into(),
+                value: change.value.into(),
+                same: if matches!(change.new, Val::Sz(_)) {
+                    same_letters
+                } else {
+                    crate::owned::exact
+                },
+                plan: Box::new(move |live: &Val| Ok((live.clone(), desired(&change, live)))),
+                adopt: None,
+            })
+            .collect(),
+        legacy: Some(legacy),
+    }
+}
+
+/// A line [`crate::sys`] puts before a backup of an earlier format when that build had begun
+/// to give the keys back.
+pub const LEGACY_RESTORING: &str = "# restoring";
+
+/// Read a backup written before the journal: the original values, one a line, and (from a
+/// later build) the values written, as `# applied` lines.
+///
+/// The first builds wrote exactly [`Change::new`] over whatever was there (`SR` over `X`), a
+/// later one merged (`XSR`), and neither recorded how far it got. So every value is taken as
+/// applied, with the written value the live registry confirms where two were possible. A
+/// live value that then differs is a conflict by [`crate::owned`]'s rules, and one that is
+/// the original again is simply given back without a write.
+pub fn legacy(text: &str, live: &[Val]) -> Option<Vec<crate::owned::Entry>> {
+    use crate::owned::{Entry, Step};
+    let (original, bad) = read_backup(text);
+    if !bad.is_empty() || !complete_backup(&original) {
+        return None;
+    }
+    let applied_lines: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("# applied\t"))
+        .collect();
+    let applied = if applied_lines.is_empty() {
+        None
+    } else {
+        let (applied, bad) = read_backup(&applied_lines.join("\n"));
+        if !bad.is_empty() || !complete_backup(&applied) {
+            return None;
+        }
+        Some(applied)
+    };
+    let step = if text.lines().any(|line| line == LEGACY_RESTORING) {
+        Step::Restoring
+    } else {
+        Step::Applied
+    };
+    changes()
+        .iter()
+        .zip(live)
+        .map(|(change, live)| {
+            let saved = original
+                .iter()
+                .find(|saved| saved.key == change.key && saved.value == change.value)?;
+            let written = match &applied {
+                Some(applied) => applied
+                    .iter()
+                    .find(|saved| saved.key == change.key && saved.value == change.value)?
+                    .old
+                    .clone(),
+                None => {
+                    let merged = desired(change, &saved.old);
+                    if live == &merged {
+                        merged
+                    } else {
+                        change.new.clone()
+                    }
+                }
+            };
+            Some(Entry {
+                key: saved.key.clone(),
+                value: saved.value.clone(),
+                step,
+                original: saved.old.clone(),
+                written,
+            })
+        })
+        .collect()
+}
+
 /// One line of the backup: where the value lives and what it was.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Saved {

@@ -103,6 +103,51 @@ fn announce_as(scope: &OsStr, kinds: &[&str]) -> Foreground {
     Foreground(None)
 }
 
+/// The announcement a process makes for its whole life, kept here so that it can be
+/// withdrawn for a moment ([`withdraw_process`]).
+static PROCESS: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Announce this process as foreground work until it ends. Never blocks or fails.
+pub fn announce_process() {
+    use std::sync::atomic::Ordering;
+    let mut made = announce();
+    let Some(handle) = made.0.take() else {
+        return;
+    };
+    if PROCESS
+        .compare_exchange(0, handle.0 as isize, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        // Already announced: this second handle is not needed.
+        // SAFETY: the handle was just created here and is closed once.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+/// Withdraw this process's own announcement, for a cleanup pass its user asked for from
+/// this very process. Every other role's announcement stands, so a capture or a recording
+/// in progress still holds the cleaner back. Call [`announce_process`] again afterwards.
+pub fn withdraw_process() {
+    let handle = PROCESS.swap(0, std::sync::atomic::Ordering::AcqRel);
+    if handle != 0 {
+        // SAFETY: the handle was stored by `announce_process` and is closed once.
+        unsafe {
+            let _ = CloseHandle(HANDLE(handle as *mut _));
+        }
+    }
+}
+
+/// Run a cleanup pass its user asked for from this very process: this process's announcement
+/// is withdrawn for the pass and made again after it, whatever the pass returns.
+pub fn without_process<T>(pass: impl FnOnce() -> T) -> T {
+    withdraw_process();
+    let done = pass();
+    announce_process();
+    done
+}
+
 /// Whether any foreground role of this user is announced. Unknown counts as yes.
 pub fn active() -> bool {
     active_in(&scope())
@@ -129,6 +174,22 @@ pub fn active_in(scope: &OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settings' Clean Now: the process stands back for the pass and is announced again after.
+    #[test]
+    fn a_pass_run_from_this_process_withdraws_its_announcement_only_for_the_pass() {
+        use std::sync::atomic::Ordering;
+        announce_process();
+        assert_ne!(PROCESS.load(Ordering::Acquire), 0);
+        let during = without_process(|| PROCESS.load(Ordering::Acquire));
+        assert_eq!(during, 0, "the process was still announced during the pass");
+        assert_ne!(
+            PROCESS.load(Ordering::Acquire),
+            0,
+            "the process was not announced again"
+        );
+        withdraw_process();
+    }
 
     #[test]
     fn presence_lasts_exactly_as_long_as_any_holder() {

@@ -111,33 +111,50 @@ impl FreeSpace for Space {
 const PLENTY: Space = Space(u64::MAX);
 
 #[test]
-fn finished_journal_discovers_an_export_without_a_sidecar() {
-    let root = Root::new();
-    let take = start_fixture(&root.0);
-    let finish = Finish {
-        path: take.directory.join(CLIP_FILE),
-        published: Published::Fragmented,
-        duration_ms: 10,
-        duration_100ns: 100_000,
-        bytes: 5,
-        journal_pending: false,
-        fallback: None,
-    };
-    fs::write(take.directory.join(CLIP_FILE), b"video").unwrap();
-    let id = take.id;
-    {
-        let _lock = crate::recording::lock_journal(&root.0).unwrap();
-        append_finished(&root.0, id, &finish, Vec::new()).unwrap();
+fn finalization_only_owes_a_copy_when_capture_metadata_authorizes_it() {
+    for policy in [None, Some(false), Some(true)] {
+        let root = Root::new();
+        let take = start_fixture(&root.0);
+        if let Some(copy) = policy {
+            let decision = if copy {
+                crate::CopyDestination::decide(root.0.join("exports"), "{title}".into())
+                    .unwrap()
+                    .record()
+            } else {
+                "folder-copy=off\n".into()
+            };
+            use std::io::Write as _;
+            fs::OpenOptions::new()
+                .append(true)
+                .open(take.directory.join("meta.txt"))
+                .unwrap()
+                .write_all(decision.as_bytes())
+                .unwrap();
+        }
+        let finish = Finish {
+            path: take.directory.join(CLIP_FILE),
+            published: Published::Fragmented,
+            duration_ms: 10,
+            duration_100ns: 100_000,
+            bytes: 5,
+            journal_pending: false,
+            fallback: None,
+        };
+        fs::write(take.directory.join(CLIP_FILE), b"video").unwrap();
+        let id = take.id;
+        {
+            let _lock = crate::recording::lock_journal(&root.0).unwrap();
+            append_finished(&root.0, id, &finish, Vec::new()).unwrap();
+        }
+        take.retire(&root.0).unwrap();
+        assert_eq!(
+            crate::pending_completions(&root.0)
+                .unwrap()
+                .iter()
+                .any(|pending| pending.id == id && pending.export),
+            policy == Some(true)
+        );
     }
-    take.retire(&root.0).unwrap();
-    let text = fs::read_to_string(root.0.join("journal.txt")).unwrap();
-    assert!(text.lines().any(|line| matches!(journal::decode_line(line), Ok(Record::Finished { id: found, .. }) if found == id)));
-    assert!(
-        crate::pending_completions(&root.0)
-            .unwrap()
-            .iter()
-            .any(|pending| pending.id == id && pending.export)
-    );
 }
 
 fn done() -> CloseReport {

@@ -117,7 +117,17 @@ pub(crate) fn recent(
 pub(crate) struct Balloon {
     pub text: String,
     pub warning: bool,
-    pub open: Option<CaptureId>,
+    /// What clicking the balloon opens.
+    pub open: Option<Open>,
+}
+
+/// What clicking a balloon opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Open {
+    /// A recovered recording, in the editor.
+    Recovered(CaptureId),
+    /// The Settings page, for a Windows setting the user has to look at.
+    Settings,
 }
 
 /// How long a balloon has to be confirmed on screen; after that a later notice may take
@@ -223,7 +233,7 @@ impl Balloons {
         }
     }
 
-    pub fn click(&mut self) -> Option<CaptureId> {
+    pub fn click(&mut self) -> Option<Open> {
         if std::mem::take(&mut self.shown) {
             self.current_behind = false;
             self.current.take().and_then(|notice| notice.open)
@@ -308,10 +318,10 @@ mod tests {
         balloons.notify(Balloon {
             text: "recovered".into(),
             warning: false,
-            open: Some(id),
+            open: Some(Open::Recovered(id)),
         });
         balloons.present(0, |notice| {
-            assert_eq!(notice.open, Some(id));
+            assert_eq!(notice.open, Some(Open::Recovered(id)));
             true
         });
         // Explorer might never send a show, timeout or hide for the first balloon.
@@ -334,12 +344,12 @@ mod tests {
         balloons.notify(Balloon {
             text: "latest recovery".into(),
             warning: false,
-            open: Some(newer),
+            open: Some(Open::Recovered(newer)),
         });
         balloons.present(0, |_| true);
         balloons.dismiss(); // A late hide for the old warning must leave the new notice pending show.
         balloons.shown();
-        assert_eq!(balloons.click(), Some(newer));
+        assert_eq!(balloons.click(), Some(Open::Recovered(newer)));
     }
 
     fn stop_notice() -> Balloon {
@@ -560,7 +570,7 @@ mod tests {
         balloons.notify(Balloon {
             text: "recovered".into(),
             warning: false,
-            open: Some(id),
+            open: Some(Open::Recovered(id)),
         });
         balloons.present(0, |_| true);
         balloons.shown();
@@ -569,12 +579,12 @@ mod tests {
         let mut submitted = false;
         balloons.present(0, |notice| {
             submitted = true;
-            assert_eq!(notice.open, Some(id));
+            assert_eq!(notice.open, Some(Open::Recovered(id)));
             true
         });
         assert!(submitted);
         balloons.shown();
-        assert_eq!(balloons.click(), Some(id));
+        assert_eq!(balloons.click(), Some(Open::Recovered(id)));
         assert_eq!(balloons.click(), None);
     }
 
@@ -585,7 +595,7 @@ mod tests {
         balloons.notify(Balloon {
             text: "recovered".into(),
             warning: false,
-            open: Some(id),
+            open: Some(Open::Recovered(id)),
         });
         balloons.present(0, |_| true);
         balloons.shown();
