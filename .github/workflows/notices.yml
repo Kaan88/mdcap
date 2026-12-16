@@ -1,16 +1,21 @@
 name: Regenerate notices (temporary)
 
 # Temporary: writes THIRD-PARTY-NOTICES.txt from the locked dependencies on Windows, where the
-# script's paths work, and keeps it as an artifact. Removed once the file is committed.
+# script's paths work, and commits it to the branch. Removed once the file is committed.
 on:
   push:
     branches: ['ui-redesign']
+
+permissions:
+  contents: write
 
 jobs:
   notices:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ui-redesign
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo fetch --locked
       - shell: pwsh
@@ -18,7 +23,13 @@ jobs:
           CARGO_TERM_COLOR: never
         run: ./scripts/third-party-notices.ps1
       - run: git diff --stat
-      - uses: actions/upload-artifact@v4
-        with:
-          name: notices
-          path: THIRD-PARTY-NOTICES.txt
+      - shell: pwsh
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add THIRD-PARTY-NOTICES.txt
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m 'Regenerate THIRD-PARTY-NOTICES.txt for the toolkit at 1e060a6'
+            git push origin HEAD:ui-redesign
+          }
