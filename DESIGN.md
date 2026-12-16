@@ -1107,6 +1107,19 @@ place the user chose: nothing is created there, the recording stays in the libra
 copy stays owed. A record without the identity (written by an earlier build) cannot be
 verified and is treated as damaged: library only.
 
+**A network folder is refused for recordings.** A share (`\\server\share`) or a mapped
+drive cannot be trusted to answer the identity check the same way later, so a recording is
+never given one: the decision is library only, the recording's notice says so, and Settings
+refuses such a folder for recordings with the same words. A screenshot is copied at once by
+the process that took it, with no later identity check, so its folder may be a share.
+
+**A copy no retry will make waits for the user.** A recording whose copy is owed but has no
+decision, whose decided folder no longer verifies, or whose record cannot be read is listed
+in Settings › Library (and the main window says how many there are). Nothing is copied
+until the user chooses there: **Copy now** decides the current recording folder at that
+moment (its identity is taken then), **Choose folder…** decides a folder they pick. The old
+folder is never created again.
+
 The editor's Export uses the recording folder only from settings that were read and leave no
 doubt. While they are still being read, or are missing or damaged, it asks for a file name
 and location and never falls back to a default folder.
@@ -1174,6 +1187,22 @@ values, do nothing outside the library, and change nothing in Windows.**
   The Windows capture keys (`PrtSc`, `Win+Shift+S`, `Win+Shift+R`) are registered only while
   that report says the takeover is verified and the user has not decided against it; a
   restore in progress, a conflict, or a first report still outstanding means they are not.
+- **What only the user can settle is said once.** A conflict, a damaged journal, an
+  unfinished set, or a key still held after the user turned the takeover off raises one
+  balloon when it appears (clicking it opens Settings) and keeps the tray's warning icon
+  until it is settled. A pass that could not read the registry (busy, denied) says nothing:
+  it is tried again and the keys stay as they were. A Windows call that has not returned
+  after ten seconds is logged, the tray says a change waits for Windows, and the Settings
+  page says Windows is not answering; the change is made once it does.
+- **Accepted gaps.** The store's lock orders mdcap's own writers; a program outside mdcap
+  that saves the settings file between mdcap's check and its replace (the replace itself)
+  is overwritten, and the next reading shows the result. Windows has no compare-and-set for
+  a registry value, so a value changed by someone else between the journal's check and
+  mdcap's write is written over; the journal records what mdcap wrote, so giving back still
+  restores the original. A folder copy checks the folder's identity and then creates the
+  file by path, so a folder swapped in that moment would receive the copy. Each window is
+  one system call long, and closing it needs handle-relative writes that the platform
+  libraries do not offer here.
 
 ### Leaving the tool
 
