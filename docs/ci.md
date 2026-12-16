@@ -94,18 +94,26 @@ Without them the script only reports, and it fails only when it cannot measure.
 
 ## Flaky tests, fixed on 2026-12-16
 
-Four recorder tests failed now and then on the hosted runner. Each had a cause, and each
-is fixed without retries or longer waits:
+Recorder tests failed now and then on the hosted runner. Each had a cause, and each is
+fixed without retries or longer waits. Fifty runs of the `mdcap-app` unit suite on the
+runner gave these failures on `main` before the fix and none after it:
 
-- `record::pipeline_start_tests::a_late_first_picture_does_not_move_the_gate_or_trim_the_sound_before_it`
-  and `record::pipeline_start_tests::h264_opens_its_gate_at_once`. The runner sometimes
-  does not schedule the test's picture source for 60 ms or more. The pacer then correctly repeats the newest picture
-  past a checkpoint and skips a picture that arrives within one slot of it, which the
-  test's exact list did not allow. One failure was a real pacer bug: after flushing a
-  held picture, the next slot was counted from the tick's time rather than the
-  picture's, so a picture just after it could be skipped and lost. The pacer now counts
-  from the picture (`mdcap-model`, `pacing.rs`), and the test compares the file against
-  the delivered pictures under the pacer's rules.
+| Test | Failures in 50 runs before |
+|---|---|
+| `record::video::pipeline::start_tests::h264_opens_its_gate_at_once` | 26 |
+| `record::video::pipeline::start_tests::a_late_first_picture_does_not_move_the_gate_or_trim_the_sound_before_it` | 10 |
+| `record::video::pipeline::start_tests::a_fallback_to_h264_keeps_all_sound_and_pictures_from_the_one_gate_in_one_file` | 3 |
+| `record::tests::quiesce_drains_the_encoder_after_stop_fails` | 1 |
+| `record::tests::a_broken_pipe_during_discard_confirmation_keeps_the_recording` | 1 |
+
+- The three `start_tests`. The runner sometimes does not schedule the test's picture
+  source for 60 ms or more. The pacer then correctly repeats the newest picture past a
+  checkpoint and skips a picture that arrives within one slot of it, which the tests'
+  exact list did not allow. One failure was a real pacer bug: after flushing a held
+  picture, the next slot was counted from the tick's time rather than the picture's, so
+  a picture just after it could be skipped and lost. The pacer now counts from the
+  picture (`mdcap-model`, `pacing.rs`), and the tests compare the file against the
+  delivered pictures under the pacer's rules.
 - `record::tests::quiesce_drains_the_encoder_after_stop_fails`. A fragment write still
   in flight at the injected stop failure was acknowledged after the failure's snapshot,
   so the count was one higher. The test fixture now lets in-flight writes settle before
@@ -113,6 +121,10 @@ is fixed without retries or longer waits:
 - `record::tests::failure_to_record_discard_intent_leaves_discard_for_startup_without_publishing`.
   Dropping the recorder waits only 250 ms for its worker, so start-up recovery could run
   while the worker still held the take's lease, and recovery skips a leased take. The
-  test now waits for the lease to be released before it runs recovery.
+  test now waits for the lease to be released before it runs recovery. It failed in
+  earlier CI runs, not in these fifty.
+- `a_broken_pipe_during_discard_confirmation_keeps_the_recording` failed once in the fifty
+  runs on `main`, with no message kept, and passed all fifty after. Its cause is not
+  established; if it fails again, keep the log.
 
 A failure in any of them is now worth reading, not rerunning.
