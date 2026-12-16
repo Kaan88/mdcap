@@ -274,11 +274,13 @@ of the unattended run. Record them next to the stage results.
   during the take.
 - [ ] **The tray icon itself**, when the stage reported that the shell hid
   it: left-click captures, right-click opens the menu.
-- [ ] **Win+Shift+R.** After the approved Windows-key takeover and Explorer
-  reload, check that the resident reports the key held and that the
-  physical key opens mdcap. Recheck after sign-out and sign-in, sleep and
-  unlock, and Explorer restart. Restore the Windows keys afterward, reload
-  Explorer and verify Windows owns its shortcuts again.
+- [x] **Win+Shift+R after sleep, lock and Explorer restart.** After the
+  approved Windows-key takeover and Explorer reload, the physical keys keep
+  working after sleep and unlock, and after an Explorer restart, and a real
+  Print Screen press reaches mdcap (owner, 2026-12-16).
+- [ ] **Win+Shift+R after sign-in, and undo.** Recheck the keys after
+  sign-out and sign-in. Restore the Windows keys afterward, reload Explorer
+  and verify Windows owns its shortcuts again.
 - [ ] **Tray restart during a take.** Start a take, end the resident
   process in Task Manager and start `mdcap.exe` again. The tray icon turns
   red, the menu offers **Stop recording** and not **Record**, and the
@@ -684,6 +686,9 @@ outcome, or REVIEW with the observed behavior and capture ID. Use
 | `main-window-trim-switch-reopen-export` | Play a recording with audio, change an edge, and immediately select a screenshot. Reopen the recording and verify the saved range and clean playback state. Export the range and play it in Windows Media Player and Edge. In a disposable copy, force the trim save to fail and verify the recording stays selected with an error when requesting another item. |
 
 ### Annotation hand checks
+
+The owner used the annotation tools by hand on 2026-12-16 and they work. That covers everyday
+use, not the rows below, which are still to run.
 
 Use a disposable Windows profile for clipboard checks, or save the existing clipboard and
 restore it after the checks. Start the test instance with an explicit disposable `--library`

@@ -484,7 +484,7 @@ edit control with IME and releases the overlay shortcuts until the dialog closes
 edits and crop are undoable within the editing session, and the saved objects reopen for editing
 after restart.
 
-The annotate-more-tools branch adds the M4 objects to the same model: redaction (solid first,
+The M4 objects, merged in 0.4.0, use the same model: redaction (solid first,
 pixelate or blur from block means on a grid anchored at the picture's origin), numbered steps
 that count up from the highest and take a pointer when dragged, callouts placed with their text
 like Text, spotlight (rectangle or oval, dim percent), magnifier (zoom 2, 3 or 4, the loupe
@@ -494,7 +494,8 @@ separator, so `Shift+X` picks Redact there; the editor takes either. Each has it
 the panel; selecting one shows its options so they can be changed afterwards. A repaint of part
 of the preview grows to cover any redaction or magnifier it touches, and every mask is drawn
 over the object's whole ink so a partial repaint matches the full render. Library and app tests
-pass on Windows CI; the tools have not yet been used by hand. Still planned: the other tool
+pass on Windows CI, and the owner used the tools by hand on 2026-12-16: they work. The scripted
+annotation rows in `docs\live-batch.md` have not been run. Still planned: the other tool
 options in the table, step notes, curved arrows, sealed captures and Redact all.
 
 | Tool | Key | Options |
@@ -1951,7 +1952,7 @@ All five were run on 2026-12-04; their reports are `spikes\s1-overlay\REPORT.md`
 |---|---|---|---|
 | S1 | Can the desktop be copied on a hotkey and shown frozen in a window that is never active, fast, with the application underneath undisturbed? | With the toolkit's frost example as the target: its acrylic stays drawn through hotkey, selection and close; its menu stays open; hotkey to visible under 60 ms; keys work through `RegisterHotKey` over a normal and an elevated window | **Passed in part.** Failed with duplication on the key (140 to 150 ms to visible, medians); passed with a GDI copy in a standby child (54 ms median). The foreground window never changed in 14 overlays. The HDR check behind the overlay is unmeasured (no float frame arrived). Left for the owner by hand: frost acrylic, menu open underneath, keys over a normal and an elevated window, the saved PNG against the frozen selection |
 | S2 | Is the HDR path exact? | On the owner's HDR display: an SDR test card captured and converted comes back identical byte for byte; an HDR test picture round-trips through JPEG XR; the frozen overlay cannot be told from the live screen | **Passed in part.** Card byte for byte; JPEG XR bit exact apart from the sign of zero. The overlay against the live screen was measured bit-equal for the GDI picture in S1, not judged by eye. Left: auto colour management, Night light, other SDR white levels, real HDR content on screen; looking at the saved pictures against the screen |
-| S3 | Can `Win+Shift+S` and `Win+Shift+R` be taken reliably? | One of the three routes works after sign-in, sleep, unlock and an Explorer restart, with the side effects known | **Passed in part.** Route (a) freed all four keys in the owner's test (open question 1). Left for the owner by hand: sleep, lock, Explorer restart and sign-in with `watch` running; a real Print Screen press; whether `open-search` opens Start search; undoing the takeover |
+| S3 | Can `Win+Shift+S` and `Win+Shift+R` be taken reliably? | One of the three routes works after sign-in, sleep, unlock and an Explorer restart, with the side effects known | **Passed in part.** Route (a) freed all four keys in the owner's test (open question 1). Sleep, lock, Explorer restart and a real Print Screen press work (owner, 2026-12-16). Left for the owner by hand: after a fresh sign-in; whether `open-search` opens Start search; undoing the takeover |
 | S4 | Does the hardware AV1 encoder hold 3440 x 1440 at 143 frames a second through Media Foundation, and does the fragmented file survive the process being killed? | Ten minutes with no dropped frame; the file of a killed recording plays to its last second | **Passed in part.** One minute: AV1 and H.264 no drops, HEVC 360 dropped (none in a 15-second repeat). Killed files played to 6.000 s on all three codecs. Left for the owner: the three ten-minute runs; the hand-written muxer's matrix against the real encoder and players (running) |
 | S5 | Does per-process loopback record one application's sound only, in step with the picture? | A clip of a browser tab playing a click track: no other program's sound, and sound and picture within 20 ms | **Passed in part.** Two test tones: other tone 76 dB down, click offsets within 20 ms. The system-mix capture's discontinuity was traced to timestamp jitter and fixed by placing sound by device frames (no interior gaps or overlaps afterwards; +0.016 ppm over five minutes). Left for the owner by hand: a browser tab with a visible click track and another program making sound, checked for isolation and picture alignment |
 
@@ -2000,9 +2001,10 @@ Numbered so answers can refer to them. Each has the answer the design assumes un
    that route (c) cannot be set by a program (the handler choice is protected), only by the owner
    in Default apps. **Route (a) tested by the owner on 2026-12-04 (build 26300):** with
    `DisabledHotkeys = "SR"` and Explorer restarted, `RegisterHotKey` succeeded for Win+Shift+S,
-   Win+Shift+R, Win+S and Win+R. Route (a) is the decision. Still to test: that the
-   registrations survive sleep, lock and an Explorer restart, and that a real Print Screen press
-   reaches mdcap.
+   Win+Shift+R, Win+S and Win+R. Route (a) is the decision. **Tested by the owner on
+   2026-12-16:** the registrations survive sleep, lock and an Explorer restart, and a real Print
+   Screen press reaches mdcap. Not covered by that test: after a fresh sign-in, and undoing the
+   takeover.
 2. **Signing and UI access.** A signed build installed under Program Files may ask for "UI
    access", which lets its windows sit above everything (the Start menu, elevated windows) and
    lets element detection look inside elevated windows. It needs a certificate. Assumed: not at
