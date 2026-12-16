@@ -1,8 +1,9 @@
 use super::{CaptureId, Face, Painter, Palette, Rect, chrome};
+use mdcap_draw::toolbar::{self, Group, Item, Row, Strip};
 use mdcap_library::{HistoryEntry, Output};
 use mdcap_model::journal::CaptureKind;
 use mdshared_text::{bitmap::Bitmap, image::Image};
-use mdshared_ui::overlay::{draw_dialog_button, draw_dialog_button_disabled};
+use mdshared_ui::{glyph, tooltip::Over};
 use std::{
     collections::HashMap,
     io,
@@ -418,7 +419,7 @@ impl Viewport {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tool {
     ZoomOut,
     Fit,
@@ -429,6 +430,31 @@ pub(super) enum Tool {
     Drag,
     /// Give up the edits that could not be saved and load the capture as it is now.
     Reload,
+}
+
+/// What a toolbar item of the screenshot editor does: an annotation command, or one of the
+/// viewer's own (zoom, Save As, Copy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Hit {
+    Edit(crate::annotation::Command),
+    View(Tool),
+}
+
+fn edits(group: Group<crate::annotation::Command>, enabled: bool) -> Group<Hit> {
+    Group {
+        joined: group.joined,
+        items: group
+            .items
+            .into_iter()
+            .map(|item| Item {
+                key: item.key.map(Hit::Edit),
+                art: item.art,
+                tip: item.tip,
+                on: item.on,
+                enabled: item.enabled && enabled,
+            })
+            .collect(),
+    }
 }
 
 /// Why the visible edits are not saved.
@@ -573,21 +599,129 @@ impl Viewer {
         let _ = self.render();
     }
 
-    fn reload_button(w: f32) -> Rect {
-        Rect::new(w - 440., chrome::TITLE_H + 6., 244., 32.)
-    }
-
     pub fn rendered(&self) -> &Image {
         self.preview.image().unwrap_or(&self.image)
     }
 
-    pub fn panel(w: f32) -> Rect {
-        Rect::new(
-            WIDTH + 8.,
-            TOP + 2.,
-            (w - WIDTH - 16.).max(0.),
-            crate::annotation::PANEL_H,
+    /// The row under the title: the tools, Undo and Redo on the left; the file handoff,
+    /// Save As and Copy on the right. A view-only picture shows the right side disabled.
+    fn tool_row(&self, w: f32) -> Strip<Hit> {
+        let edit = self.can_edit();
+        let rect = Rect::new(
+            WIDTH,
+            chrome::TITLE_H + 2.,
+            (w - WIDTH - 4.).max(0.),
+            toolbar::ROW,
+        );
+        let left = if edit {
+            self.edit
+                .tool_groups(true)
+                .into_iter()
+                .map(|group| edits(group, true))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let output = self.output() == Output::Allowed;
+        let right = vec![
+            edits(crate::annotation::Session::file_group(), edit),
+            Group::new(vec![
+                Item::button(
+                    Hit::View(Tool::Save),
+                    Some(glyph::SAVE_AS),
+                    "Save As…",
+                    false,
+                    "Save As a PNG · Ctrl+S",
+                )
+                .enabled(output),
+                Item::button(
+                    Hit::View(Tool::Copy),
+                    Some(glyph::COPY),
+                    "Copy",
+                    true,
+                    "Copy · Ctrl+C",
+                )
+                .enabled(output),
+            ]),
+        ];
+        Strip::layout(rect, Row { left, right })
+    }
+
+    /// The row above the picture: the colours and options of the tool in use or the selected
+    /// object, and on the right what the selection allows. After a failed save its right side
+    /// offers to discard the edits instead.
+    fn options_row(&self, w: f32) -> Strip<Hit> {
+        let rect = Rect::new(WIDTH, TOP, (w - WIDTH - 4.).max(0.), toolbar::ROW);
+        if !self.can_edit() {
+            return Strip::layout(rect, Row::default());
+        }
+        let mut left: Vec<Group<Hit>> =
+            vec![Group::new(vec![Item::caption(self.edit.options_caption())])];
+        left.extend(
+            self.edit
+                .option_groups()
+                .into_iter()
+                .map(|g| edits(g, true)),
+        );
+        let right = if self.save_failure.is_some() {
+            vec![Group::new(vec![Item::button(
+                Hit::View(Tool::Reload),
+                Some(glyph::RELOAD),
+                "Discard my changes and reload",
+                false,
+                "Discard my changes and reload · Ctrl+R",
+            )])]
+        } else {
+            vec![edits(self.edit.selection_group(true), true)]
+        };
+        Strip::layout(rect, Row { left, right })
+    }
+
+    /// The zoom controls at the right of the status line.
+    fn zoom_row(&self, w: f32, h: f32) -> Strip<Hit> {
+        let canvas = Self::canvas(w, h);
+        let percent = format!(
+            "{:.0}%",
+            self.viewport.scale(canvas, self.rendered()) * 100.
+        );
+        let rect = Rect::new((w - 200.).max(0.), h - FOOT, 196.0_f32.min(w), FOOT);
+        Strip::layout(
+            rect,
+            Row {
+                left: Vec::new(),
+                right: vec![Group::new(vec![
+                    Item::icon(
+                        Hit::View(Tool::ZoomOut),
+                        glyph::ZOOM_OUT,
+                        "Zoom out · Ctrl+−",
+                    ),
+                    Item::text(Hit::View(Tool::Fit), percent, "Fit to the window · Ctrl+0"),
+                    Item::icon(Hit::View(Tool::ZoomIn), glyph::ZOOM, "Zoom in · Ctrl++"),
+                ])],
+            },
         )
+    }
+
+    fn strips(&self, w: f32, h: f32) -> [Strip<Hit>; 3] {
+        [self.tool_row(w), self.options_row(w), self.zoom_row(w, h)]
+    }
+
+    /// The toolbar item at a point, if it can be used.
+    pub fn hit(&self, w: f32, h: f32, x: f32, y: f32) -> Option<Hit> {
+        self.strips(w, h).iter().find_map(|strip| strip.hit(x, y))
+    }
+
+    /// The item under the pointer that has a tip, for the tooltip.
+    pub fn over(&self, w: f32, h: f32, x: f32, y: f32) -> Option<Over<Hit>> {
+        self.strips(w, h).iter().find_map(|strip| {
+            let key = strip.hit(x, y)?;
+            let (item, anchor) = strip.item(key)?;
+            (!item.tip.is_empty()).then(|| Over {
+                key,
+                text: item.tip.clone(),
+                anchor,
+            })
+        })
     }
 
     pub fn point(&self, canvas: Rect, (x, y): (f32, f32), clamp: bool) -> Option<[f32; 2]> {
@@ -644,29 +778,8 @@ impl Viewer {
     }
 
     pub fn canvas(w: f32, h: f32) -> Rect {
-        let top = TOP + crate::annotation::PANEL_H + 4.;
+        let top = TOP + toolbar::ROW + 1.;
         Rect::new(WIDTH, top, (w - WIDTH).max(0.), (h - top - FOOT).max(0.))
-    }
-
-    fn buttons(w: f32) -> [(Tool, &'static str, Rect); 5] {
-        let y = chrome::TITLE_H + 6.;
-        [
-            (Tool::ZoomOut, "−", Rect::new(WIDTH + 12., y, 32., 32.)),
-            (Tool::Fit, "Fit", Rect::new(WIDTH + 48., y, 44., 32.)),
-            (Tool::ZoomIn, "+", Rect::new(WIDTH + 96., y, 32., 32.)),
-            (Tool::Save, "Save As…", Rect::new(w - 184., y, 94., 32.)),
-            (Tool::Copy, "Copy", Rect::new(w - 82., y, 70., 32.)),
-        ]
-    }
-
-    pub fn hit(&self, w: f32, x: f32, y: f32) -> Option<Tool> {
-        if self.save_failure.is_some() && Self::reload_button(w).contains(x, y) {
-            return Some(Tool::Reload);
-        }
-        Self::buttons(w)
-            .into_iter()
-            .find(|(_, _, r)| r.contains(x, y))
-            .map(|(tool, _, _)| tool)
     }
 
     pub fn fit(&mut self) {
@@ -709,7 +822,9 @@ impl Viewer {
         self.viewport.pan.1 = self.viewport.pan.1.clamp(-y.max(0.), y.max(0.));
     }
 
-    pub fn draw(&self, p: &mut Painter, pal: &Palette, w: f32, h: f32) {
+    /// Draws the picture, the toolbars and the status line. `hover` is the toolbar item under
+    /// the pointer.
+    pub fn draw(&self, p: &mut Painter, pal: &Palette, w: f32, h: f32, hover: Option<Hit>) {
         let canvas = Self::canvas(w, h);
         let image = self.rendered();
         let placed = self.viewport.image_rect(canvas, image);
@@ -738,39 +853,33 @@ impl Viewer {
             p.rbox(Rect::new(right - 4., bottom - 4., 8., 8.), 1., pal.accent);
         }
         p.restore(clip);
-        if self.can_edit() {
-            self.edit.draw_panel(p, pal, Self::panel(w), true);
-        }
-        let view_only = !self.can_edit();
-        for (tool, label, r) in Self::buttons(w) {
-            let primary = matches!(tool, Tool::Copy);
-            if view_only && matches!(tool, Tool::Copy | Tool::Save) {
-                draw_dialog_button_disabled(p, pal, r, label, primary);
-            } else {
-                draw_dialog_button(p, pal, r, label, primary, false, false);
-            }
-        }
-        if self.save_failure.is_some() {
-            draw_dialog_button(
-                p,
-                pal,
-                Self::reload_button(w),
-                "Discard my changes and reload",
-                false,
-                false,
-                false,
-            );
-        }
+        // The options row continues the tool row's band; a line closes both off the canvas.
+        p.fill(Rect::new(WIDTH, TOP, w - WIDTH, toolbar::ROW), pal.bar);
+        p.fill(
+            Rect::new(WIDTH, TOP + toolbar::ROW, w - WIDTH, 1.),
+            pal.line,
+        );
         let status = Rect::new(0., h - FOOT, w, FOOT);
         p.fill(status, pal.bar);
+        for strip in self.strips(w, h) {
+            strip.draw(p, pal, hover, None);
+        }
         let detail = format!(
-            "{} × {}   PNG   {:.0}%     {}",
+            "{} × {}   PNG   {}",
             image.width,
             image.height,
-            self.viewport.scale(canvas, image) * 100.,
             self.status()
         );
-        p.text(Face::Ui, 12., 16., status.cy(), &detail, pal.muted, w - 32.);
+        let room = self.zoom_row(w, h).rect().x - 32.;
+        p.text(
+            Face::Ui,
+            12.,
+            16.,
+            status.cy(),
+            &detail,
+            pal.muted,
+            room.max(0.),
+        );
     }
 }
 
@@ -1034,12 +1143,18 @@ mod tests {
         assert!(!mine.may_save());
         assert!(mine.note.contains("Discard my changes and reload"));
         // The explicit way out is offered where the pointer can reach it.
-        let button = Viewer::reload_button(1200.);
-        assert!(matches!(
-            mine.hit(1200., button.cx(), button.cy()),
-            Some(Tool::Reload)
+        let (_, button) = mine
+            .options_row(1200.)
+            .item(Hit::View(Tool::Reload))
+            .unwrap();
+        assert_eq!(
+            mine.hit(1200., 800., button.cx(), button.cy()),
+            Some(Hit::View(Tool::Reload))
+        );
+        assert!(!matches!(
+            theirs.hit(1200., 800., button.cx(), button.cy()),
+            Some(Hit::View(Tool::Reload))
         ));
-        assert!(theirs.hit(1200., button.cx(), button.cy()).is_none());
         // Closing: told once, then it closes without the edits and without another save.
         assert!(!mine.close_requested());
         assert!(mine.note.contains("Close again"));

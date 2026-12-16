@@ -677,6 +677,40 @@ rows record REVIEW and send no synthetic input. Use
 | `main-window-annotation-pen-large-selection` | Select across two displays (or the largest single display) and draw long pen and highlighter strokes for thirty seconds. The stroke follows the pointer without visible lag, the process's private bytes stay flat (no growth per stroke beyond the document), and Copy afterwards matches the preview. |
 | `main-window-annotation-hotkey-during-handoff` | While the editor stages a Copy as file of a large capture in a loop (script), press the screenshot hotkey twenty times: every capture opens its overlay; none fails with a journal lock timeout in `log\shot-*.log`. Repeat while the editor saves pen strokes in a loop: the same holds, `log\annotation-save.log` has one line per save, and the row records the largest `lock_held_us`. |
 
+### Toolbar hand checks (redesign of 2026-12-16)
+
+The editor and the overlay share one toolbar (`mdcap_draw::toolbar`); Windows CI checks that a
+press lands on the item drawn there, but nobody has looked at it on a screen yet. These are not
+batch rows: tick them by hand, at 100 % and at 150 % scale, light and dark. Pictures of the
+intended look are `mockups/out/main-editor-*.png` and `mockups/out/overlay-annotate-*.png`.
+
+- [ ] **Editor tools row.** Every tool icon is recognisable and its tooltip appears after a short
+  hover with the right name and key; the chosen tool is tinted; Undo and Redo grey out when
+  there is nothing to undo or redo; Copy is the accent button and Save As… beside it.
+- [ ] **Editor options row.** Choose each tool in turn: the caption names it, and one press on a
+  colour, width, size, style, block, shape, dim, zoom or "shows" value takes it at once (no
+  cycling). Select an object: the caption becomes its kind, its own colour and values are shown,
+  and Duplicate, Send backward, Bring forward and Delete work and are greyed with nothing
+  selected.
+- [ ] **Zoom in the status line.** The minus and plus buttons zoom, a press on the percentage
+  fits; `Ctrl+-`, `Ctrl+=` (on a Turkish keyboard too, where `=` is Shift+0) and `Ctrl+0` do the
+  same; the status text never runs under the zoom controls.
+- [ ] **Narrow editor window.** Make the window as narrow as it goes: Save As and Copy become
+  icons first, then the last tool groups disappear; Copy stays; nothing overlaps.
+- [ ] **Save failed.** In the conflict check above, the options row's right side shows "Discard
+  my changes and reload" and it works by press and by `Ctrl+R`.
+- [ ] **Overlay panel.** After a selection the two rows appear under it (above it near the bottom
+  of the screen, inside it when neither fits); the options row is empty for Select with nothing
+  selected; Copy, Save and Close at the right of the tools row work as before.
+- [ ] **Overlay tips.** Hovering an item shows a small plate above the panel at the item's left
+  edge, no wider than the words; it does not hide more of the selection than that; at the
+  screen's top edge it goes below the panel. Redact's tip says Shift+X, and Shift+X picks it.
+- [ ] **Overlay press.** A press that starts on one item and ends on another does nothing; a
+  press on a disabled item does nothing; keys still work while the pointer is over the panel.
+- [ ] **Trim pane.** Play shows a play icon and turns into Pause while playing; Export is the
+  accent button and Cancel while exporting; the recording's title does not run under Export.
+
+
 ### Querying the main window selection
 
 A running main window publishes its acknowledged selection in

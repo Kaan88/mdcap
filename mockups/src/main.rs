@@ -11,6 +11,7 @@ use mdshared_text::bitmap::Bitmap;
 use mdshared_ui::gfx::{Gfx, Painter};
 use mdshared_ui::theme::{DARK, LIGHT, Palette};
 
+mod bars;
 mod kit;
 mod overlay;
 mod window;

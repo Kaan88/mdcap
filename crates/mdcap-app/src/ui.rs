@@ -22,11 +22,14 @@ use mdcap_mux::{cut::FrameBoundaries, movie::Movie};
 use mdshared_app::backdrop::Backdrop;
 use mdshared_ui::{
     chrome::{self, WinButton},
+    controls::button,
     gfx::{Face, Painter, Rect},
+    glyph,
     host::{self, App, Button, Config, Cx, Event, Presented},
     keys::KeyName,
     platform, slider,
     theme::{DARK, LIGHT, Palette},
+    tooltip::Tooltip,
     window,
 };
 #[cfg(test)]
@@ -355,6 +358,10 @@ struct Shell {
     pal: Palette,
     hover: Option<WinButton>,
     pressed: Option<WinButton>,
+    /// The screenshot editor's toolbar tip.
+    tip: Tooltip<library::Hit>,
+    /// The screenshot editor's toolbar item under the pointer.
+    lit: Option<library::Hit>,
     cancel: Arc<AtomicBool>,
     transport: Transport,
     thumbs: strip::Thumbs,
@@ -584,6 +591,7 @@ fn load_state(
 
 const TICKS_PER_SECOND: f64 = 10_000_000.;
 const PRESENT: &str = "present video";
+const TIP: &str = "toolbar tip";
 const SHOW_WHEN_ADMITTED: &str = "show when capture is idle";
 const OPEN_DEADLINE: &str = "open recording deadline";
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1360,6 +1368,8 @@ impl Shell {
             pal,
             hover: None,
             pressed: None,
+            tip: Tooltip::new(),
+            lit: None,
             cancel: Arc::new(AtomicBool::new(false)),
             transport: Transport::default(),
             thumbs: strip::Thumbs::default(),
@@ -2005,6 +2015,10 @@ impl Shell {
     }
 
     fn on_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if matches!(event, Event::Key(_) | Event::Wheel { .. }) && self.tip.shown().is_some() {
+            self.tip.hide();
+            cx.request_redraw_all();
+        }
         if self.screenshot_input(cx, &event) {
             cx.request_redraw_all();
             return;
@@ -2040,6 +2054,22 @@ impl Shell {
                 } else if ready && self.transport.slider.drag(timeline, x, y) {
                     self.transport.seek_thumb(cx);
                 }
+                let over = match &self.state {
+                    State::Screenshot(viewer) => viewer.over(w, h, x, y),
+                    _ => None,
+                };
+                // The hover fill follows the pointer; the tip waits until it rests.
+                let lit = over.as_ref().map(|o| o.key);
+                if lit != self.lit {
+                    self.lit = lit;
+                    cx.request_redraw_all();
+                }
+                if self.tip.hover_at(Instant::now(), over, (x, y)) {
+                    cx.request_redraw_all();
+                }
+                if let Some(due) = self.tip.deadline() {
+                    cx.timer_at(TIP, due);
+                }
                 let next = [WinButton::Min, WinButton::Max, WinButton::Close]
                     .into_iter()
                     .find(|b| caption(w, *b).contains(x, y));
@@ -2050,6 +2080,8 @@ impl Shell {
             }
             Event::PointerLeave => {
                 self.hover = None;
+                self.lit = None;
+                self.tip.hover(Instant::now(), None);
                 cx.request_redraw_all();
             }
             Event::Press {
@@ -2082,11 +2114,20 @@ impl Shell {
                     self.screenshot_strip_drag = Some((id, x, y));
                 } else if matches!(self.state, State::Screenshot(_)) {
                     let canvas = library::Viewer::canvas(w, h);
-                    let tool = match &self.state {
-                        State::Screenshot(viewer) => viewer.hit(w, x, y),
+                    let hit = match &self.state {
+                        State::Screenshot(viewer) => viewer.hit(w, h, x, y),
                         _ => None,
                     };
-                    if let Some(tool) = tool {
+                    let tool = match hit {
+                        Some(library::Hit::View(tool)) => Some(tool),
+                        _ => None,
+                    };
+                    if hit.is_some() {
+                        self.tip.press(hit);
+                    }
+                    if hit.is_some() && tool.is_none() {
+                        // An annotation item that cannot act now: nothing to do.
+                    } else if let Some(tool) = tool {
                         self.screenshot_tool(cx, tool, (canvas.cx(), canvas.cy()));
                     } else if let State::Screenshot(viewer) = &mut self.state
                         && canvas.contains(x, y)
@@ -2197,13 +2238,18 @@ impl Shell {
                     && !k.mods.alt
                     && !k.repeat
                     && matches!(self.state, State::Screenshot(_))
-                    && matches!(k.name, Some(KeyName::Char('c' | 's' | '0' | 'r'))) =>
+                    && matches!(
+                        k.name,
+                        Some(KeyName::Char('c' | 's' | '0' | 'r' | '-' | '=' | '+'))
+                    ) =>
             {
                 let tool = match k.name {
                     Some(KeyName::Char('c')) => library::Tool::Copy,
                     Some(KeyName::Char('s')) => library::Tool::Save,
                     // Ctrl+R: "Discard my changes and reload", offered after a failed save.
                     Some(KeyName::Char('r')) => library::Tool::Reload,
+                    Some(KeyName::Char('-')) => library::Tool::ZoomOut,
+                    Some(KeyName::Char('=' | '+')) => library::Tool::ZoomIn,
                     _ => library::Tool::Fit,
                 };
                 let canvas = library::Viewer::canvas(w, h);
@@ -2790,10 +2836,13 @@ impl Shell {
                 y,
                 button: Button::Left,
                 ..
-            } => {
-                let panel = library::Viewer::panel(w);
-                viewer.edit.hit_panel(panel, true, *x, *y)
-            }
+            } => match viewer.hit(w, h, *x, *y) {
+                Some(library::Hit::Edit(command)) => {
+                    self.tip.press(Some(library::Hit::Edit(command)));
+                    Some(command)
+                }
+                _ => None,
+            },
             Event::Key(k) if !k.mods.alt && !k.repeat => {
                 match (k.name.as_ref(), k.mods.ctrl, k.mods.shift) {
                     (Some(KeyName::Char('z')), true, false) => Some(Command::Undo),
@@ -3403,6 +3452,9 @@ impl App for Shell {
         self.transport.presented(report);
     }
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == TIP && self.tip.tick(Instant::now()) {
+            cx.request_redraw_all();
+        }
         if name == PRESENT {
             self.transport.refresh(cx);
             self.kick_thumbs(cx);
@@ -3510,7 +3562,10 @@ impl App for Shell {
             );
         }
         if let State::Screenshot(viewer) = &self.state {
-            viewer.draw(p, &pal, w, h);
+            viewer.draw(p, &pal, w, h, self.lit);
+            if let Some(tip) = self.tip.shown() {
+                mdshared_ui::overlay::Bubble::tip(p, &tip.text, tip.anchor, w, h).draw(p, &pal);
+            }
             return;
         }
         if let Some(clip) = self.state.clip() {
@@ -3525,18 +3580,20 @@ impl App for Shell {
             );
         }
         if matches!(self.state, State::Ready(_)) {
-            let export = export_rect(w);
-            p.frame(export, 6., pal.bar, pal.line);
-            p.text_center(
-                Face::Semibold,
-                12.,
-                export,
-                if self.exporting.is_some() {
-                    "Cancel"
-                } else {
-                    "Export"
-                },
-                pal.text,
+            // Export leads the trim view; while it runs the same place cancels it.
+            let (icon, label, kind) = if self.exporting.is_some() {
+                (glyph::CLOSE, "Cancel", button::Kind::Secondary)
+            } else {
+                (glyph::DOWNLOAD, "Export", button::Kind::Primary)
+            };
+            button::draw_with_icon(
+                p,
+                &pal,
+                export_rect(w),
+                Some(icon),
+                label,
+                kind,
+                button::Look::default(),
             );
         }
         let preview = if self.state.clip().is_some() {
@@ -3575,22 +3632,22 @@ impl App for Shell {
         }
         if matches!(self.state, State::Ready(_)) {
             let (play, timeline, time) = transport_rects(w, h);
-            p.frame(
+            let (icon, label) = if self.transport.play {
+                (glyph::PAUSE, "Pause")
+            } else {
+                (glyph::PLAY, "Play")
+            };
+            button::draw_with_icon(
+                p,
+                &pal,
                 play,
-                6.,
-                if self.transport.play_pressed {
-                    pal.page
-                } else {
-                    pal.bar
+                Some(icon),
+                label,
+                button::Kind::Secondary,
+                button::Look {
+                    pressed: self.transport.play_pressed,
+                    ..Default::default()
                 },
-                pal.line,
-            );
-            p.text_center(
-                Face::Semibold,
-                12.,
-                play,
-                if self.transport.play { "Pause" } else { "Play" },
-                pal.text,
             );
             slider::draw(
                 p,
@@ -3649,7 +3706,7 @@ fn strip_rect(w: f32, h: f32) -> Rect {
 }
 
 fn export_rect(w: f32) -> Rect {
-    Rect::new(w - 24. - 84., chrome::TITLE_H + 7., 84., 30.)
+    Rect::new(w - 24. - 96., chrome::TITLE_H + 7., 96., 30.)
 }
 
 impl Shell {
@@ -3846,11 +3903,11 @@ impl Shell {
 fn transport_rects(w: f32, h: f32) -> (Rect, Rect, Rect) {
     let y = h - 63.;
     (
-        Rect::new(library::WIDTH + 24., y, 66., 34.),
+        Rect::new(library::WIDTH + 24., y, 84., 34.),
         Rect::new(
-            library::WIDTH + 105.,
+            library::WIDTH + 123.,
             y,
-            (w - library::WIDTH - 286.).max(0.),
+            (w - library::WIDTH - 304.).max(0.),
             34.,
         ),
         Rect::new(w - 168., y, 144., 34.),

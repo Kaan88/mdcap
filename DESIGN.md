@@ -2,7 +2,7 @@
 
 A screenshot and screen-recording tool for Windows that replaces Snipping Tool. It is drawn with
 the [markdown-shared-rs](https://github.com/Kaan88/markdown-shared-rs) toolkit (pinned at
-`dc78d37`, main of 2026-12-04).
+`1e060a6`, main of 2026-12-16).
 
 **Scope.** [FEATURES.md](FEATURES.md) lists what the owner selected and what not. The details
 this document adds beyond those choices were accepted as a whole on 2026-12-04; what was not
@@ -17,10 +17,12 @@ user can reach fails or says "Not built yet":
 - Delayed capture: no "Capture after 5 seconds" tray item; `delay:N` and `preset:Name` are
   refused as modes in `keys.txt` (the row is reported as not registered, like any bad row) and
   in `--capture`.
-- Screenshot overlay: the keys of unbuilt tools (O, A, E, D, H, N, B, G, M, U, I, K, Delete,
-  Ctrl+Shift+S, Ctrl+P, Ctrl+T, Ctrl+A, Ctrl+Z, Ctrl+Y, Shift+A, Shift+F, Shift+I, Shift+X) are
-  still swallowed but do nothing; S, P, R and T do nothing there and are the recording picker's
-  sound, pointer, rate and countdown keys. Typing a size still works; a first `x` is ignored.
+- Screenshot overlay: with a selection, the tool keys work (V, A, Shift+A, R, E, D, H, T,
+  Shift+X, N, B, G, M, U), and so do Delete, Ctrl+D, Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z. The keys
+  of what is not built (O, I, K, Ctrl+Shift+S, Ctrl+P, Ctrl+T, Ctrl+A, Shift+F, Shift+I) are
+  still swallowed and do nothing. Before a selection, S, P, R and T are the recording picker's
+  sound, pointer, rate and countdown keys. Typing a size still works; a first `x` is ignored, so
+  Redact is Shift+X on the overlay (the editor takes X too).
 - Recording is H.264 without HDR. `record-choices.txt` entries for AV1, HEVC or Keep HDR load
   as H.264 / off, and the recorder's wire parser answers a request for them with
   `unsupported`. Existing HEVC and AV1 clips still play and recover.
@@ -55,8 +57,9 @@ documentation and experience. The spikes' results and what is left of them are u
 (drawn with the toolkit; stills, nothing takes input).
 
 **Main window status.** The tray opens one window per library and instance. The recent strip
-opens screenshots and recordings. The screenshot editor supports zoom, pan, fit, seven annotation
-tools, crop, an eyedropper, Copy, Save As PNG, and file handoff. It opens from the quiet thumbnail
+opens screenshots and recordings. The screenshot editor supports zoom, pan, fit, the thirteen annotation
+tools (arrow, line, rectangle, ellipse, pen, highlighter, text, step, callout, redact, spotlight,
+magnifier, measure) with Select, crop, an eyedropper, Copy, Save As PNG, and file handoff. It opens from the quiet thumbnail
 and capture Edit actions. Objects reopen from their committed revision. An uncertain selection,
 base or annotation revision cannot be shared. The recording pane plays with sound, seeks, saves
 the kept pieces (`cuts.txt`), and exports MP4. Native annotation checks are in the laptop batch.
@@ -386,9 +389,23 @@ The toolbar appears under the selection (above it, or inside it, when there is n
      +======================+
      |      selection       |
      +======================+ 812 x 460
-     (colour) (width) (style) ...               <- options of the chosen tool
-     [arrow][rect][ellipse][line][pen][marker][text][step][callout][redact][spot][loupe][measure] | [text][pin][save][copy]
+     Arrow · A                                        <- the tip of the item under the pointer
+     [colours] | Width [2|4|8|14|24|38] ...       | [dup][back][front][del]   <- options row
+     [select] | [arrow][line][rect][ellipse][pen][marker][text] | [step][callout][redact][spot][loupe][measure] | [undo][redo] | [file][drag]   [copy][save][close]
 ```
+
+The panel is two rows, 800 px wide at most (`mdcap_draw::toolbar`, the same code the editor's
+toolbar uses). The options row shows what the chosen tool (or the selected object) can change:
+colour swatches, then each option as a segmented group with a caption (Width, Size, Style,
+Block, Shape, Dim, Zoom, Shows). One press picks a value; nothing cycles. The selection's
+Duplicate, Send backward, Bring forward and Delete are at its right, greyed while nothing is
+selected. The tools row has the tools as icons in groups, Undo and Redo, Copy as a file and the
+drag grip; Copy, Save and Close sit at its right. Hovering an item shows its name and key on a
+small plate above the panel, no wider than its words, at the item's left edge; a reason that
+something cannot be done (a display whose picture is unknown) shows in the same place. When the
+panel is narrower than the screen allows, captions and button labels go first, then the last
+groups of the left side, never the delivery buttons. Today Pin, Text and Save As are not built,
+so they are not on the bar.
 
 - `Enter`, `Ctrl+C` or **Copy**: the finished picture goes to the clipboard and the overlay
   closes. A small pill near the pointer confirms ("Copied 812 x 460") and fades.
@@ -403,8 +420,8 @@ The toolbar appears under the selection (above it, or inside it, when there is n
   and flushed first (its id stays used), then the original and the capture's other files are
   removed; if removing fails, a marker lets the next recovery finish it.
 
-The screenshot toolbar includes the baseline drawing tools, Copy, Copy file, Save, drag and
-Close. Starting annotation freezes the visible SDR raster, selection rectangle, physical coverage
+The screenshot toolbar includes every annotation tool, Undo and Redo, Copy, Copy file, Save,
+drag and Close. Starting annotation freezes the visible SDR raster, selection rectangle, physical coverage
 and rounded corners together. Pending last-region lookup cannot move that selection. Copy and
 Save wait for the current stroke to end. Esc cancels a stroke or closes the annotation session.
 In live mode, the first confirmation freezes the frame. The next confirmation can share it
@@ -1281,7 +1298,9 @@ block is readable by the same user only and writable by nobody else.
 
 ```
 +--------------------------------------------------------------+
-| mdcap   [tools ........................]   [text][pin][save][copy] |
+| mdcap                                           [gear][_][o][x] |
+| Recent   [sel crop pick] | [tools ...] | [marks ...] | [undo redo]   [file drag] | [Save As…][Copy] |
+|          Rectangle [colours] | Width [2|4|8|14|24|38]      [dup][back][front][del] |
 +----------+---------------------------------------------------+
 | [thumb]  |                                                   |
 | [thumb]* |                                                   |
@@ -1290,9 +1309,24 @@ block is readable by the same user only and writable by nobody else.
 | [thumb]  |                                                   |
 | [grid]   |                                                   |
 +----------+---------------------------------------------------+
-| 812 x 460   PNG 214 KB   3 objects   100%     14:02  Edge - "Pull requests" |
+| 812 x 460   PNG   Saved                          [-] 100% [+] |
 +--------------------------------------------------------------+
 ```
+
+The editor's toolbar (built 2026-12-16, `mdcap_draw::toolbar`, shared with the overlay) is two
+rows under the title. The first has the tools as icons, in four groups split by thin dividers
+(Select, Crop and Pick a colour; the seven drawing tools; the six marking tools; Undo and
+Redo), and at its right Copy as a file, the drag grip, **Save As…** and the primary **Copy**.
+The second names what its options change (the tool, or under Select the selected object's
+kind) and shows the colours and the options as segmented groups, one press per value, with
+Duplicate, Send backward, Bring forward and Delete at its right. When Save failed, that place
+has "Discard my changes and reload" instead. Every item has a tooltip with its name and key
+after a short hover (the toolkit's `tooltip`, drawn as its tip bubble). Zoom out, the zoom
+percentage (a press fits the picture to the window) and zoom in are at the right of the status
+line; `Ctrl+-`, `Ctrl+=` and `Ctrl+0` do the same. A narrow window drops the labels of Save As
+and Copy to icons first, then the last tool groups. A view-only picture shows the tools row
+with its delivery buttons disabled and no options row. The trim pane's Play and Export are the
+toolkit's buttons with icons, Export the primary one.
 
 - The strip lists captures newest first, screenshots and recordings together (a recording shows
   its length). A star, a mark for "has annotations", a mark for HDR.
@@ -1606,12 +1640,32 @@ mdcap exits.
 
 ### Toolkit
 
-**Used as it is** (in `mdcap-app` only; the resident uses none of the toolkit): `host` (main
-window), `menu` (menus inside the app's windows), `settings` (inline form), `colour_picker`,
-`textfield`, `textarea`, `controls`, `segments`, `dropdown`, `toggle`, `slider`, `tooltip`,
-`overlay` (bubbles, sheets), `sections` and `grid` (the library), `thumbs`, `picture`, `dnd`
-(inside the window), `notify`, `anim`, `focus`, `keys` and `commands` (the key table), `a11y`,
-`single` (one instance), `updater`, `pool`, `job`, `fmt`, settings file layer.
+**Used now** (in `mdcap-app` and `mdcap-draw` only; the resident uses none of the toolkit,
+counted 2026-12-16 at `1e060a6`): `host`, `window`, `chrome` (title row and caption buttons),
+`gfx` (the painter), `theme`, `glyph`, `controls` (`button`, `icon_button`), `tooltip`
+(hover timing and the tip bubble), `overlay` (`Bubble`), `slider` (the trim timeline), `keys`,
+`platform`. Text, PNG and bitmaps come from `mdshared-text`; `mdshared-app` gives the config
+paths.
+
+**In the toolkit and not used yet, with what each would do for mdcap** (no promise of order):
+
+| Piece | Would give |
+|---|---|
+| `colour_picker` | A custom colour behind the last swatch of the options row (planned) |
+| `segments` | The options row's segmented groups are drawn by `mdcap_draw::toolbar` today; `segments` could draw them once it takes icons and weights |
+| `flyout`, `dropdown` | More options per tool (arrow heads, font) without widening the row |
+| `infobar` | The editor's status messages (save failed, view-only) as a dismissible bar instead of status text |
+| `viewport` | The editor's zoom and pan around the pointer, instead of mdcap's own `Viewport` |
+| `seek`, `waveform`, `timeline` | The trim pane's ruler, sound and thumbnail strip, instead of mdcap's own drawing |
+| `sections`, `grid`, `thumbs` | The library grid page (not built) |
+| `settings`, `toggle`, `textfield` | The settings page (the settings-ui branch, PR #29) |
+| `menu`, `submenu` | Right-click menus on the strip and on objects |
+| `dnd` | Dropping files onto the window |
+| `focus`, `a11y` | Keyboard focus through the toolbar and names for screen readers |
+| `notify` | Toasts inside the window |
+| `window_state` | Remembering the window's place and size |
+| `press::LetGo`, `cursor` | Uniform press-and-release handling and pointer shapes over the canvas |
+| `rail` | A navigation rail if the window gets more pages |
 
 **Missing, written in mdcap first, offered upstream after:**
 
@@ -1622,7 +1676,8 @@ window), `menu` (menus inside the app's windows), `settings` (inline form), `col
 | Global hotkeys: register, conflicts, re-register after sleep and after Explorer restarts | none yet | Model (key table, conflict report) apart from the system edge |
 | Windows that never take focus (overlay, pins, notices) and their layered present | W1b in part | The host runs one window; these are not hosted windows |
 | JPEG encoding | none | Beside the PNG writer in `mdshared-text` |
-| Icons: arrow, shapes, pen, marker, step, callout, blur, spotlight, loupe, ruler, eyedropper, crop, star, camera | - | Added to `glyph` in the toolkit's 16 px grid style |
+| Icons: select, crop, colour drop, arrow, line, rectangle, ellipse, marker, text, step, callout, redact, spotlight, magnifier, measure, duplicate, back, front, copy file, drag | - | In `mdcap_draw::icons`, drawn in the toolkit's 16 px stroke style; to be offered to `glyph` |
+| An icon toolbar with groups, segmented values and narrow-window fallbacks | - | `mdcap_draw::toolbar`; layout without a painter, so hit tests and pictures agree |
 | A timeline (frames strip, range handles, playhead) | - | Near `seek` and `waveform` |
 | A canvas viewport with zoom and pan round the pointer | - | `viewport` may already cover it; to check |
 

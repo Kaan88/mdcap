@@ -1,12 +1,13 @@
 use mdcap_clip::{FormatId, Formats, Pixels};
+use mdcap_draw::{
+    icons,
+    toolbar::{Group, Item},
+};
 use mdcap_library::annotations::{
     self, Crop, Document, Geometry, MAX_POINTS, Object, Point, Redaction,
 };
 use mdshared_text::image::Image;
-use mdshared_ui::{
-    gfx::{Face, Painter, Rect},
-    theme::Palette,
-};
+use mdshared_ui::glyph;
 
 #[path = "annotation/text.rs"]
 mod text;
@@ -93,6 +94,42 @@ impl Tool {
         })
     }
 
+    /// The tool's icon and its tooltip, with its key.
+    pub(crate) fn face(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Select => (icons::SELECT, "Select · V"),
+            Self::Arrow => (icons::ARROW, "Arrow · A"),
+            Self::Line => (icons::LINE, "Line · Shift+A"),
+            Self::Rectangle => (icons::RECT, "Rectangle · R"),
+            Self::Ellipse => (icons::ELLIPSE, "Ellipse · E"),
+            Self::Pen => (icons::PEN, "Pen · D"),
+            Self::Highlighter => (icons::MARKER, "Highlighter · H"),
+            Self::Text => (icons::TEXT, "Text · T"),
+            Self::Crop => (icons::CROP, "Crop · K"),
+            Self::Eyedropper => (icons::PICK, "Pick a colour · I, Shift+I to draw with it"),
+            Self::Redact => (icons::REDACT, "Redact · X"),
+            Self::Step => (icons::STEP, "Step number · N"),
+            Self::Callout => (icons::CALLOUT, "Callout · B"),
+            Self::Spotlight => (icons::SPOTLIGHT, "Spotlight · G"),
+            Self::Magnifier => (icons::MAGNIFIER, "Magnifier · M"),
+            Self::Measure => (icons::MEASURE, "Measure · U"),
+        }
+    }
+
+    /// The tool that draws a shape of this kind, of every kind.
+    fn drew(shape: &Geometry) -> Self {
+        match shape {
+            Geometry::Arrow { .. } => Self::Arrow,
+            Geometry::Line { .. } => Self::Line,
+            Geometry::Rectangle { .. } => Self::Rectangle,
+            Geometry::Ellipse { .. } => Self::Ellipse,
+            Geometry::Pen { .. } => Self::Pen,
+            Geometry::Highlighter { .. } => Self::Highlighter,
+            Geometry::Text { .. } => Self::Text,
+            shape => Self::of(shape).unwrap_or(Self::Select),
+        }
+    }
+
     /// The tool that draws a shape of this kind, for the M4 kinds whose options differ from
     /// width and text size.
     fn of(shape: &Geometry) -> Option<Self> {
@@ -116,37 +153,6 @@ impl Tool {
             Self::Measure => (WIDTHS.len(), 2),
             _ => (WIDTHS.len(), SIZES.len()),
         }
-    }
-
-    /// The labels of the tool's two options; a tool without a second option shows one.
-    fn labels(self, style: Style) -> [Option<String>; 2] {
-        let (first, second) = match self {
-            Self::Redact => (
-                match Redaction::ALL[style.width] {
-                    Redaction::Solid => "Solid",
-                    Redaction::Pixelate => "Pixelate",
-                    Redaction::Blur => "Blur",
-                }
-                .into(),
-                format!("Block {}", BLOCKS[style.font]),
-            ),
-            Self::Step => return [None, Some(format!("Size {}", STEPS[style.font]))],
-            Self::Callout => return [None, Some(format!("Size {}", SIZES[style.font]))],
-            Self::Spotlight => (
-                if style.width == 1 { "Oval" } else { "Rect" }.into(),
-                format!("Dim {}%", DIMS[style.font]),
-            ),
-            Self::Magnifier => return [Some(format!("Zoom {}x", ZOOMS[style.width])), None],
-            Self::Measure => (
-                format!("Width {}", WIDTHS[style.width]),
-                if style.font == 1 { "Area" } else { "Distance" }.into(),
-            ),
-            _ => (
-                format!("Width {}", WIDTHS[style.width]),
-                format!("Size {}", SIZES[style.font]),
-            ),
-        };
-        [Some(first), Some(second)]
     }
 
     /// The tool's style with its options read from a shape it drew, so the panel shows that
@@ -174,6 +180,21 @@ impl Tool {
                 style.width = nearest(&WIDTHS, width);
                 style.font = usize::from(area);
             }
+            // The plain kinds show the object's own width or size to the tool that drew it
+            // and to Select, so a pick starts from what is on screen.
+            Geometry::Arrow { width, .. }
+            | Geometry::Line { width, .. }
+            | Geometry::Rectangle { width, .. }
+            | Geometry::Ellipse { width, .. }
+            | Geometry::Pen { width, .. }
+            | Geometry::Highlighter { width, .. }
+                if self == Self::Select || self == Self::drew(shape) =>
+            {
+                style.width = nearest(&WIDTHS, width)
+            }
+            Geometry::Text { size, .. } if self == Self::Select || self == Self::Text => {
+                style.font = nearest(&SIZES, size)
+            }
             _ => {}
         }
         style
@@ -181,7 +202,7 @@ impl Tool {
 
     /// Applies the option that `cmd` changed to a shape the tool drew, leaving the other one.
     fn apply(self, style: Style, cmd: Command, shape: &mut Geometry, visible: Option<Frame>) {
-        let first = cmd == Command::Width;
+        let first = cmd.first();
         match shape {
             Geometry::Redact {
                 block, style: kind, ..
@@ -242,8 +263,9 @@ type Frame = (Point, Point);
 pub(crate) enum Command {
     Tool(Tool),
     Colour([u8; 3]),
-    Width,
-    Size,
+    /// Sets one of the tool's two options (first: width, style, shape or zoom; second: size,
+    /// block, dim or what a measure shows) to the value at an index.
+    Pick(Slot, usize),
     Undo,
     Redo,
     Delete,
@@ -272,6 +294,14 @@ const TOOLS: [(Tool, &str); 16] = [
     (Tool::Magnifier, "Magnify"),
     (Tool::Measure, "Measure"),
 ];
+impl Command {
+    /// Whether an option command changes the tool's first option.
+    fn first(self) -> bool {
+        matches!(self, Self::Pick(Slot::First, _))
+    }
+}
+
+const COLOUR_NAMES: [&str; 6] = ["Red", "Yellow", "Green", "Blue", "White", "Black"];
 const COLOURS: [[u8; 3]; 6] = [
     [229, 57, 53],
     [255, 225, 40],
@@ -286,7 +316,6 @@ const BLOCKS: [f32; 4] = [8., 12., 16., 24.];
 const STEPS: [f32; 6] = [20., 26., 32., 40., 52., 64.];
 const DIMS: [f32; 4] = [40., 60., 75., 90.];
 const ZOOMS: [f32; 3] = [2., 3., 4.];
-pub(crate) const PANEL_H: f32 = 57.;
 
 #[derive(Clone, Copy)]
 enum Gesture {
@@ -423,34 +452,35 @@ impl Session {
                     object.colour = colour;
                 }
             }
-            Command::Width | Command::Size => {
+            Command::Pick(_, index) => {
                 let tool = self.options_tool();
                 let (widths, sizes) = tool.counts();
                 let mut style = self.tool_style(tool);
+                if index >= if cmd.first() { widths } else { sizes } {
+                    return;
+                }
                 // Only the pressed option is remembered for the tool; its other one stays as
                 // the tool had it, not as the selected object has it.
                 let remembered = &mut self.styles[tool as usize];
-                if cmd == Command::Width {
-                    style.width = (style.width + 1) % widths;
-                    remembered.width = style.width;
+                if cmd.first() {
+                    style.width = index;
+                    remembered.width = index;
                 } else {
-                    style.font = (style.font + 1) % sizes;
-                    remembered.font = style.font;
+                    style.font = index;
+                    remembered.font = index;
                 }
                 let visible = self.visible();
                 if let Some(object) = self.selected.and_then(|i| self.document.objects.get_mut(i)) {
                     tool.apply(style, cmd, &mut object.shape, visible);
                     match &mut object.shape {
-                        Geometry::Text { size, .. } if cmd == Command::Size => {
-                            *size = SIZES[style.font]
-                        }
+                        Geometry::Text { size, .. } if !cmd.first() => *size = SIZES[style.font],
                         Geometry::Arrow { width, .. }
                         | Geometry::Line { width, .. }
                         | Geometry::Rectangle { width, .. }
                         | Geometry::Ellipse { width, .. }
                         | Geometry::Pen { width, .. }
                         | Geometry::Highlighter { width, .. }
-                            if cmd == Command::Width =>
+                            if cmd.first() =>
                         {
                             *width = WIDTHS[style.width]
                         }
@@ -823,95 +853,237 @@ impl Session {
         self.colour = colour;
     }
 
+    /// Picks the value after the chosen one of an option, wrapping round, as pressing the
+    /// next segment does.
+    #[cfg(test)]
+    fn cycle(&mut self, slot: Slot) {
+        let tool = self.options_tool();
+        let (widths, sizes) = tool.counts();
+        let style = self.tool_style(tool);
+        let (value, count) = match slot {
+            Slot::First => (style.width, widths),
+            Slot::Second => (style.font, sizes),
+        };
+        self.command(Command::Pick(slot, (value + 1) % count));
+    }
+
+    /// The tips of the chosen option values, as the toolbar shows them: "Width 4", "Solid".
     #[cfg(test)]
     fn command_labels(&self) -> Vec<String> {
-        self.cells(Rect::new(0., 0., 1000., PANEL_H), true)
+        self.option_groups()
             .into_iter()
-            .map(|(_, label, _)| label)
+            .flat_map(|group| group.items)
+            .filter(|item| item.on)
+            .map(|item| item.tip)
             .collect()
     }
 
-    fn cells(&self, rect: Rect, editor: bool) -> Vec<(Command, String, Rect)> {
-        let n = if editor { TOOLS.len() } else { 8 };
-        let mut cells = vec![];
-        let mut row = |items: Vec<(Command, String)>, y: f32| {
-            let width = rect.w / items.len() as f32;
-            cells.extend(items.into_iter().enumerate().map(|(i, (id, label))| {
-                (
-                    id,
-                    label,
-                    Rect::new(rect.x + i as f32 * width, y, width, 27.),
+    /// The tool groups of the toolbar: picking, drawing and the M4 marks, then Undo and Redo.
+    /// The overlay has no Crop (its selection is the crop) and no colour pick.
+    pub(crate) fn tool_groups(&self, editor: bool) -> Vec<Group<Command>> {
+        let item = |tool: Tool| {
+            let (icon, tip) = tool.face();
+            // In the overlay a plain `x` types a size, so Redact is Shift+X there.
+            let tip = if tool == Tool::Redact && !editor {
+                "Redact · Shift+X"
+            } else {
+                tip
+            };
+            Item::icon(Command::Tool(tool), icon, tip).on(self.tool == tool)
+        };
+        let mut first = vec![item(Tool::Select)];
+        if editor {
+            first.extend([item(Tool::Crop), item(Tool::Eyedropper)]);
+        }
+        vec![
+            Group::new(first),
+            Group::new(
+                [
+                    Tool::Arrow,
+                    Tool::Line,
+                    Tool::Rectangle,
+                    Tool::Ellipse,
+                    Tool::Pen,
+                    Tool::Highlighter,
+                    Tool::Text,
+                ]
+                .map(item)
+                .into(),
+            ),
+            Group::new(
+                [
+                    Tool::Step,
+                    Tool::Callout,
+                    Tool::Redact,
+                    Tool::Spotlight,
+                    Tool::Magnifier,
+                    Tool::Measure,
+                ]
+                .map(item)
+                .into(),
+            ),
+            Group::new(vec![
+                Item::icon(Command::Undo, glyph::UNDO, "Undo · Ctrl+Z")
+                    .enabled(!self.undo.is_empty()),
+                Item::icon(Command::Redo, glyph::REDO, "Redo · Ctrl+Y")
+                    .enabled(!self.redo.is_empty()),
+            ]),
+        ]
+    }
+
+    /// The colours and the options of the tool in use, or of the selected object: only those
+    /// the tool uses, each value a direct pick. Crop, the colour pick and Select with nothing
+    /// selected have none.
+    /// The tool whose options the options row shows, or none when it shows none: the selected
+    /// object's kind under Select.
+    fn shown_tool(&self) -> Option<Tool> {
+        match (
+            self.options_tool(),
+            self.selected.and_then(|i| self.document.objects.get(i)),
+        ) {
+            (Tool::Select, Some(object)) => Some(Tool::drew(&object.shape)),
+            (Tool::Select, None) | (Tool::Crop | Tool::Eyedropper, _) => None,
+            (tool, _) => Some(tool),
+        }
+    }
+
+    /// The options row's caption: the name of what its options change.
+    pub(crate) fn options_caption(&self) -> &'static str {
+        let tool = self.shown_tool().unwrap_or(self.tool);
+        tool.face().1.split(" · ").next().unwrap_or_default()
+    }
+
+    pub(crate) fn option_groups(&self) -> Vec<Group<Command>> {
+        let tool = self.options_tool();
+        let Some(shown) = self.shown_tool() else {
+            return Vec::new();
+        };
+        let style = self.tool_style(tool);
+        let colour = self
+            .selected
+            .and_then(|i| self.document.objects.get(i))
+            .map_or(self.colour, |object| object.colour);
+        let mut groups = vec![Group::new(
+            COLOURS
+                .iter()
+                .zip(COLOUR_NAMES)
+                .map(|(&c, name)| Item::swatch(Command::Colour(c), c, name).on(c == colour))
+                .collect(),
+        )];
+        let pick = |slot, i, item: Item<Command>| item.on(slot_value(style, slot) == i);
+        let weights = |slot| {
+            let mut items = vec![Item::caption("Width")];
+            items.extend(WIDTHS.iter().enumerate().map(|(i, w)| {
+                pick(
+                    slot,
+                    i,
+                    Item::weight(
+                        Command::Pick(slot, i),
+                        1.5 + i as f32 * 1.7,
+                        format!("Width {w}"),
+                    ),
                 )
             }));
+            Group::joined(items)
         };
-        let mut options: Vec<_> = COLOURS
-            .into_iter()
-            .map(|c| (Command::Colour(c), String::new()))
-            .collect();
-        let tool = self.options_tool();
-        let [width, size] = tool.labels(self.tool_style(tool));
-        options.extend(width.map(|label| (Command::Width, label)));
-        options.extend(size.map(|label| (Command::Size, label)));
-        options.extend([
-            (Command::Undo, "Undo".into()),
-            (Command::Redo, "Redo".into()),
-            (Command::Delete, "Delete".into()),
-            (Command::Backward, "Back".into()),
-            (Command::Forward, "Front".into()),
-        ]);
-        row(options, rect.y);
-        let mut tools: Vec<_> = TOOLS[..n]
-            .iter()
-            .map(|&(tool, label)| (Command::Tool(tool), label.into()))
-            .collect();
-        tools.extend([
-            (Command::File, "Copy file".into()),
-            (Command::Drag, "Drag file".into()),
-        ]);
-        row(tools, rect.y + 29.);
-        cells
-    }
-
-    pub(crate) fn hit_panel(&self, rect: Rect, editor: bool, x: f32, y: f32) -> Option<Command> {
-        if !rect.contains(x, y) {
-            return None;
-        }
-        self.cells(rect, editor)
-            .into_iter()
-            .find(|(_, _, cell)| cell.contains(x, y))
-            .map(|(cmd, _, _)| cmd)
-    }
-
-    pub(crate) fn draw_panel(&self, p: &mut Painter, pal: &Palette, rect: Rect, editor: bool) {
-        p.fill(rect, pal.bar);
-        for (cmd, label, cell) in self.cells(rect, editor) {
-            let cell = Rect::new(cell.x + 1., cell.y + 1., (cell.w - 2.).max(0.), cell.h - 2.);
-            let active = cmd == Command::Tool(self.tool);
-            if let Command::Colour(colour) = cmd {
-                p.rbox(
-                    cell,
-                    4.,
-                    if colour == self.colour {
-                        pal.text
-                    } else {
-                        pal.field
-                    },
-                );
-                let swatch = Rect::new(cell.cx() - 7., cell.cy() - 7., 14., 14.);
-                p.rbox(swatch, 3., colour);
-            } else {
-                p.rbox(cell, 4., if active { pal.accent } else { pal.field });
-                let clip = p.clip(cell);
-                p.text_center(
-                    Face::Ui,
-                    11.,
-                    cell,
-                    &label,
-                    if active { pal.on_accent } else { pal.text },
-                );
-                p.restore(clip);
+        let texts = |slot, caption: &str, values: &[(String, String)]| {
+            let mut items = vec![Item::caption(caption)];
+            items.extend(values.iter().enumerate().map(|(i, (label, tip))| {
+                pick(
+                    slot,
+                    i,
+                    Item::text(Command::Pick(slot, i), label.clone(), tip.clone()),
+                )
+            }));
+            Group::joined(items)
+        };
+        let numbers = |table: &[f32], name: &str, unit: &str| -> Vec<(String, String)> {
+            table
+                .iter()
+                .map(|v| (format!("{v}{unit}"), format!("{name} {v}{unit}")))
+                .collect()
+        };
+        let words = |list: &[&str]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|w| (w.to_string(), w.to_string()))
+                .collect()
+        };
+        use Slot::{First, Second};
+        match shown {
+            Tool::Text | Tool::Callout => {
+                groups.push(texts(Second, "Size", &numbers(&SIZES, "Size", "")))
             }
+            Tool::Step => groups.push(texts(Second, "Size", &numbers(&STEPS, "Size", ""))),
+            Tool::Redact => {
+                groups.push(texts(
+                    First,
+                    "Style",
+                    &words(&["Solid", "Pixelate", "Blur"]),
+                ));
+                groups.push(texts(Second, "Block", &numbers(&BLOCKS, "Block", "")));
+            }
+            Tool::Spotlight => {
+                groups.push(texts(First, "Shape", &words(&["Rect", "Oval"])));
+                groups.push(texts(Second, "Dim", &numbers(&DIMS, "Dim", "%")));
+            }
+            Tool::Magnifier => {
+                let zooms: Vec<_> = ZOOMS
+                    .iter()
+                    .map(|z| (format!("{z}×"), format!("Zoom {z}x")))
+                    .collect();
+                groups.push(texts(First, "Zoom", &zooms));
+            }
+            Tool::Measure => {
+                groups.push(weights(First));
+                groups.push(texts(Second, "Shows", &words(&["Distance", "Area"])));
+            }
+            _ => groups.push(weights(First)),
         }
+        groups
+    }
+
+    /// Duplicate, Back, Front and Delete, usable while an object is selected. The overlay has
+    /// no keys for Back and Front (`[` and `]` are not on every layout's unshifted keys, and its
+    /// hotkeys go by key, not by character), so their tips name none there.
+    pub(crate) fn selection_group(&self, editor: bool) -> Group<Command> {
+        let on = self.selected.is_some();
+        let (back, front) = if editor {
+            ("Send backward · [", "Bring forward · ]")
+        } else {
+            ("Send backward", "Bring forward")
+        };
+        Group::new(vec![
+            Item::icon(Command::Duplicate, icons::DUPLICATE, "Duplicate · Ctrl+D").enabled(on),
+            Item::icon(Command::Backward, icons::BACKWARD, back).enabled(on),
+            Item::icon(Command::Forward, icons::FORWARD, front).enabled(on),
+            Item::icon(Command::Delete, glyph::DELETE, "Delete · Del").enabled(on),
+        ])
+    }
+
+    /// Copy as a file and drag the file out.
+    pub(crate) fn file_group() -> Group<Command> {
+        Group::new(vec![
+            Item::icon(
+                Command::File,
+                icons::COPY_FILE,
+                "Copy as a file · Ctrl+Shift+C",
+            ),
+            Item::icon(Command::Drag, icons::DRAG, "Drag the file into another app"),
+        ])
+    }
+}
+
+/// Which of a tool's two options a pick sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Slot {
+    First,
+    Second,
+}
+
+fn slot_value(style: Style, slot: Slot) -> usize {
+    match slot {
+        Slot::First => style.width,
+        Slot::Second => style.font,
     }
 }
 
@@ -1186,7 +1358,7 @@ mod tests {
         edit.press([10., 10.], 6.);
         edit.moved([50., 30.], false);
         edit.release();
-        edit.command(Command::Width);
+        edit.cycle(Slot::First);
         assert!(matches!(
             edit.document.objects[0].shape,
             Geometry::Redact {
@@ -1253,7 +1425,7 @@ mod tests {
         assert_eq!(longer_from, from);
         assert!(longer_to[0] > to[0] && longer_to[1] > to[1]);
         let before = edit.document.objects[4].shape.clone();
-        edit.command(Command::Size);
+        edit.cycle(Slot::Second);
         let Geometry::Callout {
             from: sized_from,
             to: sized_to,
@@ -1288,7 +1460,7 @@ mod tests {
         edit.press([310., 300.], 6.);
         edit.release();
         assert!(edit.command_labels().contains(&"Zoom 2x".to_string()));
-        edit.command(Command::Width);
+        edit.cycle(Slot::First);
         assert!(matches!(
             edit.document.objects[5].shape,
             Geometry::Magnifier {
@@ -1300,12 +1472,12 @@ mod tests {
 
         // Spotlight and measure take their options and pass the object file's checks.
         edit.command(Command::Tool(Tool::Spotlight));
-        edit.command(Command::Width);
+        edit.cycle(Slot::First);
         edit.press([400., 400.], 6.);
         edit.moved([460., 440.], false);
         edit.release();
         edit.command(Command::Tool(Tool::Measure));
-        edit.command(Command::Size);
+        edit.cycle(Slot::Second);
         edit.press([0., 500.], 6.);
         edit.moved([80., 560.], false);
         edit.release();
@@ -1335,8 +1507,8 @@ mod tests {
         edit.release();
         // Picking the tool again leaves the new spotlight; the options then set the next one.
         edit.command(Command::Tool(Tool::Spotlight));
-        edit.command(Command::Width);
-        edit.command(Command::Size);
+        edit.cycle(Slot::First);
+        edit.cycle(Slot::Second);
         edit.press([100., 100.], 6.);
         edit.moved([150., 140.], false);
         edit.release();
@@ -1348,7 +1520,7 @@ mod tests {
         let labels = edit.command_labels();
         assert!(labels.contains(&"Rect".to_string()), "{labels:?}");
         assert!(labels.contains(&"Dim 60%".to_string()), "{labels:?}");
-        edit.command(Command::Size);
+        edit.cycle(Slot::Second);
         assert!(matches!(
             edit.document.objects[0].shape,
             Geometry::Spotlight {

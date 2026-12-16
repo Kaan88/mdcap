@@ -14,7 +14,8 @@ use mdshared_ui::theme::Palette;
 use mdshared_ui::toggle::{self, TOGGLE_H, TOGGLE_W, Toggle, draw_toggle};
 
 use crate::kit::*;
-use crate::overlay::TOOLS;
+use crate::bars;
+use mdcap_draw::toolbar::{self, Row as BarRow, Strip};
 
 pub const W: f32 = 1280.0;
 pub const H: f32 = 800.0;
@@ -126,57 +127,67 @@ fn strip(p: &mut Painter, pal: &Palette, selected: usize) {
     );
 }
 
-/// The row under the title: tools at the left, actions at the right.
-fn tool_row(p: &mut Painter, pal: &Palette) {
+/// The row under the title: the tools at the left, the file and the delivery buttons at the
+/// right; under it the options row, for what is selected. Both are the application's own strips.
+fn tool_rows(p: &mut Painter, pal: &Palette) {
     let r = Rect::new(0.0, TITLE, W, TOOLROW);
     p.fill(r, pal.bar);
-    divider_h(p, pal, 0.0, r.bottom(), W);
-    let y = r.y + 6.0;
-    let mut x = STRIP + 12.0;
-    for (i, icon) in TOOLS.iter().enumerate() {
-        icon_btn(p, pal, Rect::new(x, y, 32.0, 32.0), icon, i == 2);
-        x += 32.0;
-    }
-    x += 6.0;
-    divider_v(p, pal, x, r.y + 10.0, 24.0);
-    x += 6.0;
-    for icon in [I_CROP, glyph::UNDO, glyph::REDO] {
-        icon_btn(p, pal, Rect::new(x, y, 32.0, 32.0), icon, false);
-        x += 32.0;
-    }
-    x += 6.0;
-    divider_v(p, pal, x, r.y + 10.0, 24.0);
-    x += 6.0;
-    icon_btn(p, pal, Rect::new(x, y, 32.0, 32.0), glyph::ZOOM_OUT, false);
-    p.text_center(Face::Ui, 12.5, Rect::new(x + 32.0, y, 44.0, 32.0), "100%", pal.text);
-    icon_btn(p, pal, Rect::new(x + 76.0, y, 32.0, 32.0), glyph::ZOOM, false);
-
-    let copy = Rect::new(W - 12.0 - 84.0, y, 84.0, 32.0);
-    draw_dialog_button(p, pal, copy, "Copy", true, false, false);
-    let actions = [(I_OCR, "Text"), (glyph::PIN, "Pin"), (glyph::SAVE, "Save")];
-    let mut right = copy.x - 8.0;
-    for &(icon, label) in actions.iter().rev() {
-        let w = 28.0 + p.measure(Face::Ui, 13.0, label) + 10.0;
-        right -= w;
-        label_btn(p, pal, right, r.cy(), icon, label);
-    }
     // The strip's corner of the row: what the strip shows.
-    p.text(Face::Semibold, 12.5, 16.0, r.cy(), "Recent", pal.text, 100.0);
+    p.text(
+        Face::Semibold,
+        12.5,
+        16.0,
+        r.cy(),
+        "Recent",
+        pal.text,
+        100.0,
+    );
+    let row = |left, right| BarRow { left, right };
+    bars::draw(
+        p,
+        pal,
+        Rect::new(STRIP, TITLE + 2.0, W - STRIP - 4.0, toolbar::ROW),
+        row(
+            bars::tools(true, "Select · V"),
+            vec![bars::files(), bars::delivery()],
+        ),
+        Some("Rectangle · R"),
+    );
+    let options = Rect::new(STRIP, TITLE + TOOLROW, W - STRIP, toolbar::ROW);
+    p.fill(options, pal.bar);
+    divider_h(p, pal, STRIP, options.bottom(), W - STRIP);
+    bars::draw(
+        p,
+        pal,
+        Rect::new(STRIP, options.y, W - STRIP - 4.0, toolbar::ROW),
+        row(bars::rectangle_options(), vec![bars::selection()]),
+        None,
+    );
 }
 
 pub fn editor(p: &mut Painter, pal: &Palette) {
     frame(p, pal, false);
-    tool_row(p, pal);
+    tool_rows(p, pal);
     strip(p, pal, 0);
-    let top = TITLE + TOOLROW + 1.0;
+    let top = TITLE + TOOLROW + toolbar::ROW + 1.0;
     let canvas = Rect::new(STRIP + 1.0, top, W - STRIP - 1.0, H - top - STATUS);
     p.fill(canvas, pal.pane);
     let (cw, ch) = (SEL.w, SEL.h);
-    let cap = Rect::new(canvas.x + (canvas.w - cw) / 2.0, canvas.y + (canvas.h - ch) / 2.0, cw, ch);
+    let cap = Rect::new(
+        canvas.x + (canvas.w - cw) / 2.0,
+        canvas.y + (canvas.h - ch) / 2.0,
+        cw,
+        ch,
+    );
     p.shadow(cap, 0.0, pal.dark);
     capture_piece(p, pal, cap.x, cap.y, cw, ch, true);
     // The rectangle annotation is the selected object: handles at its corners.
-    let obj = Rect::new(cap.x + NOTE_RECT.x, cap.y + NOTE_RECT.y, NOTE_RECT.w, NOTE_RECT.h);
+    let obj = Rect::new(
+        cap.x + NOTE_RECT.x,
+        cap.y + NOTE_RECT.y,
+        NOTE_RECT.w,
+        NOTE_RECT.h,
+    );
     for (x, y) in [
         (obj.x, obj.y),
         (obj.right(), obj.y),
@@ -185,14 +196,33 @@ pub fn editor(p: &mut Painter, pal: &Palette) {
         (obj.cx(), obj.y),
         (obj.cx(), obj.bottom()),
     ] {
-        p.frame(Rect::new(x - 4.0, y - 4.0, 8.0, 8.0), 2.0, WHITE, pal.accent);
+        p.frame(
+            Rect::new(x - 4.0, y - 4.0, 8.0, 8.0),
+            2.0,
+            WHITE,
+            pal.accent,
+        );
     }
-    status(
+    status(p, pal, "812 × 460   PNG   Saved", "");
+    bars::draw(
         p,
         pal,
-        "812 x 460     PNG, 214 KB     6 objects     Rectangle selected",
-        "Today 14:02     Edge - Pull requests",
+        Rect::new(W - 200.0, H - STATUS, 196.0, STATUS),
+        BarRow {
+            left: Vec::new(),
+            right: vec![bars::zoom()],
+        },
+        None,
     );
+    // The pointer rests on the Rectangle tool: its tip shows, with its key.
+    let tools = Strip::layout(
+        Rect::new(STRIP, TITLE + 2.0, W - STRIP - 4.0, toolbar::ROW),
+        BarRow {
+            left: bars::tools(true, "Select · V"),
+            right: vec![bars::files(), bars::delivery()],
+        },
+    );
+    bars::tip(p, pal, &tools, "Rectangle · R", (W, H));
 }
 
 pub fn grid(p: &mut Painter, pal: &Palette) {

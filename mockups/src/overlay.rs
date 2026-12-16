@@ -1,32 +1,16 @@
 //! The screens that sit on the desktop: the frozen overlay while aiming and while annotating, the
 //! recording frame and its bar, the tray menu, a pin and the notice pill.
 
-use mdshared_ui::gfx::{Face, Painter, Path, Rect, Rgb, mix, rgb};
+use mdshared_ui::gfx::{Face, Painter, Path, Rect, mix, rgb};
 use mdshared_ui::glyph;
 use mdshared_ui::menu::{Item, Menu};
-use mdshared_ui::overlay::draw_dialog_button;
-use mdshared_ui::segments::{self, SEGMENT_H, draw_selector};
 use mdshared_ui::theme::Palette;
 
+use crate::bars;
 use crate::kit::*;
-
-/// The annotation tools in the order of the bar; the pen and the magnifier use toolkit icons.
-pub const TOOLS: [&str; 14] = [
-    I_ARROW,
-    I_LINE,
-    I_RECT,
-    I_ELLIPSE,
-    glyph::EDIT,
-    I_MARKER,
-    I_TEXT,
-    I_STEP,
-    I_CALLOUT,
-    I_REDACT,
-    I_SPOT,
-    glyph::ZOOM,
-    I_RULER,
-    I_EYEDROP,
-];
+use mdcap_draw::OVERLAY_W;
+use mdcap_draw::toolbar::{self, Row, Strip};
+use mdshared_ui::controls::{button, icon_button};
 
 const FULL: Rect = Rect::new(0.0, 0.0, DESK_W, DESK_H);
 
@@ -139,66 +123,71 @@ fn selection_frame(p: &mut Painter, pal: &Palette, r: Rect) {
     }
 }
 
-/// The row of the chosen tool's options: colours, widths, the arrow's shape.
-fn options_row(p: &mut Painter, pal: &Palette, x: f32, y: f32) {
-    let labels = ["Straight", "Curved"];
-    let seg_w = segments::bar_width(p, &labels);
-    let w = 8.0 + 7.0 * 28.0 + 12.0 + 3.0 * 36.0 + 12.0 + seg_w + 8.0;
-    let r = Rect::new(x, y, w, 40.0);
-    panel(p, pal, r, 8.0);
-    let cy = r.cy();
-    let colours: [Rgb; 6] = [RED, AMBER, rgb(0x2DA44E), rgb(0x0F6CBD), WHITE, rgb(0x16181C)];
-    let mut cx = r.x + 8.0 + 14.0;
-    for (i, c) in colours.into_iter().enumerate() {
-        if i == 0 {
-            dot(p, cx, cy, 12.0, pal.accent);
-            dot(p, cx, cy, 10.5, pal.popup);
-        }
-        dot(p, cx, cy, 8.0, pal.popup_line);
-        dot(p, cx, cy, 7.0, c);
-        cx += 28.0;
+/// The overlay's two rows, as the application lays them out below the selection: the options
+/// of the chosen tool (here the arrow) over the tools, with Copy, Save and Close at the right of
+/// the tools row. The pointer is on the arrow tool, so its tip shows above the panel.
+fn panel_rows(p: &mut Painter, pal: &Palette, sel: Rect) {
+    let w = OVERLAY_W;
+    let options = Rect::new(sel.x, sel.bottom() + 8.0, w, toolbar::ROW);
+    let tools = Rect::new(sel.x, options.bottom() + 6.0, w - 114.0 - 6.0, toolbar::ROW);
+    let buttons = Rect::new(tools.right() + 6.0, tools.y, 114.0, toolbar::ROW);
+    let mut options_groups = bars::rectangle_options();
+    options_groups.remove(0); // The overlay's row has no caption: the tool row says what is chosen.
+    for (r, left, right) in [
+        (options, options_groups, vec![bars::selection_off()]),
+        (tools, bars::tools(false, "Arrow · A"), vec![bars::files()]),
+    ] {
+        p.frame(r, 8.0, pal.popup, pal.popup_line);
+        bars::draw(p, pal, r, Row { left, right }, Some("Arrow · A"));
     }
-    // The last swatch opens the colour picker.
-    p.ring(cx, cy, 7.5, 1.5, pal.muted, 1.0);
-    p.icon(glyph::PLUS, 10.0, cx, cy, pal.muted);
-    cx += 14.0 + 6.0;
-    divider_v(p, pal, cx, r.y + 9.0, 22.0);
-    cx += 6.0;
-    for (i, width) in [2.0_f32, 4.0, 8.0].into_iter().enumerate() {
-        let b = Rect::new(cx + 2.0, r.y + 5.0, 32.0, 30.0);
-        if i == 1 {
-            p.rbox(b, 5.0, mix(pal.popup, pal.accent, 0.22));
-        }
-        let ink = if i == 1 { pal.accent } else { pal.text };
-        p.rbox(Rect::new(b.x + 7.0, cy - width / 2.0, 18.0, width), width / 2.0, ink);
-        cx += 36.0;
+    p.frame(buttons, 8.0, pal.popup, pal.popup_line);
+    for (i, (icon, default)) in [
+        (glyph::COPY, true),
+        (glyph::SAVE, false),
+        (glyph::CLOSE, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let slot = Rect::new(
+            buttons.x + i as f32 * buttons.w / 3.0,
+            buttons.y,
+            buttons.w / 3.0,
+            buttons.h,
+        )
+        .inset(4.0);
+        icon_button::draw(
+            p,
+            pal,
+            slot,
+            icon,
+            button::Look {
+                default,
+                ..Default::default()
+            },
+        );
     }
-    cx += 6.0;
-    divider_v(p, pal, cx, r.y + 9.0, 22.0);
-    cx += 6.0;
-    let seg = Rect::new(cx, cy - SEGMENT_H / 2.0, seg_w, SEGMENT_H);
-    draw_selector(p, pal, seg, &labels, Some(0), None);
-}
-
-/// The bar: tools at the left, Text, Pin, Save and Copy at the right.
-fn tool_bar(p: &mut Painter, pal: &Palette, r: Rect) {
-    panel(p, pal, r, 8.0);
-    let mut x = r.x + 6.0;
-    for (i, icon) in TOOLS.iter().enumerate() {
-        icon_btn(p, pal, Rect::new(x, r.y + 6.0, 32.0, 32.0), icon, i == 0);
-        x += 32.0;
-    }
-    divider_v(p, pal, x + 5.0, r.y + 10.0, 24.0);
-
-    let copy = Rect::new(r.right() - 6.0 - 84.0, r.y + 6.0, 84.0, 32.0);
-    draw_dialog_button(p, pal, copy, "Copy", true, false, false);
-    // The three plain actions, laid from the Copy button leftwards.
-    let actions = [(I_OCR, "Text"), (glyph::PIN, "Pin"), (glyph::SAVE, "Save")];
-    let mut right = copy.x - 8.0;
-    for &(icon, label) in actions.iter().rev() {
-        let w = 28.0 + p.measure(Face::Ui, 13.0, label) + 10.0;
-        right -= w;
-        label_btn(p, pal, right, r.cy(), icon, label);
+    let strip = Strip::layout(
+        tools,
+        Row {
+            left: bars::tools(false, "Arrow · A"),
+            right: vec![bars::files()],
+        },
+    );
+    if let Some((item, at)) = strip.item("Arrow · A") {
+        let text = item.tip.clone();
+        let tw = p.measure(Face::Ui, 12.0, &text) + 16.0;
+        let plate = Rect::new(at.x, options.y - 28.0, tw, 24.0);
+        p.frame(plate, 6.0, pal.popup, pal.popup_line);
+        p.text(
+            Face::Ui,
+            12.0,
+            plate.x + 8.0,
+            plate.cy(),
+            &text,
+            pal.text,
+            tw,
+        );
     }
 }
 
@@ -212,10 +201,12 @@ pub fn annotate(p: &mut Painter, pal: &Palette) {
     p.restore(old);
     selection_frame(p, pal, SEL);
     plate(p, SEL.x - 1.0, SEL.y - 30.0, "812 x 460");
-
-    options_row(p, pal, SEL.x, SEL.bottom() + 12.0);
-    tool_bar(p, pal, Rect::new(SEL.x, SEL.bottom() + 12.0 + 40.0 + 6.0, SEL.w, 44.0));
-    pointer(p, SEL.x + 724.0, SEL.y + 252.0);
+    panel_rows(p, pal, SEL);
+    pointer(
+        p,
+        SEL.x + 4.0 + 32.0 + 13.0 + 16.0,
+        SEL.bottom() + 8.0 + 46.0 + 22.0,
+    );
 }
 
 pub fn recording(p: &mut Painter, pal: &Palette) {

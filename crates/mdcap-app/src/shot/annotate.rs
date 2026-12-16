@@ -1,6 +1,9 @@
-use crate::annotation::{Command, PANEL_H, Session, Tool};
+use crate::annotation::{Command, Session, Tool};
 use mdcap_capture::{Event, Key, Overlay, Shown};
-use mdcap_draw::{Bar, Draw, Sprite};
+use mdcap_draw::{
+    Bar, Draw, Sprite,
+    toolbar::{Row, Strip},
+};
 use mdcap_library::annotations::{Document, PreviewCache};
 use mdcap_model::{
     geom::{Pt, Rect},
@@ -10,6 +13,9 @@ use mdshared_text::image::Image;
 use mdshared_ui::gfx::Rect as BoxRect;
 
 use super::{Action, Aim, ResultBox};
+
+/// The panel's two rows, each with its device rectangle.
+type Rows = [(Rect, Strip<Command>); 2];
 
 pub(super) struct Edit {
     session: Session,
@@ -205,44 +211,87 @@ impl Edit {
         })
     }
 
-    pub fn panel(aim: &Aim<'_>) -> Option<(Bar, Rect, u32)> {
+    /// The delivery buttons, the options row and the tools row, in device pixels, and the
+    /// display's dpi.
+    pub fn panel(aim: &Aim<'_>) -> Option<(Bar, [Rect; 2], u32)> {
         if aim.dragging() {
             return None;
         }
         let selected = aim.selection.rect()?;
         let display = aim.control_display(selected)?;
-        let (bar, panel) = Bar::with_tools(display.rect, selected, display.dpi, PANEL_H)?;
-        Some((bar, panel, display.dpi))
+        let (bar, options, tools) = Bar::with_rows(display.rect, selected, display.dpi)?;
+        Some((bar, [options, tools], display.dpi))
+    }
+
+    /// The two rows laid out in their own logical px, each with its device rectangle.
+    fn strips(&self, aim: &Aim<'_>) -> Option<(Rows, u32)> {
+        let (_, [options, tools], dpi) = Self::panel(aim)?;
+        let scale = dpi as f32 / 96.;
+        let local = |r: Rect| BoxRect::new(0., 0., r.w as f32 / scale, r.h as f32 / scale);
+        let options_row = Row {
+            left: self.session.option_groups(),
+            right: vec![self.session.selection_group(false)],
+        };
+        let tools_row = Row {
+            left: self.session.tool_groups(false),
+            right: vec![Session::file_group()],
+        };
+        Some((
+            [
+                (options, Strip::layout(local(options), options_row)),
+                (tools, Strip::layout(local(tools), tools_row)),
+            ],
+            dpi,
+        ))
+    }
+
+    /// The toolbar item at a device-pixel point.
+    fn panel_hit(&self, aim: &Aim<'_>, at: Pt) -> Option<Command> {
+        let (strips, dpi) = self.strips(aim)?;
+        let scale = dpi as f32 / 96.;
+        strips.iter().find_map(|(rect, strip)| {
+            rect.contains(at).then(|| {
+                strip.hit(
+                    (at.x - rect.x) as f32 / scale,
+                    (at.y - rect.y) as f32 / scale,
+                )
+            })?
+        })
     }
 
     pub fn furniture(&self, draw: &mut Draw, aim: &Aim<'_>) -> Vec<Sprite> {
         let mut sprites = Vec::new();
-        if let Some((_, panel, dpi)) = Self::panel(aim) {
-            sprites.push(draw.annotation_sprite(panel, dpi, |p, pal, rect| {
-                self.session.draw_panel(p, pal, rect, false);
-            }));
-            if let Some(note) = &self.note {
-                let height = (24. * dpi as f32 / 96.).round() as i32;
-                let bounds = aim
-                    .control_display(panel)
-                    .map_or(panel, |display| display.rect);
-                let y = if panel.y - height >= bounds.y {
-                    panel.y - height
-                } else {
-                    panel.bottom()
-                };
-                let label = Rect::new(panel.x, y, panel.w, height).clamp_into(bounds);
-                sprites.push(draw.annotation_sprite(label, dpi, |p, pal, rect| {
-                    p.text(
-                        mdshared_ui::gfx::Face::Ui,
-                        12.,
-                        4.,
-                        rect.cy(),
-                        note,
-                        pal.text,
-                        rect.w - 8.,
-                    );
+        if let Some((strips, dpi)) = self.strips(aim) {
+            let hover = self.panel_hit(aim, aim.pointer);
+            let bounds = aim
+                .control_display(strips[0].0)
+                .map_or(strips[0].0, |display| display.rect);
+            for (rect, strip) in &strips {
+                sprites.extend(draw.panel_row(bounds, *rect, dpi, |p, pal, _| {
+                    strip.draw(p, pal, hover, self.pending);
                 }));
+            }
+            // A reason something could not be done, else the tip of the item under the
+            // pointer, on a plate just above the panel (below it where the screen ends), at
+            // the item's left edge: no wider than its words.
+            let scale = dpi as f32 / 96.;
+            let tip = hover.and_then(|key| {
+                strips.iter().find_map(|(rect, strip)| {
+                    strip.item(key).map(|(item, at)| {
+                        (item.tip.clone(), rect.x + (at.x * scale).round() as i32)
+                    })
+                })
+            });
+            let panel = strips[0].0;
+            let note = self.note.clone().map(|note| (note, panel.x));
+            if let Some((text, x)) = note.or(tip).filter(|(text, _)| !text.is_empty()) {
+                let height = (mdcap_draw::TIP_H * scale).round() as i32;
+                let y = if panel.y - height - 4 >= bounds.y {
+                    panel.y - height - 4
+                } else {
+                    strips[1].0.bottom() + 4
+                };
+                sprites.extend(draw.tip(bounds, x, y, &text, dpi));
             }
         }
         if let Some(rect) = aim.selection.rect()
@@ -272,16 +321,7 @@ impl Edit {
         if self.blocks_output(event) {
             return Ok(Some(None));
         }
-        let panel_hit = |at: Pt| {
-            let (_, panel, dpi) = Self::panel(aim)?;
-            let scale = dpi as f32 / 96.;
-            self.session.hit_panel(
-                BoxRect::new(0., 0., panel.w as f32 / scale, panel.h as f32 / scale),
-                false,
-                (at.x - panel.x) as f32 / scale,
-                (at.y - panel.y) as f32 / scale,
-            )
-        };
+        let panel_hit = |at: Pt| self.panel_hit(aim, at);
         let command = match event {
             Event::Down(at, _) if panel_hit(at).is_some() => {
                 self.pending = panel_hit(at);

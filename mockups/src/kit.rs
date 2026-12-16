@@ -16,23 +16,10 @@ pub const RED: Rgb = rgb(0xE5484D);
 pub const AMBER: Rgb = rgb(0xF5A524);
 
 // Icons the toolkit's set does not have, on the same 16 px grid, drawn as strokes.
-pub const I_ARROW: &str = "M3 13L13 3M7 3h6v6";
-pub const I_LINE: &str = "M3 13L13 3";
-pub const I_RECT: &str = "M2.5 3.5h11v9h-11z";
-pub const I_ELLIPSE: &str = "M2 8a6 4.5 0 1 0 12 0a6 4.5 0 1 0-12 0z";
-pub const I_MARKER: &str = "M9.5 2.5l4 4-6 6h-4v-4zM2.5 14.5h11";
-pub const I_TEXT: &str = "M3.5 4.5V3h9v1.5M8 3v10M6 13h4";
-pub const I_STEP: &str = "M2 8a6 6 0 1 0 12 0a6 6 0 1 0-12 0zM7 6.2l1.3-1v5.8";
-pub const I_CALLOUT: &str = "M2.5 3h11a.5 .5 0 0 1 .5 .5v7a.5 .5 0 0 1-.5 .5H7l-3 2.5V11H2.5a.5 .5 0 0 1-.5-.5v-7a.5 .5 0 0 1 .5-.5z";
-pub const I_REDACT: &str = "M3 3h3v3H3zM10 3h3v3h-3zM6.5 6.5h3v3h-3zM3 10h3v3H3zM10 10h3v3h-3z";
-pub const I_SPOT: &str = "M2 3h12v10H2zM5.5 8a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0z";
-pub const I_RULER: &str = "M2 10.5l8.5-8.5 3.5 3.5-8.5 8.5zM5 8.5l1.5 1.5M7 6.5l1.5 1.5M9 4.5l1.5 1.5";
-pub const I_EYEDROP: &str = "M10.5 2.5a1.6 1.6 0 0 1 3 3l-2 2 .7 .7-1 1-.7-.7-5 5H3.5v-2l5-5-.7-.7 1-1 .7 .7z";
 pub const I_STAR: &str = "M8 2l1.8 3.8 4.2 .5-3.1 2.9 .8 4.1L8 11.3l-3.7 2 .8-4.1L2 6.3l4.2-.5z";
 pub const I_CAMERA: &str = "M2.5 5h2.2l1-1.5h4.6l1 1.5h2.2a.5 .5 0 0 1 .5 .5v7a.5 .5 0 0 1-.5 .5h-11a.5 .5 0 0 1-.5-.5v-7a.5 .5 0 0 1 .5-.5zM5.7 8.8a2.3 2.3 0 1 0 4.6 0a2.3 2.3 0 1 0-4.6 0z";
 pub const I_VIDEO: &str = "M2.5 4.5h7a.5 .5 0 0 1 .5 .5v6a.5 .5 0 0 1-.5 .5h-7a.5 .5 0 0 1-.5-.5V5a.5 .5 0 0 1 .5-.5zM10 7l4-2v6l-4-2z";
 pub const I_GRID: &str = "M2.5 2.5h4.5v4.5H2.5zM9 2.5h4.5v4.5H9zM2.5 9h4.5v4.5H2.5zM9 9h4.5v4.5H9z";
-pub const I_OCR: &str = "M2 5V3h2M12 3h2v2M14 11v2h-2M4 13H2v-2M5 6h6M5 8.5h6M5 11h4";
 pub const I_CROP: &str = "M4 1.5v10.5h10.5M1.5 4h10.5v10.5";
 pub const I_SOUND: &str = "M2.5 6.5h2.5l3-2.5v8l-3-2.5H2.5zM10.5 5.5a3.5 3.5 0 0 1 0 5M12.3 3.8a6 6 0 0 1 0 8.4";
 

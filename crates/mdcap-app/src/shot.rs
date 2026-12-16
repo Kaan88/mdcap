@@ -4733,10 +4733,11 @@ mod tests {
         }];
         let mut aim = Aim::new(bounds, Pt::new(100, 100), &[], &displays, &Mode::Select);
         aim.selection.set_rect(Some(Rect::new(100, 100, 240, 150)));
-        let (_, panel, _) = annotate::Edit::panel(&aim).unwrap();
-        let y = panel.y + panel.h / 2;
-        let save = Pt::new(panel.right() + 57, y);
-        let copy = Pt::new(panel.right() + 19, y);
+        let (bar, _, _) = annotate::Edit::panel(&aim).unwrap();
+        let bar = bar.rect();
+        let y = bar.y + bar.h / 2;
+        let save = Pt::new(bar.x + 57, y);
+        let copy = Pt::new(bar.x + 19, y);
         let mut pressed = None;
         let mods = Modifiers::default();
         assert_eq!(

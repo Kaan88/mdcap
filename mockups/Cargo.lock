@@ -363,6 +363,7 @@ dependencies = [
 name = "capture-mockups"
 version = "0.0.0"
 dependencies = [
+ "mdcap-draw",
  "mdshared-text",
  "mdshared-ui",
 ]
@@ -1206,9 +1207,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "mdcap-draw"
+version = "0.4.0"
+dependencies = [
+ "mdcap-model",
+ "mdshared-text",
+ "mdshared-ui",
+]
+
+[[package]]
+name = "mdcap-model"
+version = "0.4.0"
+
+[[package]]
 name = "mdshared-app"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=dc78d37ae378ccb4079315b2b2731093a3ace912#dc78d37ae378ccb4079315b2b2731093a3ace912"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1e060a6a6628e37201f7759f872ef1187f1c3d88#1e060a6a6628e37201f7759f872ef1187f1c3d88"
 dependencies = [
  "libc",
  "notify",
@@ -1218,7 +1232,7 @@ dependencies = [
 [[package]]
 name = "mdshared-text"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=dc78d37ae378ccb4079315b2b2731093a3ace912#dc78d37ae378ccb4079315b2b2731093a3ace912"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1e060a6a6628e37201f7759f872ef1187f1c3d88#1e060a6a6628e37201f7759f872ef1187f1c3d88"
 dependencies = [
  "parley",
  "png",
@@ -1232,9 +1246,10 @@ dependencies = [
 [[package]]
 name = "mdshared-ui"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=dc78d37ae378ccb4079315b2b2731093a3ace912#dc78d37ae378ccb4079315b2b2731093a3ace912"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=1e060a6a6628e37201f7759f872ef1187f1c3d88#1e060a6a6628e37201f7759f872ef1187f1c3d88"
 dependencies = [
  "arboard",
+ "icu_properties",
  "mdshared-app",
  "mdshared-text",
  "objc2 0.6.5",
@@ -1243,6 +1258,7 @@ dependencies = [
  "parley",
  "rfd",
  "rustix 1.1.6",
+ "unicode-normalization",
  "unicode-segmentation",
  "wayland-backend",
  "wayland-client",
@@ -2418,6 +2434,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2514,6 +2536,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-segmentation"

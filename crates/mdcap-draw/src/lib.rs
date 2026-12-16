@@ -3,6 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod icons;
+pub mod toolbar;
+
 use mdcap_model::{
     geom::{Pt, Rect},
     overlay::{LOUPE_SIDE, Rounded},
@@ -50,6 +53,11 @@ impl Button {
     }
 }
 
+/// The width of the overlay's annotation toolbar, delivery buttons included, in logical px.
+pub const OVERLAY_W: f32 = 800.;
+/// The height of a toolbar tip, in logical px.
+pub const TIP_H: f32 = 24.;
+
 /// The placement of the toolbar in device pixels. No state is held between calls.
 #[derive(Clone, Copy, Debug)]
 pub struct Bar {
@@ -86,18 +94,19 @@ impl Bar {
         Self { rect, slots }
     }
 
-    /// Places the annotation panel and the delivery buttons as one group.
-    pub fn with_tools(
-        bounds: Rect,
-        selected: Rect,
-        dpi: u32,
-        panel_height: f32,
-    ) -> Option<(Self, Rect)> {
+    /// Places the annotation toolbar and the delivery buttons as one group of two rows: the
+    /// options row on top and the tools row under it, which ends with the delivery buttons.
+    /// Below the selection when it fits, else above it, else inside its bottom edge. Answers
+    /// the delivery buttons, the options row and the part of the tools row left of them, in
+    /// device pixels.
+    pub fn with_rows(bounds: Rect, selected: Rect, dpi: u32) -> Option<(Self, Rect, Rect)> {
         let scale = scale(dpi);
         let action = (114. * scale).round() as i32;
-        let w = ((612. * scale).round() as i32).min(bounds.w);
-        let h = (panel_height * scale).round() as i32;
-        if w <= action || h > bounds.h || selected.is_empty() {
+        let gap = (6. * scale).round() as i32;
+        let row = (toolbar::ROW * scale).round() as i32;
+        let w = ((OVERLAY_W * scale).round() as i32).min(bounds.w);
+        let h = 2 * row + gap;
+        if w <= action + gap || h > bounds.h || selected.is_empty() {
             return None;
         }
         let below = selected.bottom().saturating_add(8);
@@ -110,9 +119,16 @@ impl Bar {
             selected.bottom().saturating_sub(h)
         };
         let group = Rect::new(selected.x, y, w, h).clamp_into(bounds);
-        let buttons = Self::at(Rect::new(group.right() - action, group.y, action, h));
-        let panel = Rect::new(group.x, group.y, group.w - action, h);
-        Some((buttons, panel))
+        let options = Rect::new(group.x, group.y, group.w, row);
+        let tools_y = group.y + row + gap;
+        let buttons = Self::at(Rect::new(group.right() - action, tools_y, action, row));
+        let tools = Rect::new(group.x, tools_y, group.w - action - gap, row);
+        Some((buttons, options, tools))
+    }
+
+    /// Where the delivery buttons are, in device pixels.
+    pub fn rect(self) -> Rect {
+        self.rect
     }
 
     /// Finds the button at a device-pixel location, or none outside the bar.
@@ -658,7 +674,55 @@ impl Draw {
         }
     }
 
+    /// Paints a toolbar row of the annotation panel in a popup frame, with its rounded corners
+    /// see-through, onto the overlay's sprite surface. `paint` gets the frame's rectangle in
+    /// logical px.
+    pub fn panel_row(
+        &mut self,
+        bounds: Rect,
+        rect: Rect,
+        dpi: u32,
+        paint: impl Fn(&mut Painter<'_>, &Palette, BoxRect),
+    ) -> Option<Sprite> {
+        let mut out = Vec::new();
+        self.paint_piece(&mut out, bounds, rect, dpi, |p, pal, r| {
+            p.frame(r, 8.0, pal.popup, pal.popup_line);
+            paint(p, pal, r);
+        });
+        out.pop()
+    }
+
+    /// A small plate of text, as wide as the text, whose left edge is at `x` and top at `y` (device
+    /// px) and kept inside `bounds`: the toolbar's tips and notes. Its corners are see-through, so
+    /// it covers no more of the capture than its words.
+    pub fn tip(&mut self, bounds: Rect, x: i32, y: i32, text: &str, dpi: u32) -> Option<Sprite> {
+        let scale = scale(dpi);
+        let mut probe = Bitmap::new(1, 1);
+        let width =
+            Painter::new(&mut probe, &mut self.gfx, scale).measure(Face::Ui, 12., text) + 16.;
+        let w = (width * scale).ceil() as i32;
+        let h = (TIP_H * scale).round() as i32;
+        let rect = Rect::new(x, y, w.min(bounds.w), h).clamp_into(bounds);
+        let mut out = Vec::new();
+        self.paint_piece(&mut out, bounds, rect, dpi, |p, pal, r| {
+            p.frame(r, 6.0, pal.popup, pal.popup_line);
+            p.text(Face::Ui, 12., r.x + 8., r.cy(), text, pal.text, r.w - 12.);
+        });
+        out.pop()
+    }
+
     fn piece(&mut self, out: &mut Vec<Sprite>, bounds: Rect, rect: Rect, dpi: u32, art: Art<'_>) {
+        self.paint_piece(out, bounds, rect, dpi, |p, pal, r| paint(p, pal, r, art));
+    }
+
+    fn paint_piece(
+        &mut self,
+        out: &mut Vec<Sprite>,
+        bounds: Rect,
+        rect: Rect,
+        dpi: u32,
+        draw: impl Fn(&mut Painter<'_>, &Palette, BoxRect),
+    ) {
         let Some(visible) = rect.intersect(bounds) else {
             return;
         };
@@ -677,7 +741,7 @@ impl Draw {
                 rect.w as f32 / scale,
                 rect.h as f32 / scale,
             );
-            paint(&mut painter, &self.palette, rect, art);
+            draw(&mut painter, &self.palette, rect);
         }
         for (dark, light) in dark
             .pixels
