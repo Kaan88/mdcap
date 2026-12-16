@@ -15,7 +15,7 @@ function Assert-MdcapReleaseImports([string]$Name, [string[]]$Dlls) {
             'comctl32.dll', 'comdlg32.dll', 'mmdevapi.dll',
             'd3d11.dll', 'd3dcompiler_47.dll', 'dwmapi.dll', 'dwrite.dll', 'dxgi.dll',
             'gdi32.dll', 'imm32.dll', 'mfplat.dll', 'ole32.dll', 'powrprof.dll',
-            'propsys.dll', 'psapi.dll', 'uxtheme.dll'
+            'propsys.dll', 'psapi.dll', 'uiautomationcore.dll', 'uxtheme.dll'
         )
     }
     $unexpected = @($Dlls | Where-Object { $_ -notin $allowed })
