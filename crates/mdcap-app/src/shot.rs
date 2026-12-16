@@ -4415,10 +4415,11 @@ mod tests {
         assert_eq!(std::fs::read(&named).unwrap(), want_png);
         assert_eq!(report.outcome, Outcome::Copied);
         assert_eq!(report.notice, "Copied as file. Folder save failed");
-        let failure = report.failure.unwrap();
-        assert!(failure.contains("Folder copy failed"), "{failure}");
+        // A folder copy that fails is a warning beside the notice (and in the log), as every
+        // other folder-copy problem is; the take itself did not fail.
+        assert!(report.failure.is_none(), "{:?}", report.failure);
 
-        // Both fail: each failure is in the report.
+        // Both fail: the notice names both, and the copy as file is the failure.
         let directory = crate::annotation::TestDirectory::new("copy-file-both-fail");
         let blocked = directory.path().join("exports");
         std::fs::write(&blocked, b"a file where the folder should be").unwrap();
@@ -4437,10 +4438,7 @@ mod tests {
         assert_eq!(report.outcome, Outcome::Saved);
         assert_eq!(report.notice, "Copy as file and folder save failed");
         let failure = report.failure.unwrap();
-        assert!(
-            failure.contains("Folder copy failed") && failure.contains("Copy as file failed"),
-            "{failure}"
-        );
+        assert!(failure.contains("Copy as file failed"), "{failure}");
     }
 
     #[test]
