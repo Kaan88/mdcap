@@ -258,9 +258,10 @@ impl Pacer {
             && let Ceiling::Fps(fps) = self.ceiling
             && now >= Self::slot_time(fps, self.next_slot)
         {
-            let emit = self.finish_trailing()?;
-            self.next_slot = Self::slot_after(fps, now);
-            return Some(emit);
+            // The next slot follows the flushed picture's own time, as for any encode. Pacing
+            // it from `now` would skip a new picture that arrives just after this tick although
+            // it is a hold or more after the last one in the file.
+            return self.finish_trailing();
         }
         if now < checkpoint_at(self.next_checkpoint) {
             return None;
@@ -594,6 +595,28 @@ mod tests {
         };
         assert_eq!(got, vec![(77, emit)]);
         assert_eq!(p.counters().trailing, 1);
+    }
+
+    #[test]
+    fn a_picture_just_after_a_flushed_one_is_paced_from_the_flushed_picture() {
+        let mut p = pacer(Ceiling::Fps(60));
+        p.offer(0);
+        assert_eq!(p.offer(100_000), Decision::Skip);
+        // The screen held for 50 ms after the skipped picture: it is flushed at 10 ms.
+        let flushed = p.tick(600_000).unwrap();
+        assert_eq!(flushed.pts, to_timescale(100_000));
+        // A new picture 1 ms after the tick is 51 ms after the last one in the file.
+        assert_eq!(
+            p.offer(610_000),
+            Decision::Encode {
+                pts: to_timescale(610_000),
+                key: false
+            }
+        );
+        // The one after it is paced from that picture again.
+        assert_eq!(p.offer(620_000), Decision::Skip);
+        let c = p.counters();
+        assert_eq!((c.trailing, c.skipped_ceiling, c.encoded), (1, 2, 3));
     }
 
     #[test]

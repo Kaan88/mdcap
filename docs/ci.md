@@ -63,12 +63,68 @@ These still need the live batch on a real PC ([live-batch.md](live-batch.md)).
 Ordinary tests that need hardware D3D11 skip themselves on the runner, so a green run
 does not cover them either.
 
-## Known flaky tests
+## Budgets job (informational until the numbers are in)
 
-These timing-dependent tests sometimes fail on the hosted runner and pass when rerun.
-Rerun the failed jobs once (`gh run rerun <id> --failed`) before treating a failure as real:
+Runs on every push, beside the check job. It builds `mdcap.exe` and `mdcap-app.exe` the
+way `scripts/release.ps1` does (`cargo build --release --locked -p mdcap -p mdcap-app`,
+without the release build id) and runs `.github/ci/budgets.ps1`, which measures two rows
+of the Budgets table in `DESIGN.md`:
 
-- `record::pipeline_start_tests::a_late_first_picture_does_not_move_the_gate_or_trim_the_sound_before_it`
-- `record::tests::quiesce_drains_the_encoder_after_stop_fails`: seen 2026-12-14 on
-  `annotate` (one fragment more than expected); passed on the rerun.
-- A discard test in `crates/mdcap-app/src/record_tests.rs`.
+- **Executables under 6 MB together.** The size of both release executables.
+- **Ten idle minutes at zero processor time.** It starts the resident as a named test
+  instance (`--instance ci-budgets`, with its own library, keys file and log, so a real
+  installation is left alone), waits for the standby child, lets start-up settle for 30
+  seconds, then samples the processor time and private memory of the resident and every
+  child before and after ten idle minutes. It quits with `--quit` and kills whatever is
+  left.
+
+The table goes to the job summary, and `budgets.json` plus the resident's log to the
+`budgets` artifact. On the runner the standby child is the no-GPU one, because the runner
+has no hardware Direct3D 11 device; the warm standby that holds a device needs the PC.
+
+First run, 2026-12-16: `mdcap.exe` 1.20 MB and `mdcap-app.exe` 23.28 MB, 24.48 MB
+together. The target in `DESIGN.md` leaves out the helper's encoders, which this does not
+separate, so the job sets no size limit yet. Over ten idle minutes the resident used 0 ms
+of processor time and the no-GPU standby child 15.6 ms (one clock tick); each grew by
+56 KiB of private memory.
+
+`-MaxTotalBytes` and `-MaxIdleProcessorMs` turn a number into a failure, and `-Strict`
+also fails on a missing standby child or a process that starts or exits while idle.
+Without them the script only reports, and it fails only when it cannot measure.
+
+## Flaky tests, fixed on 2026-12-16
+
+Recorder tests failed now and then on the hosted runner. Each had a cause, and each is
+fixed without retries or longer waits. Fifty runs of the `mdcap-app` unit suite on the
+runner gave these failures on `main` before the fix and none after it:
+
+| Test | Failures in 50 runs before |
+|---|---|
+| `record::video::pipeline::start_tests::h264_opens_its_gate_at_once` | 26 |
+| `record::video::pipeline::start_tests::a_late_first_picture_does_not_move_the_gate_or_trim_the_sound_before_it` | 10 |
+| `record::video::pipeline::start_tests::a_fallback_to_h264_keeps_all_sound_and_pictures_from_the_one_gate_in_one_file` | 3 |
+| `record::tests::quiesce_drains_the_encoder_after_stop_fails` | 1 |
+| `record::tests::a_broken_pipe_during_discard_confirmation_keeps_the_recording` | 1 |
+
+- The three `start_tests`. The runner sometimes does not schedule the test's picture
+  source for 60 ms or more. The pacer then correctly repeats the newest picture past a
+  checkpoint and skips a picture that arrives within one slot of it, which the tests'
+  exact list did not allow. One failure was a real pacer bug: after flushing a held
+  picture, the next slot was counted from the tick's time rather than the picture's, so
+  a picture just after it could be skipped and lost. The pacer now counts from the
+  picture (`mdcap-model`, `pacing.rs`), and the tests compare the file against the
+  delivered pictures under the pacer's rules.
+- `record::tests::quiesce_drains_the_encoder_after_stop_fails`. A fragment write still
+  in flight at the injected stop failure was acknowledged after the failure's snapshot,
+  so the count was one higher. The test fixture now lets in-flight writes settle before
+  it returns the injected error.
+- `record::tests::failure_to_record_discard_intent_leaves_discard_for_startup_without_publishing`.
+  Dropping the recorder waits only 250 ms for its worker, so start-up recovery could run
+  while the worker still held the take's lease, and recovery skips a leased take. The
+  test now waits for the lease to be released before it runs recovery. It failed in
+  earlier CI runs, not in these fifty.
+- `a_broken_pipe_during_discard_confirmation_keeps_the_recording` failed once in the fifty
+  runs on `main`, with no message kept, and passed all fifty after. Its cause is not
+  established; if it fails again, keep the log.
+
+A failure in any of them is now worth reading, not rerunning.
