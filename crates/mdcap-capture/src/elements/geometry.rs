@@ -113,9 +113,11 @@ pub(super) struct FreezeGeometry {
     /// Windows that may be asked for controls if their displays turn out to be SDR.
     candidates: Vec<WindowTarget>,
     targets: OnceLock<Vec<WindowTarget>>,
-    /// What the freeze shows of each window pick, by position in the list. Empty for a
-    /// window that is covered, off the displays, past the cap or too fragmented.
-    shown: Vec<Vec<Rect>>,
+    /// What the freeze shows of each window pick, by position in the list, for whole-window
+    /// picks. Empty for a window that is covered, off the displays or missing from the
+    /// record. `None` where it is not known (past the cap, or too fragmented to work out):
+    /// there the window list decides, as without any geometry.
+    shown: Vec<Option<Vec<Rect>>>,
     /// The monitor of each maximised window pick.
     clips: Vec<Option<Rect>>,
     edges: Vec<Segment>,
@@ -134,7 +136,7 @@ impl FreezeGeometry {
         let mut candidates = Vec::new();
         let mut checks = Vec::new();
         let mut edges = Vec::new();
-        let mut shown = vec![Vec::new(); windows.len()];
+        let mut shown = vec![None; windows.len()];
         let mut clips = vec![None; windows.len()];
         for (index, window) in windows.iter().take(MAX_WINDOWS).enumerate() {
             if deadline.passed() {
@@ -145,10 +147,12 @@ impl FreezeGeometry {
                 .iter()
                 .position(|other| other.identity == window.identity)
             else {
+                shown[index] = Some(Vec::new());
                 continue;
             };
             let record = stacking.windows[z];
             let above = &stacking.windows[..z];
+            // For controls, everything in front covers its whole rectangle.
             let visible = visible_region(
                 window,
                 record.clip,
@@ -156,12 +160,32 @@ impl FreezeGeometry {
                 displays,
                 &keep_going,
             );
-            // An empty region may be one the deadline cut short. Then none of this is used.
+            // A whole window is not hidden by a click-through window or one whose rectangle
+            // could not be read: main offered the window under those, and so does this.
+            let doubtful = above
+                .iter()
+                .any(|other| !other.covers_picks && other.rect.intersect(window.rect).is_some());
+            let whole = if doubtful {
+                visible_region(
+                    window,
+                    record.clip,
+                    above
+                        .iter()
+                        .filter(|other| other.covers_picks)
+                        .map(|other| other.rect),
+                    displays,
+                    &keep_going,
+                )
+            } else {
+                visible.clone()
+            };
+            // A region may be one the deadline cut short. Then none of this is used.
             if deadline.passed() {
                 return None;
             }
-            shown[index].clone_from(&visible);
+            shown[index] = whole;
             clips[index] = record.clip;
+            let visible = visible.unwrap_or_default();
             let Some(frame) = record.frame else {
                 continue;
             };
@@ -223,9 +247,11 @@ impl FreezeGeometry {
     }
 
     fn window_shows(&self, window: usize, at: Pt) -> bool {
-        self.shown
-            .get(window)
-            .is_some_and(|pieces| pieces.iter().any(|piece| piece.contains(at)))
+        match self.shown.get(window) {
+            Some(Some(pieces)) => pieces.iter().any(|piece| piece.contains(at)),
+            // Not known: the window list decides.
+            _ => true,
+        }
     }
 
     fn window_clip(&self, window: usize) -> Option<Rect> {
@@ -485,14 +511,14 @@ fn snap_to(at: Pt, radius: u32, segments: impl Iterator<Item = Segment>) -> Pt {
 /// the rectangles of everything recorded in front of it.
 ///
 /// Each window in front is opaque over its whole rectangle for this purpose, whatever its
-/// shape or transparency. If the region becomes too fragmented the result is empty.
+/// shape or transparency. `None` if the region becomes too fragmented or is stopped.
 pub(super) fn visible_region(
     window: &Window,
     clip: Option<Rect>,
     above: impl IntoIterator<Item = Rect>,
     displays: &[Rect],
     keep_going: &dyn Fn() -> bool,
-) -> Vec<Rect> {
+) -> Option<Vec<Rect>> {
     let mut region = Vec::new();
     for band in window_bands(window) {
         let Some(band) = clip.map_or(Some(band), |clip| band.intersect(clip)) else {
@@ -501,12 +527,10 @@ pub(super) fn visible_region(
         for display in displays.iter().take(MAX_DISPLAYS) {
             if let Some(piece) = band.intersect(*display) {
                 // Display rectangles can coincide or overlap. Keep the pieces disjoint.
-                let Some(new) = cut_region(vec![piece], region.iter().copied(), keep_going) else {
-                    return Vec::new();
-                };
+                let new = cut_region(vec![piece], region.iter().copied(), keep_going)?;
                 region.extend(new);
                 if region.len() > MAX_REGION_PIECES {
-                    return Vec::new();
+                    return None;
                 }
             }
         }
@@ -518,7 +542,6 @@ pub(super) fn visible_region(
             .filter_map(|other| other.intersect(window.rect)),
         keep_going,
     )
-    .unwrap_or_default()
 }
 
 /// Removes the cuts from the region. `None` when it fragments too far or is stopped.
@@ -706,6 +729,7 @@ pub(super) mod tests {
             frame: Some(window.rect),
             plain: true,
             clip: None,
+            covers_picks: true,
         }
     }
 
@@ -854,6 +878,43 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_click_through_window_in_front_withholds_controls_but_not_the_whole_window() {
+        let rear = window(1, Rect::new(-100, 0, 160, 90));
+        // A full-display click-through overlay, or a window whose rectangle could not be
+        // read: both are recorded over everything behind them.
+        let mut cover = plain(&window(9, DISPLAY));
+        cover.covers_picks = false;
+        let geometry = geometry(
+            1,
+            std::slice::from_ref(&rear),
+            vec![cover, plain(&rear)],
+            &[DISPLAY],
+            &[DISPLAY],
+        );
+        assert!(geometry.targets().is_empty());
+        let index = ElementIndex::new(geometry);
+        assert!(index.window_shows(0, Pt::new(-90, 10)));
+        assert!(index.window_shows(0, Pt::new(59, 89)));
+        assert!(!index.window_shows(0, Pt::new(60, 10)));
+    }
+
+    #[test]
+    fn a_window_past_the_cap_is_left_to_the_window_list() {
+        let windows: Vec<_> = (0..MAX_WINDOWS + 2)
+            .map(|id| window(id + 1, Rect::new(-200 + id as i32, -100, 10, 10)))
+            .collect();
+        let visual = windows.iter().map(plain).collect();
+        let index = ElementIndex::new(geometry(1, &windows, visual, &[DISPLAY], &[DISPLAY]));
+        // Inside the cap, the windows in front cover all but its own rightmost column.
+        let inside = MAX_WINDOWS as i32 - 1;
+        assert!(!index.window_shows(MAX_WINDOWS - 1, Pt::new(-200 + inside, -95)));
+        assert!(index.window_shows(MAX_WINDOWS - 1, Pt::new(-191 + inside, -95)));
+        // Past it nothing is known, and the list decides.
+        let last = MAX_WINDOWS + 1;
+        assert!(index.window_shows(last, Pt::new(-200 + last as i32 + 5, -95)));
+    }
+
+    #[test]
     fn a_window_shows_only_where_nothing_in_the_record_covers_it() {
         // A pick, with a window in front of it that is no pick: a disabled dialog, a
         // click-through overlay or another mdcap process's notice.
@@ -927,7 +988,7 @@ pub(super) mod tests {
         let mut round = window(1, frame);
         let rounded = mdcap_model::overlay::Rounded { frame, radius: 8 };
         round.rounded = Some(rounded);
-        let visible = visible_region(&round, None, [], &[DISPLAY], GO);
+        let visible = visible_region(&round, None, [], &[DISPLAY], GO).unwrap();
         let covered = |at: Pt| visible.iter().any(|piece| piece.contains(at));
         for y in 0..10 {
             for x in 0..10 {
@@ -1006,7 +1067,7 @@ pub(super) mod tests {
         let rear = window(1, Rect::new(-120, -20, 240, 100));
         let front = Rect::new(-20, 0, 100, 40);
         let displays = [Rect::new(-100, -50, 100, 100), Rect::new(0, 10, 100, 100)];
-        let visible = visible_region(&rear, None, [front], &displays, GO);
+        let visible = visible_region(&rear, None, [front], &displays, GO).unwrap();
         let mut elements = Vec::new();
         append_pieces(&mut elements, rear.rect, 1, &visible, 1024);
         let hit = |x, y| smallest_element(&elements, Pt::new(x, y)).is_some();
@@ -1025,7 +1086,7 @@ pub(super) mod tests {
     fn a_control_crossing_an_invisible_band_seam_is_one_rectangle() {
         let rear = window(1, Rect::new(-100, 0, 160, 90));
         let front = Rect::new(-20, 25, 60, 40);
-        let visible = visible_region(&rear, None, [front], &[DISPLAY, DISPLAY], GO);
+        let visible = visible_region(&rear, None, [front], &[DISPLAY, DISPLAY], GO).unwrap();
         let fully_visible = Rect::new(-90, 18, 30, 40);
         let mut elements = Vec::new();
         append_pieces(&mut elements, fully_visible, 1, &visible, 10);

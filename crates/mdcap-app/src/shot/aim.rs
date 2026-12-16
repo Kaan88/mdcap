@@ -92,6 +92,11 @@ pub(super) struct Aim<'a> {
     /// The verified controls of the first freeze. Only the first freeze has them, and only
     /// until live mode, a refreeze or the overlay's end.
     controls: Option<ElementIndex>,
+    /// The first freeze's window list and geometry, for when the overlay falls back to
+    /// that picture after live capture fails.
+    key: Option<(Cow<'a, [Window]>, Option<WindowGeometry>)>,
+    /// The live desktop is on screen, by the last [`Aim::picture_live`].
+    live: bool,
 }
 
 /// A press this soon after the outline became a different one was not aimed at it, and
@@ -174,6 +179,8 @@ impl<'a> Aim<'a> {
             scan: None,
             geometry: None,
             controls: None,
+            key: None,
+            live: false,
         };
         match mode {
             Mode::Display => aim.pick_display(),
@@ -282,6 +289,8 @@ impl<'a> Aim<'a> {
     pub fn aim_at_frozen_picture(&mut self, index: Option<ElementIndex>) {
         self.frozen = true;
         self.geometry = index.as_ref().map(ElementIndex::geometry);
+        self.key = Some((self.windows.clone(), self.geometry.clone()));
+        self.live = false;
         self.controls = index;
         self.hover = self.target_at(self.pointer);
     }
@@ -291,7 +300,10 @@ impl<'a> Aim<'a> {
     pub fn picture_live(&mut self) {
         self.close_elements();
         self.geometry = None;
+        self.live = true;
         self.seen = None;
+        // A press held across the change was aimed at a picture no longer on screen.
+        self.latch = None;
         self.hover = self.listed_target_at(self.pointer);
     }
 
@@ -303,7 +315,29 @@ impl<'a> Aim<'a> {
         self.close_elements();
         self.windows = Cow::Owned(windows);
         self.geometry = geometry;
+        self.live = false;
         self.seen = None;
+        self.latch = None;
+        self.hover = self.target_at(self.pointer);
+    }
+
+    /// Whether the last picture change was to the live desktop.
+    pub fn showing_live(&self) -> bool {
+        self.live
+    }
+
+    /// Live capture failed and the overlay shows the first freeze again: its window list
+    /// and geometry decide once more. Its controls ended with live mode and stay ended.
+    pub fn back_to_key(&mut self) {
+        let Some((windows, geometry)) = self.key.clone() else {
+            return;
+        };
+        self.close_elements();
+        self.windows = windows;
+        self.geometry = geometry;
+        self.live = false;
+        self.seen = None;
+        self.latch = None;
         self.hover = self.target_at(self.pointer);
     }
 
@@ -327,6 +361,11 @@ impl<'a> Aim<'a> {
                 self.seen = Some((target, tick));
             }
             Shown::Live => self.seen = None,
+            // While the outline is hidden the pointer may leave the target and come back.
+            // The outline shown again then is a new one.
+            Shown::Hidden if self.seen.is_some_and(|(before, _)| before != self.hover) => {
+                self.seen = None;
+            }
             Shown::Outline(_) | Shown::Hidden => {}
         }
         self.shown = Some(shown);
@@ -462,6 +501,10 @@ impl<'a> Aim<'a> {
     pub fn picture_replaced(&mut self, display: Rect) {
         if let Some(controls) = &mut self.controls {
             controls.picture_replaced(display);
+        }
+        // The outline painted next must not be a control that is no longer offered.
+        if self.frozen {
+            self.hover = self.target_at(self.pointer);
         }
     }
 
@@ -1198,8 +1241,9 @@ mod tests {
         assert_eq!(move_to(&mut aim, at, 1100), Some(button));
 
         // The display's picture is repainted from another source: the control goes, the
-        // window stays. A click on the stale outline takes the window.
+        // window stays, and the next paint outlines the window. A click takes the window.
         aim.picture_replaced(DESKTOP);
+        assert_eq!(aim.outline().unwrap().rect, window.rect);
         assert_eq!(click(&mut aim, at, 2000), None);
         assert_eq!(aim.selection.rect(), Some(window.rect));
         assert_eq!(aim.window, Some(window.identity));
@@ -1274,6 +1318,74 @@ mod tests {
         assert_eq!(paint(&mut aim, 5100), Some(window.rect));
         aim.stamp(Some(5110));
         assert_eq!(aim.certain_outline(at), None);
+    }
+
+    #[test]
+    fn an_outline_left_and_found_again_while_hidden_has_to_settle_again() {
+        let window = pick(1, Rect::new(-1200, -70, 300, 200));
+        let other = pick(2, Rect::new(-500, 300, 400, 300));
+        let windows = [window.clone(), other.clone()];
+        let at = Pt::new(-1100, 0);
+        let away = Pt::new(-300, 400);
+        let (mut aim, _feed) = frozen(&windows, at);
+        assert_eq!(move_to(&mut aim, at, 1100), Some(window.rect));
+        click(&mut aim, at, 2000);
+        assert_eq!(aim.selection.rect(), Some(window.rect));
+        // With the selection up nothing is outlined. The pointer goes away and comes back.
+        assert_eq!(move_to(&mut aim, away, 2010), None);
+        assert_eq!(move_to(&mut aim, at, 2020), None);
+        assert_eq!(escape(&mut aim, 2030), Some(window.rect));
+        aim.stamp(Some(2040));
+        assert_eq!(aim.certain_outline(at), None);
+        aim.stamp(Some(2094));
+        assert_eq!(aim.certain_outline(at).map(|t| t.rect), Some(window.rect));
+    }
+
+    #[test]
+    fn falling_back_from_live_mode_to_the_first_freeze_aims_with_its_geometry_again() {
+        let window = pick(1, Rect::new(-1200, -70, 300, 200));
+        let windows = [window.clone()];
+        let cover = Rect::new(-1150, -50, 100, 60);
+        let under = Pt::new(-1100, 0);
+        let (mut aim, _feed) = frozen_under(&[cover], &windows, under);
+        assert_eq!(aim.outline(), None);
+        aim.picture_live();
+        assert!(aim.showing_live());
+        assert_eq!(aim.outline().unwrap().rect, window.rect);
+        // A refreeze in between, then the key picture again: its list and covers decide.
+        let moved = pick(1, Rect::new(-900, 100, 300, 200));
+        refreeze(
+            &mut aim,
+            &[],
+            std::slice::from_ref(&moved),
+            Duration::from_secs(1),
+        );
+        aim.picture_live();
+        aim.back_to_key();
+        assert!(!aim.showing_live());
+        assert_eq!(aim.windows[0].rect, window.rect);
+        assert_eq!(aim.outline(), None);
+        assert_eq!(
+            move_to(&mut aim, Pt::new(-1190, 100), 3000),
+            Some(window.rect)
+        );
+        assert!(aim.scan_finished());
+    }
+
+    #[test]
+    fn a_press_held_across_live_mode_takes_nothing_from_the_old_picture() {
+        let window = pick(1, Rect::new(-1200, -70, 300, 200));
+        let windows = [window.clone()];
+        let at = Pt::new(-1100, 0);
+        let (mut aim, _feed) = frozen(&windows, at);
+        aim.stamp(Some(1100));
+        aim.event(Event::Down(at, MODS));
+        assert!(aim.latch.is_some());
+        aim.picture_live();
+        assert!(aim.latch.is_none());
+        aim.event(Event::Down(at, MODS));
+        refreeze(&mut aim, &[], &windows, Duration::from_secs(1));
+        assert!(aim.latch.is_none());
     }
 
     #[test]

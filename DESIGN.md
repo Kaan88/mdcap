@@ -319,8 +319,12 @@ key to open screen capture" (mdcap turns it off, and back on when uninstalled). 
 6. With the freeze, the child works out which window shows where: from the window list, the
    Z order and the display layout that the first freeze recorded, as plain computation that
    asks Windows nothing. A window is offered at a point only where the freeze shows it there,
-   so not under a disabled dialog, a click-through overlay or anything else in front of it
-   that cannot itself be picked, and not in the overhang of a maximised window. Whole windows,
+   so not under a disabled dialog or anything else in front of it that cannot itself be
+   picked, and not in the overhang of a maximised window. A click-through window in front, or
+   one whose rectangle could not be read, withholds controls behind it but not the whole
+   window, which is offered there as before element detection. Where what the freeze shows of
+   a window is not known (past the first 128 picks, or too fragmented to work out), the window
+   list alone decides for that window. Whole windows,
    `W` and snapping work from the first paint and never depend on what follows.
    After the frozen picture is shown, and only while the overlay is open, one background scan
    looks for the parts of windows. Later checks of the desktop can only withdraw control

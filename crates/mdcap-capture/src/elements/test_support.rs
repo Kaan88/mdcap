@@ -63,6 +63,11 @@ pub fn stream_under(
     build(covers, windows, None, displays)
 }
 
+/// A stacking record of these windows, each maximised on `monitor`.
+pub fn stacking_maximised(windows: &[Window], monitor: Rect, displays: &[Rect]) -> Stacking {
+    record(&[], windows, Some(monitor), displays)
+}
+
 /// The stacking record [`stream_under`] freezes with: the covers in front, as windows
 /// that are no picks, then the windows, all of them plain.
 pub fn stacking_under(covers: &[Rect], windows: &[Window], displays: &[Rect]) -> Stacking {
@@ -96,6 +101,7 @@ fn record(covers: &[Rect], windows: &[Window], clip: Option<Rect>, displays: &[R
         frame: Some(rect),
         plain: true,
         clip,
+        covers_picks: true,
     };
     Stacking {
         bounds: displays

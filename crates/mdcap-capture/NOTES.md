@@ -25,10 +25,24 @@ where a dragged point snaps (`snap`).
 A whole window is offered at a point only where `window_shows` holds: the
 point is on a display, inside the window's own shape, and under nothing the
 stacking record has in front of it. Where a window that is no pick covers the
-point, nothing is offered, not the window behind either. A maximised window
+point, nothing is offered, not the window behind either. Two kinds of record
+do not hide a whole window (`VisualWindow::covers_picks` is false): a
+click-through layered window, which may draw nothing there (a GPU overlay, a
+highlighter, a share border), and one whose rectangle could not be read and
+is recorded over the whole desktop. Both still cut every control region
+behind them. Where what the freeze shows of a pick is not known, because it is
+past the first 128 picks or its region fragments past the limit,
+`window_shows` holds wherever the window list has it: the list decides for
+that window, as with no geometry at all. A maximised window
 is cut to its monitor, in what it shows and in the rectangle a pick of it
 takes: its frame overhangs the monitor and the compositor shows none of the
-overhang.
+overhang. On a picture frozen on Tab the confirmed picture is cut the same
+way (`Stacking::clip_of`), so it is what was outlined.
+
+When live capture fails and the overlay falls back from the live desktop to
+the last picture frozen on Tab, or to the first freeze, `Aim` takes that
+picture's window list and geometry again (`aim_at_refrozen`,
+`Aim::back_to_key`). The first freeze's controls stay ended.
 
 All of this is in `ElementFreeze::index()`, which `ElementFreeze::new` works
 out on the spot from the three lists: plain computation that asks Windows

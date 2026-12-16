@@ -1781,14 +1781,8 @@ fn interact(
                 Ok(true) => {
                     if let Some(sample) = live.refrozen() {
                         // A new frozen picture: its own window list and geometry, worked
-                        // out as the first freeze's were, and no controls. A sample frozen
-                        // on Tab always has its stacking record.
-                        let geometry = sample.stacking.as_ref().and_then(|stacking| {
-                            timed_geometry(request, "refreeze", |budget| {
-                                window_geometry(&sample.windows, stacking, &outputs, budget)
-                            })
-                        });
-                        aim.refrozen(sample.windows.clone(), geometry);
+                        // out as the first freeze's were, and no controls.
+                        aim_at_refrozen(aim, request, sample, &outputs);
                     }
                     if live.transparent() {
                         aim.picture_live();
@@ -1807,6 +1801,14 @@ fn interact(
                 }
                 Err(error) => {
                     request.log(format!("Live capture: {error}"));
+                    // The overlay fell back from the live desktop to the last picture
+                    // frozen on Tab, or to the first freeze. Aim as on that picture.
+                    if aim.showing_live() && !live.transparent() {
+                        match live.refrozen() {
+                            Some(sample) => aim_at_refrozen(aim, request, sample, &outputs),
+                            None => aim.back_to_key(),
+                        }
+                    }
                     aim.hint = Some("Live capture unavailable");
                     hint_until = Some(elapsed.saturating_add(850));
                     paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
@@ -2018,6 +2020,23 @@ fn interact(
         }
         paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
     }
+}
+
+/// Aims at a picture frozen on Tab: its own window list and geometry, worked out as the
+/// first freeze's were, and no controls. A sample frozen on Tab always has its stacking
+/// record.
+fn aim_at_refrozen(
+    aim: &mut Aim<'_>,
+    request: &Requests<'_>,
+    sample: &mdcap_capture::LiveSample,
+    outputs: &[Rect],
+) {
+    let geometry = sample.stacking.as_ref().and_then(|stacking| {
+        timed_geometry(request, "refreeze", |budget| {
+            window_geometry(&sample.windows, stacking, outputs, budget)
+        })
+    });
+    aim.refrozen(sample.windows.clone(), geometry);
 }
 
 /// Works out a frozen picture's window geometry within [`GEOMETRY_BUDGET`] on the overlay

@@ -158,6 +158,17 @@ pub struct Stacking {
     pub(crate) windows: Vec<VisualWindow>,
 }
 
+impl Stacking {
+    /// The monitor a maximised window is cut to in this record. The compositor shows none
+    /// of the frame's overhang, so a picture of that window is cut the same way.
+    pub fn clip_of(&self, identity: (usize, u32)) -> Option<Rect> {
+        self.windows
+            .iter()
+            .find(|window| window.identity == identity)
+            .and_then(|window| window.clip)
+    }
+}
+
 /// The desktop data sampled separately from the frozen pixels.
 pub struct Metadata {
     /// Cursor tip in desktop coordinates.
@@ -882,6 +893,11 @@ pub(crate) struct VisualWindow {
     /// The monitor of a maximised window. Its frame overhangs the monitor, and the
     /// compositor shows none of the overhang, on that monitor or the next.
     pub clip: Option<Rect>,
+    /// Whether a whole window behind it counts as hidden where it is. Not for a
+    /// click-through window, which may draw nothing there, nor for one whose rectangle
+    /// could not be read and is taken to cover the whole desktop. Controls behind either
+    /// are still withheld.
+    pub covers_picks: bool,
 }
 
 pub(crate) fn extended_frame(hwnd: HWND) -> Option<Rect> {
@@ -1743,6 +1759,8 @@ fn read_windows(
                     frame: (cloak == Some(false)).then_some(extended).flatten(),
                     plain: surface_plain(hwnd),
                     clip: maximised_on(hwnd),
+                    covers_picks: !layered_click_through(ex)
+                        && (extended.is_some() || outer.is_some()),
                 });
             }
             let Some(frame) = extended.or(outer) else {
