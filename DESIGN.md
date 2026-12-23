@@ -198,8 +198,8 @@ Answers the owner gave on 2026-12-04, in the order asked.
 | Name | `mdcap` |
 | This phase | This document plus stills of every screen drawn with the toolkit |
 | Main window | A strip of recent captures at the left, the editor filling the rest; the strip can become a grid |
-| Overlay toolbar | One horizontal bar under the selection; a slim row of the chosen tool's options above it |
-| Recording controls | A bar on the recorded region's frame; a pill at the top of the screen when the whole screen is recorded |
+| Overlay toolbar | One horizontal bar under the selection, Copy as its accent button; the chosen tool's options in a slim row on its far side (approved by the owner on 2026-12-23; before that the options were above) |
+| Recording controls | A bar on the recorded region's frame; at the top of the screen when the whole screen is recorded, where it rests as a small pill |
 | Typing text | The overlay takes the keyboard only while a text annotation is being typed |
 | Recognition engine | The one built into Windows, behind an interface so a better model can replace it in the helper |
 | Recording defaults | H.264, 60 frames a second; 120 and the display's own rate chosen per recording (codec changed from AV1 on 2026-12-05, below) |
@@ -280,7 +280,8 @@ capture. Rows can be added, changed and removed; these four are there from the s
 **After a screenshot** is one setting with three choices: *annotate in place* (the default, the
 toolbar on the overlay), *quiet* (copied and saved at once; a thumbnail of the saved picture sits
 at the lower right of the work area of the display under the pointer for three seconds: click it
-to edit, drag it into a program as the saved PNG, or ignore it; it never takes focus, and like
+to edit, drag it into a program as the saved PNG, or ignore it. Under the pointer it stays and
+offers Edit, Delete (with Undo for five seconds, before anything is deleted) and Close; it never takes focus, and like
 every mdcap window it is never offered as a window to pick in a later capture), and *open the editor* (the
 main window opens with the capture). It is what a row uses unless the row says otherwise. Window,
 screen, presets and the rest are also reached on the overlay by their keys (`W`, `F`, `1` to
@@ -397,9 +398,18 @@ live mode is cut from the live frame by the window's outline at that moment.
 
 ### Aiming
 
-- **Crosshair** across the display, with the pointer's position in pixels.
+- **Mode bar** at the top middle of the display with the pointer: Region, Window, Whole screen and
+  Freeform, then Size (the presets, the last region, "Edit sizes…"), Delay (none, 3, 5 or 10
+  seconds) and the switch between picture and video. Each cell's tooltip names its key; nothing
+  else lists keys, so there is no line of hints. Window makes every hover a whole window; Delay
+  and Video end this capture and start the other through the resident, as its key would. The bar
+  goes while something is drawn, and under the pointer it takes the press: nothing is outlined
+  there. Scrolling capture gets its cell after Freeform.
+- **First paint:** the dimmed picture, the outline and the crosshair. The size plate and the
+  loupe follow after 12 ms and the bar after 120 ms, so no font or shadow is waited for.
+- **Crosshair** across the display.
 - **Loupe:** an enlarged view of the 11 by 11 pixels round the pointer, the colour under the
-  centre as hex and RGB, and the pointer's position in device pixels; `C` copies the hex value.
+  centre as hex, and the pointer's position in device pixels; `C` copies the hex value.
   It shows the rebuilt colours once the rebuild has repainted the frozen picture (before that,
   the copy from the key; after a `Tab` freeze, the live sample). It moves to a side with room,
   and is hidden while dragging, once there is a selection, and while the desktop is live.
@@ -432,7 +442,9 @@ live mode is cut from the live frame by the window's outline at that moment.
   `F` takes the whole display, `W` the window under the pointer, `L` the last region,
   `1` to `9` a size preset, `Tab` live or frozen, `P` shows or hides the pointer,
   right-click cancels the selection (a second one closes the overlay).
-- **Size label** beside the selection, in device pixels; typing a size (`1280x720` and `Enter`)
+- **Size label** on a dark plate: over the outline or the selection at its left, and at the pointer
+  while dragging. A window has its program's name first. In device pixels; a click on it or
+  typing a size (`1280x720` and `Enter`)
   sets it. A digit that has a preset picks that preset; when the next key is a digit or `x`, it
   was the beginning of a typed size after all and becomes one, with the selection as it was
   before. A digit without a preset begins a size as before.
@@ -510,32 +522,34 @@ live mode is cut from the live frame by the window's outline at that moment.
 
 ### After the selection
 
-The toolbar appears under the selection (above it, or inside it, when there is no room):
+The dock appears under the selection (above it, or inside it, when there is no room):
 
 ```
+   812 x 460
      +======================+
      |      selection       |
-     +======================+ 812 x 460
-     Arrow · A                                        <- the tip of the item under the pointer
-     [colours] | Width [2|4|8|14|24|38] ...       | [dup][back][front][del]   <- options row
-     [select] | [arrow][line][rect][ellipse][pen][marker][text] | [step][callout][redact][spot][loupe][measure] | [undo][redo] | [file][drag]   [copy][save][close]
+     +======================+
+     [select] | [arrow][rect][ellipse][pen][marker][text] | [step][callout][redact][spot][loupe] | [more] | [undo][redo] | [text][drag][save] [ Copy ] [...][close]
+     Arrow  [colours] | [width] | ...                                                             [dup][back][front][del]
+                                                        Copy · Enter       <- the tip of the item under the pointer
 ```
 
-The panel is two rows, 800 px wide at most (`mdcap_draw::toolbar`, the same code the editor's
-toolbar uses). The options row shows what the chosen tool (or the selected object) can change:
-colour swatches, then each option as a segmented group with a caption (Width, Size, Style,
-Block, Shape, Dim, Zoom, Shows). One press picks a value; nothing cycles. The selection's
-Duplicate, Send backward, Bring forward and Delete are at its right, greyed while nothing is
-selected. The tools row has the tools as icons in groups, Undo and Redo, Copy as a file and the
-drag grip; Copy, Save and Close sit at its right. Hovering an item shows its name and key on a
-small plate above the panel, no wider than its words, at the item's left edge; a reason that
-something cannot be done (a display whose picture is unknown) shows in the same place. When the
-panel is narrower than the screen allows, captions and button labels go first, then items
-and gaps get smaller, then the last
-groups of the left side (on the tools row the marking and drawing tools, before Undo and Redo),
-never the delivery buttons. A press anywhere on the panel that is not on an item, a greyed one
-included, does nothing: it never reaches the selection or the picture underneath. Today Pin and Save as are not built,
-so they are not on the bar. Select text (`Ctrl+T`) is an icon beside Select.
+It is one row until a tool is chosen or an object is selected (`mdcap_draw::dock`, the same code
+the editor's dock uses). The options then open on the side away from the selection, under the
+tools where the dock is under it and above them where it is above, so the tools never move. They
+show what the chosen tool (or the selected object) can change: colour swatches, then each option
+as a segmented group. One press picks a value; nothing cycles. The object's Duplicate, Send
+backward, Bring forward and Delete are at their right. The tools that are used less are behind
+"More tools". At the right are Copy text (`Ctrl+T`), the drag grip, Save, **Copy** as the one
+accent button, "…" with Copy as a file, Open in mdcap, the pointer and Discard, and Close. Pin
+goes between Copy text and the grip once it is built. A tooltip with the item's name and key, or
+the reason that something cannot be done (a display whose picture is unknown), stands on the
+side away from the selection. When the
+display is too narrow, gaps and words go first, then tools go behind "More tools", never the
+delivery buttons. A press anywhere on the panel that is not on an item, a greyed one
+included, does nothing: it never reaches the selection or the picture underneath. A selection
+that is being annotated has no handles, because it can no longer be changed. In a contrast theme
+the frame, the panels and the menus have that theme's colours.
 
 - `Enter`, `Ctrl+C` or **Copy**: the finished picture goes to the clipboard and the overlay
   closes. A small pill near the pointer confirms ("Copied 812 x 460") and fades.
@@ -796,11 +810,14 @@ Built 2026-12-23. The two sections above are what it does; these are the choices
   must lie in the picture that was sent, every word's range must be whole characters of its line,
   and nothing may follow the end. Links are not in the reply: the parent inspects each code's
   text itself.
-- **The mode.** `Ctrl+T` or the **Select text** icon beside Select enters it and leaves it. Read
-  lines are tinted, selected words tinted more, sensitive items framed red, codes outlined green.
-  A press on a word selects it and a drag extends the range. The options row has Copy (the
-  selection, or all text without one), Redact all with the number of items, an item for each code
-  that could not be placed, the other installed languages, and Done. `Esc` closes a code's card,
+- **The mode.** `Ctrl+T` or the **Select text** icon beside Select enters it and leaves it. Nothing
+  is drawn on what was only read (the text pointer says that it can be selected); selected words
+  are tinted blue, sensitive items have an amber wash and edge, codes the selection's outline.
+  A press on a word selects it and a drag extends the range. On the overlay a text bar
+  takes the dock's place: Back, how many words were read and in which language, how many items
+  look sensitive with **Redact** and their number, **Copy text** (the selection, or all text
+  without one), a menu with the codes that could not be placed and the other installed
+  languages, and Close. `Esc` closes a code's card,
   then the mode. Any drawing tool, undo, delete or `P` ends the mode and does what it does.
 - **The pointer and the outline.** What is read is what shows: with the pointer shown, a word
   under it is read as far as it can be seen, so hide the pointer first when Redact all must find
@@ -809,8 +826,8 @@ Built 2026-12-23. The two sections above are what it does; these are the choices
 - **`Ctrl+C` with nothing selected** copies nothing and says how to select: the mode never
   guesses between the picture and the text. The Copy button in the toolbar and `Enter` still
   copy the picture.
-- **A code's card** shows the kind, the text, and for a link the whole canonical target, "Goes to"
-  with the host, and a sentence for each flag. **Open link** is offered only when all of the
+- **A code's card** stands beside its code and shows the kind, the text, and for a link the whole canonical target, "Goes to"
+  with the host, and a sentence for each flag. **Open** is offered only when all of the
   target fits on the card and is plain ASCII, works only 0.7 seconds after the card appeared (so
   the second half of a double-click does nothing), and passes the target through link inspection
   again on its way to the shell. A long host goes on as many rows as it needs, filled from its
@@ -859,7 +876,7 @@ Built 2026-12-23. The two sections above are what it does; these are the choices
 - **No copy on the interface's thread.** The picture is shared with the worker, which makes the
   luminance from it. Drawing on it while the worker still holds it works on a copy.
 - **Language.** Windows' own order for the user's profile decides. Where several recognition
-  languages are installed, the options row offers up to four, and a pick reads again and lasts
+  languages are installed, the mode offers up to four, and a pick reads again and lasts
   for that window or overlay. A pick whose reading finds nothing is forgotten, since the mode ends
   and takes the row to change it with it. There is no setting for it yet.
 - **Not offered:** the user's own patterns for sensitive text. The detector takes them; there is
@@ -898,12 +915,14 @@ keeping a reference in view.
 1. `Win+Shift+R`: the same frozen overlay, in recording colours. Select a region, click a window
    (the recording then follows that window, even when it moves or is covered) or press `F` for a
    display.
-2. A bar under the selection: sound (off, system or application), frame rate (30, 60, 120,
-   display), pointer on or off, codec (`V`: H.264, HEVC, AV1), Keep HDR (`H`) and **Record**.
+2. A bar under the selection: sound (off, system or application), pointer on or off, frame rate
+   (30, 60, 120, display), countdown, codec (`V`: H.264, HEVC, AV1), Keep HDR (`H`, only where
+   a display is in HDR mode) and **Record**, all of it in recording red where it was cyan.
    The last choices are kept. Keep HDR can be turned on only with HEVC or AV1 and for a
    region or display that is in HDR mode; pressing it otherwise says why, and choosing H.264
    turns it off. `Enter` starts.
-3. A countdown of three (can be turned off), then the overlay goes away. What stays: a thin frame
+3. A countdown of three (can be turned off), a large digit in a ring in the middle of the
+   region, then the overlay goes away. What stays: a thin frame
    just outside the recorded region and the bar hanging on it. Both are left out of the recording
    by the system (`WDA_EXCLUDEFROMCAPTURE`) and never take focus.
 
@@ -911,8 +930,16 @@ keeping a reference in view.
   +- - - - - - - - - - - - - - - - -+
   |        recorded region          |
   +- - - - - - - - - - - - - - - - -+
-  (*) 00:12   1280x720  60   12 MB    [pause] [stop] [discard]
+          (*) 0:12  ||||  [pause]  [Stop]  [discard]
 ```
+
+   The bar has the time, the level of the recorded sound, Pause, **Stop** with its word, and
+   Discard; the time's tooltip has the region's size, the megabytes and when the file was last
+   secured. A problem with the sound is said on the bar itself. Paused, the dot becomes the word
+   and the frame turns white and dashed. The Discard question takes the bar's place: "Discard
+   this recording?" with Keep and Discard. On a whole display the bar is at the top middle; two
+   seconds after the pointer left it, it rests as a pill with the dot and the time, and the
+   pointer opens it again.
 
 4. `Win+Shift+R` again, or **Stop**: the file is closed and the trim window opens (a setting can
    make stopping silent: saved, path copied, a notice shown). **Pause** stops frames and sound;
@@ -920,7 +947,7 @@ keeping a reference in view.
    R20 completion defers automatic editor opening while another capture is active; a newer
    completed take supersedes an older deferred editor, and the folder copy proceeds independently.
    The deferred editor is skipped after 30 minutes; its clip remains in the library.
-   The recording bar and display pill label the control Pause or Resume according to the
+   The recording bar names the control Pause or Resume according to the
    presented recording state. During discard confirmation or transitions it is unavailable.
    A resume requests Running even after an automatic pause; the recorder decides whether the
    target is available. A double-click cannot immediately reverse the request.
@@ -1655,7 +1682,7 @@ picture can be had as well.
 | Window | What it is | Drawn by |
 |---|---|---|
 | Tray icon and menu | Always there. Menu: capture region, window, screen, with delay; record; open mdcap; recent captures (five); pins; settings; pause hotkeys; quit. Red with the time while recording; a warning mark when something needs attention | The resident: raw Win32 icon and a native Windows popup menu (open question 21) |
-| Overlay (one per display) | The frozen picture, selection, toolbar, loupe | GDI for the picture and the dimming; the toolkit's painter for every control |
+| Overlay (one per display) | The frozen picture, selection, mode bar, dock, loupe | GDI for the picture and the dimming; the toolkit's painter for every control |
 | Recording frame and bar | Round the recorded region | toolkit painter |
 | Pins | Floating captures | toolkit painter |
 | Notice pill | "Copied 812 x 460", "Saved", "Clipboard busy" | toolkit painter |
@@ -2047,6 +2074,9 @@ first frame with GDI (decision of 2026-12-04, which the owner can overturn).
 
 The recording frame, the bar, pins and notices are small windows; they are drawn by the painter
 and presented as layered windows with per-pixel alpha.
+
+The recording bar's shadow is a second, click-through window under it, so the bar takes only the
+presses that are on it.
 
 The recording bar does not take focus, so its controls cannot currently be reached by keyboard;
 the recording hotkey and tray remain the keyboard-accessible stop routes.

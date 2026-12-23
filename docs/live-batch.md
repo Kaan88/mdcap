@@ -256,8 +256,10 @@ native menu at the pointer, and the stage ends REVIEW with that one reason
 (click the icon by hand once). Menu items are found in the open popup by
 command id (`MN_GETHMENU`, `GetMenuItemRect`) and clicked at their centre.
 The recording controls publish the centre of each offered button as window
-properties (`mdcap.control.stop`, `.discard`, `.pause`), so the bar and the
-display pill are clicked without knowing their layout. Message box buttons
+properties (`mdcap.control.stop`, `.discard`, `.pause`, and `.keep` and
+`.throw` for the discard question), so the bar is clicked without knowing its
+layout. A whole display's bar rests as a pill and offers none of them; the
+harness moves the pointer onto it first, which opens it. Message box buttons
 are found by control id. Every wait is bounded and fails with the name of
 the step.
 
@@ -745,7 +747,8 @@ when it works by hand, or report what was seen.
 
 ### Toolbar hand checks (redesign of 2026-12-16)
 
-The main window these describe was replaced on 2026-12-23; the overlay's lines still hold.
+The main window and the overlay's panel these describe were replaced on 2026-12-23. For the
+overlay see [the checks of its new look](#overlay-and-recording-controls-hand-checks).
 
 The editor and the overlay share one toolbar (`mdcap_draw::toolbar`); Windows CI checks that a
 press lands on the item drawn there. Ticked on the owner's word of 2026-12-23 (see the top of
@@ -785,6 +788,39 @@ intended look are `mockups/out/main-editor-*.png` and `mockups/out/overlay-annot
   pressed look.
 - [x] **Trim pane.** Play shows a play icon and turns into Pause while playing; Export is the
   accent button and Cancel while exporting; the recording's title does not run under Export.
+
+### Overlay and recording controls hand checks
+
+The look of 2026-12-23 (`mockups/out/40-*` to `72-*`). CI and Linux compare the drawing of every
+state; what follows needs a real desktop. Tick by hand, at 100 %, 150 % and 200 %, light and dark.
+
+- [ ] **First paint.** `PrtSc` a few times over a video and over a still page: the picture freezes
+  as fast as before, the crosshair is there at once, and the bar at the top fades in after it
+  without a flash. The pointer's own arrow or cross is not seen on top of the crosshair.
+- [ ] **Moving.** Move the pointer fast across the whole display, a 4K one too: crosshair, loupe
+  and outline follow without lag, and nothing is left behind.
+- [ ] **Mode bar.** Each cell does what its key does. Window outlines whole windows; Whole screen,
+  Freeform, Size with each preset, "Edit sizes…" (opens Settings). Delay 3 s ends the overlay and
+  the countdown starts; Video ends it and the recording picker opens. All of it with a menu of
+  the program underneath still open, and that program active before and after.
+- [ ] **Dock.** Under a selection in the middle, over one at the bottom, inside a whole display,
+  whole beside a tiny one at each edge. The options open on the far side and the tools stay where
+  they were. A click between two items or on the shadow does not change the selection.
+- [ ] **Menus.** "More tools", "…" and Size open and close by press and by `Esc`, which closes only
+  the menu. The arrow keys and `Enter` work in them, and the program underneath gets none of it.
+- [ ] **Two displays with different scale.** A selection over both has its frame and handles right
+  on each, and the dock is whole on one of them. The bar follows the pointer to the other display.
+- [ ] **Contrast theme.** Frame, dock, bar, menus and tooltips have the theme's colours and every
+  item can be told apart.
+- [ ] **Recording bar.** Region, window and whole display: the bar and frame are not in the video,
+  nor are its tooltip and shadow. A click on the shadow goes to the program under it. The pill
+  opens under the pointer and rests again two seconds after. Pause turns the frame white and
+  dashed. Discard asks, Keep goes on, Discard ends it. The sound level moves with the sound.
+- [ ] **Quiet card.** It rises without a jump and takes no focus. Under the pointer it stays. Edit,
+  Close and a drag work. Delete says "Deleted" with Undo: Undo keeps the capture; without it the
+  capture is gone from the library after five seconds.
+- [ ] **Notices.** "Copied" beside the pointer goes by itself and clicks go through it. A failed
+  save (folder on a full or removed drive) stays until it is pressed, and Open opens mdcap.
 
 ### Delay, preset, freeform and pointer hand checks
 
@@ -834,9 +870,9 @@ link, other languages, HDR and real pages have not been tried, and nobody has us
 - [ ] **Overlay, leave.** `Esc` leaves the text and the selection can be changed again; `Esc` again
   works as before. `Ctrl+C` with no text shown copies the picture.
 - [ ] **Turkish text.** With a Turkish recognition language installed, ı, ş, ğ and İ are read. With
-  two languages installed the options row offers both.
+  two languages installed the "…" menu of the text bar offers both.
 - [ ] **Code.** Outline and card of a QR code on a web page. The first click opens nothing; Open
-  link opens the browser and the overlay closes.
+  on the card opens the browser and the overlay closes.
 - [ ] **Redact all.** On a page with an e-mail address and a card number: the boxes cover the whole
   words, one undo takes them back, and the pasted picture shows nothing of them.
 - [ ] **Broken over lines.** In a narrow terminal, a long token that goes over two or three lines:

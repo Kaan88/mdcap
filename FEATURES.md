@@ -47,7 +47,7 @@ keys), and it is listed here under Keys.
 
 ## After the selection
 
-- [x] Annotate in place: one toolbar under the selection, the chosen tool's options above it
+- [x] Annotate in place: one toolbar under the selection, the chosen tool's options on its far side (first "above it"; changed with the owner's approval of the new design on 2026-12-23)
 - [x] Typing a Text annotation takes focus only while typing
 - [x] Quiet flow: copied and saved at once, with a corner thumbnail (ticked in the edit; first answer was no)
 - [x] Editor window opening after a capture (ticked in the edit; first answer was no)
