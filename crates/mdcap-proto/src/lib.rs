@@ -149,9 +149,9 @@ pub enum FromChild {
 /// Why a child is still there after its capture is over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stay {
-    /// The user is using what it shows: a pointer on the card, a drag, a deletion that can still
-    /// be taken back. Ending the child now would lose what they asked for. It is said again every
-    /// so often for as long as it is true.
+    /// The user is using what it shows (a pointer on the card, a drag, a deletion that can still
+    /// be taken back), or it finishes what they asked for. Ending the child now would lose that.
+    /// It is said again every so often for as long as it is true.
     InUse,
     /// Only a notice is left, for somebody to read. All of the child's work is done, so it may
     /// be ended at any moment.

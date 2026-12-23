@@ -694,7 +694,7 @@ outcome, or REVIEW with the observed behavior and capture ID. Use
 
 | Stage | What to verify on the laptop |
 | --- | --- |
-| `main-window-empty-library` | Open mdcap from the tray with an empty library. The Library says that nothing is captured yet and names the keys. Press New screenshot: the window minimizes before the screen freezes and is not in the picture. Cancel with `Esc`; the window comes back where it was, also when it was maximized. Do it again and take the screenshot; it appears in the same window. Ask for Region after 3 seconds and Record a region from the Capture menu: the window stays away until the capture or the recording is over. |
+| `main-window-empty-library` | Open mdcap from the tray with an empty library. The Library says that nothing is captured yet and names the keys. Press New screenshot: the window minimizes before the screen freezes and is not in the picture. Cancel with `Esc`; the window comes back where it was, also when it was maximized, and what is typed meanwhile goes on to the other program. Do it again and take the screenshot; it appears in the same window. Ask for Region after 3 seconds and Record a region from the Capture menu: the window stays away until the capture or the recording is over. |
 | `main-window-populated-library` | Include an old unused screenshot, a committed exact PNG, an original-only screenshot with an offset selection and a recovered MP4. Verify newest-first order, thumbnails or appropriate placeholders, selection after scrolling, and the recording duration badge. Compare Copy and Save As PNG to the confirmed pixels, including transparent gaps, and compare the original file hash before and after viewing. An unused screenshot can be viewed and shows Copy and Save As disabled with the reason in an info bar. A legacy original-only crop without a journaled desktop origin or confirmed corner geometry is view-only in the same way, and so is a capture next to a damaged journal line, while captures taken after the damage keep both outputs. In the disposable library, remove or damage an asset and verify the pane reports it while other items still open. |
 | `main-window-repeated-open` | Open twice quickly, then select a different item, minimize, and choose Open again. Verify one main window for the library and instance, restored with its selection intact. Repeat with a direct open-by-ID and verify the requested item is selected in that window. |
 | `main-window-thumbnail-and-key-edit` | Click a quiet screenshot thumbnail after it appears. Verify the viewer opens the matching capture. Repeat using Ctrl+E after selecting a region and with a per-key Open editor action. Verify wheel zoom, drag pan, Fit and PNG output. |
@@ -796,7 +796,8 @@ state; what follows needs a real desktop. Tick by hand, at 100 %, 150 % and 200 
   without a flash. The pointer's own arrow or cross is not seen on top of the crosshair.
 - [ ] **Moving.** Move the pointer fast across the whole display, a 4K one too: crosshair, loupe
   and outline follow without lag, and nothing is left behind.
-- [ ] **Mode bar.** Each cell does what its key does. Window outlines whole windows; Whole screen,
+- [ ] **Mode bar.** With the pointer at the top middle when the key is pressed, it comes only once
+  the pointer has left its place. Each cell does what its key does. Window outlines whole windows; Whole screen,
   Freeform, Size with each preset, "Edit sizes…" (opens Settings). Delay 3 s ends the overlay and
   the countdown starts; Video ends it and the recording picker opens. All of it with a menu of
   the program underneath still open, and that program active before and after.
@@ -814,10 +815,14 @@ state; what follows needs a real desktop. Tick by hand, at 100 %, 150 % and 200 
   opens under the pointer and rests again two seconds after. Pause turns the frame white and
   dashed. Discard asks, Keep goes on, Discard ends it. The sound level moves with the sound.
 - [ ] **Quiet card.** It rises without a jump and takes no focus. Under the pointer it stays. Edit,
-  Close and a drag work. Delete says "Deleted" with Undo: Undo keeps the capture; without it the
-  capture is gone from the library after five seconds.
+  Close and a drag work, also a drag held for more than ten seconds. Delete says "Deleted" with
+  Undo: Undo keeps the capture; without it the capture is gone from the library after five
+  seconds, also when the pointer was on the card for half a minute before. With a quiet whole
+  screen key and the pointer resting in the corner, a click goes to the window under the card.
 - [ ] **Notices.** "Copied" beside the pointer goes by itself and clicks go through it. A failed
-  save (folder on a full or removed drive) stays until it is pressed, and Open opens mdcap.
+  copy (another program holds the clipboard) stays until it is pressed, and Open opens mdcap.
+  While it is up the next capture key works, `Esc` closes that overlay, and the notice is gone.
+  Quit from the tray works while it is up.
 
 ### Delay, preset, freeform and pointer hand checks
 

@@ -14,7 +14,7 @@ The shot role serves one capture. In standby it prints Ready and waits on stdin 
 | `shell.rs` | `View`, `shell(w, h, view, words) -> ShellRects`, the breakpoints, `bar`, `head`, `under`, `list_row`; the title row, card and list rows drawn from them |
 | `title.rs` | What the shell's controls do: menu, search field, keys that work in every view, info bar presses, their accessibility nodes |
 | `notices.rs` | Info bars. `Shell::wanted_notices` says what to show; `Notices::room` is what they take of a view's content |
-| `capture_menu.rs` | The Capture menu's rows and the request to the resident. The window steps aside before it asks (`reuse::step_aside`) and looks for the end with the question a waiting window asks (`Shell::look_for_the_end`, in `title.rs`) |
+| `capture_menu.rs` | The Capture menu's rows and the request to the resident. The window steps aside before it asks (`reuse::step_aside`) and looks for the end with the question a waiting window asks (`Shell::look_for_the_end`, in `title.rs`); a countdown counts as one that is still in the way (`reuse::aside`) |
 | `bar.rs` | The command bar over one capture, for the Editor and the Recording view alike: `Content` (title, meta, state words, a list of `Part`s) and `Bar::layout`, which folds and drops by width; `About`, the title and facts of a capture; `date` and `today` |
 | `commands.rs` | One table of what can be done with a capture (`Command`: label, key, icon). Every menu, button, tooltip and name reads it, in the Library too. Also how an open menu takes events, and the keys of a view of one capture (`capture_key`, `F6` regions) |
 | `captures.rs` | The strip at the left of a capture: `strip_rows` places days and thumbnails of their own heights, `Strip` scrolls and draws them |
@@ -318,7 +318,9 @@ In the earlier 450 ms confirmation run, the successful shot committed at 146 ms 
 
 ## Cleanup and display interest
 
-The notice fades after the child sends Done, while outstanding GPU acquisition and preview threads finish. The child then gives worker shutdown and one background library recovery pass a shared 50 ms grace period. A later capture can retry a scan interrupted by process exit.
+Once the child has sent Done or Failed, it gives worker shutdown and one background library recovery pass a shared 50 ms grace period, before anything is shown that can stay. A later capture can retry a scan interrupted by process exit. The library worker describes and compresses this capture's original and then one adopted one, beside the notice or the card.
+
+The resident is told before the user reads (`Told` in `shot.rs`, `shot/staying.rs`): a notice of a problem or the card may outlive the ten seconds a finished child has, and must say so. A deletion from the card waits for the worker first, because a capture that is still being written counts as in use. `LiveNotice::hold` says `staying notice` only once the worker is done, and gives up the GPU markers and the foreground announcement with it: the resident may then end the process at any moment. A window that comes up by itself where the pointer rests (`chrome::Arrival`: the mode bar, the card) takes no press until the pointer has left it.
 
 An aged quarantine marker can identify an orphan even when its contents are unreadable. Recovery removes the folder only when its ID has no journal record or pending reservation and all files in the folder belong to the capture writer and are at least 24 hours old. A recognizable torn record leaves only matching uncertain IDs deferred. Journal damage that makes the ID lookup unsafe is logged and retains the markers. A folder error is logged and the scan continues with its siblings.
 

@@ -711,7 +711,7 @@ fn specimen_of_the_card_and_the_notices() {
                 ("Screenshot failed", Some("The display could not be read")),
             ];
             for (i, (message, failure)) in said.into_iter().enumerate() {
-                let (_, bits) = words(message, failure);
+                let (_, bits) = words(message, failure, true);
                 let y = 160. + 70. * i as f32;
                 let tag = draw
                     .plate(&screen, Plate::Notice, bits)

@@ -91,7 +91,7 @@ Mockups: `40-aim`, `41-aim-window`, `42-aim-drag`.
 | Hover outline | frame, 2 thick, round the smallest verified part, or the window | A tag over its corner: the part's name (or the program's for a window) and its size in device pixels |
 | Crosshair | through the pointer | The pointer is the crosshair; no arrow is drawn |
 | Loupe | 11 × 11 pixels at 12 each (132), radius 6, on a dark plate (3 round it), 22 right of and under the pointer; the middle pixel ringed black and white | Under it, 30 high: a swatch 14, the hex in mono 12, the position right-aligned in 11. Moves to the side with room; hidden while dragging, with a selection, and on a live desktop (as DESIGN.md) |
-| Mode bar | panel 44 high, radius 10, centred, 12 from the top of the display the pointer is on | Fades in 120 ms after the first frame (it needs the fonts); fades out when a drag starts or the pointer comes within 24 of it while dragging; gone with a selection |
+| Mode bar | panel 44 high, radius 10, centred, 12 from the top of the display the pointer is on | Fades in 120 ms after the first frame (it needs the fonts); fades out when a drag starts or the pointer comes within 24 of it while dragging; gone with a selection. Where the pointer rests on its place it waits until the pointer has left it: a click there is meant for the window under it |
 
 Mode bar, left to right:
 
@@ -300,21 +300,27 @@ display under the pointer. Slides up 8 while fading in, 160 ms.
 | State | Shows |
 |---|---|
 | Rest | a tag at the bottom left: a tick, "Copied", "Saved". Goes after three seconds |
-| Pointer over it | stays; quick actions at the top right (26 square, 30 apart, the library tile's): Edit, Pin, Delete, Close |
+| It came up under a resting pointer | as at rest; presses go through it until the pointer has been elsewhere |
+| Pointer over it | stays (20 seconds without a move, then its three seconds run); quick actions at the top right (26 square, 30 apart, the library tile's): Edit, Pin, Delete, Close |
 | A recording | the tag is a play mark, the length and "12 MB · Saved"; the actions are Open, Show in the folder, Delete, Close |
 
 A click opens it in the main window; a drag takes it out as the saved file; it never takes
-focus. A second capture replaces the card.
+focus. A second capture replaces the card. Delete says "Deleted" with **Undo** for five seconds
+and deletes then, however long the card was up before. Neither the card nor a notice keeps the
+next key from working.
 
 **Notices.** One at a time, 14 right of and under the pointer (the corner card's place when the
-card is up); 1.6 seconds, click-through, except a problem.
+card is up), never over the taskbar; 1.6 seconds, click-through, except a problem. A second
+problem follows when the first was pressed. The next capture takes a problem's notice away.
 
 | Notice | Words |
 |---|---|
 | Copied | tick, "Copied", "780 × 352" |
 | Saved | tick, "Saved", "Pictures\mdcap", then **Show** |
 | Clipboard held by another program | clock in amber, "Clipboard is busy", "Trying again" |
-| A failure | warning in red, "Not saved", "The disk is full", then **Save as…**. Stays until pressed or `Esc`; takes clicks |
+| A failure | warning in red, "Not saved", "The disk is full", then **Save as…**. Stays until pressed or `Esc`; takes clicks. **Open** is there only when the capture is in the library to be opened |
+| Nothing under a quiet window key | warning in amber, "No window under the pointer". Goes by itself: no picture anybody wanted is lost |
+| The recording did not start | warning in red, "Recording did not start" and why. Stays as a failure does |
 | After Redact | tick, "3 redacted", then **Undo** |
 
 ## j. Pins
@@ -418,7 +424,7 @@ tools", the mode bar's "mdcap capture modes". A notice is announced as a status.
 | 6 | Tip on a plate above the panel's left | The toolkit's tooltip at the item | One tooltip in the whole product |
 | 7 | Recording bar: time, size, rate, megabytes, three buttons | Time, sound level, Pause, Stop (with its word), Discard; the facts in the time's tooltip | The bar is on screen for minutes: what is needed is "is it running, is there sound, where is Stop" |
 | 8 | Full-screen pill always whole | Shrinks to the time after two seconds away from the pointer | It lies over somebody's work |
-| 9 | Notices all fade | A failure stays and carries its way out | A failure that fades is a lost capture |
+| 9 | Notices all fade | A failure stays and carries its way out; the resident is free before it shows | A failure that fades is a lost capture, and one that waits must not cost the next one |
 | 10 | Quiet thumbnail: click or drag | The same, plus Edit, Pin, Delete, Close under the pointer; it waits while the pointer is on it | The three seconds should not run out under the hand |
 | 11 | Scrolling capture ends in the selection's toolbar | Ends in the picture shown whole with delivery only; Edit opens the main window | A 3,000 px tall picture cannot be marked up on a 1,080 px screen |
 | 12 | Selection frame in the theme's accent | One frame colour in both themes; recording choice in red | The ground is the dimmed desktop, not the theme |

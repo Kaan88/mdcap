@@ -421,11 +421,26 @@ fn a_key_pressed_before_the_next_child_is_ready_replaces_the_notice_too() {
 }
 
 #[test]
+fn a_notice_that_comes_to_rest_during_the_next_capture_goes() {
+    let mut m = busy_machine();
+    m.step(Event::Failed(1, String::from("the disk is full")), 150);
+    ready(&mut m, 160);
+    // The child still finishes its work when the key is pressed again.
+    assert!(kills(&m.step(Event::Hotkey(shot(2)), 170)).is_empty());
+    assert_eq!(
+        kills(&m.step(Event::Staying(1, Stay::Notice), 180)),
+        vec![1]
+    );
+    assert_eq!(m.word(), "busy");
+}
+
+#[test]
 fn a_quit_ends_a_notice_and_no_other_child() {
     let mut m = noticing_machine();
     ready(&mut m, 220);
     m.step(Event::Hotkey(shot(2)), 230);
     done(&mut m, Outcome::Copied, 240);
+    ready(&mut m, 245);
     m.step(Event::Staying(2, Stay::InUse), 250);
     let before = m.clone();
     assert!(m.step(Event::EndNotices, 260).is_empty());

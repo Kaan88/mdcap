@@ -280,8 +280,10 @@ capture. Rows can be added, changed and removed; these four are there from the s
 **After a screenshot** is one setting with three choices: *annotate in place* (the default, the
 toolbar on the overlay), *quiet* (copied and saved at once; a thumbnail of the saved picture sits
 at the lower right of the work area of the display under the pointer for three seconds: click it
-to edit, drag it into a program as the saved PNG, or ignore it. Under the pointer it stays and
-offers Edit, Delete (with Undo for five seconds, before anything is deleted) and Close; it never takes focus, and like
+to edit, drag it into a program as the saved PNG, or ignore it. Under the pointer it stays, unless
+the pointer rests there unmoved for 20 seconds, and
+offers Edit, Delete (with Undo for five seconds, before anything is deleted) and Close. One that
+comes up under a resting pointer lets presses through until the pointer has left it; it never takes focus, and like
 every mdcap window it is never offered as a window to pick in a later capture), and *open the editor* (the
 main window opens with the capture). It is what a row uses unless the row says otherwise. Window,
 screen, presets and the rest are also reached on the overlay by their keys (`W`, `F`, `1` to
@@ -373,8 +375,10 @@ key to open screen capture" (mdcap turns it off, and back on when uninstalled). 
    refrozen picture (`Tab` twice) and a display repainted from the rebuild offer whole windows
    only.
    Text recognition starts on a request. See [the capture library hook](crates/mdcap-capture/NOTES.md).
-7. When the capture is finished the child exits, which returns all the memory it used, and the
-   resident starts the next standby child.
+7. When the capture is finished or has failed the child says so, and the resident starts the next
+   standby child at once: from here on a key works again, whatever the old child still shows. The
+   old child fades its notice, or shows the card or what went wrong, and exits, which returns all
+   the memory it used (see [the standby child](#programs)).
 
 The user aims on the frozen picture. Because no window of ours is active, the application
 underneath notices nothing: it still believes it is the active window, and its menu, tooltip or
@@ -404,7 +408,8 @@ live mode is cut from the live frame by the window's outline at that moment.
   else lists keys, so there is no line of hints. Window makes every hover a whole window; Delay
   and Video end this capture and start the other through the resident, as its key would. The bar
   goes while something is drawn, and under the pointer it takes the press: nothing is outlined
-  there. Scrolling capture gets its cell after Freeform.
+  there. Where the pointer already rests on its place it does not come up until the pointer has
+  left it, because a click there is meant for the window under it. Scrolling capture gets its cell after Freeform.
 - **First paint:** the dimmed picture, the outline and the crosshair. The size plate and the
   loupe follow after 12 ms and the bar after 120 ms, so no font or shadow is waited for.
 - **Crosshair** across the display.
@@ -1777,7 +1782,8 @@ block is readable by the same user only and writable by nobody else.
 
 - **Title row.** Search from any view, the Capture menu (region, screen, last region, record),
   the gear. The window minimizes for a capture asked for here and comes back when the resident
-  says that none is in the way (it asks like a window that waits to open). It never carries status: what went well is a toast, what went wrong or needs a
+  says that none is in the way, nor one that counts down (it asks like a window that waits to
+  open, which may open during a countdown). It leaves the keyboard with the program in front. It never carries status: what went well is a toast, what went wrong or needs a
   decision is an info bar over the content.
 - **Strip.** Every capture, newest first, screenshots and recordings together, by day; a
   recording shows its length, a starred one its star. Its first row opens the Library.
@@ -1883,6 +1889,16 @@ from a ready child). The memory a capture used is returned by the child exiting;
 this is the only way it comes back: in one process, 56 to 67 MiB stayed committed after any
 capture, by GDI or by the GPU, and trimming the working set did not lower it. The cost: a second
 process alive all day, and a capture that cannot share memory with the next one.
+
+**After the capture.** No notice or card keeps a key from working. A child that has said `done` or
+`failed` has ten seconds to end. While the card is used (the pointer on it, a drag, the undo time
+of a deletion) it says `staying in-use` every 20 seconds, and is ended 60 seconds after the last
+one, so one that hangs still goes. A problem's notice stays until it is read: the child finishes
+the capture's maintenance first and then says `staying notice`. From then on nothing is lost with
+it: the next capture and a quit take the notice away, and the library's cleanup does not wait for
+it. A capture deleted from its card is deleted by that child when the undo time is over; if it
+cannot be, a notice says "Not deleted" and why. Only if the child is killed from outside or the
+computer goes down in those five seconds does the capture stay in the library after all.
 
 Pins outlive the capture that made them, so they are held by one more role, `mdcap-app pin`: a
 single process for all pins, started with the first pin and gone with the last (decision of
@@ -2451,7 +2467,7 @@ private for resident and child together. This cost awaits the owner's acceptance
 | The `shot` child crashes | The resident starts the next standby child; whatever the child had written to the library stays |
 | The clipboard is held by another program | Retries for a second, then a notice names the holder with "Try again"; the capture is in the library regardless |
 | The folder cannot be written (full, removed, no permission) | The library still has it; a notice gives the reason and "Choose another folder" |
-| The library's disk is low (under 1.5 GiB free) or full | With cleanup turned on and a size limit set, the next pass while mdcap is idle deletes the oldest captures it may, also in a library under the limit, until 1.5 GiB is free, and none if that cannot be reached. Nothing is cleaned before a capture. A recording does not start, and one in progress stops at about 1 GB (below). A screenshot is stored before anything else, so one that cannot be written fails: nothing goes to the clipboard, and the resident's log has the reason |
+| The library's disk is low (under 1.5 GiB free) or full | With cleanup turned on and a size limit set, the next pass while mdcap is idle deletes the oldest captures it may, also in a library under the limit, until 1.5 GiB is free, and none if that cannot be reached. Nothing is cleaned before a capture. A recording does not start, and one in progress stops at about 1 GB (below). A screenshot is stored before anything else, so one that cannot be written fails: nothing goes to the clipboard, a notice "Not saved" gives the reason and stays until it is read, and the resident's log has it too |
 | Cleanup is not decided, off, or its record is damaged | Nothing is deleted, by any entry point; Settings says which it is |
 | The helper crashes or stalls | Ended and restarted once; the export is offered again; PNG and JPEG never depend on it |
 | The encoder fails in mid-recording | The file is closed at the last whole piece; the notice says how much was kept |

@@ -23,11 +23,17 @@ come from `mdcap_proto::args` where they exist (`ui`, `pin`); `--open` and `--ad
 here (`standby::Role::args`).
 
 What the resident expects of a `shot` child: `ready` within 15 s of its start; `visible` within
-5 s of the `shot` line; then no limit until `done` (the user may aim for minutes). After `done`
-the capture is over for the resident: it starts the next standby child at once and the old child
-may linger (fading its notice pill) but is killed if it is still alive 10 s after `done`. Exiting
-with a code other than 0 before `done` counts as a failure, except `failed` followed by
-`exit::FAILED`.
+5 s of the `shot` line; then no limit until `done` (the user may aim for minutes). After `done` or
+`failed` the capture is over for the resident: it starts the next standby child at once and the
+old child may linger (fading its notice pill) but is killed if it is still alive 10 s later.
+Exiting before either of them counts as a failure.
+
+A lingering child can stay longer by saying why (`mdcap_proto::Stay`). `staying in-use` moves its
+end to 60 s from then; the child repeats it every 20 s while the user is at the card. `staying
+notice` takes the end away: the child's work is done and somebody is to read what went wrong. Such
+a child is killed when a capture is sent (before the `shot` line, because it can hold `Esc`), when
+it says so during one, and by a quit, which it does not hold up. Nor does it hold up the library's
+cleanup. No timer runs for it.
 
 ## What is built
 
@@ -126,7 +132,7 @@ Marked **(owner)** where the owner decided in the review of round 1.
 
 - **Deadlines (owner):** `ready` within 15 s; `visible` within 5 s of the key (else killed,
   replaced, tray warning); none between `visible` and `done`; a child still alive 10 s after
-  `done` is killed.
+  `done` is killed, unless it says why it stays (above).
 - **After `done` (owner):** the capture is over; the next standby child starts at once and the
   next hotkey is accepted. A press between `shot` and `done` is ignored and logged.
 - **The job (owner):** `shot` and startup recovery children are in the kill-on-close job.
@@ -136,8 +142,8 @@ Marked **(owner)** where the owner decided in the review of round 1.
 - **The failure count (owner):** reset when a ready child serves a key.
 - **The gap:** the child already starting is the fresh child; the press waits on it rather than
   starting a second one.
-- **A child that reports `failed` and exits with `exit::FAILED`** did its job and is replaced
-  without counting.
+- **A child that reports `failed`** did its job: the capture is over with it as with `done`, and
+  the child is replaced without counting.
 - **Record rows** (`Win+Shift+R` in the defaults) are registered, so the key is held, but a press
   starts nothing while the recording pipeline is disabled; during a live recording it requests a stop.
 - **Delayed captures.** The child counts, the resident only knows until when: `visible` is due 5 s
@@ -152,7 +158,8 @@ Marked **(owner)** where the owner decided in the review of round 1.
   nothing else refuses the quit. A child that had just begun to take its picture is not
   interrupted: the quit is refused. The child started in its place gets the ordinary `quit`.
 - **`Standby::counting`** is what lets an editor open during a countdown while `capture_pending`
-  still holds Record back.
+  still holds Record back. The answer to `editor-admission` is then `reply::COUNTING` and not
+  `YES`, so that a main window that stepped aside for that capture stays away.
 - **Tray click and menu captures** read the counter right after the click or menu returns;
   "Capture region" uses the first `select` row's after-choice, the others `as-setting`.
 - **Explorer restart** (only on the user's Yes): the shell process is ended; Windows normally

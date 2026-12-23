@@ -641,12 +641,39 @@ fn with_copied<C, R>(
     present(&capture)
 }
 
+/// What a pick leaves to its caller, once the recorder and the resident know how it ended.
+#[derive(Default)]
+pub(super) struct Left {
+    /// What the mode bar asked for instead.
+    pub follow: Option<Follow>,
+    /// The notice that the recording did not start, up until it is read.
+    pub problem: Option<super::LiveNotice>,
+}
+
+/// Says that the recording did not start. In a scripted run it goes by itself.
+fn not_started(
+    draw: &mut mdcap_draw::Draw,
+    aim: &Aim<'_>,
+    reason: &str,
+    scripted: bool,
+    clock: Clock,
+) -> Option<super::LiveNotice> {
+    let words = super::notice::words("Recording did not start", Some(reason), false);
+    let now = std::time::Instant::now();
+    let live = super::show_notice(draw, aim, words, scripted, now).ok()??;
+    if live.stays() {
+        return Some(live);
+    }
+    let _ = live.fade(clock, scripted);
+    None
+}
+
 /// Shows the frozen overlay and runs the picker until a decision or a cancel. Writes no library
-/// entry; only the saved choices file. `follow` is what the mode bar asked for instead.
+/// entry; only the saved choices file. `left` is what the caller still has to do.
 pub(super) fn run(
     options: RunOptions,
     link: &mut dyn RecorderLink,
-    follow: &mut Option<Follow>,
+    left: &mut Left,
 ) -> ResultBox<Outcome> {
     let clock = Clock::new()?;
     let start = options.stamp.unwrap_or_else(|| clock.now());
@@ -774,15 +801,7 @@ pub(super) fn run(
                     match resolve_link(event, pending) {
                         Err(reason) => {
                             overlay.hide();
-                            if let Ok(Some(notice)) = super::show_notice(
-                                &mut draw,
-                                &aim,
-                                super::notice::words("Recording did not start", Some(&reason)),
-                                scripted,
-                                std::time::Instant::now(),
-                            ) {
-                                let _ = notice.fade(clock, scripted);
-                            }
+                            left.problem = not_started(&mut draw, &aim, &reason, scripted, clock);
                             return Err(reason.into());
                         }
                         Ok(outcome) => break outcome,
@@ -799,15 +818,7 @@ pub(super) fn run(
                             Ok(outcome) => break outcome,
                             Err(reason) => reason,
                         };
-                        if let Ok(Some(notice)) = super::show_notice(
-                            &mut draw,
-                            &aim,
-                            super::notice::words("Recording did not start", Some(reason)),
-                            scripted,
-                            std::time::Instant::now(),
-                        ) {
-                            let _ = notice.fade(clock, scripted);
-                        }
+                        left.problem = not_started(&mut draw, &aim, reason, scripted, clock);
                         return Err(reason.into());
                     }
                     next_event(Some(50))?;
@@ -903,7 +914,7 @@ pub(super) fn run(
                 }
             };
             overlay.hide();
-            *follow = aim.follow.take();
+            left.follow = aim.follow.take();
             if matches!(&outcome, Outcome::Decision(_))
                 && let Some(store) = &store
                 && session.options != initial

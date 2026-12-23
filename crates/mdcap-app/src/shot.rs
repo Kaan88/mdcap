@@ -11,6 +11,7 @@ mod pick;
 pub(crate) mod recorder_client;
 mod scene;
 mod script;
+mod staying;
 mod warm_start;
 
 use mdcap_capture::{
@@ -45,6 +46,7 @@ use aim::{Action, Aim, Follow, Shown};
 use chrome::{Answer, Asked, Chrome, Control, Host, Row};
 use mdshared_ui::platform::motion_reduced;
 use notice::{CardEnd, Ended, LiveNotice};
+use staying::Staying;
 
 #[derive(Default)]
 struct Options {
@@ -70,6 +72,11 @@ struct Options {
 }
 
 impl Options {
+    /// Whether somebody is there to read what went wrong.
+    fn shows_problems(&self) -> bool {
+        !self.headless && self.script.is_none() && self.inject.is_none()
+    }
+
     /// The renderer of everything this capture shows, in the theme the settings ask for. The
     /// first frame needs neither, so the file is read when the settings are.
     fn draw(&self) -> Draw {
@@ -339,13 +346,15 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
         None
     };
     // A standby child reaches this line only with its capture line.
-    let _foreground = foreground.unwrap_or_else(mdcap_library::presence::announce);
+    let foreground = foreground.unwrap_or_else(mdcap_library::presence::announce);
+    let mut staying = Staying::new(options.standby && options.script.is_none(), foreground);
     let stored = Mutex::new(None);
     let live_workers = LiveWorkers::default();
     let recovery_root = options.library.clone();
     // The role owns this process. Report panics after windows and workers have unwound.
     std::panic::set_hook(Box::new(|_| {}));
-    let result = std::panic::catch_unwind(|| {
+    // After a panic `staying` is only dropped.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         take(
             options,
             stamp,
@@ -353,9 +362,10 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
             &stored,
             hidden,
             warm,
-            &live_workers,
+            (&live_workers, &mut staying),
         )
-    });
+    }));
+    let told = matches!(&result, Ok(Err(error)) if error.is::<Told>());
     let reason = match result {
         Ok(Ok(())) => None,
         Ok(Err(error)) => Some(error.to_string()),
@@ -370,7 +380,9 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
     };
     let stored = stored.into_inner().unwrap_or_else(|e| e.into_inner());
     let status = if let Some(reason) = reason {
-        let _ = send_line(&failed_line(reason, stored.as_deref()));
+        if !told {
+            let _ = send_line(&failed_line(reason, stored.as_deref()));
+        }
         exit::FAILED
     } else {
         exit::OK
@@ -722,6 +734,36 @@ fn failed_line(reason: String, id: Option<&str>) -> String {
     line
 }
 
+/// A failure the resident has been told of. It is told before the user reads about it, because a
+/// notice can stay for as long as they like and the next key must not wait for that.
+#[derive(Debug)]
+struct Told(String);
+
+impl Told {
+    /// Tells the resident, and gives back what ends the capture as a failed one.
+    fn tell(reason: String, id: Option<&str>) -> Box<dyn std::error::Error> {
+        match send_line(&failed_line(reason.clone(), id)) {
+            Ok(()) => Self(reason).into(),
+            Err(error) => error.into(),
+        }
+    }
+}
+
+/// Waits until `visible` was written, so that how the capture ended is said after it.
+fn said_visible(written: Option<Receiver<io::Result<()>>>) {
+    if let Some(written) = written {
+        let _ = written.recv();
+    }
+}
+
+impl std::fmt::Display for Told {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Told {}
+
 /// What the worker answers about recognised text it was given for the clipboard.
 const TEXT_COPIED: &str = "Text copied";
 const TEXT_NOT_COPIED: &str = "The text could not be copied: the clipboard is in use";
@@ -884,6 +926,8 @@ struct Report {
     outcome: Outcome,
     notice: String,
     failure: Option<String>,
+    /// The capture is in the library with a selection, so there is something to open.
+    opens: bool,
     thumbnail: Option<ShotThumbnail>,
     drag: Option<mdcap_library::annotations::VerifiedOutput>,
 }
@@ -1035,7 +1079,7 @@ fn cancel_requests(input: impl io::BufRead, asked: &mpsc::Sender<()>) {
     }
 }
 
-fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
+fn record(options: &Options, stamp: Option<u64>, staying: &mut Staying) -> ResultBox<()> {
     let root = record_library(options)?;
     let (output, written) = recording_output(send);
     let mut recorder = recorder_client::Client::new(
@@ -1050,7 +1094,7 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
         thread::spawn(move || cancel_requests(io::stdin().lock(), &asked));
         requests
     });
-    let mut follow = None;
+    let mut left = pick::Left::default();
     let outcome = pick::run(
         pick::RunOptions {
             mode: options.mode.clone().unwrap_or(Mode::Record),
@@ -1062,7 +1106,7 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
             instance: options.recorder_instance.clone(),
         },
         &mut recorder,
-        &mut follow,
+        &mut left,
     );
     let result: ResultBox<()> = match outcome {
         Ok(pick::Outcome::Cancelled) => output
@@ -1081,7 +1125,7 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
     };
     drop(recorder);
     drop(output);
-    if let Some(follow) = follow
+    if let Some(follow) = left.follow
         && let Err(error) = follow_up(follow, options)
     {
         eprintln!("record picker: {error}");
@@ -1107,7 +1151,14 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
             std::process::exit(mdcap_proto::exit::FAILED);
         }
     }
-    result
+    match (result, left.problem) {
+        (Err(error), Some(problem)) => {
+            let told = Told::tell(error.to_string(), None);
+            problem.hold(staying, || true)?;
+            Err(told)
+        }
+        (result, _) => result,
+    }
 }
 
 /// What this capture takes from the settings.
@@ -1180,10 +1231,10 @@ fn take(
     stored_id: &Mutex<Option<String>>,
     mut hidden: Option<HiddenSurfaces>,
     warm: WarmSlot,
-    live_workers: &LiveWorkers,
+    (live_workers, staying): (&LiveWorkers, &mut Staying),
 ) -> ResultBox<()> {
     if matches!(options.mode, Some(Mode::Record | Mode::RecordLastRegion)) {
-        return record(&options, stamp);
+        return record(&options, stamp, staying);
     }
     let mut delayed = None;
     if let Some(Mode::SelectAfterDelay(seconds)) = options.mode {
@@ -1310,7 +1361,7 @@ fn take(
     let wake = Wake::current();
     let origin = (!matches!(options.inject, Some(Injection::Metadata)))
         .then(|| (foreground(), mdcap_capture::pointer_position()));
-    let result = thread::scope(|early_scope| -> ResultBox<()> {
+    thread::scope(|early_scope| -> ResultBox<()> {
         let (stored_tx, stored_rx) = mpsc::channel();
         let (start_pixels, start_root) = (pixels.clone(), root.clone());
         let inject_metadata = matches!(options.inject, Some(Injection::Metadata));
@@ -1550,7 +1601,10 @@ fn take(
             && prepared.is_ok()
             && (!needs_overlay || !mdcap_capture::close_requested())
             && (needs_overlay || aim.selection.rect().is_some());
-        thread::scope(|scope| -> ResultBox<()> {
+        let known = || stored_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // Whether the worker said how the capture went. What fails after that is not the picture.
+        let mut reported = false;
+        let ended = thread::scope(|scope| -> ResultBox<()> {
             let cancelled = Arc::new(AtomicBool::new(false));
             let cancel = CancelOnDrop(Arc::clone(&cancelled));
             let preview_cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
@@ -1578,7 +1632,7 @@ fn take(
                 request.log(line);
             }
             let worker_root = &root;
-            scope.spawn(move || {
+            let worker = scope.spawn(move || {
                 let _wake = WakeOnDrop(wake);
                 let done = done;
                 let workers = Worker {
@@ -1616,10 +1670,13 @@ fn take(
                             .is_ok_and(|r| r.outcome == Outcome::Discarded);
                         let _ = done.send(result);
                         wake.post();
+                        let delivered = maintenance_start.recv().unwrap_or(false);
+                        let _background = background();
                         if !discard {
-                            let _ = maintenance_start.recv();
-                            let _background = background();
                             maintain(worker_root, &frozen, &commit);
+                        }
+                        if delivered {
+                            maintain_adopted(worker_root.clone());
                         }
                     });
                 if let Err(reason) = result {
@@ -1732,7 +1789,16 @@ fn take(
                     request.log(format!("overlay_ms={}", clock.ms(visible, clock.now())));
                     Ok(picked)
                 })();
-                outcome?
+                match (outcome, known()) {
+                    (Ok(pick), _) => pick,
+                    // The worker still puts the original away, which the next key need not
+                    // wait for. Without an id yet, the resident hears of it with one below.
+                    (Err(error), Some(id)) => {
+                        said_visible(visibility.take());
+                        return Err(Told::tell(error.to_string(), Some(&id)));
+                    }
+                    (Err(error), None) => return Err(error),
+                }
             };
             if pick.rect.is_none() {
                 cancel.0.store(true, Ordering::Release);
@@ -1740,6 +1806,10 @@ fn take(
             preview_cancel.0.store(true, Ordering::Release);
             *confirm_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             request.submit(pick);
+            // A capture without the overlay has not asked where the taskbars are, and what is
+            // shown from here on must not lie over one.
+            aim.find_works();
+            let scripted = options.script.is_some();
             let mut live_notice = None;
             let mut report = loop {
                 if let Ok((message, confirmed)) = deliveries.try_recv() {
@@ -1747,15 +1817,19 @@ fn take(
                     live_notice = show_notice(
                         draw,
                         &aim,
-                        notice::words(&message, None),
-                        options.script.is_some(),
+                        notice::words(&message, None, false),
+                        scripted,
                         confirmed,
                     )
                     .ok()
                     .flatten();
                 }
                 match completed.try_recv() {
-                    Ok(result) => break result?,
+                    Ok(Ok(report)) => break report,
+                    Ok(Err(reason)) => {
+                        said_visible(visibility.take());
+                        return Err(Told::tell(reason, known().as_deref()));
+                    }
                     Err(mpsc::TryRecvError::Empty) => {
                         next_event(None)?;
                     }
@@ -1764,6 +1838,7 @@ fn take(
                     }
                 }
             };
+            reported = true;
             if let Some(visibility) = visibility {
                 // The overlay is already gone. Preserve line order even if the pipe writer ran late.
                 visibility.recv()??;
@@ -1780,8 +1855,8 @@ fn take(
                     live = show_notice(
                         draw,
                         &aim,
-                        notice::words(&report.notice, report.failure.as_deref()),
-                        options.script.is_some(),
+                        notice::words(&report.notice, report.failure.as_deref(), report.opens),
+                        scripted,
                         report.confirmed,
                     )
                     .ok()
@@ -1792,7 +1867,7 @@ fn take(
                     // that is left.
                     Some(live) if live.stays() => Some(live),
                     Some(live) => {
-                        let _ = live.fade(clock, options.script.is_some());
+                        let _ = live.fade(clock, scripted);
                         None
                     }
                     None => None,
@@ -1805,7 +1880,7 @@ fn take(
             }
             let delivered = (|| -> ResultBox<()> {
                 if let Some(reason) = &report.failure {
-                    return Err(reason.clone().into());
+                    return Err(Told::tell(reason.clone(), Some(&report.id)));
                 }
                 let done = FromChild::Done {
                     id: report.id.clone(),
@@ -1824,9 +1899,13 @@ fn take(
                 }
                 Ok(())
             })();
-            let _ = released.send(());
+            let _ = released.send(delivered.is_ok());
             let _background = background();
+            // Before anything that can stay on the screen: the resident ends a child that takes
+            // too long over it.
+            recovery.run();
             let mut problem = None;
+            let mut more = std::collections::VecDeque::<notice::Words>::new();
             let mut deleted = false;
             if delivered.is_ok()
                 && let Some(thumbnail) = report.thumbnail
@@ -1840,51 +1919,89 @@ fn take(
                     Outcome::Copied | Outcome::CopiedAndSaved => "Copied",
                     _ => "Saved",
                 };
-                let scripted = options.script.is_some();
-                let result = quiet_card(draw, &aim, &root, thumbnail, said, scripted, clock)
-                    .and_then(|end| {
-                        if matches!(end, CardEnd::Edit) {
-                            open_screenshot(&root, &options, &report.id)?;
-                        }
-                        deleted = matches!(end, CardEnd::Delete);
-                        Ok(())
-                    });
+                let look = (said, scripted, clock);
+                let result = quiet_card(draw, &aim, &root, thumbnail, look, staying);
+                let result = result.and_then(|end| {
+                    if matches!(end, CardEnd::Edit) {
+                        open_screenshot(&root, &options, &report.id)?;
+                    }
+                    deleted = matches!(end, CardEnd::Delete);
+                    Ok(())
+                });
                 if let Err(error) = result {
                     eprintln!("Quiet thumbnail: {error}");
                 }
             } else {
                 problem = fade(&mut draw, live_notice);
             }
-            recovery.run();
-            if deleted && let Err(error) = notice::delete(&root, &report.id) {
-                let draw = draw.get_or_insert_with(|| options.draw());
-                eprintln!("{} was not deleted: {error}", report.id);
-                let words = notice::words("Not deleted", Some(&error.to_string()));
-                problem = show_notice(draw, &aim, words, false, report.confirmed)
-                    .ok()
-                    .flatten();
+            if deleted {
+                // A capture that is still being written is in use, and would be kept.
+                while !worker.is_finished() {
+                    staying.in_use();
+                    next_event(Some(30))?;
+                }
+                if let Err(error) = notice::delete(&root, &report.id) {
+                    eprintln!("{} was not deleted: {error}", report.id);
+                    let error = error.to_string();
+                    more.push_back(notice::words("Not deleted", Some(&error), report.opens));
+                }
             }
             if let Some(follow) = aim.follow.take()
                 && let Err(error) = follow_up(follow, &options)
             {
-                let draw = draw.get_or_insert_with(|| options.draw());
-                let words = notice::words("Not started", Some(&error));
-                problem = show_notice(draw, &aim, words, false, report.confirmed)
-                    .ok()
-                    .flatten();
+                more.push_back(notice::words("Not started", Some(&error), false));
             }
-            if let Some(problem) = problem
-                && problem.hold()? == Ended::Open
-            {
-                open_screenshot(&root, &options, &report.id)?;
+            // One after another: a second problem does not take the first away unread.
+            loop {
+                let next = problem.take().or_else(|| {
+                    let words = more.pop_front()?;
+                    let draw = draw.get_or_insert_with(|| options.draw());
+                    show_notice(draw, &aim, words, scripted, report.confirmed)
+                        .ok()
+                        .flatten()
+                });
+                let Some(next) = next else { break };
+                if !next.stays() {
+                    next.fade(clock, scripted)?;
+                } else if next.hold(staying, || worker.is_finished() && more.is_empty())?
+                    == Ended::Open
+                {
+                    open_screenshot(&root, &options, &report.id)?;
+                }
+            }
+            if !worker.is_finished() {
+                // What is left of the work gets its time, however long the card was up.
+                staying.in_use();
             }
             delivered
-        })
-    });
-    if result.is_ok() {
-        maintain_adopted(root);
-    }
-    result
+        });
+        // A capture that broke off had no notice of its own: the overlay went, and nothing else
+        // would say that there is no picture.
+        match ended {
+            Err(error) if !reported && options.shows_problems() => {
+                let id = known();
+                let told = if error.is::<Told>() {
+                    error
+                } else {
+                    Told::tell(error.to_string(), id.as_deref())
+                };
+                let reason = told.to_string();
+                recovery.run();
+                let message = if id.is_some() {
+                    "Not finished"
+                } else {
+                    "Not saved"
+                };
+                let words = notice::words(message, Some(&reason), false);
+                let mut draw = options.draw();
+                if let Ok(Some(live)) = show_notice(&mut draw, &aim, words, false, Instant::now()) {
+                    live.hold(staying, || true)?;
+                }
+                Err(told)
+            }
+            ended => ended,
+        }
+    })
 }
 
 struct Interaction<'a> {
@@ -2624,7 +2741,7 @@ fn present(overlay: &mut Overlay<'_>, pictures: hdr::Pictures) -> ResultBox<()> 
 fn show_notice(
     draw: &mut Draw,
     aim: &Aim<'_>,
-    words: (notice::Kind, Vec<mdcap_draw::marks::Bit>),
+    words: notice::Words,
     scripted: bool,
     confirmed: Instant,
 ) -> ResultBox<Option<LiveNotice>> {
@@ -2685,14 +2802,21 @@ fn quiet_card(
     aim: &Aim<'_>,
     root: &Path,
     thumbnail: ShotThumbnail,
-    said: &str,
-    scripted: bool,
-    clock: Clock,
+    (said, scripted, clock): (&str, bool, Clock),
+    staying: &mut Staying,
 ) -> ResultBox<CardEnd> {
     let Some(screen) = aim.screen_at(aim.pointer).or_else(|| aim.screens().next()) else {
         return Ok(CardEnd::Gone);
     };
-    let end = notice::card(draw, &screen, &thumbnail.image, said, scripted, clock)?;
+    let end = notice::card(
+        draw,
+        &screen,
+        &thumbnail.image,
+        said,
+        scripted,
+        clock,
+        staying,
+    )?;
     if matches!(end, CardEnd::Drag) {
         let root = root.to_owned();
         let wake = Wake::current();
@@ -2704,7 +2828,10 @@ fn quiet_card(
         // The shell's drag loop runs on the worker for as long as the user holds the button; a
         // release or Esc ends it there. This process, its foreground presence and the pin on
         // the outgoing file stay until it has returned, exactly as for a drag from the overlay.
-        wait_for_drag(&worker, || next_event(Some(30)).map(|_| ()))?;
+        wait_for_drag(&worker, || {
+            staying.in_use();
+            next_event(Some(30)).map(|_| ())
+        })?;
         worker.join().map_err(|_| "File drag worker stopped")??;
     }
     Ok(end)
@@ -3542,7 +3669,7 @@ fn write_shot(
     match pick.action {
         Action::DisplaysChanged => notice = "The displays changed".into(),
         Action::NoWindow => {
-            notice = "No window under the pointer".into();
+            notice = notice::NO_WINDOW.into();
             failure = Some(notice.clone());
         }
         Action::Discard => {
@@ -3968,6 +4095,7 @@ fn write_shot(
         outcome,
         notice,
         failure,
+        opens: final_rect.is_some() && outcome != Outcome::Discarded,
         thumbnail,
         drag,
     })

@@ -260,7 +260,8 @@ Capture menu (`18-capture-menu`):
 
 The window minimizes before the capture it is asked for (from here or from the empty Library), so
 it is never in the picture, and comes back without taking the keyboard when the capture or the
-recording is over, was cancelled or failed. Its taskbar button brings it back earlier.
+recording is over, was cancelled or failed. It waits out the countdown of a delayed one, which
+other windows may open in. Its taskbar button brings it back earlier.
 
 Hints show the keys set in Settings. Size presets and freeform are choices of the overlay
 (phase two); they need no row here.

@@ -495,11 +495,7 @@ impl Standby {
             Event::EndCountdown => {
                 self.end_countdown("mdcap is asked to quit", now, &mut out);
             }
-            Event::EndNotices => {
-                let notices = self.take_notices();
-                out.extend(notices.iter().map(|&notice| Action::Kill(notice)));
-                Self::log_notices(&notices, "mdcap is asked to quit", &mut out);
-            }
+            Event::EndNotices => self.end_notices("mdcap is asked to quit", &mut out),
             Event::Hotkey(shot) => {
                 let phase = std::mem::replace(&mut self.phase, Phase::Idle);
                 self.phase = self.hotkey(phase, shot, now, &mut out);
@@ -533,6 +529,10 @@ impl Standby {
                     if lingering.child == child {
                         lingering.until = until;
                     }
+                }
+                // A capture that began meanwhile has taken its place.
+                if matches!(self.phase, Phase::Busy { .. }) {
+                    self.end_notices("another capture is in progress", out);
                 }
             }
             Event::Edit(_, id) => out.push(Action::StartRole(Role::Editor(id))),
@@ -710,6 +710,12 @@ impl Standby {
             self.lingering.iter().partition(|l| l.until.is_none());
         self.lingering = keep;
         notices.into_iter().map(|l| l.child).collect()
+    }
+
+    fn end_notices(&mut self, why: &str, out: &mut Vec<Action>) {
+        let notices = self.take_notices();
+        out.extend(notices.iter().map(|&notice| Action::Kill(notice)));
+        Self::log_notices(&notices, why, out);
     }
 
     fn log_notices(notices: &[ChildId], why: &str, out: &mut Vec<Action>) {
