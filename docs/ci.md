@@ -132,7 +132,11 @@ Without them the script only reports, and it fails only when it cannot measure.
 Every push runs the updater's tests: the manifest and the state without a system, the download and
 its checks with a fake transport, WinHTTP against a server on the runner's own address (redirects,
 sizes, a silent server, no server), a Setup's stand-in (`cmd.exe`) run with the manifest's
-arguments, and the check of the real newest release named above.
+arguments, and the check of the real newest release named above. The hand-off from the closing window
+is run in its parts: whether an unsaved annotation lets the window close, with Settings open, for the
+user and for the updater; the runner's arguments as the closed window makes them and as the runner
+reads them, with the lock held; and the runner as a process (`mdcap-app --test update`), which waits
+for the lock, runs nothing where Setup did not install mdcap or Hub updates it, and leaves why.
 
 The real Setup was tried once, on 2026-12-23, by a temporary workflow that is not kept (run
 51337556006, script `.github/ci/updater-e2e.ps1` at commit 95b9111). It built the release
@@ -146,6 +150,14 @@ executables, made Setup as 0.5.0 and as 99.0.0 from them, installed the first, a
 - a Setup changed after its download was not run, and the page said that too;
 - "Restart to update", pressed through UI Automation, asked GitHub for the 99.0.0 Setup and told
   that it is not there; "Check now" then said "This is the newest version" and withdrew the offer.
+
+That run was before the review's fixes of the same day: the manifest's SHA-256 on the runner's command
+line, the updater's close with Settings open, and the words for the exit codes 3 to 5.
+
+What no test runs in one piece is the end of a real window's process with a prepared Setup: that
+`update::after_window` is reached once the window has gone, that Windows starts the runner from it,
+that the lock ends with the process, and that a runner in an installed copy goes on to Setup. The
+runner's test does not install, because the uninstall entry is the real user's.
 
 Not shown by any of it: a download of a real newer release from a press to the new version, the
 tray's notice on screen, a proxy, and a network with a sign-in page.
