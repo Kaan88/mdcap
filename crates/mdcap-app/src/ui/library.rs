@@ -513,6 +513,15 @@ impl Viewer {
         self.output() == Output::Allowed && self.annotation_error.is_none()
     }
 
+    /// Shows or hides the pointer that was stored with the screenshot.
+    pub fn toggle_pointer(&mut self) {
+        self.edit.picture = Some([self.image.width as f32, self.image.height as f32]);
+        self.edit.toggle_pointer(|| {
+            mdcap_library::annotations::pointer::stored(&self.source)
+                .map_err(|error| error.to_string())
+        });
+    }
+
     pub fn render(&mut self) -> io::Result<()> {
         if !self.edit.document.is_empty() || self.preview.image().is_some() {
             self.preview.update(&self.image, &self.edit.document)?;

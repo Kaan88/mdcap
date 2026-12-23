@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod icons;
+mod pill;
 pub mod toolbar;
 
 use mdcap_model::{

@@ -231,3 +231,12 @@ freezes it. The fixture window is the only window of the own process whose
 controls a scan will read. `mdcap-app`'s
 `shot::tests::live_own_window_control_rectangles` drives the real overlay with
 it; see `docs/live-batch.md`.
+
+## The pointer's picture
+
+The cursor is drawn once over black and once over white with `DrawIconEx`; the difference gives its
+transparency. A pixel that is darker over white than over black inverts the screen
+(`desktop.rs::inverting`). `cursor_picture` turns those pixels black and gives them a white edge
+where the picture was clear, in a picture one pixel larger on each side with the hot spot moved
+along. A test draws such a cursor made with `CreateCursor`; the caret of a real cursor scheme has
+not been looked at by hand.

@@ -140,6 +140,19 @@ Marked **(owner)** where the owner decided in the review of round 1.
   without counting.
 - **Record rows** (`Win+Shift+R` in the defaults) are registered, so the key is held, but a press
   starts nothing while the recording pipeline is disabled; during a live recording it requests a stop.
+- **Delayed captures.** The child counts, the resident only knows until when: `visible` is due 5 s
+  after the countdown's end, not after the key, and no other timer runs. While it counts, the
+  same mode and after-choice again sends the child a `cancel` line, and any other capture sends it
+  a second `shot` line that takes the delayed one's place. After the countdown a press is ignored
+  like any other between `shot` and `done`. The tray item is `delay:5`.
+- **What else ends a countdown.** `PBT_APMSUSPEND` sends the child the same `cancel` line. The tick
+  count goes on during a sleep, so a deadline that passed before the child could say `done` begins
+  again once on waking instead of killing the child; a child that then stays silent is a failure as
+  usual. A quit sends `cancel` as well and waits up to 1 s for the child to end, but only when
+  nothing else refuses the quit. A child that had just begun to take its picture is not
+  interrupted: the quit is refused. The child started in its place gets the ordinary `quit`.
+- **`Standby::counting`** is what lets an editor open during a countdown while `capture_pending`
+  still holds Record back.
 - **Tray click and menu captures** read the counter right after the click or menu returns;
   "Capture region" uses the first `select` row's after-choice, the others `as-setting`.
 - **Explorer restart** (only on the user's Yes): the shell process is ended; Windows normally

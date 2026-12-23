@@ -21,7 +21,7 @@ pub enum Command {
     CaptureWindow,
     /// Capture the display under the pointer.
     CaptureScreen,
-    /// Capture a region after five seconds (hidden from the menu in this version).
+    /// Capture a region after five seconds; chosen again while it counts, it cancels.
     CaptureDelayed,
     /// Start a recording.
     Record,
@@ -147,7 +147,7 @@ pub struct MenuState<'a> {
 
 /// The tray menu for this state.
 ///
-/// The order is the design's: the three captures (the delayed capture is hidden in this version), Record and Open, Pause hotkeys, the Keys submenu, the Windows keys command, Quit. A table with no rows
+/// The order is the design's: the four captures, Record and Open, Pause hotkeys, the Keys submenu, the Windows keys command, Quit. A table with no rows
 /// gives a Keys submenu with one disabled line that says so.
 pub fn build(state: &MenuState<'_>) -> Vec<Item> {
     let entry = |command: Command, text: &str, enabled: bool, checked: bool| Item::Entry {
@@ -187,6 +187,12 @@ pub fn build(state: &MenuState<'_>) -> Vec<Item> {
         entry(Command::CaptureRegion, "Capture region", true, false),
         entry(Command::CaptureWindow, "Capture window", true, false),
         entry(Command::CaptureScreen, "Capture screen", true, false),
+        entry(
+            Command::CaptureDelayed,
+            "Capture after 5 seconds",
+            true,
+            false,
+        ),
         Item::Separator,
         match state.recording_action {
             // One decision for the key and the menu: Stop whenever a take is outstanding and
@@ -237,7 +243,7 @@ pub fn build(state: &MenuState<'_>) -> Vec<Item> {
             .position(
                 |item| matches!(item, Item::Entry { id, .. } if *id == Command::StopRecording.id()),
             )
-            .unwrap_or(5)
+            .unwrap_or(6)
             + 1;
         items.insert(
             position,
@@ -379,6 +385,7 @@ mod tests {
                 100,
                 101,
                 102,
+                103,
                 104,
                 105,
                 Command::Settings.id(),
@@ -387,8 +394,10 @@ mod tests {
                 109
             ]
         );
-        assert!(!ids(&items).contains(&Command::CaptureDelayed.id()));
-        assert!(!format!("{items:?}").contains("seconds"));
+        assert!(matches!(
+            find(&items, Command::CaptureDelayed),
+            Item::Entry { text, enabled: true, .. } if text == "Capture after 5 seconds"
+        ));
         assert!(matches!(
             find(&items, Command::Record),
             Item::Entry { text, enabled: true, .. } if text == "Record"

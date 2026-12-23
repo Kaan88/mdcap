@@ -102,7 +102,13 @@ pub struct Selection {
     rect: Option<Rect>,
     drag: Option<Drag>,
     resize: Option<Resize>,
+    /// The shape the rectangle keeps while a handle is dragged, for one placed from an aspect
+    /// preset. Anything that gives it another shape on purpose ends it.
+    aspect: Option<Aspect>,
 }
+
+/// A shape as width to height, both above zero.
+pub type Aspect = (u32, u32);
 
 /// Where a drag began, where the pointer was on the last `drag_to`, and what was chosen then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +116,8 @@ struct Drag {
     anchor: Pt,
     last: Pt,
     before: Option<Rect>,
+    /// The shape of the rectangle this drag draws.
+    aspect: Option<Aspect>,
 }
 
 /// A handle drag in progress: which handle, and the rectangle it started from.
@@ -134,6 +142,7 @@ impl Selection {
             rect: None,
             drag: None,
             resize: None,
+            aspect: None,
         }
     }
 
@@ -159,6 +168,18 @@ impl Selection {
             .filter(|r| !r.is_empty());
         self.drag = None;
         self.resize = None;
+        self.aspect = None;
+    }
+
+    /// Replace the selection by a rectangle of this shape, which its handles keep.
+    pub fn place(&mut self, rect: Rect, aspect: Option<Aspect>) {
+        self.set_rect(Some(rect));
+        self.aspect = aspect.filter(|(w, h)| self.rect.is_some() && *w != 0 && *h != 0);
+    }
+
+    /// The shape the handles keep, if the selection has one.
+    pub const fn aspect(&self) -> Option<Aspect> {
+        self.aspect
     }
 
     /// Forget the selection and any drag in progress.
@@ -166,6 +187,15 @@ impl Selection {
         self.rect = None;
         self.drag = None;
         self.resize = None;
+        self.aspect = None;
+    }
+
+    /// Start a drag that draws a rectangle of this shape, as an aspect preset does.
+    pub fn begin_shaped_drag(&mut self, at: Pt, aspect: Aspect) {
+        self.begin_drag(at);
+        if let Some(drag) = &mut self.drag {
+            drag.aspect = Some(aspect).filter(|(w, h)| *w != 0 && *h != 0);
+        }
     }
 
     /// Start a drag at a point.
@@ -178,6 +208,7 @@ impl Selection {
             anchor: at,
             last: at,
             before: self.rect.filter(|r| !r.is_empty()),
+            aspect: None,
         });
         self.resize = None;
     }
@@ -217,10 +248,10 @@ impl Selection {
         }
         drag.last = to;
         self.drag = Some(drag);
-        self.rect = Some(if mods.square {
-            square_clamped(drag.anchor, to, self.bounds)
-        } else {
-            clip(Rect::from_points(drag.anchor, to), self.bounds)
+        self.aspect = drag.aspect;
+        self.rect = Some(match drag.aspect.or(mods.square.then_some((1, 1))) {
+            Some(aspect) => shaped(drag.anchor, to, aspect, self.bounds),
+            None => clip(Rect::from_points(drag.anchor, to), self.bounds),
         });
     }
 
@@ -252,6 +283,7 @@ impl Selection {
     /// bounds: a negative `dx` or `dy` shrinks, and a large positive one is cut at the desktop's
     /// edge. Does nothing when there is no selection.
     pub fn resize(&mut self, dx: i32, dy: i32) {
+        self.aspect = None;
         if let Some(rect) = self.rect {
             let w = rect.w.saturating_add(dx).max(1);
             let h = rect.h.saturating_add(dy).max(1);
@@ -268,6 +300,7 @@ impl Selection {
     /// cut at them. The selection therefore never becomes empty while one exists. Does nothing
     /// when there is no selection.
     pub fn set_size(&mut self, w: i32, h: i32) {
+        self.aspect = None;
         if let Some(rect) = self.rect {
             self.rect = Some(clip_keeping_one(
                 Rect::new(rect.x, rect.y, w.max(1), h.max(1)),
@@ -295,12 +328,23 @@ impl Selection {
     /// handle stay where they were when the drag began, and dragging an edge past its opposite
     /// flips the rectangle, so the two edges swap and the size stays positive. A point exactly on
     /// the opposite edge leaves one pixel, with the opposite edge fixed, so a handle drag never
-    /// makes the selection empty. Does nothing without a `begin_handle_drag`.
+    /// makes the selection empty. A selection placed from an aspect preset keeps its shape: a
+    /// corner grows it from the opposite corner, and an edge takes the other side along, away
+    /// from the top left. Does nothing without a `begin_handle_drag`.
     pub fn drag_handle(&mut self, to: Pt) {
         let Some(resize) = self.resize else {
             return;
         };
-        self.rect = Some(resized(resize.original, resize.handle, to, self.bounds));
+        let Some(aspect) = self.aspect else {
+            self.rect = Some(resized(resize.original, resize.handle, to, self.bounds));
+            return;
+        };
+        let (anchor, to) = shaped_handle(resize.original, resize.handle, to, aspect);
+        // On top of the fixed corner nothing is left; the last rectangle stays.
+        let rect = shaped(anchor, to, aspect, self.bounds);
+        if !rect.is_empty() {
+            self.rect = Some(rect);
+        }
     }
 
     /// Finish a handle drag, keeping the rectangle as it is now.
@@ -361,15 +405,53 @@ impl Selection {
     }
 }
 
-/// A square from `anchor` towards `to`, shrunk to the largest one that fits in `bounds`.
+/// The fixed corner of a handle drag that keeps the shape, and the point the opposite corner
+/// goes towards. An edge handle's own point gives one side; the other follows from the shape.
+fn shaped_handle(original: Rect, handle: Handle, to: Pt, (aw, ah): Aspect) -> (Pt, Pt) {
+    let anchor = Pt::new(
+        if handle.moves_left() {
+            original.right()
+        } else {
+            original.x
+        },
+        if handle.moves_top() {
+            original.bottom()
+        } else {
+            original.y
+        },
+    );
+    let (aw, ah) = (i64::from(aw), i64::from(ah));
+    let follow = |from: i32, to: i32, new: i64, old: i64| {
+        (i64::from(to) - i64::from(from)).abs() * new / old
+    };
+    let sideways = handle.moves_left() || handle.moves_right();
+    let upright = handle.moves_top() || handle.moves_bottom();
+    let to = match (sideways, upright) {
+        (true, false) => Pt::new(
+            to.x,
+            to_i32(i64::from(anchor.y) + follow(anchor.x, to.x, ah, aw)),
+        ),
+        (false, true) => Pt::new(
+            to_i32(i64::from(anchor.x) + follow(anchor.y, to.y, aw, ah)),
+            to.y,
+        ),
+        _ => to,
+    };
+    (anchor, to)
+}
+
+/// A rectangle of the given shape from `anchor` towards `to`, shrunk to the largest one that
+/// fits in `bounds`. A square is the shape (1, 1).
 ///
 /// A zero delta along an axis extends to the right or down, which only matters for an exactly
 /// horizontal or vertical drag with `Shift` held. The anchor is pulled inside the bounds first,
-/// because a drag may start on the border or just outside it. The side is then cut to the room
-/// the desktop has from the anchor in the two directions the drag goes, so a square that reaches
-/// an edge stays square rather than being clipped into a rectangle. A drag with no room at all
-/// gives an empty rectangle at the anchor, which `end_drag` turns back into no selection.
-fn square_clamped(anchor: Pt, to: Pt, bounds: Rect) -> Rect {
+/// because a drag may start on the border or just outside it. The size follows the side that
+/// went further for its share of the shape, and is then cut to the room the desktop has from
+/// the anchor in the two directions the drag goes, so a rectangle that reaches an edge keeps
+/// its shape rather than being clipped. A drag with no room at all gives an empty rectangle at
+/// the anchor, which `end_drag` turns back into no selection.
+fn shaped(anchor: Pt, to: Pt, (aw, ah): Aspect, bounds: Rect) -> Rect {
+    let (aw, ah) = (i64::from(aw), i64::from(ah));
     let ax = i64::from(clamp_axis(anchor.x, bounds.x, bounds.right()));
     let ay = i64::from(clamp_axis(anchor.y, bounds.y, bounds.bottom()));
     let dx = i64::from(to.x) - ax;
@@ -384,10 +466,19 @@ fn square_clamped(anchor: Pt, to: Pt, bounds: Rect) -> Rect {
     } else {
         i64::from(bounds.bottom()) - ay
     };
-    let side = dx.abs().max(dy.abs()).min(room_x).min(room_y).max(0);
-    let x = if dx < 0 { ax - side } else { ax };
-    let y = if dy < 0 { ay - side } else { ay };
-    Rect::new(to_i32(x), to_i32(y), to_i32(side), to_i32(side))
+    let w = dx
+        .abs()
+        .max(dy.abs() * aw / ah)
+        .min(room_x)
+        .min(room_y * aw / ah)
+        .max(0);
+    let mut h = ((w * ah + aw / 2) / aw).min(room_y);
+    if w > 0 && room_y > 0 {
+        h = h.max(1);
+    }
+    let x = if dx < 0 { ax - w } else { ax };
+    let y = if dy < 0 { ay - h } else { ay };
+    Rect::new(to_i32(x), to_i32(y), to_i32(w), to_i32(h))
 }
 
 /// Clamp a 64-bit calculation back into a device coordinate.

@@ -3031,6 +3031,7 @@ impl Shell {
                     (Some(KeyName::Delete), false, _) => Some(Command::Delete),
                     (Some(KeyName::Char(']')), false, _) => Some(Command::Forward),
                     (Some(KeyName::Char('[')), false, _) => Some(Command::Backward),
+                    (Some(KeyName::Char('p')), false, false) => Some(Command::Pointer),
                     (Some(KeyName::Char(ch)), false, shift) => {
                         Tool::key(*ch, shift).map(Command::Tool)
                     }
@@ -3055,7 +3056,11 @@ impl Shell {
                 command => {
                     // A further edit withdraws the "close again to discard" warning.
                     viewer.discard_on_close = false;
-                    viewer.edit.command(command);
+                    if command == Command::Pointer {
+                        viewer.toggle_pointer();
+                    } else {
+                        viewer.edit.command(command);
+                    }
                     if let Event::Key(k) = event
                         && command == Command::Tool(Tool::Eyedropper)
                     {

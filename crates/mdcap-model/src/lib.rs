@@ -13,15 +13,18 @@
 
 #![forbid(unsafe_code)]
 
+pub mod delay;
 pub mod geom;
 pub mod ids;
 pub mod image_export;
 pub mod journal;
 pub mod keytable;
 pub mod names;
+pub mod outline;
 pub mod overlay;
 pub mod pacing;
 pub mod picker;
+pub mod presets;
 pub mod recording;
 pub mod retention;
 pub mod revision;

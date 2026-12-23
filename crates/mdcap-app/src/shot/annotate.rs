@@ -7,12 +7,15 @@ use mdcap_draw::{
 use mdcap_library::annotations::{Document, PreviewCache};
 use mdcap_model::{
     geom::{Pt, Rect},
+    outline::Outline,
     overlay::{RepeatRegion, Rounded},
 };
 use mdshared_text::image::Image;
 use mdshared_ui::gfx::Rect as BoxRect;
 
 use super::{Action, Aim, ResultBox};
+
+mod pointer;
 
 /// The panel's two rows, each with its device rectangle.
 type Rows = [(Rect, Strip<Command>); 2];
@@ -27,11 +30,14 @@ pub(super) struct Edit {
     /// A press on the panel's own surface that is not an item: it and its drag stay here.
     idle_press: bool,
     last_text: Option<(Pt, std::time::Instant)>,
+    /// The pointer that was read with the key-time picture.
+    pointer: Option<pointer::Captured>,
 }
 
 pub(super) struct Snapshot {
     pub rect: Rect,
     pub rounded: Option<Rounded>,
+    pub outline: Option<Outline>,
     pub repeat: Option<RepeatRegion>,
     pub coverage: Vec<Rect>,
     pub base: Image,
@@ -112,9 +118,14 @@ impl Snapshot {
         if let Some(rounded) = aim.rounded {
             rounded.apply(rect, &mut base.rgba);
         }
+        let outline = aim.cut();
+        if let Some(outline) = &outline {
+            outline.apply(rect, &mut base.rgba);
+        }
         Ok(Self {
             rect,
             rounded: aim.rounded,
+            outline,
             repeat,
             coverage,
             base,
@@ -150,6 +161,7 @@ impl Edit {
             pending: None,
             idle_press: false,
             last_text: None,
+            pointer: None,
         }
     }
 
@@ -182,7 +194,8 @@ impl Edit {
         coverage: &[Rect],
     ) -> ResultBox<()> {
         if self.snapshot.is_none() {
-            self.snapshot = Some(Snapshot::take(overlay, aim, coverage)?);
+            let snapshot = Snapshot::take(overlay, aim, coverage)?;
+            self.freeze(snapshot);
             aim.wants_last = false;
         }
         Ok(())
@@ -395,6 +408,9 @@ impl Edit {
                 "Spotlight" => Some(Command::Tool(Tool::Spotlight)),
                 "Magnifier" => Some(Command::Tool(Tool::Magnifier)),
                 "Measure" => Some(Command::Tool(Tool::Measure)),
+                // Until annotation begins the key only shows the pointer over the picture,
+                // so the selection can still change. The loop does that.
+                mdcap_capture::HINT_POINTER if self.locked() => Some(Command::Pointer),
                 feature if feature == mdcap_capture::HINT_RATE => {
                     Some(Command::Tool(Tool::Rectangle))
                 }
@@ -408,6 +424,9 @@ impl Edit {
         if let Some(command) = command {
             if command == Command::File {
                 return Ok(Some(Some(Action::CopyFile)));
+            }
+            if command == Command::Pointer && !self.locked() {
+                return Ok(Some(Some(Action::Pointer)));
             }
             if !self.locked()
                 && matches!(
@@ -428,7 +447,12 @@ impl Edit {
                 self.note = Some(error.to_string());
                 return Ok(Some(None));
             }
-            self.session.command(command);
+            if command == Command::Pointer {
+                self.note = None;
+                self.toggle_pointer(rect);
+            } else {
+                self.session.command(command);
+            }
             aim.size.clear();
             aim.hint = None;
             self.render()?;
@@ -534,10 +558,11 @@ mod tests {
         assert_eq!(edit.session.document.objects.len(), 1);
     }
 
-    fn frozen(rect: Rect, base: Image) -> Snapshot {
+    pub(super) fn frozen(rect: Rect, base: Image) -> Snapshot {
         Snapshot {
             rect,
             rounded: None,
+            outline: None,
             repeat: None,
             coverage: vec![rect],
             base,
