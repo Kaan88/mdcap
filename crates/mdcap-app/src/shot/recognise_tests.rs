@@ -183,6 +183,7 @@ fn live_overlay_reads_copies_and_redacts_without_taking_focus() {
 
     let clock = Clock::new().unwrap();
     let capture = Capture::take(clock).unwrap();
+    capture.flush(clock).unwrap();
     let displays = [mdcap_capture::displays().unwrap()[0]];
     let display = displays[0].rect;
     let mut overlay =
