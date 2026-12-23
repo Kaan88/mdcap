@@ -423,7 +423,13 @@ fn take(name: &str, codec: RecordingCodec, works: bool, first_after: Duration) {
     let before_gate = audio::qpc(clock);
     pipeline.start().unwrap();
     let after_gate = audio::qpc(clock);
-    while audio::qpc(clock) - after_gate < 15_000_000 {
+    // Long enough for the checks below, however late a busy runner gets to the pictures.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while audio::qpc(clock) - after_gate < 15_000_000 || delivered.lock().unwrap().len() < 10 {
+        assert!(
+            Instant::now() < deadline,
+            "the source handed out no pictures"
+        );
         assert!(pipeline.step(&mut notify).unwrap());
     }
     pipeline.stop(&mut notify).unwrap();
