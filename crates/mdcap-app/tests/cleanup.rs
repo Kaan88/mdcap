@@ -155,15 +155,19 @@ fn dir_is(path: &Path) -> bool {
 fn settings_that_leave_any_doubt_delete_nothing() {
     let fixture = Fixture::new("settings");
     fixture.trust_clock();
-    for doubtful in [
-        // An escape that cannot be read makes the whole file one that decides nothing.
-        "retention_days=%GG\n",
-        "retention_days=1\nretention_days=2\n",
+    const REPAIR: &str = "settings need repair";
+    for (doubtful, why) in [
+        ("retention_days=%GG\n", REPAIR),
+        // A repeated name makes the whole file one that decides nothing.
+        (
+            "retention_days=1\nretention_days=2\n",
+            "the settings file cannot be relied on",
+        ),
         // A misspelt or missing limit would otherwise silently become the default.
-        "retention_dayz=3650\n",
-        "",
-        "retention_days=2\nsomething_new=1\n",
-        "retention_days=2\ntheme=purple\n",
+        ("retention_dayz=3650\n", REPAIR),
+        ("", REPAIR),
+        ("retention_days=2\nsomething_new=1\n", REPAIR),
+        ("retention_days=2\ntheme=purple\n", REPAIR),
     ] {
         let text = format!(
             "version=1\nlibrary_cleanup=true\nretention_bytes=0\nretention_unused_days=0\n{doubtful}"
@@ -171,11 +175,6 @@ fn settings_that_leave_any_doubt_delete_nothing() {
         fs::write(fixture.settings.path(), text).unwrap();
         let output = fixture.clean();
         assert!(!output.status.success(), "{doubtful:?}: {output:?}");
-        let why = if doubtful.contains("%GG") {
-            "the settings file cannot be relied on"
-        } else {
-            "settings need repair"
-        };
         assert!(said(&output, "deleted nothing"), "{output:?}");
         assert!(said(&output, why), "{output:?}");
         assert!(fixture.untouched(), "{doubtful:?}");
