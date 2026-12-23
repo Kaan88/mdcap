@@ -1,0 +1,42 @@
+name: probe
+on:
+  push:
+    branches: [claude/roadmap-integration-2]
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - shell: powershell
+        run: |
+          Add-Type -ReferencedAssemblies UIAutomationClient,UIAutomationTypes,WindowsBase @'
+          using System; using System.Diagnostics; using System.Runtime.InteropServices; using System.Windows.Automation;
+          public static class P {
+            [DllImport("user32.dll")] static extern bool IsWinEventHookInstalled(uint e);
+            [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint a, uint b, ref int c, uint d);
+            [DllImport("uiautomationcore.dll")] static extern bool UiaClientsAreListening();
+            static void Say(string when) {
+              int reader = 0; SystemParametersInfo(0x46, 0, ref reader, 0);
+              var t = Stopwatch.StartNew(); bool uia = UiaClientsAreListening(); var ms = t.Elapsed.TotalMilliseconds;
+              Console.WriteLine(when + ": reader=" + reader + " uia=" + uia + " (" + ms + " ms)");
+              foreach (uint e in new uint[]{1,3,0x20,0x4001,0x7F00,0x8000,0x8005,0x800A,0x800C,0x8011,0x8019,0x8020,0x8030,0x9000,0xA000})
+                Console.Write(e.ToString("X") + "=" + (IsWinEventHookInstalled(e) ? 1 : 0) + " ");
+              Console.WriteLine();
+            }
+            public static void Run() {
+              Say("start");
+              AutomationEventHandler h = (s, e) => {};
+              var live = AutomationEvent.LookupById(20024);
+              Console.WriteLine("event known: " + (live != null));
+              var ev = live ?? InvokePattern.InvokedEvent;
+              Automation.AddAutomationEventHandler(ev, AutomationElement.RootElement, TreeScope.Subtree, h);
+              System.Threading.Thread.Sleep(500);
+              Say("with a client");
+              Automation.RemoveAllEventHandlers();
+              System.Threading.Thread.Sleep(500);
+              Say("after it");
+            }
+          }
+          '@
+          [P]::Run()
+          Get-Process | Sort-Object Name | Group-Object Name | ForEach-Object Name | Out-String -Width 4000
