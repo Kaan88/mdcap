@@ -1,4 +1,4 @@
-//! H.264 access units in, display-ordered NV12 samples out. All COM calls from the
+//! H.264, HEVC or AV1 access units in, display-ordered NV12 (or P010 for HDR10) samples out. All COM calls from the
 //! client run on the preview worker. Asynchronous transforms wake the worker on events.
 
 mod pixels;
@@ -144,7 +144,7 @@ impl Events {
                 Err(TryRecvError::Empty) if Instant::now() < deadline => {
                     thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
                 }
-                Err(_) => return Err(Error::new(E_FAIL, "H.264 decoder stopped responding")),
+                Err(_) => return Err(Error::new(E_FAIL, "The video decoder stopped responding")),
             }
         }
         Err(Error::from_hresult(E_ABORT))
@@ -186,6 +186,7 @@ pub struct Decoded {
     sample: Rc<OutputSample>,
     raster: (u32, u32),
     stride: usize,
+    hdr10: bool,
 }
 
 type OutputSpare = Rc<RefCell<Option<IMFSample>>>;
@@ -211,6 +212,7 @@ pub struct Decoder {
     backend: Backend,
     raster: (u32, u32),
     stride: usize,
+    hdr10: bool,
     draining: bool,
     ended: bool,
     discontinuity: bool,
@@ -223,7 +225,23 @@ pub struct Decoder {
 #[derive(Clone)]
 pub struct Factory(Rc<Resources>);
 
+/// What a decoder is opened for: the codec, and whether it is the recorder's HDR10 (ten bits,
+/// PQ and BT.2020), whose pictures only the video processor converts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stream {
+    pub codec: Codec,
+    pub hdr10: bool,
+}
+
+impl Stream {
+    pub const H264: Self = Self {
+        codec: Codec::H264,
+        hdr10: false,
+    };
+}
+
 struct Resources {
+    stream: Stream,
     hardware: Option<(IMFDXGIDeviceManager, Vec<IMFActivate>)>,
     software: Result<Vec<IMFActivate>>,
     in_use: Cell<bool>,
@@ -250,9 +268,9 @@ impl DecodeError {
     }
 }
 
-/// An access unit comprised of complete Annex B NAL units, in decode order.
+/// An access unit in decode order: whole Annex B NAL units, or an AV1 sample's OBUs.
 pub struct Packet {
-    pub annex_b: Vec<u8>,
+    pub data: Vec<u8>,
     pub pts: i64,
     pub dts: i64,
     pub duration: i64,
@@ -260,22 +278,26 @@ pub struct Packet {
 }
 
 impl Factory {
-    pub fn new() -> Result<Self> {
+    /// The decoders of one codec. H.264's come with Windows; those of HEVC and AV1 are
+    /// extensions the user may not have, and then `open` fails with
+    /// `MF_E_TOPO_CODEC_NOT_FOUND` (see [`playback_capability`]).
+    pub fn new(stream: Stream) -> Result<Self> {
         let mf = MediaFoundation::start()?;
+        let subtype = crate::encoder::subtype(stream.codec);
         Ok(Self(Rc::new(Resources {
+            stream,
             hardware: hardware_device().ok().map(|(manager, adapter)| {
                 let candidates =
-                    enumerate(MFVideoFormat_H264, MFT_ENUM_FLAG_HARDWARE, Some(&adapter))
-                        .unwrap_or_default();
+                    enumerate(subtype, MFT_ENUM_FLAG_HARDWARE, Some(&adapter)).unwrap_or_default();
                 (manager, candidates)
             }),
-            software: software_decoders(),
+            software: software_decoders(stream.codec),
             in_use: Cell::new(false),
             _mf: mf,
         })))
     }
 
-    /// Opens the best available H.264 transform for one run from a clean point.
+    /// Opens the best available transform for one run from a clean point.
     /// A specific backend can be selected for testing or recovery.
     pub fn open(&self, raster: (u32, u32), backend: Option<Backend>) -> Result<Decoder> {
         if self.0.in_use.get() {
@@ -284,13 +306,18 @@ impl Factory {
                 "Decoder factory already has an active transform",
             ));
         }
-        let input = input_type(raster)?;
+        let input = input_type(raster, crate::encoder::subtype(self.0.stream.codec))?;
         let decoder = if let Some(backend) = backend {
             self.open_backend(&input, backend)
         } else {
-            self.open_backend(&input, Backend::Dxva)
-                .or_else(|_| self.open_backend(&input, Backend::HardwareMft))
-                .or_else(|_| self.open_backend(&input, Backend::Software))
+            let gpu = self
+                .open_backend(&input, Backend::Dxva)
+                .or_else(|_| self.open_backend(&input, Backend::HardwareMft));
+            if self.0.stream.hdr10 {
+                gpu
+            } else {
+                gpu.or_else(|_| self.open_backend(&input, Backend::Software))
+            }
         }?;
         self.0.in_use.set(true);
         Ok(decoder)
@@ -315,9 +342,11 @@ impl Factory {
                 let (manager, _) = self.0.hardware.as_ref().ok_or_else(unavailable)?;
                 (software()?, Some(manager))
             }
+            // Ten-bit pictures in memory have no converter here.
+            Backend::Software if self.0.stream.hdr10 => return Err(unavailable()),
             Backend::Software => (software()?, None),
         };
-        let parts = select(input, candidates, manager)?;
+        let parts = select(input, candidates, manager, self.0.stream.hdr10)?;
         Ok(Decoder::start(parts, backend, self.clone()))
     }
 }
@@ -330,6 +359,7 @@ impl Decoder {
             backend,
             raster: parts.raster,
             stride: parts.stride,
+            hdr10: parts.hdr10,
             draining: false,
             ended: false,
             discontinuity: true,
@@ -466,7 +496,7 @@ impl Decoder {
                 Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     // Retry the output that signaled the change, including when the
                     // async transform has issued only one HaveOutput notification.
-                    (self.raster, self.stride) = set_nv12(&self.transform)?;
+                    (self.raster, self.stride) = set_output(&self.transform, self.hdr10)?;
                     self.output_spare = OutputSpare::default();
                 }
                 result => return result,
@@ -474,7 +504,7 @@ impl Decoder {
         }
         Err(Error::new(
             MF_E_TRANSFORM_STREAM_CHANGE,
-            "Repeated H.264 decoder output format changes",
+            "Repeated video decoder output format changes",
         ))
     }
 
@@ -536,6 +566,7 @@ impl Decoder {
                         sample: Rc::new(sample),
                         raster: self.raster,
                         stride: self.stride,
+                        hdr10: self.hdr10,
                     })
                 })
                 .transpose()
@@ -558,14 +589,13 @@ impl Drop for Decoder {
 
 impl Packet {
     fn into_sample(self, discontinuity: bool) -> Result<IMFSample> {
-        let len =
-            u32::try_from(self.annex_b.len()).map_err(|_| Error::from_hresult(E_INVALIDARG))?;
+        let len = u32::try_from(self.data.len()).map_err(|_| Error::from_hresult(E_INVALIDARG))?;
         // SAFETY: The locked buffer was allocated for exactly these bytes.
         unsafe {
             let buffer = MFCreateMemoryBuffer(len)?;
             let mut pointer = null_mut();
             buffer.Lock(&mut pointer, None, None)?;
-            std::ptr::copy_nonoverlapping(self.annex_b.as_ptr(), pointer, len as usize);
+            std::ptr::copy_nonoverlapping(self.data.as_ptr(), pointer, len as usize);
             buffer.Unlock()?;
             buffer.SetCurrentLength(len)?;
             let sample = MFCreateSample()?;
@@ -590,19 +620,21 @@ struct Configured {
     events: Option<Events>,
     raster: (u32, u32),
     stride: usize,
+    hdr10: bool,
 }
 
 fn select(
     input: &IMFMediaType,
     candidates: &[IMFActivate],
     manager: Option<&IMFDXGIDeviceManager>,
+    hdr10: bool,
 ) -> Result<Configured> {
     let mut error = Error::new(
         MF_E_TOPO_CODEC_NOT_FOUND,
-        "No Media Foundation H.264 decoder is installed",
+        "No Media Foundation decoder for this video is installed",
     );
     for candidate in candidates {
-        match configure(input, Activation(candidate.clone()), manager) {
+        match configure(input, Activation(candidate.clone()), manager, hdr10) {
             Ok(configured) => return Ok(configured),
             Err(e) => error = e,
         }
@@ -614,6 +646,7 @@ fn configure(
     input: &IMFMediaType,
     activation: Activation,
     manager: Option<&IMFDXGIDeviceManager>,
+    hdr10: bool,
 ) -> Result<Configured> {
     // SAFETY: This worker owns the transform and its types.
     unsafe {
@@ -629,13 +662,13 @@ fn configure(
             if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
                 return Err(Error::new(
                     E_FAIL,
-                    "H.264 decoder does not accept a D3D11 device",
+                    "The video decoder does not accept a D3D11 device",
                 ));
             }
             transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
         }
         transform.SetInputType(0, input, 0)?;
-        let (raster, stride) = set_nv12(&transform)?;
+        let (raster, stride) = set_output(&transform, hdr10)?;
         transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
         transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
         Ok(Configured {
@@ -644,16 +677,17 @@ fn configure(
             events,
             raster,
             stride,
+            hdr10,
         })
     }
 }
 
-fn input_type((width, height): (u32, u32)) -> Result<IMFMediaType> {
+fn input_type((width, height): (u32, u32), subtype: GUID) -> Result<IMFMediaType> {
     // SAFETY: These attributes describe the new compressed media type.
     unsafe {
         let ty = MFCreateMediaType()?;
         ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        ty.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+        ty.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
         ty.SetUINT64(
             &MF_MT_FRAME_SIZE,
             (u64::from(width) << 32) | u64::from(height),
@@ -664,25 +698,31 @@ fn input_type((width, height): (u32, u32)) -> Result<IMFMediaType> {
     }
 }
 
-fn set_nv12(transform: &IMFTransform) -> Result<((u32, u32), usize)> {
+/// Takes the transform's NV12 output, or P010 for HDR10.
+fn set_output(transform: &IMFTransform, hdr10: bool) -> Result<((u32, u32), usize)> {
+    let wanted = if hdr10 {
+        MFVideoFormat_P010
+    } else {
+        MFVideoFormat_NV12
+    };
     // SAFETY: Only the worker changes the transform's output type.
     unsafe {
         for index in 0..u32::MAX {
             let ty = transform.GetOutputAvailableType(0, index)?;
-            if ty.GetGUID(&MF_MT_SUBTYPE)? != MFVideoFormat_NV12 {
+            if ty.GetGUID(&MF_MT_SUBTYPE)? != wanted {
                 continue;
             }
             let size = ty.GetUINT64(&MF_MT_FRAME_SIZE)?;
             let (w, h) = ((size >> 32) as u32, size as u32);
             let stride = ty
                 .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                .unwrap_or(w.next_multiple_of(2));
+                .unwrap_or(w.next_multiple_of(2) << u32::from(hdr10));
             transform.SetOutputType(0, &ty, 0)?;
             return Ok(((w, h), stride as usize));
         }
         Err(Error::new(
             MF_E_NO_MORE_TYPES,
-            "H.264 decoder does not offer NV12 output",
+            "The video decoder does not offer the output format",
         ))
     }
 }
@@ -723,9 +763,9 @@ fn enumerate(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackCapability {
     Available,
+    /// No decoder is registered; Windows offers one as this extension.
     ExtensionRequired {
         extension: &'static str,
-        export_codec: Codec,
     },
     DecoderUnavailable,
     ActivationFailed {
@@ -768,14 +808,19 @@ pub fn playback_capability(codec: Codec) -> Result<PlaybackCapability> {
         Codec::Hevc => "HEVC Video Extensions",
         Codec::H264 => return Ok(PlaybackCapability::DecoderUnavailable),
     };
-    Ok(PlaybackCapability::ExtensionRequired {
-        extension,
-        export_codec: Codec::H264,
-    })
+    Ok(PlaybackCapability::ExtensionRequired { extension })
 }
 
-fn software_decoders() -> Result<Vec<IMFActivate>> {
-    enumerate(MFVideoFormat_H264, MFT_ENUM_FLAG_SYNCMFT, None)
+/// The decoders that take a D3D11 device or work in memory. The extensions' transforms may be
+/// asynchronous or registered for use after an unlock, so the search is as wide as
+/// [`playback_capability`]'s; H.264 keeps the search it always had.
+fn software_decoders(codec: Codec) -> Result<Vec<IMFActivate>> {
+    let flags = if codec == Codec::H264 {
+        MFT_ENUM_FLAG_SYNCMFT
+    } else {
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_FIELDOFUSE
+    };
+    enumerate(crate::encoder::subtype(codec), flags, None)
 }
 
 fn hardware_device() -> Result<(IMFDXGIDeviceManager, IMFAttributes)> {
@@ -819,8 +864,10 @@ mod tests {
     #[test]
     fn missing_transform_returns_codec_not_found() {
         let _mf = MediaFoundation::start().unwrap();
-        let input = input_type((160, 90)).unwrap();
-        let error = select(&input, &[], None).err().expect("empty enumeration");
+        let input = input_type((160, 90), MFVideoFormat_H264).unwrap();
+        let error = select(&input, &[], None, false)
+            .err()
+            .expect("empty enumeration");
         assert_eq!(error.code(), MF_E_TOPO_CODEC_NOT_FOUND);
     }
 

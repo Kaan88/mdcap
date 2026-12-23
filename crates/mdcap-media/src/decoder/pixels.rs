@@ -46,6 +46,8 @@ pub struct Converter {
 pub enum PictureError {
     MediaFoundation(Error),
     InvalidRaster,
+    /// A ten-bit picture the decoder did not leave on the GPU.
+    HdrInMemory,
     Cancelled,
 }
 
@@ -58,9 +60,10 @@ impl From<Error> for PictureError {
 impl Converter {
     /// Converts one decoded picture to opaque BGRA of `size` pixels, the preview size
     /// fitted into the clean aperture. A decoder surface goes through the video
-    /// processor (see [`gpu`]); NV12 in memory is converted here. Recorder H.264 is
+    /// processor (see [`gpu`]); NV12 in memory is converted here. The recorder's SDR is
     /// BT.709 limited range with chroma location 0 (left, vertically centred), including
-    /// older recordings without container colour metadata.
+    /// older recordings without container colour metadata. HDR10 is converted by the video
+    /// processor alone.
     pub fn picture(
         &mut self,
         frame: &Decoded,
@@ -82,8 +85,11 @@ impl Converter {
                 sample.ConvertToContiguousBuffer()?
             };
             if let Ok(surface) = buffer.cast::<IMFDXGIBuffer>() {
-                self.video_processor(&surface, crop, size, bgra)?;
+                self.video_processor(&surface, crop, size, frame.hdr10, bgra)?;
                 return Ok(PicturePath::VideoProcessor);
+            }
+            if frame.hdr10 {
+                return Err(PictureError::HdrInMemory);
             }
             let raster = frame.raster;
             self.plan.prepare(crop, raster, size)?;
@@ -151,6 +157,7 @@ impl Converter {
         surface: &IMFDXGIBuffer,
         crop: Crop,
         size: (u32, u32),
+        hdr10: bool,
         bgra: &mut Vec<u8>,
     ) -> std::result::Result<(), PictureError> {
         // SAFETY: The sample keeps the surface alive. The decoder made it on the device
@@ -169,9 +176,9 @@ impl Converter {
             if !self
                 .gpu
                 .as_ref()
-                .is_some_and(|gpu| gpu.matches(&device, geometry))
+                .is_some_and(|gpu| gpu.matches(&device, geometry, hdr10))
             {
-                self.gpu = Some(gpu::Gpu::new(device, geometry)?);
+                self.gpu = Some(gpu::Gpu::new(device, geometry, hdr10)?);
             }
             self.gpu.as_ref().expect("created or found above").convert(
                 &resource,

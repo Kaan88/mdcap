@@ -6,7 +6,8 @@ use windows::Win32::{
         Direct3D11::*,
         Dxgi::Common::{
             DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+            DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
         },
     },
 };
@@ -18,6 +19,7 @@ pub(super) struct Gpu {
     video_device: ID3D11VideoDevice,
     video: ID3D11VideoContext1,
     geometry: Geometry,
+    hdr10: bool,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     output: ID3D11Texture2D,
@@ -26,11 +28,11 @@ pub(super) struct Gpu {
 }
 
 impl Gpu {
-    pub(super) fn matches(&self, device: &ID3D11Device, geometry: Geometry) -> bool {
-        &self.device == device && self.geometry == geometry
+    pub(super) fn matches(&self, device: &ID3D11Device, geometry: Geometry, hdr10: bool) -> bool {
+        &self.device == device && self.geometry == geometry && self.hdr10 == hdr10
     }
 
-    pub(super) fn new(device: ID3D11Device, geometry: Geometry) -> Result<Self> {
+    pub(super) fn new(device: ID3D11Device, geometry: Geometry, hdr10: bool) -> Result<Self> {
         // SAFETY: The device and immediate context own all views, state and textures.
         unsafe {
             let context = device.GetImmediateContext()?;
@@ -47,6 +49,29 @@ impl Gpu {
                     ..Default::default()
                 },
             )?;
+            let input = if hdr10 {
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
+            } else {
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+            };
+            // Not every driver converts PQ to an SDR picture, and one that does not may show
+            // the wrong colours without an error, so it is asked first.
+            if hdr10
+                && !enumerator
+                    .cast::<ID3D11VideoProcessorEnumerator1>()?
+                    .CheckVideoProcessorFormatConversion(
+                        DXGI_FORMAT_P010,
+                        input,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                    )?
+                    .as_bool()
+            {
+                return Err(Error::new(
+                    E_FAIL,
+                    "This display adapter cannot show an HDR recording in the preview",
+                ));
+            }
             let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
             let mut desc = D3D11_TEXTURE2D_DESC {
                 Width: geometry.size.0,
@@ -102,11 +127,7 @@ impl Gpu {
                 0,
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             );
-            video.VideoProcessorSetStreamColorSpace1(
-                &processor,
-                0,
-                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-            );
+            video.VideoProcessorSetStreamColorSpace1(&processor, 0, input);
             video.VideoProcessorSetOutputColorSpace1(
                 &processor,
                 DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -120,6 +141,7 @@ impl Gpu {
                 video_device,
                 video,
                 geometry,
+                hdr10,
                 enumerator,
                 processor,
                 output,

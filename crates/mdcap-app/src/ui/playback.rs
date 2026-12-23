@@ -4,10 +4,13 @@
 use mdcap_media::decoder::PicturePath;
 use mdcap_media::decoder::{
     Backend, Converter, Crop, DecodeError, Decoded, Decoder, Factory, Packet, PictureError,
+    PlaybackCapability, Stream, playback_capability,
 };
+use mdcap_model::recording::Codec;
 use mdcap_mux::{
-    avc::DecoderConfig,
     entry::visual_aperture,
+    feed::SampleFeed,
+    fragment::Codec as MuxCodec,
     movie::{Movie, Sample, Track, to_100ns},
     reader::read_sample,
 };
@@ -533,7 +536,7 @@ struct Index<'a> {
     track: &'a Track,
     // One entry per clean point, sharing the sample table with the editor.
     keys: CleanPoints,
-    config: DecoderConfig,
+    feed: SampleFeed,
     raster: (u32, u32),
     crop: Crop,
 }
@@ -544,12 +547,12 @@ impl<'a> Index<'a> {
         keys: Option<CleanPoints>,
         current: impl Fn() -> bool,
     ) -> Result<Self, Failure> {
-        if !matches!(track.entry.get(4..8), Some(b"avc1" | b"avc3")) {
+        if SampleFeed::codec_of(&track.entry).is_none() {
             return Err(Failure::DecoderMissing(
                 "This recording's video codec is unavailable in the preview.".into(),
             ));
         }
-        let config = DecoderConfig::from_entry(&track.entry).map_err(Failure::playback)?;
+        let feed = SampleFeed::from_entry(&track.entry).map_err(Failure::playback)?;
         let (raster, aperture) = visual_aperture(&track.entry).map_err(Failure::playback)?;
         let crop = Crop {
             x: aperture.x,
@@ -566,10 +569,21 @@ impl<'a> Index<'a> {
         Ok(Self {
             track,
             keys,
-            config,
+            feed,
             raster,
             crop,
         })
+    }
+
+    fn stream(&self) -> Stream {
+        Stream {
+            codec: match self.feed.codec() {
+                MuxCodec::H264 => Codec::H264,
+                MuxCodec::Hevc => Codec::Hevc,
+                MuxCodec::Av1 => Codec::Av1,
+            },
+            hdr10: self.feed.ten_bit(),
+        }
     }
 
     fn clean_point(&self, target: i64) -> usize {
@@ -604,19 +618,16 @@ impl<'a> Index<'a> {
         if bytes.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Empty H.264 access unit",
+                "Empty video access unit",
             ));
         }
-        let mut annex_b = Vec::with_capacity(bytes.len() + self.config.parameter_sets.len());
-        if first {
-            annex_b.extend_from_slice(&self.config.parameter_sets);
-        }
-        self.config
-            .append_sample(&bytes, &mut annex_b)
+        let mut data = Vec::with_capacity(bytes.len() + 256);
+        self.feed
+            .append_sample(&bytes, first, &mut data)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let ts = self.track.timescale;
         Ok(Some(Packet {
-            annex_b,
+            data,
             pts: pts(sample, ts),
             dts: to_100ns(sample.time, ts),
             duration: to_100ns(u64::from(sample.duration), ts),
@@ -683,6 +694,32 @@ fn decode_with_recovery<T>(
                 next = clean;
             }
         }
+    }
+}
+
+/// Why a clip cannot be shown, naming the Windows extension that is missing when one is.
+fn missing_decoder(stream: Stream, error: &windows::core::Error) -> String {
+    if stream.codec == Codec::H264 {
+        return error.to_string();
+    }
+    missing_decoder_text(stream, playback_capability(stream.codec).ok(), error)
+}
+
+fn missing_decoder_text(
+    stream: Stream,
+    capability: Option<PlaybackCapability>,
+    error: &windows::core::Error,
+) -> String {
+    let codec = stream.codec.name();
+    match capability {
+        Some(PlaybackCapability::ExtensionRequired { extension }) => format!(
+            "Playing this {codec} recording needs the {extension} from the Microsoft Store. \
+             The recording is saved and complete."
+        ),
+        Some(PlaybackCapability::ActivationFailed { code }) => {
+            format!("The {codec} decoder could not start (0x{:08X}).", code.0)
+        }
+        _ => format!("The {codec} decoder could not open this recording: {error}"),
     }
 }
 
@@ -878,15 +915,17 @@ impl<'a> Preview<'a> {
     fn open_run(&mut self, cursor: usize) -> Result<(), Failure> {
         if self.factory.is_none() {
             crate::mf::require().map_err(|detail| Failure::DecoderMissing(detail.into()))?;
-            self.factory =
-                Some(Factory::new().map_err(|e| Failure::DecoderMissing(e.to_string()))?);
+            self.factory = Some(
+                Factory::new(self.index.stream())
+                    .map_err(|e| Failure::DecoderMissing(e.to_string()))?,
+            );
         }
         let decoder = self
             .factory
             .as_ref()
             .expect("initialized Media Foundation")
             .open(self.index.raster, self.backend)
-            .map_err(|e| Failure::DecoderMissing(e.to_string()))?;
+            .map_err(|e| Failure::DecoderMissing(missing_decoder(self.index.stream(), &e)))?;
         self.run = Some(Run {
             decoder,
             cursor,
@@ -1039,6 +1078,12 @@ impl<'a> Preview<'a> {
             Err(PictureError::MediaFoundation(error)) if current() => {
                 let _ = self.recycle.try_send(pixels);
                 return Err(Failure::transform(error));
+            }
+            Err(PictureError::HdrInMemory) if current() => {
+                let _ = self.recycle.try_send(pixels);
+                return Err(Failure::playback(
+                    "This decoder does not decode HDR recordings on the display adapter",
+                ));
             }
             Err(PictureError::InvalidRaster) if current() => {
                 let _ = self.recycle.try_send(pixels);
@@ -1315,6 +1360,39 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_extension_is_named_and_other_failures_say_what_failed() {
+        let error = windows::core::Error::from_hresult(windows::core::HRESULT(0x80004005u32 as _));
+        for (codec, name) in [
+            (Codec::Av1, "AV1 Video Extension"),
+            (Codec::Hevc, "HEVC Video Extensions"),
+        ] {
+            let stream = Stream { codec, hdr10: true };
+            let text = |capability| missing_decoder_text(stream, capability, &error);
+            let missing = text(Some(PlaybackCapability::ExtensionRequired {
+                extension: name,
+            }));
+            assert!(missing.contains(name) && missing.contains(codec.name()));
+            let failed = text(Some(PlaybackCapability::ActivationFailed {
+                code: error.code(),
+            }));
+            assert!(failed.contains("0x80004005"), "{failed}");
+            // An installed decoder that refuses this stream is not a missing extension.
+            for capability in [Some(PlaybackCapability::Available), None] {
+                let refused = text(capability);
+                assert!(refused.contains(codec.name()) && !refused.contains("Store"));
+            }
+        }
+        // What this machine answers for a codec is one of those, whatever is installed.
+        let _ = missing_decoder(
+            Stream {
+                codec: Codec::Av1,
+                hdr10: false,
+            },
+            &error,
+        );
+    }
+
+    #[test]
     fn unsupported_codec_reports_decoder_missing_without_opening_the_file() {
         let (deliver, replies) = mpsc::channel();
         let movie = Movie {
@@ -1324,7 +1402,7 @@ mod tests {
                 timescale: 1,
                 width: 1280,
                 height: 720,
-                entry: b"\0\0\0\x08hvc1".to_vec(),
+                entry: b"\0\0\0\x08vp09".to_vec(),
                 samples: Vec::new(),
             }],
         };
