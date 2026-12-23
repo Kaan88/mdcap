@@ -19,3 +19,7 @@
 "crates/mdcap-app/tests/capture_modes.rs","mdcap-app","--test capture_modes","a_preset_is_placed_by_its_digit_and_a_click","1","","0","",""
 "crates/mdcap-app/tests/capture_modes.rs","mdcap-app","--test capture_modes","a_freeform_outline_cuts_the_picture_and_the_file","1","","0","",""
 "crates/mdcap-app/tests/capture_modes.rs","mdcap-app","--test capture_modes","the_pointer_is_left_out_until_p_shows_it","1","","0","",""
+"crates/mdcap-app/tests/recognise.rs","mdcap-app","--test recognise","live_windows_reads_interface_text_and_finds_what_is_sensitive","1","","0","",""
+"crates/mdcap-app/tests/recognise.rs","mdcap-app","--test recognise","live_windows_reads_a_selection_one_text_line_high","1","","0","",""
+"crates/mdcap-recognize/src/winrt.rs","mdcap-recognize","--lib","winrt::tests::windows_ocr_installed_english_renders_and_reads_words","1","","0","",""
+"crates/mdcap-app/src/shot/recognise_tests.rs","mdcap-app","--bin mdcap-app","shot::annotate::recognise::tests::live_overlay_reads_copies_and_redacts_without_taking_focus","1","","0","",""

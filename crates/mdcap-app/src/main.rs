@@ -16,6 +16,9 @@ mod folder_copy;
 #[cfg(windows)]
 mod mf;
 #[cfg(windows)]
+#[allow(unsafe_code)] // The shell call that opens a link.
+mod recognise;
+#[cfg(windows)]
 mod record;
 #[cfg(windows)]
 mod recovery;
@@ -78,18 +81,27 @@ fn main() {
             mdcap_proto::exit::BAD_ARGUMENTS
         }
         #[cfg(windows)]
-        Some(mdcap_proto::args::CODEC)
-            if args.next().as_deref() == Some(std::ffi::OsStr::new("--worker"))
-                && args.next().is_none() =>
-        {
-            mdcap_codec::run_worker()
-        }
+        Some(mdcap_proto::args::CODEC) => codec_role(args),
         _ => {
             eprintln!("usage: mdcap-app shot | record | ui --open ID");
             mdcap_proto::exit::BAD_ARGUMENTS
         }
     };
     std::process::exit(status);
+}
+
+/// The helper's worker modes: one encode or one reading, asked for on the inherited pipes.
+#[cfg(windows)]
+fn codec_role(mut args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
+    let mode = args.next();
+    match mode.as_deref().and_then(|mode| mode.to_str()) {
+        Some("--worker") if args.next().is_none() => mdcap_codec::run_worker(),
+        Some(recognise::MODE) if args.next().is_none() => recognise::run_worker(),
+        _ => {
+            eprintln!("usage: mdcap-app shot | record | ui --open ID");
+            mdcap_proto::exit::BAD_ARGUMENTS
+        }
+    }
 }
 
 /// The `pin` role is not part of this version: nothing starts it (no capture ends as pinned), and

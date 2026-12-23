@@ -113,6 +113,58 @@ fn cancellation_stops_a_blocked_worker_and_does_not_retry() {
     assert_eq!(starts.get(), 1);
 }
 
+/// What another worker mode gets: its own words both ways, one restart after a crash, and none
+/// after its deadline.
+#[test]
+fn an_errand_restarts_a_crashed_worker_once_and_checks_its_reply() {
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let shell = system.join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let run = |script: &str, wall: u64, want: &[u8]| {
+        let asked = Cell::new(0);
+        let result = Errand {
+            helper: &shell,
+            args: &[
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ],
+            input: &[7; 100],
+            wall: Duration::from_secs(wall),
+            cpu: Duration::from_secs(30),
+        }
+        .run(
+            &Cancellation::default(),
+            |mut stdin, section| {
+                assert_ne!(section, 0);
+                asked.set(asked.get() + 1);
+                stdin.write_all(&[1; 32])
+            },
+            |reader| {
+                let mut bytes = vec![0; want.len()];
+                reader.read_exact(&mut bytes)?;
+                (bytes == want)
+                    .then_some(bytes)
+                    .ok_or_else(|| io::ErrorKind::InvalidData.into())
+            },
+        );
+        (result, asked.get())
+    };
+    let script = REPLY.replace("{REPLY}", "10, 20, 30");
+    let (result, asked) = run(&script, 20, &[10, 20, 30]);
+    assert_eq!((result.unwrap(), asked), (vec![10, 20, 30], 1));
+    // Extra bytes and refused bytes count as a broken worker: a second one, then an error.
+    for want in [&[10, 20][..], &[10, 20, 31]] {
+        let (result, asked) = run(&script, 20, want);
+        assert!(matches!(result, Err(Error::Helper(_))), "{result:?}");
+        assert_eq!(asked, 2);
+    }
+    let (result, asked) = run(HANG, 1, &[1]);
+    assert!(matches!(result, Err(Error::TimedOut)), "{result:?}");
+    assert_eq!(asked, 1);
+}
+
 fn reply_script(payload: &[u8]) -> String {
     let mut frame = Vec::new();
     codec::write_reply(&mut frame, Ok(payload)).unwrap();

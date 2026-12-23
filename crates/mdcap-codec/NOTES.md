@@ -44,6 +44,10 @@ broken pipe or malformed reply permits one fresh process within the same deadlin
 failure returns directly. The boundary provides crash and resource isolation for user captures.
 The worker runs with the calling user's access to files, environment and network.
 
+`Errand` runs another worker mode of `mdcap-app` under the same job, pipes, section and
+restart rule. Text recognition (`--recognise`) uses it with its own request and reply, which are in
+`mdcap-recognize`'s `wire` module. The encoders' protocol does not know about it.
+
 Animated WebP takes decoded frames with ascending presentation timestamps on a millisecond
 timeline. At each cadence tick, it uses the last frame at or before that tick. Adjacent ticks
 using the same frame share a duration. A final delay of 1–10 ms extends the preceding frame so the

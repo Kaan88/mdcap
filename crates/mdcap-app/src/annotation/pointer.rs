@@ -36,6 +36,12 @@ impl Session {
         self.pointer_waits || self.document.objects.iter().any(is_pointer)
     }
 
+    /// Whether the user has changed nothing: no mark, and no step to undo or do again. The
+    /// pointer that was laid into the picture is not a change.
+    pub(crate) fn untouched(&self) -> bool {
+        !marked(&self.document) && self.undo.is_empty() && self.redo.is_empty()
+    }
+
     /// Takes the pointer away, or puts `captured` back where it was. One step to undo.
     pub(crate) fn toggle_pointer(&mut self, captured: impl FnOnce() -> Result<Object, String>) {
         self.cancel();

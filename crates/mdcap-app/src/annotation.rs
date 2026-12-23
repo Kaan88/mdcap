@@ -279,6 +279,10 @@ pub(crate) enum Command {
     /// Shows or hides the mouse pointer. Whoever has its picture does it, with
     /// [`Session::toggle_pointer`].
     Pointer,
+    /// Read the text of the picture as it is shown, or leave that mode again.
+    Recognise,
+    /// An item of the text mode's options row.
+    Text(crate::recognise::TextCommand),
 }
 
 const TOOLS: [(Tool, &str); 16] = [
@@ -339,6 +343,8 @@ pub(crate) struct Session {
     pub picture: Option<[f32; 2]>,
     /// The overlay shows the pointer over a selection that annotation has not frozen yet.
     pub pointer_waits: bool,
+    /// The host's text mode is on: its item is lit in place of the tool's.
+    pub reading: bool,
     styles: [Style; TOOLS.len()],
     selected: Option<usize>,
     undo: Vec<Document>,
@@ -392,6 +398,7 @@ impl Session {
             use_sample: false,
             picture: None,
             pointer_waits: false,
+            reading: false,
             styles,
             selected: None,
             undo: Vec::new(),
@@ -542,9 +549,40 @@ impl Session {
                     self.selected = Some(next);
                 }
             }
-            Command::File | Command::Drag | Command::Pointer => {}
+            Command::File
+            | Command::Drag
+            | Command::Pointer
+            | Command::Recognise
+            | Command::Text(_) => {}
         }
         self.record(old);
+    }
+
+    /// Nothing selected and no stroke under way: what the picture shows is what is drawn.
+    pub(crate) fn rest(&mut self) {
+        self.cancel();
+        self.selected = None;
+    }
+
+    /// Puts a solid redaction over each box, all in one undo step. Answers whether every one
+    /// was added; when not, none was. Each is an ordinary object from then on.
+    pub(crate) fn redact_all(&mut self, boxes: &[(Point, Point)]) -> bool {
+        self.rest();
+        let old = self.document.clone();
+        let count = old.objects.len() + boxes.len();
+        self.document
+            .objects
+            .extend(boxes.iter().map(|&(from, to)| Object {
+                colour: COLOURS[5],
+                shape: Geometry::Redact {
+                    from,
+                    to,
+                    block: BLOCKS[1],
+                    style: Redaction::ALL[0],
+                },
+            }));
+        self.record(old);
+        !boxes.is_empty() && self.document.objects.len() == count
     }
 
     fn record(&mut self, previous: Document) {
@@ -901,12 +939,16 @@ impl Session {
             } else {
                 tip
             };
-            Item::icon(Command::Tool(tool), icon, tip).on(self.tool == tool)
+            Item::icon(Command::Tool(tool), icon, tip).on(self.tool == tool && !self.reading)
         };
         let mut first = vec![item(Tool::Select)];
         if editor {
             first.extend([item(Tool::Crop), item(Tool::Eyedropper)]);
         }
+        first.push(
+            Item::icon(Command::Recognise, icons::RECOGNISE, "Select text · Ctrl+T")
+                .on(self.reading),
+        );
         vec![
             Group::new(first),
             Group::new(

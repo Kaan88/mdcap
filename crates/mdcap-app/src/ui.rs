@@ -8,6 +8,8 @@ mod export;
 mod library;
 #[path = "ui/playback.rs"]
 mod playback;
+#[path = "ui/recognise.rs"]
+mod recognise;
 #[path = "ui/reuse.rs"]
 #[allow(unsafe_code)]
 mod reuse;
@@ -157,6 +159,7 @@ fn finish_sound_shutdown() {
 #[allow(unsafe_code)]
 pub fn exit(status: i32) -> ! {
     finish_sound_shutdown();
+    crate::recognise::finish_opening();
     if editor_workers_running() {
         use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
         // SAFETY: This is our own process, after the window loop has exited and
@@ -260,6 +263,10 @@ enum Msg {
         result: Result<String, String>,
         stale: bool,
     },
+    /// The text mode's worker has an answer for it.
+    TextRead,
+    /// What came of copying text or opening a link.
+    TextNote(String),
     Loaded(Box<Loaded>),
     Preview(Reply),
     Thumb(Reply),
@@ -3006,6 +3013,12 @@ impl Shell {
         {
             return false;
         }
+        if self.text_input(cx, event) {
+            return true;
+        }
+        let State::Screenshot(viewer) = &mut self.state else {
+            return false;
+        };
         let (w, h) = cx.size();
         let canvas = library::Viewer::canvas(w, h);
         let tolerance = viewer.tolerance(canvas);
@@ -3481,6 +3494,18 @@ impl App for Shell {
                 self.reconcile_screenshot(cx);
                 return;
             }
+            Msg::TextRead => {
+                self.text_read();
+                cx.request_redraw_all();
+                return;
+            }
+            Msg::TextNote(note) => {
+                if let State::Screenshot(viewer) = &mut self.state {
+                    viewer.note = note;
+                }
+                cx.request_redraw_all();
+                return;
+            }
             Msg::Item(..) => return,
             Msg::Loaded(loaded) if matches!(self.state, State::Loading { .. }) => {
                 if let Some(id) = self.id.filter(|_| self.superseded(loaded.entry.as_ref())) {
@@ -3841,6 +3866,7 @@ impl App for Shell {
                     .map(|o| o.key)
             });
             viewer.draw(p, &pal, w, h, lit);
+            viewer.draw_text_card(p, &pal, library::Viewer::canvas(w, h), self.pointer);
             if let Some(tip) = self.tip.shown() {
                 mdshared_ui::overlay::Bubble::tip(p, &tip.text, tip.anchor, w, h).draw(p, &pal);
             }

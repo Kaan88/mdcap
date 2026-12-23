@@ -68,6 +68,8 @@ keys), and it is listed here under Keys.
 
 ## Text recognition
 
+Built on 2026-12-23 for the overlay and the editor.
+
 - [x] Copy text
 - [x] QR codes and barcodes
 - [x] Find sensitive text and redact it in one click

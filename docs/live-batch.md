@@ -800,6 +800,32 @@ an unscaled one.
   picture. In the editor `P` hides and shows it, and it can be
   dragged and deleted.
 
+### Text recognition hand checks
+
+CI reads drawn text and a code through the helper process on Windows Server with an English
+recognition language, runs the overlay's side of the mode on the runner's desktop with a page of
+its own, and tests the editor's side without a screen. Real hotkeys, the clipboard, opening a
+link, other languages, HDR and real pages have not been tried, and nobody has used it by hand.
+
+- [ ] **Overlay, copy.** Select a part of a web page, press `Ctrl+T`, drag over two lines and press
+  `Ctrl+C`; paste into Notepad. Then `Ctrl+A`, `Ctrl+C`. The program underneath stays the active
+  window all the time.
+- [ ] **Overlay, leave.** `Esc` leaves the text and the selection can be changed again; `Esc` again
+  works as before. `Ctrl+C` with no text shown copies the picture.
+- [ ] **Turkish text.** With a Turkish recognition language installed, ı, ş, ğ and İ are read. With
+  two languages installed the options row offers both.
+- [ ] **Code.** Outline and card of a QR code on a web page. The first click opens nothing; Open
+  link opens the browser and the overlay closes.
+- [ ] **Redact all.** On a page with an e-mail address and a card number: the boxes cover the whole
+  words, one undo takes them back, and the pasted picture shows nothing of them.
+- [ ] **Broken over lines.** In a narrow terminal, a long token that goes over two or three lines:
+  every line of it is framed, and the prompt under it is not.
+- [ ] **One line.** A selection drawn tightly round one line of text is read, and its boxes are on
+  the words.
+- [ ] **Editor.** The same on a stored capture, cropped and zoomed. After a restart the redactions
+  are still there and can be moved.
+- [ ] **HDR display.** `Ctrl+T` on an HDR window reads the picture that is shown.
+
 ### Element detection hand checks
 
 Element detection (outlines for controls inside a window) was merged from

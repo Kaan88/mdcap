@@ -21,8 +21,10 @@ user can reach fails or says "Not built yet":
   presets in Settings. A delay outside 1 to 600 seconds is refused like any bad row.
 - Screenshot overlay: with a selection, the tool keys work (V, A, Shift+A, R, E, D, H, T,
   Shift+X, N, B, G, M, U), and so do Delete, Ctrl+D, Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z. The keys
-  of what is not built (I, K, Ctrl+Shift+S, Ctrl+P, Ctrl+T, Ctrl+A, Shift+F, Shift+I) are
-  still swallowed and do nothing. In the recording picker, S, P, R, T, V and H are the
+  of what is not built (I, K, Ctrl+Shift+S, Ctrl+P, Shift+F, Shift+I) are
+  still swallowed and do nothing. Ctrl+T reads the text of the selection; while text is shown,
+  Ctrl+A and Ctrl+C mean the text, and otherwise Ctrl+A does nothing and Ctrl+C copies the
+  picture. In the recording picker, S, P, R, T, V and H are the
   sound, pointer, rate, countdown, codec and Keep HDR keys. Typing a size still works; a first
   `x` is ignored, so Redact is Shift+X on the overlay (the editor takes X too).
 - Recording offers H.264 (the default), HEVC and AV1, and Keep HDR with the last two, in the
@@ -51,7 +53,10 @@ the toolbar with icon buttons for copy, save and close, `Shift+Esc` discard, las
 journal, the clipboard, the folder copy, the notice), with the durability order, the GPU step
 and the picture rebuild described below. Delayed capture, size and aspect presets, freeform and
 the pointer layer came after 0.5.0. Later milestones cover scrolling, "window alone", additional
-Save As formats, pins, and text recognition.
+Save As formats and pins.
+Text recognition is built (2026-12-23): the text mode of the overlay and the editor reads with
+Windows' engine in the helper process, see
+[Text, codes and sensitive text](#text-codes-and-sensitive-text).
 Tray **Record** and the configured recording hotkeys open the standby recording picker for
 region, window and display targets. Stop from the controls, tray or recording key publishes to
 the per-user library. Completion copies the clip to Videos and opens it in the trim editor.
@@ -528,8 +533,8 @@ panel is narrower than the screen allows, captions and button labels go first, t
 and gaps get smaller, then the last
 groups of the left side (on the tools row the marking and drawing tools, before Undo and Redo),
 never the delivery buttons. A press anywhere on the panel that is not on an item, a greyed one
-included, does nothing: it never reaches the selection or the picture underneath. Today Pin, Recognise text and Save as are not built,
-so they are not on the bar.
+included, does nothing: it never reaches the selection or the picture underneath. Today Pin and Save as are not built,
+so they are not on the bar. Select text (`Ctrl+T`) is an icon beside Select.
 
 - `Enter`, `Ctrl+C` or **Copy**: the finished picture goes to the clipboard and the overlay
   closes. A small pill near the pointer confirms ("Copied 812 x 460") and fades.
@@ -608,8 +613,9 @@ the panel; selecting one shows its options so they can be changed afterwards. A 
 of the preview grows to cover any redaction or magnifier it touches, and every mask is drawn
 over the object's whole ink so a partial repaint matches the full render. Library and app tests
 pass on Windows CI, and the owner used the tools by hand on 2026-12-16: they work. The scripted
-annotation rows in `docs\live-batch.md` have not been run. Still planned: the other tool
-options in the table, step notes, curved arrows, sealed captures and Redact all.
+annotation rows in `docs\live-batch.md` have not been run. Redact all is part of the
+[text mode](#the-text-mode-as-built). Still planned: the other tool
+options in the table, step notes, curved arrows and sealed captures.
 
 | Tool | Key | Options |
 |---|---|---|
@@ -773,6 +779,97 @@ capture is read in the background.
   objects were applied. Show these reasons and offer manual redaction of the affected
   content. OCR text remains available for copying when the alignment work limit is reached.
   Report scan input or match limit errors alongside any successful OCR and code results.
+
+### The text mode as built
+
+Built 2026-12-23. The two sections above are what it does; these are the choices they left open.
+
+- **One reading, one process.** `mdcap-app codec --recognise` is a second worker mode beside the
+  encoders' `--worker`, whose protocol did not change. It has the same boundary (a hidden process
+  in a job, 1 GiB of commit, a processor-time limit, bounded pipes, the pixels in a section it
+  can only read), reads one picture and exits. A native call that never returns costs that
+  process, no text stays in memory after it, and nothing is resident. A process that crashes or
+  answers nonsense is replaced once within the same 25 seconds, then the user is told; one that
+  runs out of time is ended and the user is told. Leaving the mode ends it at once.
+- **The reply is not trusted.** Counts and lengths are bounded before memory is taken, every box
+  must lie in the picture that was sent, every word's range must be whole characters of its line,
+  and nothing may follow the end. Links are not in the reply: the parent inspects each code's
+  text itself.
+- **The mode.** `Ctrl+T` or the **Select text** icon beside Select enters it and leaves it. Read
+  lines are tinted, selected words tinted more, sensitive items framed red, codes outlined green.
+  A press on a word selects it and a drag extends the range. The options row has Copy (the
+  selection, or all text without one), Redact all with the number of items, an item for each code
+  that could not be placed, the other installed languages, and Done. `Esc` closes a code's card,
+  then the mode. Any drawing tool, undo or delete ends the mode and does what it does.
+- **`Ctrl+C` with nothing selected** copies nothing and says how to select: the mode never
+  guesses between the picture and the text. The Copy button in the toolbar and `Enter` still
+  copy the picture.
+- **A code's card** shows the kind, the text, and for a link the whole canonical target, "Goes to"
+  with the host, and a sentence for each flag. **Open link** is offered only when all of the
+  target fits on the card and is plain ASCII, works only 0.7 seconds after the card appeared (so
+  the second half of a double-click does nothing), and passes the target through link inspection
+  again on its way to the shell. A long host goes on as many rows as it needs, filled from its
+  end and broken at dots, because the end says whose it is. A target too long for the card can
+  only be copied, and there the start of the host is what gives way. On the
+  overlay the shell gets the link while the overlay stays; it closes, as `Esc` would, once the
+  shell has taken it, and stays with the reason when it has not.
+- **Redact all** adds solid black redactions with 2 pixels of room round each word box, on top of
+  the other objects, in one undo step. With nothing left over, Select becomes the tool. With
+  something left over the note says what, first, because a long note is cut at its end, and Redact
+  becomes the tool. The lines that hold what is left (a match with no certain place, a line that
+  could not be checked) keep their amber boxes, on screen only, until a redaction holds each of
+  them, the crop changes, the redactions are taken back or the text is read again. The note never
+  says that everything is covered, only what was, and that reading can miss text. Text turned by
+  half a degree or more counts as something left over: its boxes are worked out from the angle,
+  not measured.
+- **Items broken over lines.** Each line is checked by itself, then joined with the next line of
+  its column (under it, overlapping it, of a like height and within about a line and a half), and
+  on through lines that are one unbroken run or groups of figures. A match over the break is
+  covered on every line it is on. Keys of a fixed length, IBANs, card numbers and tokens with a readable header prove
+  themselves; a token's signature is whole when it has its algorithm's length. A random string
+  has to fill its line to the edge, and its remainder has to look like more of it (a figure, a
+  capital inside, or 20 characters). If the remainder is a whole line that could be a word, that
+  line is a gap. Columns of names or figures of one length are not joined. Not found: a first
+  name broken inside before the rest of an e-mail address, which looks like a word above an
+  address, and the user's own patterns, which are checked line by line.
+- **Addresses and numbers.** E-mail addresses take letters of any alphabet on both sides of the @.
+  Telephone numbers are found from an international prefix, from a label before them (telefon,
+  tel, gsm, cep, phone, mobile, fax, also with "no" or "number"), or from their shape: the ones
+  there were, and Turkey's with the trunk 0 (`0532 123 45 67`, `0 532 123 45 67`, `0532 1234567`,
+  and a mobile number in one piece). The shapes are exact, so dates, prices, version numbers and
+  the figures along an axis stay out.
+- **Editor.** The picture read is the editor's preview, so text under a redaction is not in it. A
+  view-only picture cannot be read: which redactions belong to it may not be known.
+- **Overlay.** `Ctrl+T` freezes the selection as a drawing tool does, from the overlay's record of
+  what each display shows, and a selection on a display whose picture is not known is refused
+  with the reason. Leaving the mode without having drawn anything gives the selection back.
+  Copied text goes through the shot's own worker, after the original is on disk. The mode is not
+  there while the live desktop or a frame frozen from it is shown, as the drawing tools are not.
+- **Large pictures.** Windows reads up to 10,000 pixels a side. A larger one is read from a
+  smaller copy and the boxes are put back; the mode says that small text may be missing, and
+  Redact all counts that as a reason it is not everything.
+- **Small pictures.** A picture under 100 pixels high or wide, as a selection round one line of
+  text is, gets a border up to that size in the colour most of its edge has before Windows reads
+  it, and the boxes are put back. Only the short side gets one.
+- **No copy on the interface's thread.** The picture is shared with the worker, which makes the
+  luminance from it. Drawing on it while the worker still holds it works on a copy.
+- **Language.** Windows' own order for the user's profile decides. Where several recognition
+  languages are installed, the options row offers up to four, and a pick reads again and lasts
+  for that window or overlay. A pick whose reading finds nothing is forgotten, since the mode ends
+  and takes the row to change it with it. There is no setting for it yet.
+- **Not offered:** the user's own patterns for sensitive text. The detector takes them; there is
+  no setting to write them in.
+- **Privacy.** What was read is only in the mode's memory and, when copied, on the clipboard. It is
+  in no log, journal, `meta.txt` or crash report, and no message quotes it. A redaction object
+  says where, not what.
+
+New in the shipped graph, all through `mdcap-recognize`: `rxing` 0.9.4 without its default
+features (all symbologies, the multi-code readers and `encoding_rs` for codes that name an
+encoding; no image formats, no encoders, no client parsers), `url`, `idna`, `percent-encoding` and
+`unicode-security` for links, and `regex`, `base64` and `serde_json` for sensitive text. Writing a
+decoder for twenty symbologies or a URL parser by hand is not a bounded job. Together they add
+4.22 MB to `mdcap-app.exe` and nothing to `mdcap.exe`, and both pass the release import check
+with its list unchanged.
 
 ## Pins
 
@@ -1685,7 +1782,7 @@ about 2.5 MiB private with the icon registered, and 0 ms of processor time over 
 | `mdcap-app shot` | For one capture, then exits | The screen copy, the overlay, annotating in place, copy and save, the GPU step and the rebuild |
 | `mdcap-app ui` | Only while the main window is open | The main window: library, editor, trim, settings |
 | `mdcap-app record` | For one recording | Capture session, encoder, sound, muxer. Separate so that the interface dying cannot end a recording, and a driver fault in the encoder cannot take the resident program with it |
-| `mdcap-app codec` | On demand, exits after each job | WebP, lossy AVIF and JPEG XL encoders, animated WebP, later a recognition model |
+| `mdcap-app codec` | On demand, exits after each job | WebP, lossy AVIF and JPEG XL encoders, animated WebP (`--worker`); text, codes and sensitive text of one picture (`--recognise`), later a recognition model |
 
 Codec jobs process the user's captures. The helper boundary provides crash and resource isolation.
 The helper runs with the calling user's access to files, environment and network. PNG and JPEG
@@ -2114,7 +2211,7 @@ GPU is not needed.
 | Idle: memory | under 10 MB private memory; no GPU device, no window bitmap, no fonts held | about 2.5 MiB resident with icon, about 1.5 MiB standby child without a GPU device (S1). With the held device and duplication (owner's decision of 2026-12-05) the standby child is 52.4 to 54.3 MiB private; with the standby-start copy 91.2 to 93.3 MiB private (about 95 MiB with the resident) and about +79 MiB local graphics memory per 3440 x 1440 HDR output (release, one output, 170 standbys). The copy's cost awaits the owner's acceptance |
 | Recording at 3440 x 1440, 143 frames a second | no dropped frames; under 5 % of one core outside the encoder | one minute: AV1 and H.264 no drops, HEVC 360 dropped; 5.44 % and 5.47 % (S4); ten minutes not measured |
 | Start at sign-in to hotkeys live | under 300 ms | not measured |
-| Executables | under 6 MB together without the helper's encoders | 24.48 MB together with the encoders: `mdcap.exe` 1.20 MB, `mdcap-app.exe` 23.28 MB (release, CI budgets job, 2026-12-16). The size without the encoders not measured |
+| Executables | under 6 MB together without the helper's encoders | 31.40 MB together with the encoders and text recognition: `mdcap.exe` 1.70 MB, `mdcap-app.exe` 29.70 MB (release, CI budgets job, 2026-12-23). Text recognition is 4.22 MB of it: `mdcap-app.exe` was 25.49 MB on the commit before (24.48 MB together on 2026-12-16). The size without the encoders not measured |
 
 Held-GPU durability experiment (10 December 2026, owner PC, HDR, debug build, scripted real
 standby captures). A fullscreen fixture was attempted, but later verification showed that it

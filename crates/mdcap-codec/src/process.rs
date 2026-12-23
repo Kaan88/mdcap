@@ -240,29 +240,58 @@ fn exchange(
 }
 
 fn attempt(
-    mut request: Request,
+    request: Request,
     section: &Section,
     budget: &Budget<'_>,
     command: Command,
 ) -> Result<Vec<u8>, Error> {
-    let job = job(request.codec)?;
-    let (process, stdin, stdout) = launch(&command, &job)?;
+    let bytes = converse(
+        &command,
+        job(request.codec)?,
+        section,
+        budget,
+        |stdin, handle| {
+            Request {
+                section: handle,
+                ..request
+            }
+            .write(stdin)
+        },
+        |reader| codec::read_reply(reader, request.max_output),
+    )?
+    .map_err(Error::from)?;
+    super::validate_output::check(request, &bytes).map_err(Error::Helper)?;
     budget.check()?;
-    request.section = section.duplicate_into(process.0)?;
-    // The single 32-byte header fits into an empty pipe. The write owns and closes stdin.
-    request.write(stdin).map_err(Error::Helper)?;
+    Ok(bytes)
+}
+
+/// Starts one worker in its job, gives it the section and the request, reads its whole reply
+/// and waits for it to end well.
+fn converse<T>(
+    command: &Command,
+    job: Handle,
+    section: &Section,
+    budget: &Budget<'_>,
+    ask: impl FnOnce(File, u64) -> io::Result<()>,
+    read: impl FnOnce(&mut dyn Read) -> io::Result<T>,
+) -> Result<T, Error> {
+    let (process, stdin, stdout) = launch(command, &job)?;
+    budget.check()?;
+    let handle = section.duplicate_into(process.0)?;
+    // The request is far smaller than an empty pipe. The write owns and closes stdin.
+    ask(stdin, handle).map_err(Error::Helper)?;
     let mut reader = ReplyPipe {
         pipe: &stdout,
         producer: process.0,
         budget,
     };
-    let reply = reader.receive(request.max_output);
+    let reply = reader.receive_with(read);
     // The nonblocking reader may have returned because the shared budget expired.
     budget.check()?;
     if let Err(error) = &reply
         && error.kind() != io::ErrorKind::UnexpectedEof
     {
-        return Err(Error::Helper(reply.unwrap_err()));
+        return Err(Error::Helper(reply.err().unwrap()));
     }
     loop {
         budget.check()?;
@@ -278,13 +307,72 @@ fn attempt(
     unsafe { GetExitCodeProcess(process.0, &mut code) }.map_err(os_error)?;
     if code != 0 {
         return Err(Error::Helper(io::Error::other(format!(
-            "codec process exited with {code:#010x}"
+            "helper process exited with {code:#010x}"
         ))));
     }
-    let bytes = reply.map_err(Error::Helper)?.map_err(Error::from)?;
-    super::validate_output::check(request, &bytes).map_err(Error::Helper)?;
-    budget.check()?;
-    Ok(bytes)
+    reply.map_err(Error::Helper)
+}
+
+/// One request to another worker mode of the helper executable, under the same boundary as an
+/// encode: a hidden process in a job with commit, processor-time and process-count limits that
+/// dies with its parent, bounded pipes, and pixels in a section it can only read.
+pub struct Errand<'a> {
+    /// An absolute path to a trusted mdcap-app executable.
+    pub helper: &'a std::path::Path,
+    pub args: &'a [&'a str],
+    /// What the section holds.
+    pub input: &'a [u8],
+    /// The deadline for everything, a second process after a crash included.
+    pub wall: Duration,
+    /// Processor time for one process.
+    pub cpu: Duration,
+}
+
+impl Errand<'_> {
+    /// Runs it. `ask` writes the request, which names the section by the handle it is given;
+    /// `read` reads and checks the reply. A worker that crashes, or whose reply `read`
+    /// refuses, is replaced by a fresh one once. A deadline or a cancellation ends the
+    /// worker and is not tried again.
+    pub fn run<T>(
+        &self,
+        cancellation: &Cancellation,
+        ask: impl Fn(File, u64) -> io::Result<()>,
+        read: impl Fn(&mut dyn Read) -> io::Result<T>,
+    ) -> Result<T, Error> {
+        let budget = Budget::new(cancellation, self.wall);
+        budget.check()?;
+        let mut section = Section::new(self.input.len())?;
+        section.view.bytes_mut().copy_from_slice(self.input);
+        let attempt = || {
+            let mut command = Command::new(self.helper);
+            command.args(self.args);
+            let cpu = i64::try_from(self.cpu.as_nanos() / 100).unwrap_or(i64::MAX);
+            converse(&command, limited_job(cpu)?, &section, &budget, &ask, &read)
+        };
+        match attempt() {
+            Err(Error::Helper(_)) => {
+                budget.check()?;
+                attempt()
+            }
+            result => result,
+        }
+    }
+}
+
+/// The worker's side of an [`Errand`]'s section.
+#[cfg(feature = "worker")]
+pub struct SectionView(View);
+
+#[cfg(feature = "worker")]
+impl SectionView {
+    /// Maps the section a request names, read-only, and closes the handle.
+    pub fn open(handle: u64, len: usize) -> Result<Self, Error> {
+        View::open(handle, len).map(Self)
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        self.0.bytes()
+    }
 }
 
 /// PIPE_NOWAIT guarantees that a read cannot keep us waiting on a stray writer.
@@ -295,12 +383,20 @@ struct ReplyPipe<'a> {
 }
 
 impl ReplyPipe<'_> {
+    #[cfg(test)]
     fn receive(&mut self, max: u32) -> io::Result<Result<Vec<u8>, codec::Failure>> {
-        let reply = codec::read_reply(&mut *self, max)?;
+        self.receive_with(|reader| codec::read_reply(reader, max))
+    }
+
+    fn receive_with<T>(
+        &mut self,
+        read: impl FnOnce(&mut dyn Read) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let reply = read(self)?;
         if self.read(&mut [0; 1])? != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "extra bytes after codec reply",
+                "extra bytes after the helper's reply",
             ));
         }
         Ok(reply)
@@ -533,6 +629,14 @@ fn os_error(error: windows::core::Error) -> Error {
 }
 
 fn job(codec: Codec) -> Result<Handle, Error> {
+    limited_job(if codec == Codec::Avif {
+        AVIF_CPU_100NS
+    } else {
+        PROCESS_CPU_100NS
+    })
+}
+
+fn limited_job(cpu_100ns: i64) -> Result<Handle, Error> {
     // SAFETY: unnamed, noninheritable job and an initialized limits structure.
     unsafe {
         let job = Handle(CreateJobObjectW(None, PCWSTR::null()).map_err(os_error)?);
@@ -542,11 +646,7 @@ fn job(codec: Codec) -> Result<Handle, Error> {
             | JOB_OBJECT_LIMIT_PROCESS_TIME
             | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
         limits.BasicLimitInformation.ActiveProcessLimit = 1;
-        limits.BasicLimitInformation.PerProcessUserTimeLimit = if codec == Codec::Avif {
-            AVIF_CPU_100NS
-        } else {
-            PROCESS_CPU_100NS
-        };
+        limits.BasicLimitInformation.PerProcessUserTimeLimit = cpu_100ns;
         limits.ProcessMemoryLimit = PROCESS_COMMIT_LIMIT;
         SetInformationJobObject(
             job.0,
@@ -633,7 +733,12 @@ impl View {
     #[cfg(feature = "worker")]
     pub(crate) fn from_request(request: Request) -> Result<Self, Error> {
         let len = request.input_len().map_err(|_| Error::InvalidInput)?;
-        let value = usize::try_from(request.section).map_err(|_| Error::InvalidInput)?;
+        Self::open(request.section, len)
+    }
+
+    #[cfg(feature = "worker")]
+    fn open(section: u64, len: usize) -> Result<Self, Error> {
+        let value = usize::try_from(section).map_err(|_| Error::InvalidInput)?;
         // Map before taking ownership so malformed request values referring to
         // other handles cannot cause them to be closed by this operation.
         let handle = std::mem::ManuallyDrop::new(Handle(HANDLE(value as *mut _)));

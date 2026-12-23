@@ -11,6 +11,11 @@ mod annotation;
 mod mf;
 
 #[cfg(windows)]
+#[allow(dead_code, unused_imports, unsafe_code)] // The editor's text mode comes with the editor.
+#[path = "../src/recognise.rs"]
+mod recognise;
+
+#[cfg(windows)]
 #[allow(dead_code, unused_imports)] // Only the live test is used in this binary.
 #[path = "../src/ui.rs"]
 mod ui;
