@@ -826,7 +826,7 @@ Use a named instance with its own library for the cleanup rows.
   ends by itself, the file is whole and a notice says why.
 - [ ] **Preview of AV1, HEVC and HDR10 clips.** Open each in the trim editor: play, seek, step,
   trim and export. The HDR10 clip looks like the content in SDR, or the editor says that this
-  computer cannot show it.
+  display adapter cannot show it, never that a video extension is missing.
 - [ ] **Missing extension.** Without the AV1 (or HEVC) Video Extension the editor names it, and
   trimming and exporting still work.
 - [ ] **Cleanup stays undecided after the upgrade.** With an existing library and settings file,
@@ -834,7 +834,9 @@ Use a named instance with its own library for the cleanup rows.
   Library says "Not decided yet", every capture is still there, and the resident log has no
   `cleanup: started` line.
 - [ ] **Turning cleanup on.** In a disposable library set limits that some captures are over.
-  The page counts them, turning it on asks with the same count, and No changes nothing. After Yes
+  The page counts them, turning it on says "Counting" and then asks with the same count, naming
+  the low disk rule beside a size limit, and No changes nothing. Closing Settings while it still
+  counts asks nothing. After Yes
   and the next screenshots the log shows the passes, and after ten minutes a pass deletes what the
   count named. Turning it off stops that.
 

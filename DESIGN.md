@@ -1039,12 +1039,21 @@ The original recording stays in the library; an export is a new file.
   or input channel that was lost, a crash and a recovery write no such line and the capture
   lives as long as any other. The limits and "clean now" are in Settings, with the library's
   present size. While cleanup is not on, the limits can be set there, and the page counts what
-  they would delete now (`retention::preview`, which writes nothing). Turning cleanup on asks
-  with that count first, and only a yes writes the decision; "Clean now" works only while it is on.
+  they would delete now (`retention::preview`, which writes nothing). Turning cleanup on counts,
+  shows "Counting" meanwhile, and asks: the question names each limit, the count, and, whenever a
+  size limit is set, that low disk space also deletes the oldest captures of a library under that
+  limit. The count includes those and says how many they are. Only a yes writes the decision, and it
+  writes exactly the limits the question named. A question still being counted is dropped when the
+  page is closed or the limits change. It is not asked while a limit in the file is damaged, because
+  the page then shows another value than the file holds; turning cleanup off, or "Keep off", writes
+  that alone and leaves a damaged limit as it is. "Clean now" works only while cleanup is on.
+  The minimum age is a day; a settings file can raise it, and a smaller value there counts as a day.
 - **Cleanup worker:** `mdcap-app clean [--library DIR] [--instance NAME]`, the only code that
   deletes captures the user did not ask to delete. However it is started, it acts only on
   `Cleanup::On`: a `library_cleanup=true` record in a settings file without doubts that also
-  states the limits. Anything else ends the role with "deleted nothing" and the reason. It asks
+  states the limits. Anything else ends the role with "deleted nothing" and the reason. Without
+  `--instance` the decision is the user's own, and a library that has its own
+  `settings\settings.txt` (a named run's) is refused, because that decision is not about it. It asks
   again before each deletion, so turning cleanup off or changing a limit stops a pass that is
   running. Its one rule: **when anything is uncertain, the pass deletes
   nothing more and says why.** A pass keeps no state from an earlier pass (no checkpoint, no
@@ -2170,7 +2179,7 @@ private for resident and child together. This cost awaits the owner's acceptance
 | The `shot` child crashes | The resident starts the next standby child; whatever the child had written to the library stays |
 | The clipboard is held by another program | Retries for a second, then a notice names the holder with "Try again"; the capture is in the library regardless |
 | The folder cannot be written (full, removed, no permission) | The library still has it; a notice gives the reason and "Choose another folder" |
-| The library's disk is full | Cleans to the limit first when cleanup is turned on; if still full, captures go to the clipboard only and the tray says so |
+| The library's disk is low (under 1.5 GiB free) or full | With cleanup turned on and a size limit set, the next pass while mdcap is idle deletes the oldest captures it may, also in a library under the limit, until 1.5 GiB is free, and none if that cannot be reached. Nothing is cleaned before a capture. A recording does not start, and one in progress stops at about 1 GB (below). A screenshot is stored before anything else, so one that cannot be written fails: nothing goes to the clipboard, and the resident's log has the reason |
 | Cleanup is not decided, off, or its record is damaged | Nothing is deleted, by any entry point; Settings says which it is |
 | The helper crashes or stalls | Ended and restarted once; the export is offered again; PNG and JPEG never depend on it |
 | The encoder fails in mid-recording | The file is closed at the last whole piece; the notice says how much was kept |
