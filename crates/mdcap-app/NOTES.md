@@ -318,7 +318,7 @@ In the earlier 450 ms confirmation run, the successful shot committed at 146 ms 
 
 ## Cleanup and display interest
 
-Once the child has sent Done or Failed, it gives worker shutdown and one background library recovery pass a shared 50 ms grace period, before anything is shown that can stay. A later capture can retry a scan interrupted by process exit. The library worker describes and compresses this capture's original and then one adopted one, beside the notice or the card.
+Once the child has sent Done or Failed, it gives worker shutdown and one background library recovery pass a shared 50 ms grace period, before a notice is held or the card is shown. A later capture can retry a scan interrupted by process exit. The library worker describes and compresses this capture's original and then one adopted one, beside the notice or the card.
 
 The resident is told before the user reads (`Told` in `shot.rs`, `shot/staying.rs`): a notice of a problem or the card may outlive the ten seconds a finished child has, and must say so. A deletion from the card waits for the worker first, because a capture that is still being written counts as in use. `LiveNotice::hold` says `staying notice` only once the worker is done, and gives up the GPU markers and the foreground announcement with it: the resident may then end the process at any moment. A window that comes up by itself where the pointer rests (`chrome::Arrival`: the mode bar, the card) takes no press until the pointer has left it.
 

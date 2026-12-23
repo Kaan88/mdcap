@@ -1844,7 +1844,7 @@ fn take(
                 visibility.recv()??;
             }
             let drag = report.drag.take();
-            let fade = |draw: &mut Option<Draw>, mut live: Option<LiveNotice>| {
+            let told = |draw: &mut Option<Draw>, mut live: Option<LiveNotice>| {
                 if !options.headless
                     && !report.notice.is_empty()
                     && (live.is_none()
@@ -1862,16 +1862,7 @@ fn take(
                     .ok()
                     .flatten();
                 }
-                match live {
-                    // What was not done is said until somebody has seen it, after the work
-                    // that is left.
-                    Some(live) if live.stays() => Some(live),
-                    Some(live) => {
-                        let _ = live.fade(clock, scripted);
-                        None
-                    }
-                    None => None,
-                }
+                live
             };
             if let Some(prepared) = drag {
                 let root = root.clone();
@@ -1901,19 +1892,28 @@ fn take(
             })();
             let _ = released.send(delivered.is_ok());
             let _background = background();
-            // Before anything that can stay on the screen: the resident ends a child that takes
-            // too long over it.
+            // The card says itself how the capture went, but not what became of the folder copy.
+            let card = report.thumbnail.take().filter(|_| delivered.is_ok());
+            let live = if card.is_none() || report.notice == crate::folder_copy::UNCERTAIN {
+                told(&mut draw, live_notice)
+            } else {
+                drop(live_notice);
+                None
+            };
+            // Before anything stays on the screen: the resident ends a child that takes too long
+            // over it.
             recovery.run();
-            let mut problem = None;
+            // What was not done is said until somebody has seen it, after the work that is left.
+            let mut problem = match live {
+                Some(live) if !live.stays() => {
+                    let _ = live.fade(clock, scripted);
+                    None
+                }
+                live => live,
+            };
             let mut more = std::collections::VecDeque::<notice::Words>::new();
             let mut deleted = false;
-            if delivered.is_ok()
-                && let Some(thumbnail) = report.thumbnail
-            {
-                if report.notice == crate::folder_copy::UNCERTAIN {
-                    problem = fade(&mut draw, live_notice.take());
-                }
-                drop(live_notice);
+            if let Some(thumbnail) = card {
                 let draw = draw.get_or_insert_with(|| options.draw());
                 let said = match report.outcome {
                     Outcome::Copied | Outcome::CopiedAndSaved => "Copied",
@@ -1931,8 +1931,6 @@ fn take(
                 if let Err(error) = result {
                     eprintln!("Quiet thumbnail: {error}");
                 }
-            } else {
-                problem = fade(&mut draw, live_notice);
             }
             if deleted {
                 // A capture that is still being written is in use, and would be kept.
