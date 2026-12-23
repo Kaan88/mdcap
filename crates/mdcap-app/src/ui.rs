@@ -7,6 +7,8 @@ mod export;
 #[allow(unsafe_code)]
 mod library;
 pub(crate) use library::{choose_path_alone, save as save_picture};
+#[path = "ui/closer.rs"]
+mod closer;
 #[path = "ui/playback.rs"]
 mod playback;
 #[path = "ui/recognise.rs"]
@@ -295,6 +297,9 @@ struct SaveProgress {
     status: SaveStatus,
 }
 
+/// What an output that pinned the picture says.
+const PINNED: &str = "Pinned to the screen";
+
 /// Who asked the window to close.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Closer {
@@ -382,6 +387,8 @@ struct Shell {
     screenshot_output: bool,
     /// The close that waits for the annotations to be saved.
     annotation_close: Option<Closer>,
+    /// The close that waits for the output on its way.
+    output_close: Option<Closer>,
     screenshot_strip_drag: Option<(CaptureId, f32, f32)>,
     output_error: Option<String>,
     root: io::Result<PathBuf>,
@@ -1392,6 +1399,7 @@ impl Shell {
             repairing: false,
             screenshot_output: false,
             annotation_close: None,
+            output_close: None,
             screenshot_strip_drag: None,
             output_error: None,
             root,
@@ -1630,6 +1638,9 @@ impl Shell {
     }
 
     fn close_for(&mut self, cx: &mut Cx<'_, Msg>, closer: Closer) {
+        if self.update_costs_more(cx) {
+            return;
+        }
         if !self.may_close(closer) {
             cx.accessibility_changed();
             cx.request_redraw_all();
@@ -1679,14 +1690,11 @@ impl Shell {
     fn close_failed(&mut self) {
         self.settings.leave();
         if self.closing.for_update {
-            self.closing = CloseProgress::default();
+            self.take_back_close();
         }
     }
 
     fn allows_close(&mut self) -> bool {
-        if self.screenshot_output {
-            return false;
-        }
         if self.exporting.is_some() {
             self.export_note =
                 Some("Export in progress. Wait for it to finish before closing.".into());
@@ -1697,6 +1705,11 @@ impl Shell {
     }
 
     fn begin_close(&mut self, cx: &mut Cx<'_, Msg>, closer: Closer, force_trim: bool) {
+        if self.waits_for_output(closer) {
+            cx.accessibility_changed();
+            cx.request_redraw_all();
+            return;
+        }
         if !self.allows_close() {
             self.close_failed();
             cx.accessibility_changed();
@@ -1731,8 +1744,11 @@ impl Shell {
         if self.annotation_close == Some(Closer::Update) {
             self.annotation_close = None;
         }
+        if self.output_close == Some(Closer::Update) {
+            self.output_close = None;
+        }
         if self.closing.for_update {
-            self.closing = CloseProgress::default();
+            self.take_back_close();
         }
     }
 
@@ -1757,6 +1773,11 @@ impl Shell {
     }
 
     fn close(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.update_costs_more(cx) {
+            return;
+        }
+        // This is the close that the updater may still be waiting to ask for.
+        self.settings.updates.take_close();
         // From here later launches are refused and take over once this process is gone. A
         // request accepted before this point is served instead of being lost with the window.
         let accepted = self.inbox.close();
@@ -2916,8 +2937,9 @@ impl Shell {
         if requests.is_empty() || self.endpoint.is_none() {
             return;
         }
-        self.closing = CloseProgress::default();
+        self.take_back_close();
         self.annotation_close = None;
+        self.output_close = None;
         cx.cancel_timer(SAVE_DEADLINE);
         self.refresh_history(cx);
         let mut capture = None;
@@ -3373,7 +3395,7 @@ impl Shell {
                                 }
                                 None if matches!(tool, Tool::Pin) => {
                                     crate::pin::start(&root, instance.as_deref(), prepared.id())
-                                        .map(|()| "Pinned to the screen".into())
+                                        .map(|()| PINNED.into())
                                         .map_err(|error| format!("Not pinned: {error}"))
                                 }
                                 None if matches!(tool, Tool::CopyFile | Tool::Drag) => {
@@ -3455,9 +3477,7 @@ impl App for Shell {
         let state = match msg {
             Msg::Settings(note) => {
                 self.settings.note(note);
-                if self.settings.updates.take_close() {
-                    self.close_for(cx, Closer::Update);
-                }
+                self.update_step(cx);
                 self.schedule_hotkey_status(cx);
                 self.apply_appearance(cx, platform::system_is_dark());
                 cx.accessibility_changed();
@@ -3563,6 +3583,7 @@ impl App for Shell {
             }
             Msg::ScreenshotOutput { result, stale } => {
                 self.record_screenshot_output(&result);
+                let closer = self.close_after_output(&result);
                 if stale {
                     // The capture is no longer what was loaded. The refusal stays in the
                     // title bar, and one fresh load decides what the capture is now: another
@@ -3578,6 +3599,9 @@ impl App for Shell {
                     viewer.note = result.unwrap_or_else(|error| error);
                 }
                 cx.request_redraw_all();
+                if let Some(closer) = closer {
+                    self.close_for(cx, closer);
+                }
                 self.switch_if_saved(cx);
                 self.reconcile_screenshot(cx);
                 return;
@@ -3817,9 +3841,7 @@ impl App for Shell {
                     self.apply_appearance(cx, platform::system_is_dark());
                     cx.accessibility_changed();
                 }
-                if !self.settings.updates.closing() {
-                    self.update_withdrawn();
-                }
+                self.update_step(cx);
                 if std::mem::take(&mut self.settings.choose_folder)
                     && let Some(parent) = reuse::hwnd(cx.window())
                     && let Some(folder) = library::choose_folder(
@@ -3844,6 +3866,7 @@ impl App for Shell {
             self.refresh_history(cx);
         }
         self.on_event(cx, event);
+        self.update_step(cx);
         self.visible_thumbnails(cx);
         // Playing may have stopped: the strip's tiles go on.
         self.kick_thumbs(cx);

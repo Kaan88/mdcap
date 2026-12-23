@@ -994,11 +994,20 @@ impl PageState {
         self.updates.look();
     }
 
-    /// The button of the window's bar for a newer release ([`Updates::bar`]) was pressed.
-    #[allow(dead_code)] // For the main window's bar, which comes with the window's design.
+    /// The button of the window's bar for a newer release ([`Updates::bar`]) was pressed. The
+    /// window calls it by its own `press_update`, which also closes or stays open accordingly.
     pub(super) fn press_update(&mut self) {
         self.updates.press();
         self.refresh_form();
+    }
+
+    /// The window is about to close: see [`Updates::withdraw_for_pins`].
+    pub(super) fn withdraw_update_for_pins(&mut self) -> bool {
+        let more = self.updates.withdraw_for_pins();
+        if more {
+            self.refresh_form();
+        }
+        more
     }
 
     /// Show the Updates page, now or when Settings is opened.

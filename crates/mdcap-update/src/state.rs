@@ -76,6 +76,8 @@ pub struct Model {
     failed: bool,
     /// Pins on the screen that an installation closes for good.
     pins: usize,
+    /// How many of them the user was told of when the button was pressed.
+    agreed: usize,
 }
 
 impl Model {
@@ -89,6 +91,7 @@ impl Model {
             said: None,
             failed: false,
             pins: 0,
+            agreed: 0,
         }
     }
 
@@ -96,13 +99,42 @@ impl Model {
     /// that holds the pins too, and only "Restore pins at startup" brings them back. Whether
     /// what is shown changed.
     pub fn set_pins(&mut self, pins: usize) -> bool {
-        let changed = self.act() == Some(Act::Install) && self.pins != pins;
+        let changed = self.installs() && self.pins != pins;
         self.pins = pins;
         changed
     }
 
     pub fn pins(&self) -> usize {
         self.pins
+    }
+
+    /// Whether an installation is what the button starts, or is under way.
+    fn installs(&self) -> bool {
+        matches!(self.act(), Some(Act::Install | Act::Stop))
+    }
+
+    /// Counts a pin that was made since the press and may not be in the list yet.
+    pub fn one_more_pin(&mut self) {
+        if self.under_way() {
+            self.pins = self.pins.max(self.agreed + 1);
+        }
+    }
+
+    fn under_way(&self) -> bool {
+        matches!(self.step, Step::Downloading(..) | Step::Closing)
+    }
+
+    /// Takes the installation back when it would close more pins than the user was told of at
+    /// the press, and says so. Whether it did.
+    pub fn withdrawn_for_pins(&mut self) -> bool {
+        let more = self.under_way() && self.pins > self.agreed;
+        if more {
+            self.failed(
+                "There are more pins on the screen than when \"Restart to update\" was pressed. \
+                 Press it again to go on.",
+            );
+        }
+        more
     }
 
     /// What an installation costs beyond the restart, said beside its button.
@@ -112,7 +144,7 @@ impl Model {
             1 => "The pin on the screen closes".to_owned(),
             n => format!("The {n} pins on the screen close"),
         };
-        (self.act() == Some(Act::Install))
+        self.installs()
             .then(|| format!("{what} and stay closed unless \"Restore pins at startup\" is on"))
     }
 
@@ -227,6 +259,7 @@ impl Model {
         }
         let offer = self.offer.clone()?;
         self.step = Step::Downloading(0, offer.setup.as_ref()?.size);
+        self.agreed = self.pins;
         self.said = None;
         self.failed = false;
         Some(offer)
@@ -291,10 +324,13 @@ impl Model {
         let offer = self.offer()?;
         let version = &offer.version;
         Some(match self.step {
-            Step::Downloading(done, size) => {
-                format!("Downloading mdcap {version}: {} %", percent(done, size))
+            Step::Downloading(done, size) => self.with_cost(format!(
+                "Downloading mdcap {version}: {} %",
+                percent(done, size)
+            )),
+            Step::Closing => {
+                self.with_cost(format!("mdcap {version} installs when this window closes"))
             }
-            Step::Closing => format!("mdcap {version} installs when this window closes"),
             _ => {
                 let mut line = format!("mdcap {version} is ready");
                 if let Some(date) = &offer.date {
@@ -303,12 +339,17 @@ impl Model {
                 if let Some(notes) = &offer.notes {
                     line.push_str(&format!(". {notes}"));
                 }
-                if let Some(cost) = self.cost() {
-                    line.push_str(&format!(". {cost}"));
-                }
-                line
+                self.with_cost(line)
             }
         })
+    }
+
+    /// A line, and after it what the installation costs.
+    fn with_cost(&self, line: String) -> String {
+        match self.cost() {
+            Some(cost) => format!("{line}. {cost}"),
+            None => line,
+        }
     }
 
     /// The bar for the main window, while there is a newer release.
@@ -322,8 +363,11 @@ impl Model {
             Step::Closing => format!("mdcap {} installs when this window closes", offer.version),
         };
         let text = match self.step {
-            Step::Downloading(done, size) => format!("{} %", percent(done, size)),
-            Step::Idle if self.failed => self.said.clone().unwrap_or_default(),
+            Step::Downloading(done, size) => self.with_cost(format!("{} %", percent(done, size))),
+            Step::Idle if self.failed => {
+                let said = [self.said.clone(), self.cost()];
+                said.into_iter().flatten().collect::<Vec<_>>().join(" ")
+            }
             _ => self.cost().unwrap_or_default(),
         };
         Some(Bar {
@@ -400,14 +444,65 @@ mod tests {
         );
         assert!(m.set_pins(0));
         assert_eq!(m.bar().unwrap().text, "");
+        m.one_more_pin();
+        assert_eq!(m.pins(), 0, "nothing is under way");
         // A copy that only opens the release page closes nothing.
         m.set_place(Place::Portable);
         assert!(!m.set_pins(3));
         assert!(!m.offer_line().unwrap().contains("pins"));
-        // While it downloads the line is about the download.
+        // It is still said while it downloads and until the window has closed.
         m.set_place(Place::Installed);
         m.install().unwrap();
-        assert!(!m.offer_line().unwrap().contains("pins"));
+        for text in [m.offer_line().unwrap(), m.bar().unwrap().text] {
+            assert!(
+                text.contains("0 %. The 3 pins on the screen close"),
+                "{text}"
+            );
+        }
+        assert!(m.prepared());
+        assert!(
+            m.offer_line()
+                .unwrap()
+                .contains("window closes. The 3 pins")
+        );
+        assert!(m.bar().unwrap().text.starts_with("The 3 pins"));
+    }
+
+    #[test]
+    fn an_installation_that_would_close_more_pins_than_was_said_is_withdrawn() {
+        for closing in [false, true] {
+            let mut m = model(Place::Installed);
+            m.check();
+            m.checked(&newer("0.5.1"));
+            m.set_pins(2);
+            m.install().unwrap();
+            assert!(m.prepared());
+            if !closing {
+                m.stop();
+                m.install().unwrap();
+            }
+            // As many or fewer are what the user agreed to.
+            for same in [2, 1] {
+                m.set_pins(same);
+                assert!(!m.withdrawn_for_pins());
+            }
+            m.set_pins(1);
+            m.one_more_pin();
+            assert_eq!(m.pins(), 3);
+            assert!(m.withdrawn_for_pins() && !m.withdrawn_for_pins());
+            assert_eq!((m.closing(), m.act()), (false, Some(Act::Install)));
+            assert!(m.line().contains("There are more pins on the screen"));
+            let bar = m.bar().unwrap();
+            assert!(
+                bar.warning
+                    && bar
+                        .text
+                        .contains("to go on. The 3 pins on the screen close")
+            );
+            // The next press is about all of them.
+            m.install().unwrap();
+            assert!(!m.withdrawn_for_pins());
+        }
     }
 
     #[test]

@@ -9,7 +9,8 @@
 //! A download that is done asks the window to close ([`Updates::take_close`]) in the ordinary
 //! way, unsaved work and all. The Setup runs once the window's process has ended
 //! (`crate::update`), so a window that stays open for a while installs when it does close, and
-//! says so; "Stop" takes that back.
+//! says so; "Stop" takes that back. So do pins made since the press, which Setup would close
+//! without the user having been told ([`Updates::withdraw_for_pins`]).
 
 use std::sync::{
     Arc,
@@ -75,6 +76,10 @@ pub(super) struct Updates {
     /// The number of the last download, and what stops it.
     job: (u64, Arc<AtomicBool>),
     close: bool,
+    /// The installation was given up for the pins' sake, and the page is to say so.
+    withdrawn: bool,
+    /// This window has made a pin since the press. It may not be in the list yet.
+    pinned: bool,
 }
 
 impl Updates {
@@ -89,6 +94,8 @@ impl Updates {
             count: pins_on_screen,
             job: (0, Arc::default()),
             close: false,
+            withdrawn: false,
+            pinned: false,
         }
     }
 
@@ -140,6 +147,33 @@ impl Updates {
         self.model.set_pins(lost)
     }
 
+    /// This window has started a pin.
+    pub fn pinned(&mut self) {
+        self.pinned = true;
+    }
+
+    /// Gives the installation up when it would close more pins than were said at the press.
+    /// Asked when the Setup is ready and whenever the window is about to close. Whether it did.
+    pub fn withdraw_for_pins(&mut self) -> bool {
+        self.count_pins();
+        if self.pinned && !self.restores {
+            self.model.one_more_pin();
+        }
+        let more = self.model.withdrawn_for_pins();
+        if more {
+            self.stop();
+            self.pinned = false;
+        }
+        more
+    }
+
+    /// Nothing is downloaded any more, and nothing runs when the window has closed.
+    fn stop(&mut self) {
+        self.job.1.store(true, Ordering::Relaxed);
+        self.close = false;
+        update::when_closed(None);
+    }
+
     /// What a worker reports.
     pub fn note(&mut self, note: Note) {
         match note {
@@ -167,8 +201,12 @@ impl Updates {
             Note::Prepared(job, result) if job == self.job.0 => match result {
                 Ok(prepared) => {
                     if self.model.prepared() {
-                        update::when_closed(Some(*prepared));
-                        self.close = true;
+                        if self.withdraw_for_pins() {
+                            self.withdrawn = true;
+                        } else {
+                            update::when_closed(Some(*prepared));
+                            self.close = true;
+                        }
                     }
                 }
                 Err(failure) => self.model.failed(&failure.text()),
@@ -183,6 +221,11 @@ impl Updates {
     /// Whether the window is to close for the update now. Once for each download.
     pub fn take_close(&mut self) -> bool {
         std::mem::take(&mut self.close)
+    }
+
+    /// Whether the page is to say now that the installation was given up. Once.
+    pub fn take_withdrawn(&mut self) -> bool {
+        std::mem::take(&mut self.withdrawn)
     }
 
     /// Whether the window is still to close for the update.
@@ -208,10 +251,8 @@ impl Updates {
                 }
             }
             Some(Act::Stop) => {
-                self.job.1.store(true, Ordering::Relaxed);
                 self.model.stop();
-                self.close = false;
-                update::when_closed(None);
+                self.stop();
             }
             Some(Act::OpenPage) => {
                 let proxy = self.proxy.clone();
@@ -246,6 +287,7 @@ impl Updates {
         let Some(offer) = self.model.install() else {
             return;
         };
+        self.pinned = false;
         let stop = Arc::new(AtomicBool::new(false));
         self.job = (self.job.0 + 1, stop.clone());
         let job = self.job.0;
@@ -355,6 +397,31 @@ fn sweep(stage: Stage) {
 }
 
 #[cfg(test)]
+impl Updates {
+    /// A press with `said` pins on the screen, and a Setup that is ready when there are `now`.
+    /// Nothing is left to run at the end.
+    pub(super) fn prepared_fixture(&mut self, said: usize, now: usize) {
+        tests::found(self, false, Place::Installed, tests::offer());
+        let counted: fn(usize) -> fn() -> usize = |pins| match pins {
+            0 => || 0,
+            1 => || 1,
+            _ => || 2,
+        };
+        self.count = counted(said);
+        self.count_pins();
+        self.press();
+        self.count = counted(now);
+        assert!(self.model.prepared());
+        self.withdrawn = self.withdraw_for_pins();
+        self.close = !self.withdrawn;
+    }
+
+    pub(super) fn pin_fixture(&mut self) {
+        self.count = || 2;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use mdcap_update::Version;
@@ -368,14 +435,14 @@ mod tests {
         )
     }
 
-    fn offer() -> Option<Offer> {
+    pub(super) fn offer() -> Option<Offer> {
         match newer() {
             Ok(Answer::Newer(offer)) => Some(*offer),
             _ => None,
         }
     }
 
-    fn found(updates: &mut Updates, hub: bool, place: Place, offer: Option<Offer>) {
+    pub(super) fn found(updates: &mut Updates, hub: bool, place: Place, offer: Option<Offer>) {
         updates.note(Note::Found {
             hub,
             place,
@@ -544,6 +611,46 @@ mod tests {
         assert!(!updates.closing());
         assert!(stage.lock().unwrap().is_some());
         assert_eq!(update::after_window(3), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Pinned while the Setup was on its way, or while an export kept the window open: Setup
+    /// would close the pin without a word.
+    #[test]
+    fn a_setup_that_would_close_a_pin_nobody_spoke_of_is_not_run() {
+        let dir = std::env::temp_dir().join(format!("mdcap-ui-pinned-{}", std::process::id()));
+        let stage = Stage::new(&dir);
+        for before in [true, false] {
+            let mut updates = Updates::new();
+            updates.count = || 0;
+            found(&mut updates, false, Place::Installed, offer());
+            updates.press();
+            if before {
+                updates.count = || 1;
+            }
+            let prepared = Prepared {
+                version: Version::parse("99.0.0").unwrap(),
+                runner: dir.join("mdcap-update.exe"),
+                approved: String::new(),
+            };
+            let lock = stage.lock().unwrap().unwrap();
+            let ready = Note::Prepared(updates.job.0, Ok(Box::new((prepared, lock))));
+            updates.note(ready);
+            if !before {
+                assert!(updates.take_close() && !updates.withdraw_for_pins());
+                assert!(stage.lock().unwrap().is_none());
+                // This window's own pin counts before its process has listed it.
+                updates.pinned();
+                assert!(updates.withdraw_for_pins());
+            }
+            assert_eq!(updates.take_withdrawn(), before);
+            assert!(!updates.take_close() && !updates.closing());
+            assert!(stage.lock().unwrap().is_some(), "nothing is left to run");
+            let rows = rows(&updates);
+            assert!(rows[0].1.contains("There are more pins on the screen"));
+            assert!(rows[1].1.contains("The pin on the screen closes"));
+            assert_eq!(rows[1].2, "Restart to update");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
