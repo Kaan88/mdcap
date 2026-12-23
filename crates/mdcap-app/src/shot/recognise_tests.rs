@@ -87,9 +87,14 @@ fn leaving_puts_the_pointer_back_over_a_selection_that_can_change() {
     // `Ctrl+T` froze a selection with the pointer showing.
     edit.toggle_waiting_pointer(true);
     let snapshot = edit.snapshot.take().unwrap();
+    let base = snapshot.base.clone();
     edit.freeze(snapshot);
-    edit.render().unwrap();
     assert_eq!(edit.session.document.objects.len(), 1);
+    // It is in what is read and in what the overlay shows meanwhile.
+    let read = edit.shown_picture().unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&read, &base));
+    assert_eq!(read.rgba[(26 * 300 + 41) * 4..][..4], [200, 100, 50, 255]);
+    assert_eq!(pixel(&edit, 41, 26), [50, 100, 200, 255]);
     edit.leave_text(false);
     assert!(!edit.locked() && edit.layer().is_none());
     assert!(edit.session.document.is_empty());
@@ -100,6 +105,15 @@ fn leaving_puts_the_pointer_back_over_a_selection_that_can_change() {
     edit.toggle_pointer(SELECTION);
     edit.leave_text(false);
     assert!(edit.locked() && edit.session.document.objects.len() == 1);
+}
+
+/// The picture can be large, and this runs on the overlay's thread.
+#[test]
+fn a_picture_with_nothing_on_it_is_read_without_a_copy() {
+    let mut edit = reading();
+    let read = edit.shown_picture().unwrap();
+    let base = &edit.snapshot.as_ref().unwrap().base;
+    assert!(std::sync::Arc::ptr_eq(&read, base) && edit.cache.image().is_none());
 }
 
 #[test]
