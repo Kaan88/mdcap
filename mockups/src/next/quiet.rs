@@ -1,7 +1,7 @@
 //! What stays on the desktop after a capture (`docs/ui-design-overlay.md`): the corner card of
 //! the quiet flow, the notices, pins, and the tray menu.
 
-use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, Shade, rgb};
+use mdshared_ui::gfx::{Painter, Rect, Rgb, Shade, rgb};
 use mdshared_ui::glyph;
 use mdshared_ui::menu::{Item, Menu};
 use mdshared_ui::overlay::Bubble;
@@ -190,8 +190,12 @@ pub fn tray(p: &mut Painter, cx: &Cx) {
         Item::new(11, "Settings").icon(glyph::GEAR),
         Item::new(12, "Quit mdcap").sep(),
     ];
-    let mut menu = Menu::new(items, d.tray.right(), d.tray.y - 6.0, true).submenu_rows([7, 8]);
-    menu.place(p, W, H - TASKBAR - 6.0);
+    let mut menu = Menu::new(items.clone(), d.tray.right(), 100.0, true).submenu_rows([7, 8]);
+    menu.place(p, W, H);
+    // Over the taskbar, its bottom 8 above it, as Windows places a tray menu.
+    let top = H - TASKBAR - 8.0 - menu.rect().h;
+    let mut menu = Menu::new(items, d.tray.right(), top, true).submenu_rows([7, 8]);
+    menu.place(p, W, H);
     menu.highlight(0);
     menu.draw(p, pal, W, H);
     let _: Rgb = BLACK;
@@ -214,8 +218,12 @@ pub fn tray_recording(p: &mut Painter, cx: &Cx) {
         Item::new(11, "Settings").icon(glyph::GEAR),
         Item::new(12, "Quit mdcap").sep(),
     ];
-    let mut menu = Menu::new(items, d.tray.right(), d.tray.y - 6.0, true).submenu_rows([5, 6]);
-    menu.place(p, W, H - TASKBAR - 6.0);
+    let mut menu = Menu::new(items.clone(), d.tray.right(), 100.0, true).submenu_rows([5, 6]);
+    menu.place(p, W, H);
+    // Over the taskbar, its bottom 8 above it, as Windows places a tray menu.
+    let top = H - TASKBAR - 8.0 - menu.rect().h;
+    let mut menu = Menu::new(items, d.tray.right(), top, true).submenu_rows([5, 6]);
+    menu.place(p, W, H);
     menu.highlight(0);
     menu.draw(p, pal, W, H);
 }

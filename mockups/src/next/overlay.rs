@@ -237,7 +237,7 @@ pub struct DockOut {
     pub cells: Vec<(Rect, &'static str)>,
 }
 
-const DELIVER: [(&str, &str); 3] = [(I_TEXT_SCAN, "Copy text · Ctrl+T"), (glyph::PIN, "Pin · Ctrl+P"), (glyph::SAVE, "Save · Ctrl+S")];
+const DELIVER: [(&str, &str); 4] = [(I_TEXT_SCAN, "Copy text · Ctrl+T"), (glyph::PIN, "Pin · Ctrl+P"), (super::shell::I_DRAG_OUT, "Drag out"), (glyph::SAVE, "Save · Ctrl+S")];
 const TAIL: [(&str, &str); 2] = [(glyph::MORE, "More"), (glyph::CLOSE, "Close · Esc")];
 pub const GAP: f32 = 10.0;
 pub const OPTIONS_H: f32 = 40.0;
@@ -429,7 +429,6 @@ pub fn aim(p: &mut Painter, cx: &Cx) {
     let (px, py) = (d.content.x + 435.0, d.content.y + 271.0);
     crosshair(p, px, py);
     let bar = rgb(0x5B5BD6);
-    // The loupe goes to the side with room: here up and to the left, off the part aimed at.
     loupe(
         p,
         px + 22.0,
