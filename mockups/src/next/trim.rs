@@ -1,19 +1,17 @@
 //! A recording: the picture on the stage, and under it the timeline with its frames, its sound,
 //! the kept ends and the pieces cut from the middle. One primary button: Export.
 
-use mdshared_ui::controls::button::{self, Kind};
-use mdshared_ui::controls::menu_button::{self, SplitLook};
-use mdshared_ui::dropdown::{self, DROPDOWN_H, Dropdown, draw_dropdown};
+use mdshared_ui::controls::button::Kind;
 use mdshared_ui::gfx::{Face, Hatch, Painter, Rect, mix};
 use mdshared_ui::glyph;
-use mdshared_ui::segments::{self, SEGMENT_H, draw_selector};
+use mdshared_ui::slider::draw_progress;
 use mdshared_ui::theme::Palette;
 use mdshared_ui::waveform::{self, PeakBuilder};
 
 use super::content::{self, ENTRIES, VIDEO};
 use super::ds::*;
 use super::editor::{STRIP_FROM, stage_rect};
-use super::shell::{self, I_CAMERA, Title};
+use super::shell::{self, Title};
 
 /// The timeline panel's height: the transport row, the ruler, the frames, the sound, the
 /// summary.
@@ -21,10 +19,13 @@ pub const PANEL_H: f32 = 196.0;
 pub const PANEL_SHORT: f32 = 152.0;
 
 struct Bar {
-    export: Rect,
+    card: Rect,
 }
 
-fn command_bar(p: &mut Painter, cx: &Cx, card: Rect, open: bool) -> Bar {
+/// The command bar of a recording. One primary button: Export, which asks where to save and
+/// writes the MP4 (the only thing a recording exports to). While it writes, `exporting` is how
+/// far it is: the button is Cancel and the meta line says so.
+fn command_bar(p: &mut Painter, cx: &Cx, card: Rect, exporting: Option<f32>) -> Bar {
     let pal = cx.pal;
     let e = &ENTRIES[VIDEO];
     let cy = card.y + BAR_H / 2.0;
@@ -32,22 +33,13 @@ fn command_bar(p: &mut Painter, cx: &Cx, card: Rect, open: bool) -> Bar {
     let more = Rect::new(right - 32.0, cy - 16.0, 32.0, 32.0);
     icon_btn(p, pal, more, glyph::MORE, St::Rest);
     right = more.x - S1;
-    let w = menu_button::split_button_w(p, "Export", Kind::Primary);
-    let export = Rect::new(right - w, cy - 16.0, w, 32.0);
-    let look = SplitLook { chevron: button::Look { open, ..Default::default() }, ..Default::default() };
-    menu_button::draw_split(p, pal, export, "Export", Kind::Primary, look);
+    let export = match exporting {
+        None => btn_right(p, pal, right, cy, Some(glyph::DOWNLOAD), "Export", Kind::Primary, St::Rest),
+        Some(_) => btn_right(p, pal, right, cy, None, "Cancel", Kind::Secondary, St::Rest),
+    };
     right = export.x - S2;
-    if card.w >= 760.0 {
-        let frame = btn_right(p, pal, right, cy, Some(I_CAMERA), "Save frame", Kind::Secondary, St::Rest);
-        right = frame.x - S1;
-    } else {
-        let frame = Rect::new(right - 32.0, cy - 16.0, 32.0, 32.0);
-        icon_btn(p, pal, frame, I_CAMERA, St::Rest);
-        right = frame.x;
-    }
-    let drag = Rect::new(right - 32.0, cy - 16.0, 32.0, 32.0);
-    icon_btn(p, pal, drag, shell::I_DRAG_OUT, St::Rest);
-    right = drag.x - S2;
+    let drag = drag_chip(p, cx, right, cy, VIDEO, super::ds::card(pal), false, St::Rest);
+    right = drag.x - S3;
     vline(p, pal.line, right, cy - 10.0, 20.0);
     right -= S2;
     let star_r = Rect::new(right - 32.0, cy - 16.0, 32.0, 32.0);
@@ -60,14 +52,14 @@ fn command_bar(p: &mut Painter, cx: &Cx, card: Rect, open: bool) -> Bar {
         x = back.right() + S2;
     }
     p.text(Face::Semibold, T_STRONG, x, cy - 8.0, e.title, pal.text, right - x);
-    let meta = if card.w >= 860.0 {
-        format!("{} · Today {} · {} · 60 fps · H.264 · HDR · 48.2 MB", e.app, e.time, e.pixels())
-    } else {
-        format!("{} · {} · 48.2 MB", e.app, e.time)
+    let meta = match exporting {
+        Some(share) => format!("Exporting… {:.0} %", share * 100.0),
+        None if card.w >= 860.0 => format!("{} · Today {} · {} · 60 fps · H.264 · HDR · 48.2 MB", e.app, e.time, e.pixels()),
+        None => format!("{} · {} · 48.2 MB", e.app, e.time),
     };
     p.text(Face::Ui, T_META, x, cy + 10.0, &meta, pal.muted, right - x);
     hline(p, pal.line, card.x + 1.0, card.y + BAR_H, card.w);
-    Bar { export }
+    Bar { card }
 }
 
 /// The transport's round Play button: the text colour, not the accent (Export keeps that).
@@ -103,10 +95,7 @@ fn timeline(p: &mut Painter, cx: &Cx, panel: Rect) {
     let tw = p.text(Face::Mono, T_BODY, x, ty, &clock(HEAD), pal.text, 80.0);
     p.text(Face::Mono, T_BODY, x + tw, ty, &format!(" / {}", clock(LENGTH)), pal.muted, 100.0);
     let mut right = panel.right() - pad;
-    // Sound and speed at the right; the cutting buttons before them.
-    let sp = Rect::new(right - 40.0, ty - 16.0, 40.0, 32.0);
-    p.text_center(Face::Ui, T_BODY, sp, "1×", pal.text);
-    right = sp.x;
+    // The preview's sound at the right; the cutting buttons before it.
     icon_btn(p, pal, Rect::new(right - 32.0, ty - 16.0, 32.0, 32.0), glyph::SPEAKER, St::Rest);
     right -= 32.0 + S2;
     if panel.w >= 520.0 {
@@ -160,12 +149,31 @@ fn timeline(p: &mut Painter, cx: &Cx, panel: Rect) {
         let mut b = PeakBuilder::new(64);
         let total = 48_000usize * 41 / 8;
         let mut samples = Vec::with_capacity(total);
+        // Made-up sound that looks like sound: a voice's syllables (quick onsets of unlike
+        // loudness that die away), pauses between phrases, a quiet stretch, a floor of room noise.
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) as f32 / 16_777_216.0
+        };
+        let (mut env, mut next, mut pause) = (0.0f32, 0usize, 0usize);
         for i in 0..total {
             let t = i as f32 / total as f32;
-            let swell = (t * 9.0).sin().abs() * 0.5 + (t * 37.0).sin().abs() * 0.3 + 0.12;
-            let quiet = if (0.40..0.53).contains(&t) { 0.18 } else { 1.0 };
-            let n = (((i as u32).wrapping_mul(2_654_435_761) >> 8) & 0xffff) as f32 / 32768.0 - 1.0;
-            samples.push(n * swell * quiet * 0.9);
+            if i >= next {
+                let quiet = if (0.40..0.53).contains(&t) { 0.22 } else { 1.0 };
+                if i >= pause {
+                    env = env.max((0.22 + 0.78 * rnd() * rnd().sqrt()) * quiet);
+                }
+                next = i + 500 + (rnd() * 2400.0) as usize;
+                if rnd() < 0.07 {
+                    pause = i + 2500 + (rnd() * 6000.0) as usize;
+                }
+            }
+            env *= 0.99945;
+            let n = rnd() * 2.0 - 1.0;
+            samples.push(n * (env + 0.025) * (0.55 + 0.45 * rnd()));
         }
         b.push(&samples);
         let peaks = b.finish();
@@ -208,11 +216,11 @@ fn timeline(p: &mut Painter, cx: &Cx, panel: Rect) {
     let w = p.text(Face::Semibold, T_META, lane_x, sy, &format!("Keeps {} of {}", clock(kept_s), clock(LENGTH)), pal.text, 240.0);
     p.text(Face::Ui, T_META, lane_x + w + 10.0, sy, "1 piece cut", pal.muted, 120.0);
     if panel.w >= 560.0 {
-        p.text_right(Face::Ui, T_META, lane_x + lane_w, sy, "MP4, cut at key frames · about 37 MB", pal.muted);
+        p.text_right(Face::Ui, T_META, lane_x + lane_w, sy, "Cuts land on key frames · about 37 MB", pal.muted);
     }
 }
 
-fn base(p: &mut Painter, cx: &Cx, export_open: bool) -> Bar {
+fn base(p: &mut Painter, cx: &Cx, exporting: Option<f32>) -> Bar {
     let pal = cx.pal;
     shell::title(p, cx, Title::default());
     let left = if cx.w >= STRIP_FROM { STRIP_W } else { 0.0 };
@@ -220,7 +228,7 @@ fn base(p: &mut Painter, cx: &Cx, export_open: bool) -> Bar {
         shell::strip(p, cx, VIDEO, None);
     }
     let card = shell::card(p, cx, left);
-    let bar = command_bar(p, cx, card, export_open);
+    let bar = command_bar(p, cx, card, exporting);
     let stage = stage_rect(card);
     let panel_h = if cx.h >= 600.0 { PANEL_H } else { PANEL_SHORT };
     let panel = Rect::new(stage.x, stage.bottom() - panel_h, stage.w, panel_h);
@@ -243,37 +251,12 @@ fn base(p: &mut Painter, cx: &Cx, export_open: bool) -> Bar {
 }
 
 pub fn trim(p: &mut Painter, cx: &Cx) {
-    base(p, cx, false);
+    base(p, cx, None);
 }
 
-/// The Export button's menu open: what leaves, how the cuts are made, how large.
-pub fn export(p: &mut Painter, cx: &Cx) {
-    let pal = cx.pal;
-    let bar = base(p, cx, true);
-    let w = 336.0;
-    let r = Rect::new(bar.export.right() - w, bar.export.bottom() + 6.0, w, 248.0);
-    floating(p, pal, r, R_CARD);
-    let x = r.x + S4;
-    let iw = r.w - 2.0 * S4;
-    let mut y = r.y + S4;
-    p.text(Face::Semibold, T_STRONG, x, y + 9.0, "Export", pal.text, iw);
-    y += 30.0;
-    let labels = ["MP4", "Animated WebP", "Frame"];
-    let sw = segments::bar_width(p, &labels);
-    draw_selector(p, pal, Rect::new(x, y, sw.min(iw), SEGMENT_H), &labels, Some(0), None);
-    y += SEGMENT_H + S4;
-    let rows: [(&str, &str); 3] = [("Cuts", "At key frames (instant)"), ("Codec", "As recorded (H.264)"), ("Sound", "Kept")];
-    for (i, (label, value)) in rows.iter().enumerate() {
-        let cy = y + 14.0;
-        p.text(Face::Ui, T_BODY, x, cy, label, if i == 1 { pal.faint } else { pal.text }, 80.0);
-        let d = Dropdown::new([(0usize, *value)], 0);
-        let dr = Rect::new(x + 88.0, cy - DROPDOWN_H / 2.0, iw - 88.0, DROPDOWN_H);
-        draw_dropdown(p, pal, dr, &d, dropdown::Look { disabled: i == 1, ..Default::default() });
-        y += 36.0;
-    }
-    hline(p, pal.popup_line, r.x + 1.0, y + 4.0, r.w - 2.0);
-    let cy = r.bottom() - 28.0;
-    p.text(Face::Semibold, T_BODY, x, cy - 8.0, "About 37 MB", pal.text, 160.0);
-    p.text(Face::Ui, T_META, x, cy + 9.0, "31.4 s · 1920 × 1080", pal.muted, 180.0);
-    btn_right(p, pal, r.right() - S4, cy, None, "Export", Kind::Primary, St::Rest);
+/// Exporting: the bar's line is the progress, the meta line says how far, Export is Cancel.
+pub fn exporting(p: &mut Painter, cx: &Cx) {
+    let bar = base(p, cx, Some(0.62));
+    let c = bar.card;
+    draw_progress(p, cx.pal, Rect::new(c.x + 1.0, c.y + BAR_H - 1.0, c.w - 1.0, 2.0), 0.62);
 }

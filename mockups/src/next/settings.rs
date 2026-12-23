@@ -3,9 +3,9 @@
 
 use mdshared_ui::controls::button::{self, Kind};
 use mdshared_ui::dropdown::{self, DROPDOWN_H, Dropdown, draw_dropdown};
-use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::gfx::{Face, Painter, Rect, mix};
 use mdshared_ui::glyph;
-use mdshared_ui::settings::{Form, Row};
+use mdshared_ui::settings::{Form, Row, Style};
 
 use super::ds::*;
 use super::shell::{self, I_APPS, I_CAMERA, I_TEXT_SCAN, I_VIDEO, Title, row};
@@ -15,7 +15,7 @@ pub const PAGE_W: f32 = 680.0;
 /// The settings list at the left: Back, then the pages.
 fn side(p: &mut Painter, cx: &Cx, selected: usize) {
     let pal = cx.pal;
-    let back = Rect::new(S2, TITLE_H + S1, SIDE_W - 2.0 * S2, 30.0);
+    let back = Rect::new(S2, shell::LIST_TOP, SIDE_W - 2.0 * S2, 30.0);
     p.icon(glyph::BACK, 16.0, back.x + 20.0, back.cy(), pal.muted);
     p.text(Face::Semibold, T_STRONG, back.x + 38.0, back.cy(), "Settings", pal.text, 120.0);
     let pages = [
@@ -29,11 +29,13 @@ fn side(p: &mut Painter, cx: &Cx, selected: usize) {
         row(glyph::INFO, "About", ""),
     ];
     shell::rows(p, cx, back.bottom() + S2 + 2.0, &pages, Some(selected), None);
-    p.text(Face::Ui, T_MICRO, S2 + 12.0, cx.h - 20.0, "mdcap 0.6.0", pal.muted, 150.0);
+    p.text(Face::Ui, T_MICRO, S2 + 12.0, cx.h - 20.0, "mdcap 0.5.0", pal.muted, 150.0);
 }
 
-/// The window with a settings page's title; returns the rectangle for the page's content.
-fn page(p: &mut Painter, cx: &Cx, selected: usize, name: &str, about: &str) -> Rect {
+/// The window with a settings page's title; returns the rectangle for the page's content. The
+/// title stands where the Library's does (HEAD_CY in a header HEAD_H high) and nothing is
+/// written under it: a page's groups say what it is.
+fn page(p: &mut Painter, cx: &Cx, selected: usize, name: &str) -> Rect {
     let pal = cx.pal;
     shell::title(p, cx, Title { gear_on: true, ..Default::default() });
     let wide = cx.w >= 820.0;
@@ -41,21 +43,32 @@ fn page(p: &mut Painter, cx: &Cx, selected: usize, name: &str, about: &str) -> R
         side(p, cx, selected);
     }
     let card = shell::card(p, cx, if wide { SIDE_W } else { 0.0 });
-    let pad = if card.w < 600.0 { S4 } else { S8 };
+    let pad = if card.w < 600.0 { S4 } else { S6 };
     let w = (card.w - 2.0 * pad).min(PAGE_W);
     let x = card.x + pad;
     let mut tx = x;
     if !wide {
-        icon_btn(p, pal, Rect::new(card.x + S2, card.y + 12.0, 32.0, 32.0), glyph::BACK, St::Rest);
+        icon_btn(p, pal, Rect::new(card.x + S2, card.y + HEAD_CY - 16.0, 32.0, 32.0), glyph::BACK, St::Rest);
         tx = card.x + S2 + 32.0 + S2;
     }
-    p.text(Face::Semibold, T_TITLE, tx, card.y + 28.0, name, pal.text, w);
-    p.text(Face::Ui, T_BODY, x, card.y + 56.0, about, pal.muted, w);
-    Rect::new(x, card.y + 80.0, w, card.h - 80.0)
+    p.text(Face::Semibold, T_TITLE, tx, card.y + HEAD_CY, name, pal.text, w);
+    Rect::new(x, card.y + HEAD_H, w, card.h - HEAD_H)
+}
+
+/// The form's look: the chosen segment is a neutral raised pill on a quiet track, so a page of
+/// choices has no accent but its switches.
+fn style(cx: &Cx) -> Style {
+    let pal = cx.pal;
+    let ground = if pal.dark { pal.bar } else { pal.field };
+    let mut s = Style::CLASSIC;
+    s.radius = R_CARD;
+    s.neutral_segments = true;
+    s.segment_track = Some((mix(ground, pal.text, if pal.dark { 0.07 } else { 0.06 }), mix(ground, pal.text, if pal.dark { 0.13 } else { 0.11 })));
+    s
 }
 
 fn form(p: &mut Painter, cx: &Cx, area: Rect, rows: Vec<Row>, segments: &[u32], dropdowns: &[u32]) {
-    let mut f = Form::new("", rows).inline(area.w);
+    let mut f = Form::new("", rows).inline(area.w).style(style(cx));
     for id in segments {
         f.show_as_segments(*id);
     }
@@ -69,7 +82,7 @@ fn form(p: &mut Painter, cx: &Cx, area: Rect, rows: Vec<Row>, segments: &[u32], 
 /// Keys: the table of capture keys, then what holds for all of them.
 pub fn keys_page(p: &mut Painter, cx: &Cx) {
     let pal = cx.pal;
-    let area = page(p, cx, 0, "Keys", "Each key has its own kind of capture and its own next step.");
+    let area = page(p, cx, 0, "Keys");
     let table: [(&[&str], &str, &str); 5] = [
         (&["PrtSc"], "Region or window", "Annotate in place"),
         (&["Win", "Shift", "S"], "Region or window", "Annotate in place"),
@@ -135,7 +148,7 @@ pub fn keys_page(p: &mut Painter, cx: &Cx) {
 
 /// Recording: where the codec, the frame rate and HDR sit.
 pub fn recording_page(p: &mut Painter, cx: &Cx) {
-    let area = page(p, cx, 2, "Recording", "How a recording is made. Each one is an MP4 that survives a crash.");
+    let area = page(p, cx, 2, "Recording");
     form(
         p,
         cx,
@@ -159,7 +172,7 @@ pub fn recording_page(p: &mut Painter, cx: &Cx) {
 
 /// Library: cleaning by age and size, and the folder copy.
 pub fn library_page(p: &mut Painter, cx: &Cx) {
-    let area = page(p, cx, 3, "Library", "Every capture is kept here with its original and its annotations.");
+    let area = page(p, cx, 3, "Library");
     form(
         p,
         cx,

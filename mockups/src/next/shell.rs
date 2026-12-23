@@ -16,8 +16,6 @@ pub const I_VIDEO: &str = "M2.5 4.5h7a.5 .5 0 0 1 .5 .5v6a.5 .5 0 0 1-.5 .5h-7a.
 pub const I_STAR: &str = "M8 2l1.8 3.8 4.2 .5-3.1 2.9 .8 4.1L8 11.3l-3.7 2 .8-4.1L2 6.3l4.2-.5z";
 pub const I_APPS: &str = "M2.5 2.5h4.5v4.5H2.5zM9 2.5h4.5v4.5H9zM2.5 9h4.5v4.5H2.5zM9 9h4.5v4.5H9z";
 pub const I_TEXT_SCAN: &str = "M2.5 5V3a.5 .5 0 0 1 .5-.5h2M11 2.5h2a.5 .5 0 0 1 .5 .5v2M13.5 11v2a.5 .5 0 0 1-.5 .5h-2M5 13.5H3a.5 .5 0 0 1-.5-.5v-2M5.5 6h5M8 6v4.5";
-/// Drag out: a sheet with an arrow leaving it.
-pub const I_DRAG_OUT: &str = "M8.5 13.5H3.5a.5 .5 0 0 1-.5-.5V3a.5 .5 0 0 1 .5-.5h4.5l3 3v2M8 2.5v3h3M8.5 10.5l5 0M11.5 8.5l2 2-2 2";
 pub const I_PEN_MARK: &str = "M3 13l.6-2.8 7-7a1.2 1.2 0 0 1 1.7 0l.5 .5a1.2 1.2 0 0 1 0 1.7l-7 7z";
 
 /// What the title row shows.
@@ -154,19 +152,21 @@ fn star_small(p: &mut Painter, cx: f32, cy: f32) {
     p.restore_offset(old);
 }
 
-/// The strip: the Library button, then the newest captures, 104 wide, each as tall as its
-/// shape asks between 44 and 104, with the day as a small label where it changes.
+/// The strip: the Library row on the command bar's centre line, then the newest captures, 104
+/// wide, each as tall as its shape asks between 44 and 104, with the day as a small label where
+/// it changes. The first day's label sits in the 24 between the bar's line and the stage's
+/// padding line, so the first thumbnail starts where a fitted picture does.
 pub fn strip(p: &mut Painter, cx: &Cx, selected: usize, hover: Option<usize>) {
     let pal = cx.pal;
     let x = S3;
     let tw = STRIP_W - 2.0 * S3;
-    // Library: the way to the grid.
-    let lib = Rect::new(S2, TITLE_H + S1, STRIP_W - 2.0 * S2 + S1, 32.0);
-    p.icon(I_APPS, 16.0, lib.x + 14.0, lib.cy(), pal.muted);
-    p.text(Face::Ui, T_BODY, lib.x + 30.0, lib.cy(), "Library", pal.text, 70.0);
-    p.text_right(Face::Ui, T_META, STRIP_W - 6.0, lib.cy(), "214", pal.muted);
-    let mut y = lib.bottom() + S2;
-    let old = p.clip(Rect::new(0.0, y - 2.0, STRIP_W, cx.h - y + 2.0));
+    // Library: the way to the grid. Its centre is the command bar's (TITLE_H + BAR_H / 2).
+    let lib = Rect::new(S2, TITLE_H + BAR_H / 2.0 - 16.0, STRIP_W - 2.0 * S2 + S1, 32.0);
+    p.icon(I_APPS, 16.0, x + 8.0, lib.cy(), pal.muted);
+    p.text(Face::Ui, T_BODY, x + 24.0, lib.cy(), "Library", pal.text, 70.0);
+    p.text_right(Face::Ui, T_META, STRIP_W - S3, lib.cy(), "214", pal.muted);
+    let mut y = TITLE_H + BAR_H + 1.0;
+    let old = p.clip(Rect::new(0.0, y, STRIP_W, cx.h - y));
     let mut day = usize::MAX;
     for (i, e) in ENTRIES.iter().enumerate() {
         if y > cx.h {
@@ -174,13 +174,10 @@ pub fn strip(p: &mut Painter, cx: &Cx, selected: usize, hover: Option<usize>) {
         }
         if e.day != day {
             day = e.day;
-            if i > 0 {
-                y += S1;
-            }
-            p.text(Face::Ui, T_MICRO, x + 1.0, y + 7.0, super::content::DAYS[day].0, pal.muted, tw);
-            y += 20.0;
+            p.text(Face::Ui, T_MICRO, x, y + S3, super::content::DAYS[day].0, pal.muted, tw);
+            y += S6;
         }
-        let th = (tw / e.aspect()).clamp(44.0, 104.0);
+        let th = (tw / e.aspect()).clamp(44.0, 104.0).round();
         let r = Rect::new(x, y, tw, th);
         if i == selected {
             p.rbox(r.inset(-4.0), R_SMALL + 4.0, pal.accent);
@@ -206,6 +203,9 @@ pub fn thumb_edge(p: &mut Painter, pal: &mdshared_ui::theme::Palette, r: Rect) {
     p.fill_a(Rect::new(r.x, r.y + px, px, r.h - 2.0 * px), c, a);
     p.fill_a(Rect::new(r.right() - px, r.y + px, px, r.h - 2.0 * px), c, a);
 }
+
+/// Where the left list's first row starts: its centre is the card header's title's.
+pub const LIST_TOP: f32 = TITLE_H + HEAD_CY - 15.0;
 
 /// A row of the left list.
 pub struct Row<'a> {
@@ -262,7 +262,7 @@ pub fn library_side(p: &mut Painter, cx: &Cx, selected: usize) {
         row(I_PEN_MARK, "Annotated", "47"),
     ];
     let sel = (selected < 5).then_some(selected);
-    let mut y = rows(p, cx, TITLE_H + S1, &kinds, sel, None);
+    let mut y = rows(p, cx, LIST_TOP, &kinds, sel, None);
     y = heading(p, cx, y + S1, "Programs");
     let apps = [
         row("", "Fennel", "74"),

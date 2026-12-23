@@ -15,7 +15,6 @@ use super::shell::{self, Title};
 
 /// Below this width the list at the left goes and the header gets a filter button.
 pub const SIDE_FROM: f32 = 820.0;
-pub const HEAD_H: f32 = 56.0;
 /// The tiles' height before a row is fitted, and the room under a tile for its two lines.
 pub const TILE_H: f32 = 132.0;
 pub const CAPTION_H: f32 = 40.0;
@@ -27,54 +26,56 @@ pub struct Tile {
     pub r: Rect,
 }
 
-/// Justified rows: the tiles of one day in rows of one height that fill `width`. A tile's shape
-/// is held between 4:5 and 12:5; a row is fitted to the width by changing its height by a
-/// quarter at most, and the last row of a day keeps the plain height.
+/// How far a row's tiles may be widened or narrowed to fill the width: 6 %. The cut is the
+/// picture's (cover), never a stretch.
+pub const FILL: f32 = 0.06;
+
+/// Rows of one height: every tile is `h` high and as wide as its shape asks (held between 4:5
+/// and 11:5). Tiles go in a row until the next does not fit; a row that then lies within
+/// [`FILL`] of the width is filled by widening or narrowing its tiles alike, any other row and
+/// a day's last row stay left-aligned at their natural widths. No row changes height, so a
+/// short day and a full one share one rhythm.
 pub fn justify(items: &[usize], x: f32, mut y: f32, width: f32, h: f32) -> (Vec<Tile>, f32) {
-    let shape = |i: usize| ENTRIES[i].aspect().clamp(0.8, 2.4);
+    let natural = |i: usize| (ENTRIES[i].aspect().clamp(0.8, 2.2) * h).round();
     let mut out = Vec::new();
     let mut k = 0;
     while k < items.len() {
-        let mut n = 0;
-        let mut sum = 0.0;
+        // The tiles that fit, and the row's width with one more.
+        let (mut n, mut sum) = (0, 0.0);
         while k + n < items.len() {
-            let a = shape(items[k + n]);
-            let with = (sum + a) * h + n as f32 * TILE_GAP;
+            let with = sum + natural(items[k + n]) + n as f32 * TILE_GAP;
             if n > 0 && with > width {
-                // Take it if squeezing the row is the smaller change.
-                let without = sum * h + (n - 1) as f32 * TILE_GAP;
-                if with / width - 1.0 < 1.0 - without / width && with / width < 1.25 {
-                    sum += a;
-                    n += 1;
-                }
                 break;
             }
-            sum += a;
+            sum += natural(items[k + n]);
             n += 1;
         }
-        // A lone tile is not left for a row of its own when this row can take it.
-        if k + n + 1 == items.len() {
-            let a = shape(items[k + n]);
-            if (width - n as f32 * TILE_GAP) / (sum + a) >= h * 0.78 {
-                sum += a;
+        let gaps = |n: usize| (n.max(1) - 1) as f32 * TILE_GAP;
+        // One more tile, narrowed, when that is the smaller change and within the limit.
+        if k + n < items.len() {
+            let more = sum + natural(items[k + n]);
+            let over = (more + gaps(n + 1)) / width - 1.0;
+            let under = 1.0 - (sum + gaps(n)) / width;
+            if over <= FILL && over < under {
+                sum = more;
                 n += 1;
             }
         }
         let last = k + n == items.len();
-        let natural = sum * h + (n - 1) as f32 * TILE_GAP;
-        let row_h = if last && natural < width {
-            h
+        let used = sum + gaps(n);
+        let scale = if (used / width - 1.0).abs() <= FILL && !(last && used < width) {
+            (width - gaps(n)) / sum
         } else {
-            ((width - (n - 1) as f32 * TILE_GAP) / sum).clamp(h * 0.75, h * 1.25)
+            1.0
         };
         let mut tx = x;
         for j in 0..n {
             let i = items[k + j];
-            let w = (shape(i) * row_h).round();
-            out.push(Tile { i, r: Rect::new(tx.round(), y.round(), w, row_h.round()) });
+            let w = if scale != 1.0 && j + 1 == n { (x + width - tx).round() } else { (natural(i) * scale).round() };
+            out.push(Tile { i, r: Rect::new(tx.round(), y.round(), w, h) });
             tx += w + TILE_GAP;
         }
-        y += row_h.round() + CAPTION_H + S2;
+        y += h + CAPTION_H + S2;
         k += n;
     }
     (out, y)
@@ -223,7 +224,7 @@ pub struct Grid {
 /// The header's ordinary form: the list's name and count, and how it is sorted.
 pub fn header(p: &mut Painter, cx: &Cx, card: Rect, name: &str, count: &str, with_filter: bool) {
     let pal = cx.pal;
-    let cy = card.y + HEAD_H / 2.0;
+    let cy = card.y + HEAD_CY;
     let mut x = card.x + S6;
     if with_filter {
         // No list at the left: the name is a menu of the kinds.
@@ -245,7 +246,7 @@ pub fn header(p: &mut Painter, cx: &Cx, card: Rect, name: &str, count: &str, wit
 /// out. Copy leads.
 pub fn selection_bar(p: &mut Painter, cx: &Cx, card: Rect, n: usize) {
     let pal = cx.pal;
-    let cy = card.y + HEAD_H / 2.0;
+    let cy = card.y + HEAD_CY;
     let close = Rect::new(card.x + S4, cy - 16.0, 32.0, 32.0);
     icon_btn(p, pal, close, glyph::CLOSE, St::Rest);
     p.text(Face::Semibold, T_TITLE, close.right() + S2, cy, &format!("{n} selected"), pal.text, 200.0);
@@ -260,7 +261,9 @@ pub fn selection_bar(p: &mut Painter, cx: &Cx, card: Rect, n: usize) {
         let save = btn_right(p, pal, right, cy, Some(glyph::SAVE_AS), "Save as…", Kind::Secondary, St::Rest);
         right = save.x - S2;
     }
-    for icon in [glyph::DELETE, shell::I_STAR, shell::I_DRAG_OUT] {
+    let drag = drag_chip(p, cx, right, cy, 1, super::ds::card(pal), true, St::Rest);
+    right = drag.x - S2;
+    for icon in [glyph::DELETE, shell::I_STAR] {
         let r = Rect::new(right - 32.0, cy - 16.0, 32.0, 32.0);
         icon_btn(p, pal, r, icon, St::Rest);
         right = r.x;

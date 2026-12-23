@@ -30,6 +30,8 @@ pub struct Bar<'a> {
     pub text_on: bool,
     pub deliver: Deliver,
     pub more_open: bool,
+    /// The capture shown (its small copy is the drag-out chip).
+    pub shot: usize,
 }
 
 pub struct BarRects {
@@ -59,7 +61,9 @@ pub fn command_bar(p: &mut Painter, cx: &Cx, card: Rect, bar: &Bar) -> BarRects 
     icon_btn(p, pal, more, glyph::MORE, if bar.more_open { St::Open } else { St::Rest });
     right = more.x - S1;
     let off = if bar.deliver == Deliver::Locked { St::Off } else { St::Rest };
-    let copy = btn_right(p, pal, right, cy, Some(glyph::COPY), "Copy", Kind::Primary, off);
+    // In text mode the words are what leaves: "Copy text" in the text bar is the primary then.
+    let lead = if bar.text_on { Kind::Secondary } else { Kind::Primary };
+    let copy = btn_right(p, pal, right, cy, Some(glyph::COPY), "Copy", lead, off);
     right = copy.x - S2;
     if wide {
         let save = btn_right(p, pal, right, cy, Some(glyph::SAVE_AS), "Save as…", Kind::Secondary, off);
@@ -67,11 +71,10 @@ pub fn command_bar(p: &mut Painter, cx: &Cx, card: Rect, bar: &Bar) -> BarRects 
     } else {
         let save = Rect::new(right - 32.0, cy - 16.0, 32.0, 32.0);
         icon_btn(p, pal, save, glyph::SAVE_AS, off);
-        right = save.x;
+        right = save.x - S1;
     }
-    let drag = Rect::new(right - 32.0, cy - 16.0, 32.0, 32.0);
-    icon_btn(p, pal, drag, shell::I_DRAG_OUT, off);
-    right = drag.x - S2;
+    let drag = drag_chip(p, cx, right - S1, cy, bar.shot, card_of(pal), false, off);
+    right = drag.x - S3;
     vline(p, pal.line, right, cy - 10.0, 20.0);
     right -= S2;
     let text = Rect::new(right - 32.0, cy - 16.0, 32.0, 32.0);
@@ -100,9 +103,7 @@ pub fn command_bar(p: &mut Painter, cx: &Cx, card: Rect, bar: &Bar) -> BarRects 
     p.text(Face::Semibold, T_STRONG, x, cy - 8.0, bar.title, pal.text, room);
     let mw = p.text(Face::Ui, T_META, x, cy + 10.0, &bar.meta, pal.muted, room);
     if !bar.state.is_empty() && mw + 80.0 < room {
-        let sx = x + mw + 6.0;
-        let dw = p.text(Face::Ui, T_META, sx, cy + 10.0, "·", pal.faint, 10.0);
-        p.text(Face::Ui, T_META, sx + dw + 6.0, cy + 10.0, bar.state, pal.muted, room - mw - 20.0);
+        p.text(Face::Ui, T_META, x + mw, cy + 10.0, &format!(" · {}", bar.state), pal.muted, room - mw);
     }
     hline(p, pal.line, card.x + 1.0, card.y + BAR_H, card.w);
     BarRects { more, text }
@@ -196,6 +197,17 @@ pub struct Dock {
     pub rect: Rect,
     /// Each tool's rectangle with its tip.
     pub cells: Vec<(Rect, &'static str, &'static str)>,
+    /// The options row's "…" cell and what it holds, when not every option fits.
+    pub left: Option<(Rect, Left)>,
+}
+
+/// What the options row could not show: colours from this index on, and whole groups.
+#[derive(Clone, Copy, Default)]
+pub struct Left {
+    pub colours: usize,
+    pub widths: bool,
+    pub ends: bool,
+    pub arrange: bool,
 }
 
 /// The dock, centred at the stage's bottom. `tool` is the chosen one, `hover` a tip's text.
@@ -210,6 +222,8 @@ pub struct Opts<'a> {
     pub name: &'a str,
     pub ends: bool,
     pub object: bool,
+    /// The "…" cell's flyout is open.
+    pub more_open: bool,
 }
 
 /// The dock with the chosen tool's options as a row of the same panel, over the tools.
@@ -217,12 +231,13 @@ pub fn dock_with(p: &mut Painter, pal: &Palette, stage: Rect, tool: Tool, hover:
     let groups = groups(stage.w - 2.0 * S4);
     let w = dock_width(&groups);
     let rect = Rect::new((stage.cx() - w / 2.0).round(), stage.bottom() - S4 - DOCK_H, w, DOCK_H);
+    let mut left = None;
     match opts {
         Some(o) => {
             let whole = Rect::new(rect.x, rect.y - OPTIONS_H, rect.w, rect.h + OPTIONS_H);
             floating(p, pal, whole, R_DOCK);
-            options(p, pal, Rect::new(rect.x, whole.y, rect.w, OPTIONS_H), o);
             hline(p, pal.popup_line, rect.x + 1.0, rect.y, rect.w - 2.0);
+            left = options(p, pal, Rect::new(rect.x, whole.y, rect.w, OPTIONS_H), o);
         }
         None => floating(p, pal, rect, R_DOCK),
     }
@@ -257,79 +272,174 @@ pub fn dock_with(p: &mut Painter, pal: &Palette, stage: Rect, tool: Tool, hover:
             x += CELL;
         }
     }
-    Dock { rect, cells }
+    Dock { rect, cells, left }
 }
 
 pub const SWATCHES: [Rgb; 6] = [RED, rgb(0xF2A31B), rgb(0x2E9E5B), rgb(0x2F7BF6), rgb(0x15171A), WHITE];
 
-/// The options row: the name, the colours, the widths and the ends at the left, as many as fit;
-/// with an object selected, Duplicate, Send backward, Bring forward and Delete at the right.
-fn options(p: &mut Painter, pal: &Palette, r: Rect, o: Opts) {
-    const C: f32 = 30.0;
+const OC: f32 = 30.0;
+
+fn swatch(p: &mut Painter, pal: &Palette, sx: f32, cy: f32, c: Rgb, on: bool) {
+    if on {
+        p.ring(sx, cy, 11.0, 1.5, pal.accent, 1.0);
+    }
+    dot(p, sx, cy, 8.0, c);
+    if (c == WHITE && !pal.dark) || (c == rgb(0x15171A) && pal.dark) {
+        p.ring(sx, cy, 7.5, 1.0, pal.popup_line, 1.0);
+    }
+}
+
+fn width_cells(p: &mut Painter, pal: &Palette, mut x: f32, cy: f32) {
+    for (i, t) in [2.0_f32, 4.0, 6.0, 9.0].iter().enumerate() {
+        let c = Rect::new(x, cy - 15.0, OC, 30.0);
+        if i == 1 {
+            p.rbox(c, 6.0, tint(pal, pal.popup));
+        }
+        let ink = if i == 1 { pal.accent } else { pal.text };
+        p.rbox(Rect::new(c.x + 7.0, cy - t / 2.0, 16.0, *t), t / 2.0, ink);
+        x += OC;
+    }
+}
+
+fn end_cells(p: &mut Painter, pal: &Palette, mut x: f32, cy: f32) {
+    for i in 0..3 {
+        let c = Rect::new(x, cy - 15.0, OC, 30.0);
+        if i == 0 {
+            p.rbox(c, 6.0, tint(pal, pal.popup));
+        }
+        let ink = if i == 0 { pal.accent } else { pal.text };
+        let (a, b) = (c.x + 7.0, c.right() - 7.0);
+        p.stroke_path(&Path::new().move_to(a, cy).line_to(b, cy), 1.5, ink, 1.0);
+        if i < 2 {
+            p.stroke_path(&Path::new().move_to(b - 4.0, cy - 4.0).line_to(b, cy).line_to(b - 4.0, cy + 4.0), 1.5, ink, 1.0);
+        }
+        if i == 1 {
+            p.stroke_path(&Path::new().move_to(a + 4.0, cy - 4.0).line_to(a, cy).line_to(a + 4.0, cy + 4.0), 1.5, ink, 1.0);
+        }
+        x += OC;
+    }
+}
+
+fn arrange_cells(p: &mut Painter, pal: &Palette, mut x: f32, cy: f32) {
+    for icon in [icons::DUPLICATE, icons::BACKWARD, icons::FORWARD, glyph::DELETE] {
+        p.icon(icon, 16.0, x + OC / 2.0, cy, pal.text);
+        x += OC;
+    }
+}
+
+/// The options row's layout, without a painter: which groups show in a row `w` wide whose name
+/// is `name_w` wide. Groups leave in this order as the row narrows: the ends, the widths, the
+/// arranging buttons, then colours from the right (the chosen one and one more always stay).
+/// Anything that left is behind a "…" cell at the row's right end.
+pub fn options_fit(w: f32, name_w: f32, ends: bool, object: bool) -> Left {
+    let fixed = 14.0 + name_w + 10.0 + 6.0;
+    let colours = 7.0 * 26.0;
+    let widths = 9.0 + 4.0 * OC;
+    let ends_w = if ends { 9.0 + 3.0 * OC } else { 0.0 };
+    let arrange = if object { 4.0 * OC + 6.0 } else { 0.0 };
+    if fixed + colours + widths + ends_w + arrange <= w {
+        return Left { colours: 7, ..Default::default() };
+    }
+    let w = w - OC - 4.0;
+    let mut left = Left { colours: 7, ends, ..Default::default() };
+    if fixed + colours + widths + arrange <= w {
+        return left;
+    }
+    left.widths = true;
+    if fixed + colours + arrange <= w {
+        return left;
+    }
+    left.arrange = object;
+    left.colours = (((w - fixed) / 26.0).floor() as usize).clamp(2, 7);
+    left
+}
+
+/// The options row: the name, the colours, the widths and the ends at the left; with an object
+/// selected, Duplicate, Send backward, Bring forward and Delete at the right; "…" for the rest.
+fn options(p: &mut Painter, pal: &Palette, r: Rect, o: Opts) -> Option<(Rect, Left)> {
     let cy = r.cy() + 1.0;
-    let obj_w = if o.object { 4.0 * C + 6.0 } else { 0.0 };
-    let limit = r.right() - obj_w - 6.0;
-    let mut x = r.x + 14.0;
     let name_w = p.measure(Face::Ui, T_META, o.name);
+    let left = options_fit(r.w, name_w, o.ends, o.object);
+    let mut x = r.x + 14.0;
     p.text(Face::Ui, T_META, x, cy, o.name, pal.muted, name_w + 2.0);
     x += name_w + 10.0;
-    for (i, c) in SWATCHES.iter().enumerate() {
-        if x + 26.0 > limit {
-            break;
-        }
-        let (sx, on) = (x + 13.0, i == 0);
-        if on {
-            p.ring(sx, cy, 11.0, 1.5, pal.accent, 1.0);
-        }
-        dot(p, sx, cy, 8.0, *c);
-        if (*c == WHITE && !pal.dark) || (*c == rgb(0x15171A) && pal.dark) {
-            p.ring(sx, cy, 7.5, 1.0, pal.popup_line, 1.0);
-        }
+    for (i, c) in SWATCHES.iter().enumerate().take(left.colours) {
+        swatch(p, pal, x + 13.0, cy, *c, i == 0);
         x += 26.0;
     }
-    if x + 26.0 <= limit {
+    if left.colours == 7 {
         // More colours.
         p.icon(glyph::PLUS, 14.0, x + 13.0, cy, pal.muted);
         x += 26.0;
     }
-    if x + 9.0 + 4.0 * C <= limit {
+    if !left.widths {
         vline(p, pal.popup_line, x + 4.0, cy - 9.0, 18.0);
-        x += 9.0;
-        for (i, t) in [2.0_f32, 4.0, 6.0, 9.0].iter().enumerate() {
-            let c = Rect::new(x, cy - 15.0, C, 30.0);
-            if i == 1 {
-                p.rbox(c, 6.0, tint(pal, pal.popup));
-            }
-            let ink = if i == 1 { pal.accent } else { pal.text };
-            p.rbox(Rect::new(c.x + 7.0, cy - t / 2.0, 16.0, *t), t / 2.0, ink);
-            x += C;
-        }
+        width_cells(p, pal, x + 9.0, cy);
+        x += 9.0 + 4.0 * OC;
     }
-    if o.ends && x + 9.0 + 3.0 * C <= limit {
+    if o.ends && !left.ends {
         vline(p, pal.popup_line, x + 4.0, cy - 9.0, 18.0);
-        x += 9.0;
-        for i in 0..3 {
-            let c = Rect::new(x, cy - 15.0, C, 30.0);
-            if i == 0 {
-                p.rbox(c, 6.0, tint(pal, pal.popup));
-            }
-            let ink = if i == 0 { pal.accent } else { pal.text };
-            let (a, b) = (c.x + 7.0, c.right() - 7.0);
-            p.stroke_path(&Path::new().move_to(a, cy).line_to(b, cy), 1.5, ink, 1.0);
-            if i < 2 {
-                p.stroke_path(&Path::new().move_to(b - 4.0, cy - 4.0).line_to(b, cy).line_to(b - 4.0, cy + 4.0), 1.5, ink, 1.0);
-            }
-            if i == 1 {
-                p.stroke_path(&Path::new().move_to(a + 4.0, cy - 4.0).line_to(a, cy).line_to(a + 4.0, cy + 4.0), 1.5, ink, 1.0);
-            }
-            x += C;
-        }
+        end_cells(p, pal, x + 9.0, cy);
     }
-    if o.object {
-        let mut x = r.right() - 4.0 - 4.0 * C;
-        for icon in [icons::DUPLICATE, icons::BACKWARD, icons::FORWARD, glyph::DELETE] {
-            p.icon(icon, 16.0, x + C / 2.0, cy, pal.text);
-            x += C;
+    let mut right = r.right() - 4.0;
+    let any = left.colours < 7 || left.widths || left.ends || left.arrange;
+    let mut cell = None;
+    if any {
+        let c = Rect::new(right - OC, cy - 15.0, OC, 30.0);
+        if o.more_open {
+            p.rbox(c, 6.0, pal.press);
+        }
+        p.icon(glyph::MORE, 16.0, c.cx(), cy, pal.text);
+        right = c.x;
+        cell = Some((c, left));
+    }
+    if o.object && !left.arrange {
+        if any {
+            vline(p, pal.popup_line, right - 3.0, cy - 9.0, 18.0);
+            right -= 6.0;
+        }
+        arrange_cells(p, pal, right - 4.0 * OC, cy);
+    }
+    cell
+}
+
+/// The flyout of the options row's "…": each group that did not fit as a labelled row.
+pub fn options_flyout(p: &mut Painter, pal: &Palette, anchor: Rect, left: Left, bounds: Rect) {
+    let mut rows: Vec<&str> = Vec::new();
+    if left.colours < 7 {
+        rows.push("Colour");
+    }
+    if left.widths {
+        rows.push("Width");
+    }
+    if left.ends {
+        rows.push("Ends");
+    }
+    if left.arrange {
+        rows.push("Arrange");
+    }
+    const ROW: f32 = 38.0;
+    let w = 72.0 + 4.0 * OC + 2.0 * S3;
+    let h = rows.len() as f32 * ROW + 2.0 * S1;
+    let x = (anchor.right() - w).clamp(bounds.x + S2, bounds.right() - w - S2);
+    let r = Rect::new(x.round(), anchor.y - 8.0 - h, w, h);
+    floating(p, pal, r, R_CARD);
+    for (i, name) in rows.iter().enumerate() {
+        let cy = r.y + S1 + i as f32 * ROW + ROW / 2.0;
+        p.text(Face::Ui, T_META, r.x + S3 + 2.0, cy, name, pal.muted, 66.0);
+        let cx_ = r.right() - S3 - 4.0 * OC;
+        match *name {
+            "Colour" => {
+                let mut sx = cx_ + 13.0;
+                for c in SWATCHES.iter().skip(left.colours) {
+                    swatch(p, pal, sx, cy, *c, false);
+                    sx += 26.0;
+                }
+                p.icon(glyph::PLUS, 14.0, sx, cy, pal.muted);
+            }
+            "Width" => width_cells(p, pal, cx_, cy),
+            "Ends" => end_cells(p, pal, cx_, cy),
+            _ => arrange_cells(p, pal, cx_, cy),
         }
     }
 }
@@ -450,6 +560,7 @@ pub fn web_bar(cx: &Cx, state: &'static str) -> Bar<'static> {
         text_on: false,
         deliver: Deliver::Ready,
         more_open: false,
+        shot: WEB,
     }
 }
 
@@ -463,7 +574,20 @@ pub fn editor(p: &mut Painter, cx: &Cx) {
     let pal = cx.pal;
     let parts = base(p, cx, &web_bar(cx, "Saved"), Title::default());
     annotations(p, pal, parts.pic, true);
-    let opts = (cx.h >= 600.0).then_some(Opts { name: "Arrow", ends: true, object: true });
+    let opts = (cx.h >= 600.0).then_some(Opts { name: "Arrow", ends: true, object: true, more_open: false });
     dock_with(p, pal, parts.stage, Tool::Arrow, None, true, opts);
     zoom(p, pal, parts.stage, &zoom_text(parts.pic));
+}
+
+/// A narrow window: the options that do not fit the row are behind its "…", shown open.
+pub fn options_overflow(p: &mut Painter, cx: &Cx) {
+    let pal = cx.pal;
+    let parts = base(p, cx, &web_bar(cx, "Saved"), Title::default());
+    annotations(p, pal, parts.pic, true);
+    let opts = Opts { name: "Arrow", ends: true, object: true, more_open: true };
+    let d = dock_with(p, pal, parts.stage, Tool::Arrow, None, true, Some(opts));
+    zoom(p, pal, parts.stage, &zoom_text(parts.pic));
+    if let Some((cell, left)) = d.left {
+        options_flyout(p, pal, cell, left, parts.stage);
+    }
 }

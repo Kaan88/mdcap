@@ -113,6 +113,10 @@ pub const R_DOCK: f32 = 10.0;
 
 pub const TITLE_H: f32 = 40.0;
 pub const BAR_H: f32 = 48.0;
+/// The header of a page of the card (the Library's, a Settings page's): its height, and the
+/// title's centre line in it. One measure for both, so the two titles stand at one place.
+pub const HEAD_H: f32 = 60.0;
+pub const HEAD_CY: f32 = 32.0;
 pub const STRIP_W: f32 = 128.0;
 pub const SIDE_W: f32 = 208.0;
 
@@ -245,4 +249,44 @@ pub fn plate(p: &mut Painter, x: f32, bottom: f32, icon: Option<&str>, text: &st
     }
     p.text(Face::Semibold, T_MICRO, r.x + 5.0 + lead, r.cy(), text, WHITE, tw + 2.0);
     w
+}
+
+/// Six dots: the grip of something that is dragged. 6 wide, 10 high, centred on `(cx, cy)`.
+pub fn grip(p: &mut Painter, cx: f32, cy: f32, c: Rgb) {
+    for i in 0..2 {
+        for j in 0..3 {
+            dot(p, cx - 2.0 + i as f32 * 4.0, cy - 4.0 + j as f32 * 4.0, 1.0, c);
+        }
+    }
+}
+
+/// The width of [`drag_chip`].
+pub const DRAG_W: f32 = 50.0;
+
+/// Drag out: a small copy of the capture itself with a grip before it, in a hairline frame.
+/// It is the thing to take, not a picture of a file: press and drag starts the file drag.
+/// `stack` draws a second sheet behind (several captures); `off` is a capture that cannot leave.
+pub fn drag_chip(p: &mut Painter, cx: &Cx, right: f32, cy: f32, shot: usize, ground: Rgb, stack: bool, st: St) -> Rect {
+    let pal = cx.pal;
+    let r = Rect::new(right - DRAG_W, cy - 14.0, DRAG_W, 28.0);
+    let off = st == St::Off;
+    let fill = match st {
+        St::Hover | St::Open => mix(ground, pal.text, 0.07),
+        _ => ground,
+    };
+    p.frame(r, R_CONTROL, fill, mix(ground, pal.text, if off { 0.10 } else if pal.dark { 0.22 } else { 0.20 }));
+    grip(p, r.x + 9.0, cy, if off { pal.faint } else { pal.muted });
+    let t = Rect::new(r.x + 17.0, cy - 9.0, 27.0, 18.0);
+    let edge = mix(ground, pal.text, 0.34);
+    if stack {
+        p.rbox(Rect::new(t.x + 3.0, t.y - 2.5, t.w - 3.0, t.h), 2.0, edge);
+        p.rbox(Rect::new(t.x + 3.0 + p.px(), t.y - 2.5 + p.px(), t.w - 3.0 - 2.0 * p.px(), t.h), 2.0, mix(ground, pal.text, 0.12));
+    }
+    let t = if stack { Rect::new(t.x, t.y + 1.0, t.w - 3.0, t.h - 1.0) } else { t };
+    p.rbox(t.inset(-p.px()), 2.5, edge);
+    cx.shots.cover(p, shot, t, 0.0);
+    if off {
+        p.fill_a(t.inset(-p.px()), ground, 0.62);
+    }
+    r
 }

@@ -30,19 +30,17 @@ pub fn empty(p: &mut Painter, cx: &Cx) {
             row(shell::I_STAR, "Starred", "0"),
             row(shell::I_PEN_MARK, "Annotated", "0"),
         ];
-        shell::rows(p, cx, TITLE_H + S1, &kinds, Some(0), None);
+        shell::rows(p, cx, shell::LIST_TOP, &kinds, Some(0), None);
         shell::storage(p, cx, "0 of 20 GB", 0.0);
     }
     let card = shell::card(p, cx, if wide { SIDE_W } else { 0.0 });
     let ground = super::ds::card(pal);
     let mx = card.cx();
     let top = (card.y + (card.h - 356.0) / 2.0).round();
-    // The mark: a selection's corners round a camera.
-    let m = Rect::new(mx - 36.0, top, 72.0, 72.0);
-    p.rbox(m, 18.0, tint(pal, ground));
-    p.icon(I_CAMERA, 32.0, m.cx(), m.cy(), pal.accent);
+    // The logo, large: the one place the brand shows itself.
+    logo(p, mx, top + 36.0, 72.0);
     p.text_center(Face::Semibold, T_TITLE, Rect::new(card.x, top + 92.0, card.w, 28.0), "Nothing captured yet", pal.text);
-    p.text_center(Face::Ui, T_BODY, Rect::new(card.x, top + 124.0, card.w, 20.0), "Captures land here. mdcap waits in the tray, so these work anywhere:", pal.muted);
+    p.text_center(Face::Ui, T_BODY, Rect::new(card.x, top + 124.0, card.w, 20.0), "mdcap waits in the tray. These keys work anywhere:", pal.muted);
     // The keys, as a small table: caps right-aligned to a centre line, what they do after it.
     let lines: [(&[&str], &str); 3] = [
         (&["PrtSc"], "Select a region or a window"),
@@ -74,7 +72,7 @@ pub fn loading(p: &mut Painter, cx: &Cx) {
     let card = library::frame(p, cx, Title::default(), 0);
     let ground = super::ds::card(pal);
     let all: Vec<usize> = (0..ENTRIES.len()).collect();
-    let old = p.clip(Rect::new(card.x + 1.0, card.y + library::HEAD_H, card.w, card.h));
+    let old = p.clip(Rect::new(card.x + 1.0, card.y + HEAD_H, card.w, card.h));
     let tiles = library::lay(p, cx, card, &all);
     for (k, t) in tiles.iter().enumerate() {
         if k < 3 {
@@ -89,20 +87,17 @@ pub fn loading(p: &mut Painter, cx: &Cx) {
     p.restore(old);
     library::header(p, cx, card, "All captures", "214", cx.w < library::SIDE_FROM);
     // The thin bar under the header: the toolkit's progress without an end.
-    draw_progress_indeterminate_at(p, pal, Rect::new(card.x + 1.0, card.y + library::HEAD_H - 2.0, card.w - 1.0, 2.0), Some(0.38));
+    draw_progress_indeterminate_at(p, pal, Rect::new(card.x + 1.0, card.y + HEAD_H - 2.0, card.w - 1.0, 2.0), Some(0.38));
 }
 
-/// A capture being opened: its thumbnail stands in, blurred, until the picture is decoded.
+/// A capture being opened: its library thumbnail stands in at the picture's size, with the
+/// picture's own hairline, until the picture is decoded. Nothing moves but the bar's 2 px line.
 pub fn opening(p: &mut Painter, cx: &Cx) {
     let pal = cx.pal;
     let mut bar = editor::web_bar(cx, "Opening…");
     bar.deliver = Deliver::Locked;
     let parts = editor::base(p, cx, &bar, Title::default());
-    p.blur_in_place(parts.pic, 0.0, 14.0, super::ds::stage(pal), 0.25);
-    let (mx, my) = (parts.pic.cx(), parts.pic.cy());
-    dot(p, mx, my, 24.0, mix(BLACK, WHITE, 0.08));
-    p.ring(mx, my, 11.0, 2.5, WHITE, 0.28);
-    p.arc(mx, my, 11.0, 2.5, 0.08, 0.36, WHITE, 1.0);
+    cx.shots.thumb(p, WEB, parts.pic, 208);
     draw_progress_indeterminate_at(p, pal, Rect::new(parts.card.x + 1.0, parts.card.y + BAR_H - 1.0, parts.card.w - 1.0, 2.0), Some(0.55));
 }
 
@@ -144,7 +139,7 @@ pub fn view_only(p: &mut Painter, cx: &Cx) {
     let bar = InfoBar::new(
         Severity::Warning,
         "View only",
-        "Never confirmed, so it can’t be copied, saved or annotated. The copy in your Screenshots folder is not affected.",
+        "Taken by an older mdcap, so it can’t be copied, saved or annotated. The copy in your folder is fine.",
     )
     .action_with(1, "Show the copy", ActionKind::Secondary)
     .side_actions(true)
@@ -171,7 +166,7 @@ pub fn context_menu(p: &mut Painter, cx: &Cx) {
     let pal = cx.pal;
     let card = library::frame(p, cx, Title::default(), 0);
     let all: Vec<usize> = (0..ENTRIES.len()).collect();
-    let old = p.clip(Rect::new(card.x + 1.0, card.y + library::HEAD_H, card.w, card.h));
+    let old = p.clip(Rect::new(card.x + 1.0, card.y + HEAD_H, card.w, card.h));
     let tiles = library::lay(p, cx, card, &all);
     let mut at = (0.0, 0.0);
     for t in &tiles {
@@ -218,7 +213,6 @@ pub fn more_menu(p: &mut Painter, cx: &Cx) {
         Item::new(3, "Copy Markdown link"),
         Item::new(4, "Pin to the screen").hint("P").icon(glyph::PIN).sep(),
         Item::new(5, "Show in the folder").icon(glyph::FOLDER_OPEN),
-        Item::new(6, "Export as…").icon(glyph::DOWNLOAD),
         Item::new(7, "Fit to the window").hint("Ctrl+0").icon(mdcap_draw::icons::FIT).sep(),
         Item::new(8, "Actual size").hint("Ctrl+1"),
         Item::new(9, "Details").hint("Alt+Enter").icon(glyph::INFO).sep(),

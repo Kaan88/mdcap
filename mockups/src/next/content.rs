@@ -67,8 +67,8 @@ pub const ENTRIES: [Entry; 16] = [
     Entry { length: Some("0:41"), hdr: true, ..e("Harbour walk.mp4", "Reel", "11:15", 0, (1920, 1080), (800.0, 450.0), video) },
     e("Invoice 2041", "Fennel", "11:02", 0, (880, 1152), (440.0, 576.0), invoice),
     e("cargo test", "Terminal", "10:58", 0, (1280, 800), (640.0, 400.0), terminal),
-    e("Route to Alder Quay", "Waymark", "18:44", 1, (1440, 920), (720.0, 460.0), map),
-    Entry { star: true, ..e("Desktop, both displays", "Whole screen", "17:20", 1, (5120, 1440), (1200.0, 338.0), pano) },
+    e("Route to Alder Quay", "Waymark", "09:40", 0, (1440, 920), (720.0, 460.0), map),
+    Entry { star: true, ..e("Desktop, both displays", "Whole screen", "09:12", 0, (5120, 1440), (1200.0, 338.0), pano) },
     e("Notes on slow starts", "Fennel", "16:05", 1, (800, 2960), (400.0, 1480.0), tall),
     Entry { length: Some("0:12"), ..e("Menu flicker", "Codewright", "12:12", 1, (1280, 800), (640.0, 400.0), terminal_b) },
     Entry { annotated: true, ..e("Sound", "Settings", "09:31", 1, (840, 1040), (420.0, 520.0), dialog) },
@@ -110,6 +110,36 @@ impl Shots {
     pub fn draw(&self, p: &mut Painter, i: usize, dst: Rect, radius: f32) {
         let (rgba, w, h) = &self.pics[i];
         p.image(rgba, *w, *h, dst, radius, 1.0);
+    }
+
+    /// The capture as its library thumbnail (`tw` pixels wide) enlarged into `dst`: what the
+    /// editor shows while the picture itself is decoded.
+    pub fn thumb(&self, p: &mut Painter, i: usize, dst: Rect, tw: u32) {
+        let (rgba, w, h) = &self.pics[i];
+        let th = (tw * h / w).max(1);
+        let mut small = vec![0u8; (tw * th * 4) as usize];
+        for y in 0..th {
+            for x in 0..tw {
+                let (x0, x1) = (x * w / tw, ((x + 1) * w / tw).max(x * w / tw + 1));
+                let (y0, y1) = (y * h / th, ((y + 1) * h / th).max(y * h / th + 1));
+                let mut sum = [0u32; 3];
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        let at = ((sy * w + sx) * 4) as usize;
+                        for c in 0..3 {
+                            sum[c] += rgba[at + c] as u32;
+                        }
+                    }
+                }
+                let n = (x1 - x0) * (y1 - y0);
+                let at = ((y * tw + x) * 4) as usize;
+                for c in 0..3 {
+                    small[at + c] = (sum[c] / n) as u8;
+                }
+                small[at + 3] = 255;
+            }
+        }
+        p.image(&small, tw, th, dst, 0.0, 1.0);
     }
 
     /// The capture filling `dst`, cut to its aspect: a tall one keeps its top, a wide one its

@@ -37,7 +37,7 @@ pub const SCREENS: &[Screen] = &[
     s("04-search", W, H, library::search),
     s("05-search-none", W, H, library::no_results),
     s("06-recording", W, H, trim::trim),
-    s("07-recording-export", W, H, trim::export),
+    s("07-recording-exporting", W, H, trim::exporting),
     s("08-settings-keys", W, H, settings::keys_page),
     s("09-settings-recording", W, H, settings::recording_page),
     s("10-settings-library", W, H, settings::library_page),
@@ -58,4 +58,6 @@ pub const SCREENS: &[Screen] = &[
     s("25-library-wide", 1720.0, 960.0, library::grid),
     s("26-recording-narrow", 640.0, 520.0, trim::trim),
     s("27-settings-narrow", 640.0, 520.0, settings::keys_page),
+    s("28-options-overflow", 640.0, 640.0, editor::options_overflow),
+    s("29-text-mode-narrow", 640.0, 640.0, text::text_mode),
 ];
