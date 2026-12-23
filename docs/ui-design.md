@@ -171,7 +171,7 @@ menus, flyouts, tooltips).
   for tools, drawn to the same grid and stroke. Icons are outlines; the only filled icon is a
   star that is on.
 - New icons this design needs (paths in `mockups/src/next/shell.rs`, to move into
-  `mdcap_draw::icons`): `I_TEXT_SCAN` (text mode), `I_DRAG_OUT`, `I_APPS` (library),
+  `mdcap_draw::icons`): `I_TEXT_SCAN` (text mode), `I_GRIP` (drag out), `I_APPS` (library),
   `I_CAMERA`, `I_VIDEO`, `I_PEN_MARK` (annotated), `I_QR`.
 - An icon button without a label always has a tooltip with its name and key ("Drag out",
   "Text · Ctrl+T"). A button with a label has a tooltip only for its key.
