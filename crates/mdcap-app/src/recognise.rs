@@ -199,7 +199,7 @@ impl TextMode {
     }
 
     /// The selected text, or all of it, for the Copy item.
-    fn selected_or_all(&self) -> Result<String, &'static str> {
+    pub(crate) fn copy_item(&self) -> Result<String, &'static str> {
         self.reader()
             .and_then(|reader| reader.copy().or_else(|| reader.copy_all()))
             .ok_or("There is no text to copy.")
@@ -357,11 +357,6 @@ impl TextMode {
                 "Put a solid redaction on each marked item".into(),
             ),
         }
-    }
-
-    /// What the Copy item copies.
-    pub(crate) fn copy_item(&self) -> Result<String, &'static str> {
-        self.selected_or_all()
     }
 
     pub(crate) fn show_code(&mut self, code: usize, now: Instant) {

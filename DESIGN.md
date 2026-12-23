@@ -749,7 +749,9 @@ New in the shipped graph, all through `mdcap-recognize`: `rxing` 0.9.4 without i
 features (all symbologies, the multi-code readers and `encoding_rs` for codes that name an
 encoding; no image formats, no encoders, no client parsers), `url`, `idna`, `percent-encoding` and
 `unicode-security` for links, and `regex`, `base64` and `serde_json` for sensitive text. Writing a
-decoder for twenty symbologies or a URL parser by hand is not a bounded job.
+decoder for twenty symbologies or a URL parser by hand is not a bounded job. Together they add
+4.22 MB to `mdcap-app.exe` and nothing to `mdcap.exe`, and neither imports a DLL it did not
+import before.
 
 ## Pins
 
@@ -2052,7 +2054,7 @@ GPU is not needed.
 | Idle: memory | under 10 MB private memory; no GPU device, no window bitmap, no fonts held | about 2.5 MiB resident with icon, about 1.5 MiB standby child without a GPU device (S1). With the held device and duplication (owner's decision of 2026-12-05) the standby child is 52.4 to 54.3 MiB private; with the standby-start copy 91.2 to 93.3 MiB private (about 95 MiB with the resident) and about +79 MiB local graphics memory per 3440 x 1440 HDR output (release, one output, 170 standbys). The copy's cost awaits the owner's acceptance |
 | Recording at 3440 x 1440, 143 frames a second | no dropped frames; under 5 % of one core outside the encoder | one minute: AV1 and H.264 no drops, HEVC 360 dropped; 5.44 % and 5.47 % (S4); ten minutes not measured |
 | Start at sign-in to hotkeys live | under 300 ms | not measured |
-| Executables | under 6 MB together without the helper's encoders | 24.48 MB together with the encoders: `mdcap.exe` 1.20 MB, `mdcap-app.exe` 23.28 MB (release, CI budgets job, 2026-12-16). The size without the encoders not measured |
+| Executables | under 6 MB together without the helper's encoders | 31.40 MB together with the encoders and text recognition: `mdcap.exe` 1.70 MB, `mdcap-app.exe` 29.70 MB (release, CI budgets job, 2026-12-23). Text recognition is 4.22 MB of it: `mdcap-app.exe` was 25.49 MB on the commit before (24.48 MB together on 2026-12-16). The size without the encoders not measured |
 
 Held-GPU durability experiment (10 December 2026, owner PC, HDR, debug build, scripted real
 standby captures). A fullscreen fixture was attempted, but later verification showed that it

@@ -5,7 +5,7 @@
 
 use std::{
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
     time::Duration,
 };
@@ -40,7 +40,7 @@ impl Pending {
         language: Option<String>,
         wake: impl Fn() + Send + 'static,
     ) -> Self {
-        let helper = std::env::current_exe().map(|exe| exe.with_file_name("mdcap-app.exe"));
+        let helper = executable();
         Self::with(wake, move |cancel| match helper {
             Ok(helper) => read(&helper, &image, language, cancel),
             Err(_) => Err(STOPPED.into()),
@@ -88,6 +88,22 @@ impl Drop for Pending {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
+}
+
+#[cfg(not(test))]
+fn executable() -> io::Result<PathBuf> {
+    std::env::current_exe().map(|exe| exe.with_file_name("mdcap-app.exe"))
+}
+
+/// The program that `cargo` built above the test program.
+#[cfg(test)]
+fn executable() -> io::Result<PathBuf> {
+    std::env::current_exe()?
+        .ancestors()
+        .skip(1)
+        .map(|directory| directory.join("mdcap-app.exe"))
+        .find(|path| path.is_file())
+        .ok_or_else(|| io::ErrorKind::NotFound.into())
 }
 
 /// Reads a picture with a helper executable. The failures are in the user's words.

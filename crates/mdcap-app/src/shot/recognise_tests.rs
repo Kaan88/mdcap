@@ -164,3 +164,128 @@ fn the_options_row_is_the_modes_while_it_is_on() {
     edit.leave_text(false);
     assert!(edit.text_row().is_none());
 }
+
+/// The real overlay over one display with a page of ours on it, the real helper process and
+/// the overlay's own events, from `Ctrl+T` to the covered address. No system input, hotkey or
+/// clipboard is involved, and no window of ours may be activated.
+#[test]
+#[ignore = "needs a desktop and an English Windows OCR language"]
+fn live_overlay_reads_copies_and_redacts_without_taking_focus() {
+    use mdcap_capture::{
+        Capture, Clock, EarlyKeys, Event, Key, Modifiers, Overlay, activation_count, next_event,
+    };
+    use mdcap_draw::Draw;
+    use mdcap_model::{geom::Pt, keytable::Mode};
+    use mdshared_ui::gfx::{Face, Gfx, Painter};
+    use std::{rc::Rc, time::Duration};
+
+    use super::super::super::{Aim, live, paint};
+
+    let clock = Clock::new().unwrap();
+    let capture = Capture::take(clock).unwrap();
+    let displays = [mdcap_capture::displays().unwrap()[0]];
+    let display = displays[0].rect;
+    let mut overlay =
+        Overlay::open(&capture, &[display], clock, EarlyKeys::register(false)).unwrap();
+    // What the display shows from here on is this page, as after an HDR rebuild.
+    let mut page = mdshared_text::Bitmap::new(display.w as u32, display.h as u32);
+    page.clear([255; 3]);
+    let mut gfx = Gfx::new();
+    let mut painter = Painter::new(&mut page, &mut gfx, 2.);
+    for (row, text) in ["Quiet morning at the lake", "Write to mail@example.com"]
+        .iter()
+        .enumerate()
+    {
+        let y = 40. + 34. * row as f32;
+        painter.text(Face::Ui, 16., 30., y, text, [20; 3], 400.);
+    }
+    for pixel in page.pixels.as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
+    }
+    overlay
+        .present(vec![(display, Rc::new(page.pixels))])
+        .unwrap();
+
+    let selection = Rect::new(display.x + 20, display.y + 20, 700, 190);
+    let mut aim = Aim::new(
+        display,
+        Pt::new(selection.x, selection.y),
+        &[],
+        &displays,
+        &Mode::Select,
+    );
+    aim.selection.set_rect(Some(selection));
+    let mut edit = Edit::new();
+    let mut draw = Draw::new(true);
+    let view = live::LiveAim::default();
+    let activations = activation_count();
+    let mut send = |edit: &mut Edit, overlay: &mut Overlay<'_>, event: Event| {
+        let action = edit
+            .event(event, overlay, &mut aim, &[display])
+            .unwrap()
+            .expect("the text mode has the event");
+        assert_eq!(action, None);
+        paint(overlay, &mut aim, &mut draw, false, None, (&view, edit)).unwrap();
+    };
+    let key = |label| Event::Key(Key::Unavailable(label));
+    send(&mut edit, &mut overlay, key("Recognise text"));
+    assert!(edit.locked() && edit.text.is_some());
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while edit.wake() == Woken::Nothing {
+        assert!(Instant::now() < deadline, "nothing was read");
+        next_event(Some(20)).unwrap();
+    }
+    assert_eq!(
+        edit.note.as_deref(),
+        Some("Found 2 lines, 1 sensitive item.")
+    );
+
+    send(&mut edit, &mut overlay, key("Select text"));
+    send(&mut edit, &mut overlay, Event::Key(Key::Copy));
+    assert_eq!(
+        edit.take_clip().as_deref(),
+        Some("Quiet morning at the lake\nWrite to mail@example.com")
+    );
+    // A drag over the first line, from its first word to its second.
+    let word = |edit: &Edit, index: usize| {
+        let mark = edit.text.as_ref().unwrap().mode.marks()[0].bounds;
+        let x = mark.left + 10. + 90. * index as f32;
+        Pt::new(
+            selection.x + x as i32,
+            selection.y + ((mark.top + mark.bottom) / 2.) as i32,
+        )
+    };
+    let mods = Modifiers::default();
+    let (from, to) = (word(&edit, 0), word(&edit, 1));
+    send(&mut edit, &mut overlay, Event::Down(from, mods));
+    send(&mut edit, &mut overlay, Event::Move(to, mods, true));
+    send(&mut edit, &mut overlay, Event::Up(to, mods));
+    send(&mut edit, &mut overlay, Event::Key(Key::Copy));
+    assert_eq!(edit.take_clip().as_deref(), Some("Quiet morning"));
+
+    // The address is covered in what is shown and in what would be delivered.
+    let address = edit
+        .text
+        .as_ref()
+        .unwrap()
+        .mode
+        .redactions(&Document::default(), [0., 0.])
+        .unwrap()
+        .boxes[0];
+    edit.redact_text().unwrap();
+    assert!(
+        edit.note
+            .as_deref()
+            .unwrap()
+            .starts_with("Covered 1 place.")
+    );
+    let (snapshot, _) = edit.finish();
+    let picture = snapshot.unwrap().rendered.unwrap();
+    for y in address.0[1] as u32..address.1[1] as u32 {
+        for x in address.0[0] as u32..address.1[0] as u32 {
+            let at = ((y * picture.width + x) * 4) as usize;
+            assert_eq!(picture.rgba[at..at + 3], [25, 25, 25]);
+        }
+    }
+    assert_eq!(activation_count(), activations);
+}

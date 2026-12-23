@@ -770,8 +770,9 @@ intended look are `mockups/out/main-editor-*.png` and `mockups/out/overlay-annot
 ### Text recognition hand checks
 
 CI reads drawn text and a code through the helper process on Windows Server with an English
-recognition language, and tests the mode's logic, drawing and redactions without a screen. Nobody
-has used it by hand, and the overlay's side has not run on a real desktop.
+recognition language, runs the overlay's side of the mode on the runner's desktop with a page of
+its own, and tests the editor's side without a screen. Real hotkeys, the clipboard, opening a
+link, other languages, HDR and real pages have not been tried, and nobody has used it by hand.
 
 - [ ] **Overlay, copy.** Select a part of a web page, press `Ctrl+T`, drag over two lines and press
   `Ctrl+C`; paste into Notepad. Then `Ctrl+A`, `Ctrl+C`. The program underneath stays the active

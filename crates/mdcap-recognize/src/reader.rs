@@ -501,10 +501,15 @@ impl Reader {
                 _ => "Codes could not be looked for.".into(),
             });
         }
-        if self.has_text()
-            && let Some(reason) = self.unchecked()
-        {
-            parts.push(reason);
+        if self.has_text() {
+            match &self.found.sensitive {
+                Ok(report) if !report.is_complete() => parts.push(
+                    "Not all of it could be checked for sensitive items, so look for them \
+                     yourself too."
+                        .into(),
+                ),
+                _ => parts.extend(self.unchecked()),
+            }
         }
         parts.join(" ")
     }
@@ -814,6 +819,7 @@ mod tests {
             let r = reader(Ok(page(&["a b", "c"])), Ok(report));
             let plan = r.redactions((100, 100)).unwrap();
             assert_eq!(plan.gaps, [reason]);
+            assert!(r.summary().contains("Not all of it could be checked"));
             let told = plan.told(true);
             assert!(
                 told.contains("not everything") && told.contains(reason),
