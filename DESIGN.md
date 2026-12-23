@@ -14,15 +14,16 @@ The first release is screenshots as they work today plus basic H.264 recording. 
 but not offered stays in the code for later releases; only the way in is closed, so nothing a
 user can reach fails or says "Not built yet":
 
-- Delayed capture: no "Capture after 5 seconds" tray item; `delay:N` and `preset:Name` are
-  refused as modes in `keys.txt` (the row is reported as not registered, like any bad row) and
-  in `--capture`.
+- Delayed capture, size and aspect presets, freeform and the pointer layer are open (after
+  0.5.0): "Capture after 5 seconds" in the tray menu, `delay:N` and `preset:Name` as modes in
+  the key table and in `--capture`, `1` to `9`, `O` and `P` on the overlay, and a row for the
+  presets in Settings. A delay outside 1 to 600 seconds is refused like any bad row.
 - Screenshot overlay: with a selection, the tool keys work (V, A, Shift+A, R, E, D, H, T,
   Shift+X, N, B, G, M, U), and so do Delete, Ctrl+D, Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z. The keys
-  of what is not built (O, I, K, Ctrl+Shift+S, Ctrl+P, Ctrl+T, Ctrl+A, Shift+F, Shift+I) are
-  still swallowed and do nothing. Before a selection, S, P, R and T are the recording picker's
-  sound, pointer, rate and countdown keys. Typing a size still works; a first `x` is ignored, so
-  Redact is Shift+X on the overlay (the editor takes X too).
+  of what is not built (I, K, Ctrl+Shift+S, Ctrl+P, Ctrl+T, Ctrl+A, Shift+F, Shift+I) are
+  still swallowed and do nothing. In the recording picker S, P, R and T are the sound, pointer,
+  rate and countdown keys. Typing a size still works; a first `x` is ignored, so Redact is
+  Shift+X on the overlay (the editor takes X too).
 - Recording is H.264 without HDR. `record-choices.txt` entries for AV1, HEVC or Keep HDR load
   as H.264 / off, and the recorder's wire parser answers a request for them with
   `unsupported`. Existing HEVC and AV1 clips still play and recover.
@@ -30,13 +31,11 @@ user can reach fails or says "Not built yet":
   as pinned.
 - Settings page (0.5.0): the rows for what this release does not act on are left off the page
   (`OFFER_UNBUILT`, `OFFER_CODECS`, `OFFER_CLEANUP` in `ui/settings.rs`): save format, image
-  encoding, picture quality, size presets, frame rate mode, recording quality, the video codec,
+  encoding, picture quality, frame rate mode, recording quality, the video codec,
   Keep HDR, the cleanup limits with Clean now, the two pin rows and updates. A `settings.txt`
   that asks for AV1, HEVC or Keep HDR records H.264 without HDR (the picker loads it that way).
 - `mdcap-app clean` prints "cleanup is not available in this version" and exits 1 without opening
-  the library: the first release deletes no capture, on its own or on command. `delay:` and
-  `preset:` are also refused in the resident's `capture` request and in the screenshot child's
-  `--mode`.
+  the library: the first release deletes no capture, on its own or on command.
 
 **M1 snapshot, draft 3, 2026-12-04. The spikes have been run, and M1 is
 built and works end to end:** the tray program `mdcap.exe` (icon, native menu, hotkeys, the
@@ -45,8 +44,9 @@ rectangle, window with rounded corners and full screen, the loupe with `C` to co
 the toolbar with icon buttons for copy, save and close, `Shift+Esc` discard, last region with
 `L` and `Ctrl+Shift+PrtSc`, the quiet thumbnail, live mode on `Tab`, the library and its
 journal, the clipboard, the folder copy, the notice), with the durability order, the GPU step
-and the picture rebuild described below. Later milestones cover size presets, freeform,
-scrolling, "window alone", the pointer layer, additional Save As formats, pins, and text recognition.
+and the picture rebuild described below. Delayed capture, size and aspect presets, freeform and
+the pointer layer came after 0.5.0. Later milestones cover scrolling, "window alone", additional
+Save As formats, pins, and text recognition.
 Tray **Record** and the configured recording hotkeys open the standby recording picker for
 region, window and display targets. Stop from the controls, tray or recording key publishes to
 the per-user library. Completion copies the clip to Videos and opens it in the trim editor.
@@ -422,7 +422,9 @@ live mode is cut from the live frame by the window's outline at that moment.
   `1` to `9` a size preset, `Tab` live or frozen, `P` shows or hides the pointer,
   right-click cancels the selection (a second one closes the overlay).
 - **Size label** beside the selection, in device pixels; typing a size (`1280x720` and `Enter`)
-  sets it.
+  sets it. A digit that has a preset picks that preset; when the next key is a digit or `x`, it
+  was the beginning of a typed size after all and becomes one, with the selection as it was
+  before. A digit without a preset begins a size as before.
 
 ### Modes
 
@@ -433,9 +435,56 @@ live mode is cut from the live frame by the window's outline at that moment.
 | Element | Click an outlined part of a window. The rectangles come from UI Automation, asked in the background, for opaque rectangular windows on SDR displays. For every other window, and when a program does not answer in time, only the window is offered |
 | Full screen | `F`, or the key bound to it. With several displays: the one under the pointer; `F` twice takes all |
 | Freeform | `O` (outline), then draw. The result is the outline's bounding box with the outside transparent |
-| Last region, presets | `L` on the overlay, or `Ctrl+Shift+PrtSc` with no overlay (quiet), repeats the newest used screenshot selection from the journal. It is kept as one piece per display, each with the display's id, origin and DPI, and each piece is moved and scaled onto its display now and clipped to it; the picture is the box round the pieces, with the gaps between them transparent. When no earlier region falls on any display now, `Ctrl+Shift+PrtSc` opens the normal aiming overlay with a notice. `1` to `9` for sizes and aspect ratios kept in Settings; a preset is placed by moving it and clicking |
-| Delay | From the tray menu or a key: a countdown pill in a corner (click-through, never active), then the capture as above |
+| Last region, presets | `L` on the overlay, or `Ctrl+Shift+PrtSc` with no overlay (quiet), repeats the newest used screenshot selection from the journal. It is kept as one piece per display, each with the display's id, origin and DPI, and each piece is moved and scaled onto its display now and clipped to it; the picture is the box round the pieces, with the gaps between them transparent. When no earlier region falls on any display now, `Ctrl+Shift+PrtSc` opens the normal aiming overlay with a notice. A repeated freeform selection gives its rectangle, without the outline. `1` to `9` for sizes and aspect ratios kept in Settings; a preset is placed by moving it and clicking (see [Presets](#presets)) |
+| Delay | From the tray menu or a key: a countdown pill in a corner (click-through, never active), then the capture as above (see [Delay](#delay)) |
 | Scrolling | `S` on a selection: the user scrolls the content (wheel, keys, dragging the bar) while mdcap watches the region and joins the frames where they overlap; a strip at the side shows the picture growing. `Enter` ends it. Fixed headers and footers are detected and kept once. An automatic mode that sends wheel turns itself is offered, but the user-driven one is the default, because it works with every kind of content |
+
+#### Delay
+
+- 1 to 600 seconds, the same bounds in the key table, `--capture` and the child. The tray item
+  takes 5.
+- The countdown runs in the capture child: the resident keeps no timer for it. The pill is at the
+  upper right of the work area of the display with the pointer, passes clicks through, never
+  becomes active and is left out of captures. It is gone, and the screen composed without it,
+  before the picture is copied. If the pill cannot be shown the countdown goes on without it.
+- `Esc` cancels. So does the same delayed capture asked for a second time. No other key is taken
+  during the countdown, because the user is still arranging the screen.
+- Any other capture key is a newer wish: it replaces the delayed capture, at once and in the same
+  child, and the countdown is over. Another delay starts its own countdown. **Record** during a
+  countdown is ignored, as it is while a screenshot is being aimed.
+- When the time is up the capture is an ordinary press of the key at that moment, in the mode
+  select. Its times are measured from there.
+
+#### Presets
+
+- Settings holds up to nine, one line: `Banner 1200x630; Wide 16:9`. The place in the line is the
+  digit. There is no starter set, because the choice of sizes is the owner's.
+- A size is in device pixels on every display, whatever its scale. One larger than the display
+  under the pointer is not cut or scaled to fit: the overlay says so and nothing is placed.
+- A ratio has no size of its own. A click places half of the largest frame of that shape that the
+  display holds; a drag draws one of the shape instead, and its handles keep the shape.
+- `preset:Name` as a key's mode opens the overlay with that preset in hand. When no preset has
+  the name, the row is marked in Settings, and the key opens the ordinary aiming with a notice
+  that says so, because the picture is already taken. `preset:Name` with *quiet* finishes when the
+  preset has been placed.
+
+#### Freeform
+
+- `O` arms it for one outline; `O` again, `Esc`, `Backspace` or a right-click puts it away and
+  brings back the selection that was up. A line that goes round nothing leaves it armed.
+- The line follows the pointer and is closed with a straight edge from its end to its start.
+  Everything the line goes round is kept, also where it crosses itself. It is simplified to at
+  most 1,024 points. Pixels on the line are as transparent as the line leaves them uncovered,
+  like the corners of a window shot; pixels outside it are cleared, not only hidden.
+- The PNG, the clipboard, the thumbnail and the HDR original share the cut. Moving or resizing
+  the selection moves or stretches the outline with it. A new rectangle,
+  window, display or preset drops it.
+- It needs a frozen picture. On the live desktop the overlay says to freeze it with `Tab` first.
+- The record is `selection_rounding=outline` with `selection_outline=v1;x,y;...`, relative to the
+  selection, in the journal and in `meta.txt`. A version of mdcap that does not know outlines
+  refuses the capture on the first of the two instead of showing what was cut away. When the
+  outline is missing, damaged or of a later version, the capture is view-only and shows the whole
+  rectangle. `original.png` is never cut.
 
 ### After the selection
 
@@ -509,6 +558,22 @@ edit control with IME and releases the overlay shortcuts until the dialog closes
 edits and crop are undoable within the editing session, and the saved objects reopen for editing
 after restart.
 
+**The pointer** is an object too. It is captured beside the picture and left out of it; `P`, or
+its item on the panel, shows it where it was and hides it again, on the overlay and in the editor.
+
+- On the overlay `P` does not freeze the selection: the pointer lies over the picture, and
+  becomes an object when the picture is confirmed or annotation begins. It is hidden again for
+  every new capture. In the recording picker `P` keeps its own meaning.
+- It lies under every other object, so a redaction hides it as it hides the picture. It can be
+  selected, moved, duplicated and deleted. It has no colour and no size to change: it is as large
+  as it was on the screen.
+- The object holds the pointer's pixels and not the name of `pointer.png`, so the content digest
+  in the journal covers them. The original stays without it, as it does without any object.
+- It belongs to the picture taken at the key. A picture frozen from the live desktop has none.
+  When the pointer was hidden, is damaged or lies outside the picture, the key says so.
+- A version of mdcap that does not know the object cannot read the capture's annotations and
+  keeps it from being shared, as with any object it does not know.
+
 The M4 objects, merged in 0.4.0, use the same model: redaction (solid first,
 pixelate or blur from block means on a grid anchored at the picture's origin), numbered steps
 that count up from the highest and take a pointer when dragged, callouts placed with their text
@@ -540,6 +605,7 @@ options in the table, step notes, curved arrows, sealed captures and Redact all.
 | Measure | `U` | distance and angle, or the size of a rectangle, labelled in pixels |
 | Colour picker | `I` | copies a pixel's colour; `Shift` sets it as the drawing colour |
 | Crop | `K` | in the editor; on the overlay the selection is the crop |
+| Pointer | `P` | none; shows or hides the captured pointer |
 
 Rules:
 
@@ -989,13 +1055,15 @@ The original recording stays in the library; an export is a new file.
         meta.txt               time, kind, display, scale, region, source program and window title, HDR, SDR white level;
                                which picture was saved and why (tile counts, window classes, fallback reason);
                                `delivery=` and `hdr_original=`, written after they happened: how the capture
-                               finally left (copied, saved, opened in the editor) and what became of the JPEG XR.
+                               finally left (copied, saved, opened in the editor) and what became of the JPEG XR;
+                               `selection_outline=`, the line of a freeform selection;
                                The selection's journal record is not written again for these
         original.png           the GDI copy at the key, every display (SDR); always kept
         exact.png              the rebuilt selection, when the GPU step gave one, or the live selection in live mode
                                (written and flushed before the clipboard); this is what was copied and saved
         original.jxr           beside them, when the selection holds values above SDR white: its HDR pixels, lossless
-        pointer.png            the pointer's picture; its place is in meta.txt
+        pointer.png            the pointer's picture; its place is in meta.txt (`pointer=` its tip on the
+                               desktop, `pointer_hotspot=` the tip in the picture)
         objects.initial        what the overlay drew, committed by the selection record's content digest
         objects.txt            the promoted editor revision; current only with the bytes the latest
                                `annotated` record names (objects.pending is the staging slot)

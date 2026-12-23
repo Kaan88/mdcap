@@ -140,6 +140,11 @@ Marked **(owner)** where the owner decided in the review of round 1.
   without counting.
 - **Record rows** (`Win+Shift+R` in the defaults) are registered, so the key is held, but a press
   starts nothing while the recording pipeline is disabled; during a live recording it requests a stop.
+- **Delayed captures.** The child counts, the resident only knows until when: `visible` is due 5 s
+  after the countdown's end, not after the key, and no other timer runs. While it counts, the
+  same mode and after-choice again sends the child a `cancel` line, and any other capture sends it
+  a second `shot` line that takes the delayed one's place. After the countdown a press is ignored
+  like any other between `shot` and `done`. The tray item is `delay:5`.
 - **Tray click and menu captures** read the counter right after the click or menu returns;
   "Capture region" uses the first `select` row's after-choice, the others `as-setting`.
 - **Explorer restart** (only on the user's Yes): the shell process is ended; Windows normally

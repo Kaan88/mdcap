@@ -444,3 +444,28 @@ Checked on Windows CI: the app's unit tests, an export byte-compared with the mu
 ffmpeg decode of a two-piece cut of a real recording. Still to check on the owner's PC: the
 keys in the editor, playback over a cut (and how much cut sound is heard), and one export of a
 real recording played in the usual player.
+
+## Delay, presets, freeform and the pointer
+
+`shot/delay.rs` runs before anything else in `take`: no copy, window list or overlay exists until
+the countdown is over, and its end becomes the capture's key press. A delayed run therefore has
+the same path and the same timings as an ordinary one. Without a delay the function is not
+entered. In a standby child the countdown reads the resident's lines itself; the reader thread
+ends with the child.
+
+`shot/aim/arm.rs` holds what a press does other than select. While a preset or an outline is
+armed there is no selection, no hover outline and no loupe, and the selection that was up is kept
+to be put back. Settings are read after the picture is taken, so the presets add nothing before
+the copy. A preset that does not fit is not placed, and an unknown name in a key row turns a
+quiet capture into one aimed by hand.
+
+A freeform selection is a rectangle with an `Outline` beside it, cut in `Snapshot::compose` for
+the overlay's own picture and in `write_shot` for the rebuilt one and the half-float pixels of
+the HDR original. Both use `Outline::apply`, and so does the library when it reads the capture
+again.
+
+`shot/annotate/pointer.rs` keeps the pointer that was read with the window list. It is cloned
+after the first paint and encoded at the first `P`. Until the selection is frozen it is a tile
+of its own; then it becomes the lowest object of the session. The session and the editor share
+`annotation/pointer.rs`, and the pixels are painted by `mdcap-library`'s
+`annotations/pointer.rs` in the one composition.

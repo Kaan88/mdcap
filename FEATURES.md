@@ -36,14 +36,14 @@ keys), and it is listed here under Keys.
 - [x] Rectangle
 - [x] Window
 - [x] Full screen
-- [x] Delay timer
+- [x] Delay timer (built: tray item for 5 seconds, `delay:N` for 1 to 600)
 - [x] Element detection (parts inside a window)
 - [x] Scrolling capture
 - [x] Repeat the last region
-- [x] Size and aspect presets
-- [x] Freeform
+- [x] Size and aspect presets (built: up to nine, kept in Settings)
+- [x] Freeform (built)
 - [x] Window shots as seen on screen, corners cut transparent; "window alone" as a toggle
-- [x] Pointer captured as its own layer
+- [x] Pointer captured as its own layer (built: `P` on the overlay and in the editor)
 
 ## After the selection
 

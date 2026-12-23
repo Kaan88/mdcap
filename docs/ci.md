@@ -37,6 +37,13 @@ The runner's desktop is interactive, so the strict list really captures the scre
   window test, the missing-encoder error on WARP, export and the six FFprobe tests in
   `mdcap-mux`, and the symbolic-link retention test (the runner is elevated).
 
+- `mdcap-app --test capture_modes` runs the program itself on that desktop with a scripted
+  overlay: a two-second delay, a preset from its digit and from a key row, a freeform outline,
+  and the pointer shown with `P`. Each test reads the library's picture and the exported file
+  back. They run without the GPU, the clipboard and any registered key, so they prove the
+  capture, the aiming rules and the files, and not the pill's looks, `Esc` during a countdown or
+  a hand on the mouse.
+
 Columns of `runner-tests.csv` are those of `scripts/live-batch-tests.csv`. Add a row
 only for a test that passes on the runner without printing `SKIP`.
 
