@@ -654,8 +654,8 @@ on the machine.
 | `survival_probe_picker`, `survival_probe_recorder` | Child processes of the process survival assertion. The caller supplies their environment and synchronization. |
 | `launcher_probe_parent`, `launcher_probe_child` | Parent/child fixtures of the recorder isolation assertion. |
 | `window::live_minimize_helper` | Child of the cross-process minimize case. The assertion supplies its target HWND. |
-| `specimen` | Generates images for visual inspection. |
-| `measure_3440x1440_preview_playback`, `time_per_frame_at_3440x1440` | Timing benchmarks. |
+| `specimen_of_the_*` | Generate images for visual inspection. |
+| `measure_3440x1440_preview_playback`, `time_per_frame_at_3440x1440`, `paint_times` | Timing benchmarks. |
 | `ffmpeg_lag` | AAC priming diagnostic with a fixed Shutter Encoder path. |
 
 ### Hand-check after the machine run
@@ -694,7 +694,7 @@ outcome, or REVIEW with the observed behavior and capture ID. Use
 
 | Stage | What to verify on the laptop |
 | --- | --- |
-| `main-window-empty-library` | Open mdcap from the tray with an empty library. The recent strip and the empty message appear. Take a screenshot and use Open again. The screenshot appears in the same window. |
+| `main-window-empty-library` | Open mdcap from the tray with an empty library. The Library says that nothing is captured yet and names the keys. Press New screenshot: the window minimizes before the screen freezes and is not in the picture. Cancel with `Esc`; the window comes back where it was, also when it was maximized. Do it again and take the screenshot; it appears in the same window. Ask for Region after 3 seconds and Record a region from the Capture menu: the window stays away until the capture or the recording is over. |
 | `main-window-populated-library` | Include an old unused screenshot, a committed exact PNG, an original-only screenshot with an offset selection and a recovered MP4. Verify newest-first order, thumbnails or appropriate placeholders, selection after scrolling, and the recording duration badge. Compare Copy and Save As PNG to the confirmed pixels, including transparent gaps, and compare the original file hash before and after viewing. An unused screenshot can be viewed and shows Copy and Save As disabled with the reason in an info bar. A legacy original-only crop without a journaled desktop origin or confirmed corner geometry is view-only in the same way, and so is a capture next to a damaged journal line, while captures taken after the damage keep both outputs. In the disposable library, remove or damage an asset and verify the pane reports it while other items still open. |
 | `main-window-repeated-open` | Open twice quickly, then select a different item, minimize, and choose Open again. Verify one main window for the library and instance, restored with its selection intact. Repeat with a direct open-by-ID and verify the requested item is selected in that window. |
 | `main-window-thumbnail-and-key-edit` | Click a quiet screenshot thumbnail after it appears. Verify the viewer opens the matching capture. Repeat using Ctrl+E after selecting a region and with a per-key Open editor action. Verify wheel zoom, drag pan, Fit and PNG output. |
