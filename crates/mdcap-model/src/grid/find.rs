@@ -97,15 +97,15 @@ pub fn position(text: &str, word: &str) -> Option<Range<usize>> {
     }
     text.char_indices().find_map(|(start, _)| {
         let mut at = 0;
-        for (offset, c) in text[start..].char_indices() {
-            for c in fold(c) {
+        for (offset, letter) in text[start..].char_indices() {
+            for c in fold(letter) {
                 if wanted.get(at) != Some(&c) {
                     return None;
                 }
                 at += 1;
             }
             if at == wanted.len() {
-                return Some(start..start + offset + c.len_utf8());
+                return Some(start..start + offset + letter.len_utf8());
             }
         }
         None
