@@ -607,6 +607,21 @@ impl Viewer {
         true
     }
 
+    /// Answers the updater's request to close the window. It is neither of the two closes that
+    /// give edits up: whatever the user was told before, they are told again on their own next
+    /// close. A save that can still succeed is tried once more, as by any close.
+    pub fn update_requested(&mut self) -> bool {
+        self.discard_on_close = false;
+        if self.conflicted() {
+            self.note = "Your changes conflict with another window and are not saved, so mdcap \
+                         stays open. Use \"Discard my changes and reload\", then close it to \
+                         update."
+                .into();
+            return false;
+        }
+        true
+    }
+
     /// Gives up the unsaved edits: the viewer shows the last revision it saved or loaded.
     pub fn abandon_edits(&mut self) {
         self.text = None;
