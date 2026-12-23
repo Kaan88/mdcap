@@ -71,11 +71,14 @@ The runner's desktop is interactive, so the strict list really captures the scre
 
 - Pins and an update: `mdcap-app --test pins` runs `mdcap --quit --wait`, which Setup runs before it
   replaces anything, while a pin is on the screen. The pin's process ends, the launch gate is free,
-  and the pin comes back with "Restore pins at startup" on and not with it off. The test ends every
+  and the pin comes back with "Restore pins at startup" on and not with it off. With another process
+  of mdcap open, which stands for a window, it answers busy and the pin stays, without a tray
+  program and with the real one and its standby child, which stays too. The test ends every
   mdcap of the account, so it does nothing outside a hosted runner.
 - Screen readers: `mdcap-capture` `spoken::tests` opens a notice, listens to UI Automation as a reader
   does, and gets the event with the new words from a window that is a status bar with a polite live
-  setting. `shot::annotate::spoken::tests` reads the overlay's window names back while its state
+  setting, which is gone again when the window goes. Another test finds no thread started where
+  nobody listens. `shot::annotate::spoken::tests` reads the overlay's window names back while its state
   changes, and the scrolling test does the same for its bar and its result. No reader runs.
 - The updater asks GitHub for the newest release twice, once through the library and once through
   `mdcap-app update --check` in a profile of its own (`mdcap-update` `http::tests`,
@@ -177,7 +180,9 @@ executables, made Setup as 0.5.0 and as 99.0.0 from them, installed the first, a
 
 - the resident of a new installation looked for updates by itself and logged "nothing newer";
 - with the main window open, Setup answered busy: nothing was installed, the tray, which Setup had
-  asked to quit, was running again, and the open window went to Updates and said why;
+  asked to quit, was running again, and the open window went to Updates and said why (since then
+  Setup asks nobody to quit while a window is open, so the tray and the pins stay; the test of pins
+  and an update above covers that part);
 - with the window closed, Setup installed 99.0.0 silently, the tray was back, and Settings ▸ Updates
   opened and said so;
 - a Setup changed after its download was not run, and the page said that too;

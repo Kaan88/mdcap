@@ -1004,8 +1004,11 @@ the overlay design (`docs/ui-design-overlay.md`, section j), except where this s
   design's soft shadow is not drawn: a shadow that is part of the window would catch the mouse.
 - **A scrolled page** can be pinned from its result (`Ctrl+P` or the pin icon). A picture with a side
   longer than all displays together starts at the largest zoom step that shows it whole on the
-  display it was scrolled on, or at 10 % when none does; "Actual size" is in the menu. A page holds
-  at most 50 million pixels, so one always fits the pins' limit alone.
+  display it was scrolled on, or at 10 % when none does; "Actual size" is in the menu. No pin is
+  longer than 16,384 pixels at any zoom, since Windows draws with 16-bit sizes: a page longer than
+  that says so when its actual size is asked for. A page holds at most 50 million pixels, so one
+  always fits the pins' limit alone. If Windows does not show a size, the pin goes back to the last
+  one it showed and says so.
 - **Zoom** goes in fixed steps from 10 to 800 %, so 100 % is always passed, and keeps the point
   under the pointer. It scales by the area each pixel covers: smooth when smaller, square pixels
   when larger. A large picture takes a quarter of a second to scale, so a thread of its own does
@@ -1050,8 +1053,12 @@ the overlay design (`docs/ui-design-overlay.md`, section j), except where this s
   and its PNG goes then; until that start the PNG of a deleted capture stays in the folder.
   Closing a pin or turning the setting off removes what was kept. This folder is not counted in
   the library's size limit.
-  What could not be brought back is told and stays saved, beside the pins made since, until it can
-  be read or the setting is turned off. The same holds for pins of an earlier run while the
+  What could not be brought back is told, with the way out (Repair library for a damaged journal,
+  else turning the setting off and on), and stays saved, beside the pins made since, until it can
+  be read or the setting is turned off. A pin whose PNG is gone can never come back: it is told once
+  and forgotten. The PNG of a deleted capture goes at that start whatever else is damaged; with a
+  damaged journal, a capture counts as deleted when a record says so, not because it is missing.
+  The same holds for pins of an earlier run while the
   settings cannot be read; they come back when they can. A `pins.txt` that is damaged as a whole or
   of a later version is not written over: a line says that new pins are not kept, and that turning
   the setting off and on starts anew. Every failure to save is told, once until a save succeeds.
@@ -1060,8 +1067,9 @@ the overlay design (`docs/ui-design-overlay.md`, section j), except where this s
   zoomed-in pins together would pass 64 million (256 MiB).
 - **Quit.** Quitting mdcap closes the pins, and Setup asks them to close when no tray program is
   running. An update ends them the same way: see [Updating](#updating). From then on the process
-  takes no more requests; one it has taken is still saved when pins are to come back. After a
-  crash of the tray program they stay, and the next one finds them.
+  takes no more requests; one it has taken is still saved when pins are to come back. A Copy or a
+  Save as that was started is finished first, its dialog included, and the pins stay until then.
+  After a crash of the tray program they stay, and the next one finds them.
 - **Cleanup** makes way for every announced role, and pins are one: while a pin is on the screen no
   library cleanup runs, "Clean now" included.
 
@@ -2117,7 +2125,9 @@ notice when nothing comes any more; the next press waits for it, or says that it
 Then the window closes. Unsaved work is saved as on any close, but the updater's close never counts
 as one of the two that give up annotations that cannot be saved: the window stays open, leaves
 Settings so that the line under the picture shows why, and the user's own first close still says
-what the second one does. A trim that cannot be saved or a running export keeps it open too. The
+what the second one does. A trim that cannot be saved or a running export keeps it open too. A
+stroke or a handle in hand is finished first, and any close, the user's too, that comes during a
+Copy, a Save or a Pin goes on when that is done, or stays undone if that failed. The
 page then says that the version installs when the window closes, and "Stop" takes that back. Setup
 waits for every `mdcap.exe` and `mdcap-app.exe` to end, so neither can wait for Setup: a copy of the
 program under another name does (`mdcap-update.exe`). Its command line holds the SHA-256 of the
@@ -2125,20 +2135,29 @@ manifest that was shown, which names the Setup's own and its arguments, so a man
 disk since is refused. It opens the Setup so that nobody can write, replace or delete it, checks it
 again through that handle, holds it while it runs with the manifest's silent arguments, starts the
 tray again if a failed Setup left it stopped, and opens Settings ▸ Updates with what came of it.
-Exit code 7 is "mdcap was busy. Finish the capture or recording, close the editor, then try again":
-Setup asks the resident to quit, and the resident refuses while a capture, recording or recovery
+Exit code 7 is "mdcap was busy. Finish the capture or recording, close every other mdcap window,
+then try again". Setup runs `mdcap --quit --wait`, which first waits up to 12 seconds for everything of
+mdcap that a quit does not end: another window, a recorder, another instance, a Save as of a pin. What
+a quit does end is the resident, its standby child, cleaner and update check (it names them in the
+answer to `--status`), and the pins. While anything else is left nobody is asked to quit, and Setup
+answers 7. Then the resident is asked, and it still refuses while a capture, recording or recovery
 runs. A press during one is refused at once. Codes 3, 4 and 5 mean that Setup stopped before it was
 done, perhaps with one of the two programs replaced (5 is what a silent Setup answers when a file
 cannot be replaced): the page says so and to try again, which repairs it. No process is ended from
 here, and a Setup that takes longer than 20 minutes is left alone.
 
 **Pins.** The process that holds the pins holds the launch gate too, and Setup has the tray program
-quit, which closes them, or closes them itself when there is no tray program. The updater does not
-close them before that: a Setup that is refused as busy would then have cost the pins for nothing.
+quit, which closes them, or closes them itself when there is no tray program. Nobody closes them
+before nothing else is in the way, so a Setup that is refused as busy leaves them on the screen. What
+can still go wrong between that look and the end of the last process costs them: a window opened in
+that moment, or a resident that does not end in 12 seconds.
 With "Restore pins at startup" on they come back when the tray program starts again. With it off,
 or in doubt, they are lost, so the line beside "Restart to update" says how many pins close and
-stay closed. A pin made after that line was drawn is said on the press, which then starts nothing;
-the next press does.
+stay closed, and goes on saying it during the download and until the window closes. A pin made
+after that line was drawn is said on the press, which then starts nothing; the next press does. The
+pins are counted again when the Setup is ready and at every close with a Setup to follow. If there
+are more than were said at the press, nothing is installed: the window stays open, that once also
+when the user closes it, and shows the Updates page, which says why. The next close is only a close.
 
 **A portable copy** (its folder is not the one the uninstall entry names) is offered the release
 page instead: Setup would put a second mdcap beside it. **Under Hub**, while
@@ -2359,15 +2378,18 @@ Windows reports every change of a name. What has to be heard at once is also **a
 window is marked as a polite live region (`IAccPropServices`, the annotation Microsoft gives for
 windows without a provider of their own) and `EVENT_OBJECT_LIVEREGIONCHANGED` is raised, so a reader
 speaks the name. Announced are: every notice, a new stage of the overlay and of the picker, a hint
-or reason, the first second of a delay, what to do next while scrolling, a pause and its end, the
+or reason, the first second of a delay, what to do next while scrolling, a pause, the
 question before a discard, and a recording's trouble. Not announced: sizes, the seconds that
-follow, the recorded time (it is in no name), and the start of the recording itself, because the
-picker has said it and the speech would be in a recording with sound. During a drag the names
-stand still.
+follow, the recorded time (it is in no name), and that a recording runs, at its start or after a
+pause: the picker has said it, or the user has just asked for it. While sound is recorded nothing
+is announced at all, not even that question or trouble, since the speech would be in the file; the
+bar's name still changes, and a paused recording speaks. During a drag the names stand still.
 
 The names come from the items the panels are drawn from, so a new drawing keeps them. Naming is a
 call to the window's own thread. The mark and the event need COM and are left to a thread that
-starts with the first announcement and then sleeps, so the overlay waits for neither. The tray
+starts with the first announcement and then sleeps, so the overlay waits for neither. It starts only
+when a program listens for that event (`IsWinEventHookInstalled`). The mark is taken off again before
+its window goes. The tray
 program has none of it: its menu and its notifications are Windows' own. The pins' menu is
 Windows' own too.
 

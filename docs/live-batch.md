@@ -820,6 +820,7 @@ CI proves these on one display at 100 % with drawn pictures; nothing here was tr
 - [ ] **Recording.** A pin over the recorded region is not in the file; with "Exclude pins from
   captures" off it is.
 - [ ] **Menu.** Right click: every item, a press elsewhere and `Esc` close it. Save as opens in front.
+  Quit mdcap from the tray with that dialog open, then save: the file is there, and the pin goes.
 - [ ] **Mouse through.** The program under the pin takes clicks and the wheel. Tray, Pins: Unlock
   all, one pin by its title, Close all.
 - [ ] **Displays.** Unplug the display a pin is on, plug it in again, change its scaling, turn it, put
@@ -881,7 +882,8 @@ clipboard, HDR and more than one display have not been tried, and nobody has use
   stops it. In an elevated window (Task Manager) the bar says to scroll by hand, and that works.
 - [ ] **The end.** The finished page is shown whole. Copy pastes into Paint at full size, Save
   puts it in the folder, Edit opens it in the main window, and Close leaves it in the library.
-  Pin shows a long page small enough to be seen whole, and "Actual size" in its menu enlarges it.
+  Pin shows a long page small enough to be seen whole, and "Actual size" in its menu enlarges it, or
+  says that a page of more than 16,384 rows is too long for that.
 - [ ] **Cancel.** `Esc` during the scrolling brings the frozen selection back, and its own keys
   work again.
 - [ ] **Two displays and scales.** On a display at another scale the strip, bar and plate are
@@ -901,8 +903,9 @@ Narrator (`Ctrl+Win+Enter`) and, if it is there, repeat the first two with NVDA.
 - [ ] **Notices.** Copy, and copy a colour with `C`: the notice is spoken before it fades.
 - [ ] **Under the pointer.** With the pointer on the tools, the options and the pins, Narrator reads
   the window's name with the chosen tool. Choosing another tool changes it.
-- [ ] **Recording.** The picker says that the recording starts; pause, resume and Discard are heard.
-  A recording with system sound has nothing spoken at its start by the bar.
+- [ ] **Recording.** The picker says that the recording starts. Without sound, pause and the
+  question before Discard are heard. With system sound only the pause is, and the question while it
+  is paused: play the file back and listen for Narrator's voice, which is not to be in it.
 - [ ] **Scrolling.** What to do next is heard when it changes, and not again and again while the page
   moves.
 - [ ] **A quick hand.** Change tools and selections fast for a while: Narrator does not lag behind
@@ -1010,6 +1013,11 @@ published release that is newer than the installed one.
 - [ ] **With pins.** With two pins on the screen and "Restore pins at startup" off, the line beside
   the button says that they close and stay closed. With it on nothing is said, and after the
   update both are back in their places.
+- [ ] **A pin made during the download.** With it off, press "Restart to update" and pin something
+  before the download ends: nothing is installed, the Updates page opens and says that there are more
+  pins now. The next press installs.
+- [ ] **A second window open.** Have a capture open in one mdcap window and update from another: the
+  page says that mdcap was busy, and the pins and the tray icon were there all the time.
 
 ### Settings hand checks
 

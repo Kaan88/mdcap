@@ -499,12 +499,15 @@ module of `shot/annotate.rs`, because it works on the frozen selection and its l
 
 `ui/updates.rs` is the Updates page and its workers; the words and what a press may do are
 `mdcap_update::Model`'s, which a test drives without a window. The settings page hands it its own
-actions and notes, and `ui.rs` asks `take_close` after each note. That close is `Closer::Update`: it
+actions and notes, and `ui/closer.rs` looks after each note and each event what is due
+(`Shell::update_due`): that is where a close waits for a stroke in hand, and where "Stop", wherever
+it was pressed, takes a waiting one back (`update_withdrawn`). That close is `Closer::Update`: it
 retries a save, but neither warns nor discards (`Viewer::update_requested`), and one that fails is
-taken back, as is one that still waits when "Stop" is pressed (`update_withdrawn`; whatever else
-presses the updater's button has to ask it too). A close that stays undone leaves Settings, for the
+taken back. `take_back_close` asks the preview for its picture again, because its answers are
+dropped while the window closes. `close_for` and `close` count the pins first
+(`update_costs_more`). `output_close` is the close that waits for a copy, save or pin. A close that stays undone leaves Settings, for the
 user as well, because the reason is drawn under the picture. For the main window's info bar
-there are `Updates::bar` (title, text, button, or none) and `PageState::press_update`.
+there are `Updates::bar` (title, text, button, or none) and `Shell::press_update`.
 
 `update.rs` has the two processes. The runner is recognised before anything else in `main`,
 because it must not hold the launch gate Setup takes. The window's process keeps the updater's
@@ -536,7 +539,10 @@ place, the saved text), `mdcap_draw::pin_picture` the pixels, `mdcap_capture::Pi
 - The keyboard hook is one per process, for the pin under the pointer, the menu and a taken `Esc`
   that is still down (`settle_keys`, `pin_key_down`).
 - The process ends when there is no pin *and* no result is awaited: a Save as dialog outlives the
-  pin it was opened from, and a notice stays its time.
+  pin it was opened from, and a notice stays its time. A quit waits only for a Copy, a Save as
+  (`Workers::giving_out`) and for what is to come back (`Board::settled`).
+- `Held::last` is the pin as Windows last showed it. A size that is not drawn or not taken goes
+  back to that one (`Board::not_shown`), once: a second failure is only said.
 - `tests/pins.rs` drives the program with real windows and synthetic input. It also runs under wine
   with a virtual display, apart from the exclusion (wine has none) and the overlay.
 
@@ -567,4 +573,5 @@ Each window that never takes the focus is told what it is by one call beside the
 `edit.spoken` in `paint`, `overlay.spoken` in the picker and the scrolled page, `Notice::says` and
 `Notice::called`, `PinWindow::called`, and `window_says` in the recording bar. The words are in
 `shot/spoken.rs`, `pin/spoken.rs`, `record/spoken.rs` and `words` in `shot/pick.rs`; DESIGN.md has
-the table. A mode bar is to use `mdcap_draw::spoken::MODES`.
+the table. A mode bar is to use `mdcap_draw::spoken::MODES`. A window of this program's own that
+`window_says` spoke for calls `window_goes` before it is destroyed; mdcap-capture's do it themselves.
