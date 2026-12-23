@@ -1776,7 +1776,8 @@ block is readable by the same user only and writable by nobody else.
 ```
 
 - **Title row.** Search from any view, the Capture menu (region, screen, last region, record),
-  the gear. It never carries status: what went well is a toast, what went wrong or needs a
+  the gear. The window minimizes for a capture asked for here and comes back when the resident
+  says that none is in the way (it asks like a window that waits to open). It never carries status: what went well is a toast, what went wrong or needs a
   decision is an info bar over the content.
 - **Strip.** Every capture, newest first, screenshots and recordings together, by day; a
   recording shows its length, a starred one its star. Its first row opens the Library.

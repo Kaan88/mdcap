@@ -259,6 +259,10 @@ Capture menu (`18-capture-menu`):
 | Record the whole screen | |
 | Region after 3 seconds (an action, not a check: only a region can wait; the seconds are those of the first key with a delay) | |
 
+The window minimizes before the capture it is asked for (from here or from the empty Library), so
+it is never in the picture, and comes back without taking the keyboard when the capture or the
+recording is over, was cancelled or failed. Its taskbar button brings it back earlier.
+
 Hints show the keys set in Settings. Size presets and freeform are choices of the overlay
 (phase two); they need no row here.
 

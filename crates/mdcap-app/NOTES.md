@@ -14,7 +14,7 @@ The shot role serves one capture. In standby it prints Ready and waits on stdin 
 | `shell.rs` | `View`, `shell(w, h, view, words) -> ShellRects`, the breakpoints, `bar`, `head`, `under`, `list_row`; the title row, card and list rows drawn from them |
 | `title.rs` | What the shell's controls do: menu, search field, keys that work in every view, info bar presses, their accessibility nodes |
 | `notices.rs` | Info bars. `Shell::wanted_notices` says what to show; `Notices::room` is what they take of a view's content |
-| `capture_menu.rs` | The Capture menu's rows and the request to the resident |
+| `capture_menu.rs` | The Capture menu's rows and the request to the resident. The window steps aside before it asks (`reuse::step_aside`) and looks for the end with the question a waiting window asks (`Shell::look_for_the_end`, in `title.rs`) |
 | `bar.rs` | The command bar over one capture, for the Editor and the Recording view alike: `Content` (title, meta, state words, a list of `Part`s) and `Bar::layout`, which folds and drops by width; `About`, the title and facts of a capture; `date` and `today` |
 | `commands.rs` | One table of what can be done with a capture (`Command`: label, key, icon). Every menu, button, tooltip and name reads it, in the Library too. Also how an open menu takes events, and the keys of a view of one capture (`capture_key`, `F6` regions) |
 | `captures.rs` | The strip at the left of a capture: `strip_rows` places days and thumbnails of their own heights, `Strip` scrolls and draws them |

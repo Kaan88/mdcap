@@ -79,15 +79,63 @@ impl Shell {
         self.view_changed(cx);
     }
 
-    /// Asks the resident for a capture, off the window thread.
+    /// Asks the resident for a capture, off the window thread. The window steps aside first, so
+    /// that it is not in the picture, and comes back when the capture is over
+    /// ([`Shell::look_for_the_end`]) or the resident says no.
     pub(super) fn ask_capture(&mut self, cx: &mut Cx<'_, Msg>, ask: Ask) {
         self.capture_error = None;
-        let proxy = cx.proxy();
         let instance = self.instance.clone();
+        if let Err(why) = capture_menu::resident(instance.as_deref()) {
+            self.capture_error = Some(why);
+            cx.accessibility_changed();
+            cx.request_redraw_all();
+            return;
+        }
+        let aside = reuse::step_aside(cx.window(), cx.background());
+        // Whatever becomes of the worker, the window does not wait for ever.
+        cx.timer_at(ASIDE, cx.now() + capture_menu::NO_ANSWER);
+        let proxy = cx.proxy();
         track_worker(std::thread::spawn(move || {
+            if aside {
+                reuse::wait_off_screen();
+            }
             let result = capture_menu::request(instance.as_deref(), ask.mode());
-            proxy.send(Msg::CaptureAsked(result));
+            proxy.send(Msg::CaptureAsked(ask, result));
         }));
+    }
+
+    /// The resident's answer to the capture that was asked for.
+    pub(super) fn capture_asked(
+        &mut self,
+        cx: &mut Cx<'_, Msg>,
+        ask: Ask,
+        result: Result<(), String>,
+    ) {
+        match result {
+            Ok(()) => cx.timer_at(ASIDE, cx.now() + capture_menu::first_look(ask)),
+            Err(why) => {
+                self.capture_error = Some(why);
+                cx.cancel_timer(ASIDE);
+                reuse::step_back(cx.window());
+            }
+        }
+    }
+
+    /// Brings the window back once the resident says that no capture or recording is in the way.
+    /// It asks as a window that waits to open does, so one that ended, was cancelled or failed is
+    /// over alike, and a resident that is gone or silent does not keep the window away. One the
+    /// user brought back meanwhile stays as it is.
+    pub(super) fn look_for_the_end(&mut self, cx: &mut Cx<'_, Msg>) {
+        if reuse::minimized(cx.window()) {
+            let admission = reuse::admission(self.instance.as_deref());
+            let show = self.admission_gate(admission, cx.now(), true, cx.background());
+            if show == reuse::Show::Defer {
+                let next = self.next_admission_check(admission, cx.now());
+                return cx.timer_at(ASIDE, next);
+            }
+        }
+        reuse::step_back(cx.window());
+        cx.request_redraw_all();
     }
 
     /// Gives an event to the search field.

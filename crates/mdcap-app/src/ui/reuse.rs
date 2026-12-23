@@ -32,14 +32,16 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute},
         System::{DataExchange::COPYDATASTRUCT, SystemInformation::GetTickCount64},
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, FindWindowExW, HWND_MESSAGE, IsIconic,
-                MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MessageBoxW, SMTO_ABORTIFHUNG, SW_RESTORE,
+                CreateWindowExW, DestroyWindow, FindWindowExW, GetWindowPlacement, HWND_MESSAGE,
+                IsIconic, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MessageBoxW, SMTO_ABORTIFHUNG,
+                SW_MINIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
                 SendMessageTimeoutW, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE,
-                WINDOW_STYLE, WM_COPYDATA,
+                WINDOW_STYLE, WINDOWPLACEMENT, WM_COPYDATA, WPF_RESTORETOMAXIMIZED,
             },
         },
     },
@@ -768,6 +770,80 @@ pub(super) fn activate(window: &impl HasWindowHandle) {
         }
         let _ = SetForegroundWindow(hwnd);
     }
+}
+
+/// Whether the window is minimized.
+pub(super) fn minimized(window: &impl HasWindowHandle) -> bool {
+    // SAFETY: this is the live host window.
+    hwnd(window).is_some_and(|hwnd| unsafe { IsIconic(hwnd) }.as_bool())
+}
+
+/// Minimizes the window at once, without the system's animation, so that a capture asked for from
+/// it does not show it. It is minimized and not hidden: whatever goes wrong after this, its
+/// taskbar button brings it back. False when it stayed.
+pub(super) fn step_aside(window: &impl HasWindowHandle, background: bool) -> bool {
+    let Some(hwnd) = hwnd(window) else {
+        return false;
+    };
+    let how = if background {
+        SW_SHOWMINNOACTIVE
+    } else {
+        SW_MINIMIZE
+    };
+    animate(hwnd, false);
+    // SAFETY: this is the live host window owned by the calling thread.
+    unsafe {
+        let _ = ShowWindow(hwnd, how);
+        IsIconic(hwnd).as_bool()
+    }
+}
+
+/// Waits until what is on the screen no longer shows a window that stepped aside.
+pub(super) fn wait_off_screen() {
+    // The first ends the frame that may still show it.
+    for _ in 0..2 {
+        // SAFETY: it only waits for the compositor, and fails without one.
+        let _ = unsafe { DwmFlush() };
+    }
+}
+
+/// Puts a minimized window back where it was. It does not take the keyboard, except that Windows
+/// may give it to one that was maximized: only that way it is maximized again.
+pub(super) fn step_back(window: &impl HasWindowHandle) {
+    let Some(hwnd) = hwnd(window) else { return };
+    let mut place = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: this is the live host window owned by the calling thread, and the placement is
+    // writable and says its size.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let maximized = GetWindowPlacement(hwnd, &mut place).is_ok()
+                && place.flags.contains(WPF_RESTORETOMAXIMIZED);
+            let how = if maximized {
+                SW_RESTORE
+            } else {
+                SW_SHOWNOACTIVATE
+            };
+            let _ = ShowWindow(hwnd, how);
+        }
+    }
+    animate(hwnd, true);
+}
+
+fn animate(hwnd: HWND, on: bool) {
+    let off = windows::core::BOOL::from(!on);
+    // SAFETY: the attribute is a BOOL, which outlives the call. Without it the window only
+    // takes longer to go.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const off).cast(),
+            size_of_val(&off) as u32,
+        )
+    };
 }
 
 #[cfg(test)]

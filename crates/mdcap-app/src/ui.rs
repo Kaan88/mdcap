@@ -211,7 +211,7 @@ enum Msg {
     /// Why something asked of the system for the open capture was not done.
     Refused(String),
     /// Whether the resident took a capture asked for from the Capture menu.
-    CaptureAsked(Result<(), String>),
+    CaptureAsked(Ask, Result<(), String>),
     /// The waveform of a recording's sound, and the file it is of.
     Outline((PathBuf, u64), Arc<Peaks>),
     ExportProgress(u8),
@@ -323,6 +323,7 @@ type Outline = ((PathBuf, u64), Arc<Peaks>);
 const PRESENT: &str = "present video";
 const TIP: &str = "toolbar tip";
 const SHOW_WHEN_ADMITTED: &str = "show when capture is idle";
+const ASIDE: &str = "come back after a capture";
 const OPEN_DEADLINE: &str = "open recording deadline";
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const SAVE_DEADLINE: &str = "close after saving trim";
@@ -1138,8 +1139,8 @@ impl Shell {
                 cx.request_redraw_all();
                 return;
             }
-            Msg::CaptureAsked(result) => {
-                self.capture_error = result.err();
+            Msg::CaptureAsked(ask, result) => {
+                self.capture_asked(cx, ask, result);
                 return;
             }
             Msg::Outline(file, peaks) => {
@@ -1329,6 +1330,9 @@ impl App for Shell {
         }
         if name == SHOW_WHEN_ADMITTED {
             self.show_when_admitted(cx);
+        }
+        if name == ASIDE {
+            self.look_for_the_end(cx);
         }
         if name == OPEN_DEADLINE && self.state.note_slow_open() {
             cx.request_redraw_all();
