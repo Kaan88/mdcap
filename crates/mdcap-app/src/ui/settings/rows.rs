@@ -773,10 +773,7 @@ fn keys_page(view: &View<'_>) -> Vec<Item> {
     rows.push(Item::new(
         Row::text(PRESETS, "Size presets", presets::list_text(&s.presets))
             .placeholder("Banner 1200x630; Wide 16:9")
-            .help(
-                "On the overlay's keys 1 to 9. A name and a size or an aspect ratio, with a \
-                 semicolon between two.",
-            ),
+            .help("For the overlay's keys 1 to 9."),
     ));
     rows.push(Item::new(
         Row::toggle(
@@ -834,7 +831,7 @@ fn recording_page(view: &View<'_>) -> Vec<Item> {
                 },
             )
             // What they differ in, without a promise about this PC: the recorder finds out.
-            .help("H.264 plays anywhere. HEVC and AV1 may need a Windows video extension to play."),
+            .help("H.264 plays anywhere. HEVC and AV1 may need a Windows extension."),
         )
         .segments(),
     );
