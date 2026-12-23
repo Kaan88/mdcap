@@ -9,9 +9,15 @@
 //! pointer at the key itself, so an overlay in front of the pin gets its Escape. Windows does
 //! not call the hook while an elevated window is active; the pin's button and menu still work.
 //!
+//! A key the hook took is its own until it comes up: the active program would otherwise get the
+//! repeats of a held Escape, or a release without a press. So the hook stays until the release,
+//! and the process with it ([`pin_key_down`]). A release can be lost to another desktop (the lock
+//! screen, a prompt for an administrator); [`RELEASE`] after the last sign of the key it counts
+//! as up.
+//!
 //! **The menu** is a native popup of a window that is not active. Windows closes such a menu
-//! only on a choice, so a press elsewhere and Escape close it through the same kind of hook,
-//! which lives as long as the menu.
+//! only on a choice, so a press elsewhere and Escape close it through hooks which live as long
+//! as the menu.
 
 use crate::overlay::{Hwnd, Tile, activated, present};
 use mdcap_model::geom::Pt;
@@ -37,6 +43,9 @@ const PIN: PCWSTR = w!("mdcap pin");
 const WM_MOUSELEAVE: u32 = 0x02a3;
 const WAKE: u32 = WM_APP + 1;
 const ESCAPE: u32 = WM_APP + 2;
+/// How long a held key may be silent, in milliseconds. The longest delay before Windows repeats
+/// a key is one second.
+const RELEASE: u32 = 1500;
 
 /// Whether a window is a pin, of whichever process.
 pub(crate) fn is_pin(hwnd: HWND) -> bool {
@@ -77,6 +86,8 @@ pub enum PinEvent {
     Escape(u32),
     /// The displays or the taskbar changed.
     Displays,
+    /// The scaling where this pin is became another: it was changed, or the pin moved there.
+    Scale(u32),
     /// Two numbers were posted to the hidden window.
     Order(usize, isize),
     /// The hidden window was asked to close.
@@ -89,8 +100,13 @@ type Accept = Box<dyn FnMut(usize, &[u8]) -> usize>;
 
 thread_local! {
     static EVENTS: RefCell<VecDeque<PinEvent>> = const { RefCell::new(VecDeque::new()) };
-    /// The pin under the pointer, with the hooks that live while there is one.
-    static OVER: RefCell<Option<(HWND, Vec<Hook>)>> = const { RefCell::new(None) };
+    /// The pin under the pointer, with the hook for the wheel where one is needed.
+    static OVER: RefCell<Option<(HWND, Option<Hook>)>> = const { RefCell::new(None) };
+    /// The keyboard hook, while there is a pin under the pointer, a menu or a taken key.
+    static KEYS: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    static MENU: Cell<bool> = const { Cell::new(false) };
+    /// The timer of an Escape that was taken and has not come up yet.
+    static HELD: Cell<Option<usize>> = const { Cell::new(None) };
     static ACCEPT: RefCell<Option<Accept>> = const { RefCell::new(None) };
     static TASKBAR: Cell<u32> = const { Cell::new(0) };
 }
@@ -130,6 +146,50 @@ impl Drop for Hook {
     }
 }
 
+/// Installs the keyboard hook when something needs it, and removes it when nothing does.
+fn settle_keys() -> Result<()> {
+    let over = OVER.with_borrow(Option::is_some);
+    let wanted = over || MENU.get() || HELD.get().is_some();
+    if wanted && KEYS.with_borrow(Option::is_none) {
+        let hook = Hook::install(WH_KEYBOARD_LL, Some(key))?;
+        KEYS.replace(Some(hook));
+    } else if !wanted {
+        drop(KEYS.take());
+    }
+    Ok(())
+}
+
+/// Whether an Escape that a pin or its menu took is still down. The process stays until it is
+/// up, and [`pin_events`] returns then.
+pub fn pin_key_down() -> bool {
+    HELD.get().is_some()
+}
+
+/// The taken key is down: again from now, when it repeats.
+fn hold() {
+    // SAFETY: a timer of this thread, whose procedure is called from its message loops, a
+    // menu's included. An existing one starts over.
+    let timer = unsafe { SetTimer(None, HELD.get().unwrap_or(0), RELEASE, Some(silent)) };
+    // Without a timer a lost release would keep the key for ever. Then it is not kept.
+    HELD.set((timer != 0).then_some(timer));
+}
+
+fn release() {
+    if let Some(timer) = HELD.take() {
+        // SAFETY: this thread's own timer.
+        unsafe {
+            let _ = KillTimer(None, timer);
+        }
+        let _ = settle_keys();
+        // The process may have been waiting for this alone.
+        push(PinEvent::Wake);
+    }
+}
+
+unsafe extern "system" fn silent(_: HWND, _: u32, _: usize, _: u32) {
+    release();
+}
+
 /// The hidden window other processes find: it takes requests, orders and the system's
 /// broadcasts.
 pub struct PinHost(Hwnd);
@@ -137,7 +197,7 @@ pub struct PinHost(Hwnd);
 impl PinHost {
     /// Opens it on this thread with this class and title. `accept` answers a request (its
     /// `dwData` and bytes, at most `limit` of them) inside the sender's call, so it must not
-    /// wait for anything.
+    /// wait for anything. Nothing is accepted any more once the window was asked to close.
     pub fn open(
         class: &str,
         title: &str,
@@ -311,7 +371,7 @@ impl PinWindow {
     /// message loop; events that come meanwhile are kept for [`pin_events`].
     pub fn menu(&self, at: Pt, items: &[PinMenuItem]) -> Result<u32> {
         let mouse = Hook::install(WH_MOUSE_LL, Some(menu_mouse))?;
-        let keys = Hook::install(WH_KEYBOARD_LL, Some(menu_key))?;
+        let _keys = MenuKeys::take()?;
         // SAFETY: the menu is built, shown and destroyed here, on the thread of its owner.
         let chosen = unsafe {
             let menu = CreatePopupMenu()?;
@@ -329,7 +389,7 @@ impl PinWindow {
             let _ = DestroyMenu(menu);
             chosen?
         };
-        drop((mouse, keys));
+        drop(mouse);
         Ok(chosen.0 as u32)
     }
 
@@ -343,6 +403,25 @@ impl PinWindow {
 impl Drop for PinWindow {
     fn drop(&mut self) {
         forget(self.0.0);
+    }
+}
+
+/// Gives Escape to the menu while it lives.
+struct MenuKeys;
+
+impl MenuKeys {
+    fn take() -> Result<Self> {
+        MENU.set(true);
+        let keys = Self;
+        settle_keys()?;
+        Ok(keys)
+    }
+}
+
+impl Drop for MenuKeys {
+    fn drop(&mut self) {
+        MENU.set(false);
+        let _ = settle_keys();
     }
 }
 
@@ -424,9 +503,7 @@ fn enter(hwnd: HWND) {
         // Without the leave message the hooks would never go again.
         return;
     }
-    let mut hooks: Vec<_> = Hook::install(WH_KEYBOARD_LL, Some(pin_key))
-        .into_iter()
-        .collect();
+    let mut wheel = None;
     // With "Scroll inactive windows when hovering over them" off, the wheel goes to the active
     // program and never reaches a pin.
     let mut routing = 2u32;
@@ -440,9 +517,11 @@ fn enter(hwnd: HWND) {
         )
     };
     if asked.is_ok() && routing == 0 {
-        hooks.extend(Hook::install(WH_MOUSE_LL, Some(pin_wheel)));
+        wheel = Hook::install(WH_MOUSE_LL, Some(pin_wheel)).ok();
     }
-    let left = OVER.replace(Some((hwnd, hooks)));
+    let left = OVER.replace(Some((hwnd, wheel)));
+    // Without the hook the pin's button and menu still close it.
+    let _ = settle_keys();
     if let Some((other, _)) = left {
         push(PinEvent::Leave(serial(other)));
     }
@@ -452,6 +531,7 @@ fn enter(hwnd: HWND) {
 fn forget(hwnd: HWND) {
     let over = OVER.with_borrow_mut(|over| over.take_if(|(at, _)| *at == hwnd));
     drop(over);
+    let _ = settle_keys();
 }
 
 /// The pin that is the frontmost window under the pointer.
@@ -471,31 +551,72 @@ fn pointer() -> POINT {
     at
 }
 
-/// Whether a hook call is a plain Escape going down.
-unsafe fn plain_escape(code: i32, w: WPARAM, l: LPARAM) -> bool {
-    if code != HC_ACTION as i32 || w.0 as u32 != WM_KEYDOWN {
-        return false;
-    }
-    // SAFETY: WH_KEYBOARD_LL supplies this structure with HC_ACTION for the callback's time.
-    let key = unsafe { (*(l.0 as *const KBDLLHOOKSTRUCT)).vkCode };
-    key == u32::from(VK_ESCAPE.0)
-        && [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
-            .into_iter()
-            // SAFETY: reads the state of one key.
-            .all(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } >= 0)
+/// What the keyboard hook does with an Escape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Take {
+    /// It is not for a pin.
+    Pass,
+    /// A repeat of one that was taken.
+    Repeat,
+    /// The first press: it acts.
+    Act,
+    /// The taken key came up.
+    Release,
 }
 
-unsafe extern "system" fn pin_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    // SAFETY: the arguments are the hook's own, passed on unchanged.
-    unsafe {
-        if plain_escape(code, w, l)
-            && let Some(hwnd) = under(pointer())
-        {
-            let _ = PostMessageW(Some(hwnd), ESCAPE, WPARAM(0), LPARAM(0));
+/// Decides by whether the key goes down, whether one is held already, and whether this one is
+/// plain and has a menu or a pin to go to.
+fn take(down: bool, held: bool, aimed: impl FnOnce() -> bool) -> Take {
+    match (down, held) {
+        (true, true) => Take::Repeat,
+        (false, true) => Take::Release,
+        (true, false) if aimed() => Take::Act,
+        _ => Take::Pass,
+    }
+}
+
+/// Whether no key is down that makes another shortcut of Escape.
+fn plain() -> bool {
+    [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+        .into_iter()
+        // SAFETY: reads the state of one key.
+        .all(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } >= 0)
+}
+
+unsafe extern "system" fn key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // SAFETY: WH_KEYBOARD_LL supplies this structure with HC_ACTION for the callback's time.
+    let escape = code == HC_ACTION as i32
+        && unsafe { (*(l.0 as *const KBDLLHOOKSTRUCT)).vkCode } == u32::from(VK_ESCAPE.0);
+    if escape {
+        let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let menu = MENU.get();
+        let mut pin = None;
+        let taken = take(down, pin_key_down(), || {
+            pin = under(pointer());
+            plain() && (menu || pin.is_some())
+        });
+        match taken {
+            Take::Pass => {}
+            Take::Repeat => hold(),
+            Take::Release => release(),
+            Take::Act => {
+                hold();
+                // SAFETY: the menu is this thread's, and so is the window.
+                unsafe {
+                    if menu {
+                        let _ = EndMenu();
+                    } else {
+                        let _ = PostMessageW(pin, ESCAPE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
+        if taken != Take::Pass {
             return LRESULT(1);
         }
-        CallNextHookEx(None, code, w, l)
     }
+    // SAFETY: the arguments are the hook's own, passed on unchanged.
+    unsafe { CallNextHookEx(None, code, w, l) }
 }
 
 unsafe extern "system" fn pin_wheel(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -516,17 +637,6 @@ unsafe extern "system" fn pin_wheel(code: i32, w: WPARAM, l: LPARAM) -> LRESULT 
                 );
                 return LRESULT(1);
             }
-        }
-        CallNextHookEx(None, code, w, l)
-    }
-}
-
-unsafe extern "system" fn menu_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    // SAFETY: as in `pin_key`; the menu is this thread's.
-    unsafe {
-        if plain_escape(code, w, l) {
-            let _ = EndMenu();
-            return LRESULT(1);
         }
         CallNextHookEx(None, code, w, l)
     }
@@ -595,7 +705,7 @@ unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 let _ = ReleaseCapture();
             }
         }
-        // Also after our own release, when there is no press left to lose.
+        // Also after our own release, when the caller has no press left to lose.
         WM_CAPTURECHANGED => push(PinEvent::Lost(of())),
         WM_RBUTTONUP => push(PinEvent::Menu(of(), at())),
         WM_MOUSEWHEEL => push(PinEvent::Wheel(
@@ -605,6 +715,8 @@ unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             split(l.0),
         )),
         ESCAPE => push(PinEvent::Escape(of())),
+        // The pin keeps its device pixels, so the rectangle Windows suggests is not taken.
+        WM_DPICHANGED => push(PinEvent::Scale(of())),
         // SAFETY: USER supplied these arguments on the owning thread.
         _ => return unsafe { DefWindowProcW(hwnd, msg, w, l) },
     }
@@ -632,7 +744,11 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             push(PinEvent::Wake);
             return LRESULT(answer as isize);
         }
-        WM_CLOSE => push(PinEvent::Quit),
+        WM_CLOSE => {
+            // From here on a sender hears no, and serves its request itself after this process.
+            ACCEPT.replace(None);
+            push(PinEvent::Quit);
+        }
         WM_DISPLAYCHANGE => push(PinEvent::Displays),
         WAKE => push(PinEvent::Wake),
         _ if msg == order => push(PinEvent::Order(w.0, l.0)),
@@ -708,6 +824,7 @@ mod tests {
         let turned = ((-120i16) as u16 as usize) << 16;
         send(WM_MOUSEWHEEL, turned | MK_CONTROL.0 as usize, 5 | (9 << 16));
         send(ESCAPE, 0, 0);
+        send(WM_DPICHANGED, 144 | (144 << 16), 0);
         send(WM_CLOSE, 0, 0);
         send(WM_CAPTURECHANGED, 0, 0);
         assert_eq!(
@@ -715,6 +832,7 @@ mod tests {
             [
                 PinEvent::Wheel(12, -120, true, Pt::new(5, 9)),
                 PinEvent::Escape(12),
+                PinEvent::Scale(12),
                 PinEvent::Lost(12),
             ]
         );
@@ -765,5 +883,42 @@ mod tests {
                 PinEvent::Quit,
             ]
         );
+        // It was asked to close: no request is taken that nobody would serve.
+        assert_eq!(ask(b"ab"), 0);
+    }
+
+    #[test]
+    fn an_escape_belongs_to_the_pin_from_its_press_to_its_release() {
+        let never = || panic!("asked where the pointer is for a key that is held");
+        assert_eq!(take(true, false, || true), Take::Act);
+        assert_eq!(take(true, false, || false), Take::Pass);
+        // The pin may be gone or the pointer elsewhere by now.
+        assert_eq!(take(true, true, never), Take::Repeat);
+        assert_eq!(take(false, true, never), Take::Release);
+        // The release of a press that went to the program is the program's.
+        assert_eq!(take(false, false, never), Take::Pass);
+    }
+
+    #[test]
+    fn the_keyboard_hook_stays_until_a_taken_key_is_up_or_silent() {
+        let there = || KEYS.with_borrow(Option::is_some);
+        let menu = MenuKeys::take().unwrap();
+        assert!(there());
+        hold();
+        drop(menu);
+        // The menu is closed and the key still down.
+        assert!(there() && pin_key_down());
+        release();
+        assert!(!there() && !pin_key_down());
+        EVENTS.with_borrow_mut(VecDeque::clear);
+        // Its release never comes, and the wait ends by itself.
+        hold();
+        settle_keys().unwrap();
+        let started = std::time::Instant::now();
+        while pin_key_down() {
+            assert!(started.elapsed().as_secs() < 20);
+            pin_events().unwrap();
+        }
+        assert!(!there());
     }
 }

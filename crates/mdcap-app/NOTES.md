@@ -524,8 +524,17 @@ place, the saved text), `mdcap_draw::pin_picture` the pixels, `mdcap_capture::Pi
   without it an accepted request lay in the inbox until the mouse moved.
 - Wakes go to the hidden window and not to the thread: a menu's own message loop drops thread
   messages.
-- The library worker does its jobs in order, so a picture is on disk before the state names it, and
-  the restore at the start comes before the first new pin takes a number.
+- The library worker does its jobs in order, so a picture is on disk before the state names it.
+  Nothing is saved between asking for the restore and its answer (`Board::restoring`): that state
+  would take the restored pins for closed.
+- `PinStore` keeps the saved lines that are not on the screen (`left`) and writes them back with
+  every state. Pins are numbered from the time the process started, so no new pin has the number,
+  and so the file name, of one that is still saved.
+- Bitmaps are scaled on the `draw` worker, one at a time, because the interface thread answers the
+  keyboard hook. Only the buttons and words are laid on there. A bitmap that is late is shown at the
+  place it was made for when the pin has another size by now.
+- The keyboard hook is one per process, for the pin under the pointer, the menu and a taken `Esc`
+  that is still down (`settle_keys`, `pin_key_down`).
 - The process ends when there is no pin *and* no result is awaited: a Save as dialog outlives the
   pin it was opened from, and a notice stays its time.
 - `tests/pins.rs` drives the program with real windows and synthetic input. It also runs under wine

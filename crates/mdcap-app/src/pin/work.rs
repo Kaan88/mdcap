@@ -9,8 +9,9 @@ use std::{
 };
 
 use mdcap_capture::{ClipboardError, PinWaker};
+use mdcap_draw::{PinLook, Sprite, pin_picture};
 use mdcap_library::{Back, PinStore, Pinned};
-use mdcap_model::{ids::CaptureId, pins::Pin};
+use mdcap_model::{geom::Rect, ids::CaptureId, pins::Pin};
 use mdshared_text::image::Image;
 
 /// The two settings pins have.
@@ -51,9 +52,25 @@ pub(super) enum Done {
     Restored(Result<Back, String>),
     /// Something to tell the user.
     Said(String),
+    /// The saved state could not be changed. Said once until a change succeeds.
+    NotKept(String),
+    /// A pin's bitmap, without what needs a font; `None` when drawing failed.
+    Drawn(Drawing, Option<Sprite>),
     Settings(Options),
     /// The notice with this number has been up long enough.
     NoticeOver(u32),
+}
+
+/// What a pin's bitmap is to be made of. Scaling a large picture takes hundreds of
+/// milliseconds, and the interface thread also answers the keyboard hook: every key typed
+/// anywhere waits for it.
+pub(super) struct Drawing {
+    pub serial: u32,
+    pub image: Arc<Image>,
+    /// Where the picture is to be shown, and at what size.
+    pub rect: Rect,
+    pub dpi: u32,
+    pub look: PinLook,
 }
 
 /// A change of the saved state.
@@ -72,6 +89,7 @@ enum Job {
 /// The workers, and how many of their results are still to come.
 pub(super) struct Workers {
     jobs: mpsc::Sender<Job>,
+    drawings: mpsc::Sender<Drawing>,
     library: Option<thread::JoinHandle<()>>,
     out: Out,
     results: mpsc::Receiver<Done>,
@@ -101,11 +119,16 @@ impl Workers {
         let (jobs, queue) = mpsc::channel();
         let (root, library_out) = (root.to_owned(), out.clone());
         let library = thread::spawn(move || library(&root, &queue, &library_out));
+        let (drawings, orders) = mpsc::channel();
+        let drawings_out = out.clone();
+        // It ends with the process, which does not wait for a bitmap nobody will see.
+        thread::spawn(move || draw(&orders, &drawings_out));
         let settings_out = out.clone();
         // It sleeps in Windows until the settings folder changes, and ends with the process.
         thread::spawn(move || watch(&store, &settings_out));
         Self {
             jobs,
+            drawings,
             library: Some(library),
             out,
             results,
@@ -116,8 +139,8 @@ impl Workers {
     /// The next result, if there is one.
     pub fn done(&mut self) -> Option<Done> {
         let done = self.results.try_recv().ok()?;
-        // The settings come unasked.
-        if !matches!(done, Done::Settings(_)) {
+        // Nothing waits for these.
+        if !matches!(done, Done::Settings(_) | Done::NotKept(_) | Done::Drawn(..)) {
             self.pending = self.pending.saturating_sub(1);
         }
         Some(done)
@@ -142,18 +165,27 @@ impl Workers {
         }
     }
 
+    /// Has a bitmap made. One at a time: each can be 64 MB.
+    pub fn draw(&self, drawing: Drawing) {
+        let _ = self.drawings.send(drawing);
+    }
+
     /// Changes the saved state, after what was asked before. Problems are reported; success
     /// has no result.
     pub fn keep(&self, keep: Keep) {
         let _ = self.jobs.send(Job::Keep(keep));
     }
 
-    /// Waits until the saved state is on disk.
-    pub fn finish(mut self) {
+    /// Waits until the saved state is on disk, or says why it is not.
+    pub fn finish(mut self) -> Option<String> {
         drop(self.jobs);
         if let Some(library) = self.library.take() {
             let _ = library.join();
         }
+        self.results.try_iter().find_map(|done| match done {
+            Done::NotKept(text) => Some(text),
+            _ => None,
+        })
     }
 
     fn run(&mut self, work: impl FnOnce() -> Option<Done> + Send + 'static) {
@@ -238,7 +270,8 @@ fn open(id: CaptureId, library: &Path, instance: Option<String>) -> Result<(), S
 }
 
 fn library(root: &Path, queue: &mpsc::Receiver<Job>, out: &Out) {
-    let store = PinStore::new(root);
+    let mut store = PinStore::new(root);
+    let mut told = false;
     while let Ok(job) = queue.recv() {
         match job {
             Job::Load(id, library) => {
@@ -254,18 +287,43 @@ fn library(root: &Path, queue: &mpsc::Receiver<Job>, out: &Out) {
                 out.send(Done::Restored(back));
             }
             Job::Keep(keep) => {
-                let kept = match &keep {
-                    Keep::Picture(pin, image) => store.keep(pin, image),
-                    Keep::State(pins) => store.write(pins),
-                    Keep::Clear => store.clear(),
-                };
-                if let Err(error) = kept {
-                    // The pins on the screen are not touched by this; what is lost is their
-                    // coming back.
-                    eprintln!("The pins' saved state: {error}");
+                if let Some(text) = change(&mut store, &keep, &mut told) {
+                    out.send(Done::NotKept(text));
                 }
             }
         }
+    }
+}
+
+/// Changes the saved state. The pins on the screen are not touched by a failure; what is lost
+/// is their coming back. It is said once, and again only after a change that succeeded.
+fn change(store: &mut PinStore, keep: &Keep, told: &mut bool) -> Option<String> {
+    let kept = match keep {
+        Keep::Picture(pin, image) => store.keep(pin, image),
+        Keep::State(pins) => store.write(pins),
+        Keep::Clear => store.clear(),
+    };
+    let text = match (kept, keep) {
+        // The state is what counts: it follows every picture.
+        (Ok(()), Keep::Picture(..)) => return None,
+        (Ok(()), _) => {
+            *told = false;
+            return None;
+        }
+        (Err(error), Keep::Clear) => format!("The saved pins were not removed: {error}"),
+        (Err(error), _) => format!("Pins may not come back at the next start: {error}"),
+    };
+    eprintln!("{text}");
+    (!std::mem::replace(told, true)).then_some(text)
+}
+
+fn draw(orders: &mpsc::Receiver<Drawing>, out: &Out) {
+    while let Ok(order) = orders.recv() {
+        let r = order.rect;
+        let sprite = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pin_picture(&order.image, r.w, r.h, order.dpi, order.look)
+        }));
+        out.send(Done::Drawn(order, sprite.ok()));
     }
 }
 
@@ -310,6 +368,33 @@ mod tests {
             read(Some("version=1\nexclude_pins=no\nrestore_pins=perhaps\n")),
             options(true, None)
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_saved_is_told_once_until_one_can() {
+        let root = std::env::temp_dir().join(format!("mdcap-pin-told-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // A file is where the folder should be.
+        std::fs::write(root.join("pins"), b"").unwrap();
+        let mut store = PinStore::new(&root);
+        let mut told = false;
+        let id = mdcap_model::ids::Ids::default().next(1_700_000_000_000);
+        let pin = Pin::new(1, id, Rect::new(0, 0, 1, 1));
+        let image = Arc::new(Image::new(1, 1, vec![9, 9, 9, 255]).unwrap());
+        let picture = Keep::Picture(pin.clone(), image);
+        let state = Keep::State(vec![pin]);
+        let text = change(&mut store, &picture, &mut told).unwrap();
+        assert!(text.starts_with("Pins may not come back"), "{text}");
+        assert_eq!(change(&mut store, &state, &mut told), None);
+        std::fs::remove_file(root.join("pins")).unwrap();
+        assert_eq!(change(&mut store, &picture, &mut told), None);
+        assert_eq!(change(&mut store, &state, &mut told), None);
+        assert!(root.join("pins").join("pins.txt").exists());
+        assert_eq!(change(&mut store, &Keep::Clear, &mut told), None);
+        std::fs::write(root.join("pins"), b"").unwrap();
+        assert!(change(&mut store, &Keep::Clear, &mut told).is_some());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

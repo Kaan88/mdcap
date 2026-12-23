@@ -1131,11 +1131,17 @@ pub(crate) fn stack_unchanged(
             match known.iter().find(|(known, _)| *known == identity) {
                 Some((_, known)) if *known == rect => {}
                 Some(_) => return Some(false),
-                // The overlay itself is in front of everything and was never in the record.
-                // It is known by being left out of capture, not by being ours: any other
-                // window of this process is in the picture like anyone else's.
-                None if pid == own && capture_excluded(hwnd) => {}
-                None => return Some(false),
+                // The overlay itself is in front of everything, and neither it nor a pin is
+                // in the record. They are known by being left out of capture, not by being
+                // ours: any other window of ours is in the picture like anyone else's.
+                None => {
+                    let mut class = [0u16; 64];
+                    let count = GetClassNameW(hwnd, &mut class).max(0) as usize;
+                    let ours = pid == own || mdcap_class(&class[..count]);
+                    if !(ours && capture_excluded(hwnd)) {
+                        return Some(false);
+                    }
+                }
             }
         }
     }
@@ -1782,14 +1788,15 @@ fn read_windows(
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             let mut class = [0u16; 64];
             let count = GetClassNameW(hwnd, &mut class).max(0) as usize;
-            // The overlay is not in the picture: it is left out of the copy. Any other
-            // window of ours, and another mdcap process's window (a notice, the recording
-            // frame), is no pick, but it does cover what is behind it.
+            // The overlay, a pin and the recording bar are not in the picture: they are
+            // left out of the copy, so what is behind them shows there. Any other window of
+            // ours or of another mdcap process (a notice) is no pick, but it does cover
+            // what is behind it.
             let ours = !fixture && (pid == own || mdcap_class(&class[..count]));
             let absent = if fixture {
                 pid != own
             } else {
-                pid == own && capture_excluded(hwnd)
+                ours && capture_excluded(hwnd)
             };
             if absent || ours && visual.is_none() {
                 continue;
@@ -1817,11 +1824,8 @@ fn read_windows(
                     frame: (cloak == Some(false)).then_some(extended).flatten(),
                     plain: surface_plain(hwnd),
                     clip: maximised_on(hwnd),
-                    // Another mdcap process's window left out of the copy (the
-                    // recording bar) is not in the picture either.
                     covers_picks: !layered_click_through(ex)
-                        && (extended.is_some() || outer.is_some())
-                        && !(ours && capture_excluded(hwnd)),
+                        && (extended.is_some() || outer.is_some()),
                 });
             }
             let Some(frame) = extended.or(outer) else {

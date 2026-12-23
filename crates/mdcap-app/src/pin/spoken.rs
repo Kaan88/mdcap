@@ -32,7 +32,7 @@ mod tests {
             "mdcap pin: Orders by day, 780 \u{d7} 352. Esc with the pointer over it closes it, \
              a right click opens its menu"
         );
-        pin.zoom_by(-1, Pt::new(0, 0));
+        pin.zoom_by(-1, Pt::new(0, 0), 0);
         pin.through = true;
         let words = words("Map", &pin);
         assert!(words.starts_with("mdcap pin: Map, 780 \u{d7} 352 at 90 %. The mouse passes"));

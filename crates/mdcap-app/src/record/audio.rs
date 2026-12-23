@@ -347,6 +347,16 @@ impl AudioSetup {
     }
 
     pub(super) fn complete(self) -> Result<Audio, Reason> {
+        // The tests that record are about the sound, not about how soon a busy runner gets to
+        // the setup thread, and wait longer. The limit itself is tested with its own value.
+        self.complete_within(if cfg!(test) {
+            Duration::from_secs(10)
+        } else {
+            PREPARE_TIMEOUT
+        })
+    }
+
+    fn complete_within(self, limit: Duration) -> Result<Audio, Reason> {
         let PreparedAudio {
             config,
             level,
@@ -357,7 +367,7 @@ impl AudioSetup {
             application,
         } = self
             .ready
-            .recv_timeout(PREPARE_TIMEOUT)
+            .recv_timeout(limit)
             .map_err(|e| diagnostic("prepare sound", e))??;
         Ok(Audio {
             gate: Some(self.gate),
@@ -2015,13 +2025,13 @@ mod tests {
             thread::sleep(Duration::from_millis(400));
             send.send(Ok(prepared())).is_ok()
         });
-        assert!(cold.complete().is_ok());
+        assert!(cold.complete_within(PREPARE_TIMEOUT).is_ok());
         assert!(worker.join().unwrap());
 
         let (send, hung) = setup();
         let started = Instant::now();
         assert!(
-            matches!(hung.complete(), Err(Reason::Diagnostic { operation, .. }) if operation == "prepare sound")
+            matches!(hung.complete_within(PREPARE_TIMEOUT), Err(Reason::Diagnostic { operation, .. }) if operation == "prepare sound")
         );
         assert!(started.elapsed() >= PREPARE_TIMEOUT);
         assert!(send.send(Ok(prepared())).is_err());

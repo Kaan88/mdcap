@@ -7,12 +7,16 @@ use std::{
     fs,
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use mdcap::sys::pins::{self as edge, Shown};
-use mdcap_capture::{Capture, Clock, foreground};
+use mdcap_capture::{Capture, Clock, Snapshot, Window, elements::window_geometry, foreground};
 use mdcap_library::{Shot, Stored};
 use mdcap_model::{
     geom::{Pt, Rect},
@@ -21,7 +25,8 @@ use mdcap_model::{
 };
 use mdcap_proto::pins::{Listed, Order};
 use windows::Win32::{
-    Foundation::{HWND, POINT, RECT},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
         HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
@@ -33,8 +38,12 @@ use windows::Win32::{
             MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VK_ESCAPE,
         },
         WindowsAndMessaging::{
-            FindWindowExW, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-            IsWindowVisible, SetCursorPos, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WindowFromPoint,
+            CallNextHookEx, CreateWindowExW, DestroyWindow, FindWindowExW, GWL_EXSTYLE,
+            GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HC_ACTION,
+            IsWindowVisible, KBDLLHOOKSTRUCT, MSG, PostThreadMessageW, SetCursorPos,
+            SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+            WindowFromPoint,
         },
     },
 };
@@ -251,17 +260,83 @@ fn click(at: Pt) {
     mouse(MOUSEEVENTF_LEFTUP, 0);
 }
 
+fn escape_key(down: bool) {
+    let ki = KEYBDINPUT {
+        wVk: VK_ESCAPE,
+        dwFlags: if down {
+            Default::default()
+        } else {
+            KEYEVENTF_KEYUP
+        },
+        ..Default::default()
+    };
+    send(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki },
+    });
+}
+
 fn escape() {
-    for flags in [Default::default(), KEYEVENTF_KEYUP] {
-        let ki = KEYBDINPUT {
-            wVk: VK_ESCAPE,
-            dwFlags: flags,
-            ..Default::default()
-        };
-        send(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 { ki },
+    escape_key(true);
+    escape_key(false);
+}
+
+static SEEN_DOWN: AtomicU32 = AtomicU32::new(0);
+static SEEN_UP: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "system" fn count_escape(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // SAFETY: WH_KEYBOARD_LL supplies this structure with HC_ACTION.
+    unsafe {
+        if code == HC_ACTION as i32
+            && (*(l.0 as *const KBDLLHOOKSTRUCT)).vkCode == u32::from(VK_ESCAPE.0)
+        {
+            let seen = if w.0 as u32 == WM_KEYDOWN {
+                &SEEN_DOWN
+            } else {
+                &SEEN_UP
+            };
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+        CallNextHookEx(None, code, w, l)
+    }
+}
+
+/// Counts what of the Escape key gets past the hooks that are installed after this one, as a
+/// program would receive it.
+struct Listener(u32, Option<thread::JoinHandle<()>>);
+
+impl Listener {
+    fn new() -> Self {
+        let (ready, started) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            // SAFETY: the hook runs on this thread, which pumps messages until told to end.
+            unsafe {
+                let module = GetModuleHandleW(None).unwrap();
+                let hook =
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(count_escape), Some(module.into()), 0)
+                        .unwrap();
+                ready.send(GetCurrentThreadId()).unwrap();
+                let mut message = MSG::default();
+                while GetMessageW(&mut message, None, 0, 0).as_bool() {}
+                UnhookWindowsHookEx(hook).unwrap();
+            }
         });
+        Self(started.recv().unwrap(), Some(thread))
+    }
+
+    fn seen(&self) -> (u32, u32) {
+        (
+            SEEN_DOWN.load(Ordering::SeqCst),
+            SEEN_UP.load(Ordering::SeqCst),
+        )
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        // SAFETY: a message to the thread this value started.
+        unsafe { PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
+        self.1.take().unwrap().join().unwrap();
     }
 }
 
@@ -350,13 +425,58 @@ fn a_pin_lies_over_its_capture_and_answers_the_mouse_without_focus() {
     assert!(place(SECOND));
     // Nothing of all this took the focus.
     assert_eq!(foreground(), active);
-    // A double click closes the last one, and the process goes with it.
+    // A second press that moves on is a drag, as a tap and a drag on a touchpad are.
     let at = Pt::new(SECOND.x + 60, SECOND.y + 100);
     click(at);
     mouse(MOUSEEVENTF_LEFTDOWN, 0);
+    let at = Pt::new(at.x + 30, at.y + 20);
+    point(at);
+    mouse(MOUSEEVENTF_LEFTUP, 0);
+    wait("the pin to move", || {
+        place(SECOND.translate(30, 20)).then_some(())
+    });
+    // Long enough for the next press not to count as another of these.
+    thread::sleep(Duration::from_millis(700));
+    // A double click closes the last one, and the process goes with it. The pin is there until
+    // the button is up, so the release does not go to what is below.
+    click(at);
+    mouse(MOUSEEVENTF_LEFTDOWN, 0);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(windows(pid).len(), 1, "closed by the press");
     mouse(MOUSEEVENTF_LEFTUP, 0);
     assert!(ended(&mut holder));
     assert_eq!(edge::listed(Some(&run.name)), Shown::None);
+}
+
+#[test]
+#[ignore = "shows a pin on the desktop and moves the pointer"]
+fn nothing_of_an_escape_that_closed_a_pin_reaches_a_program() {
+    let run = Run::new("escape");
+    let stored = run.capture("Orders", FIRST);
+    point(Pt::new(5, 5));
+    // Installed first, so the pin's hook is asked before it.
+    let listener = Listener::new();
+    let mut holder = run.start(&["--add", &stored.id.to_text()]);
+    let pid = holder.id();
+    pins(pid, 1);
+    let inside = Pt::new(FIRST.x + 60, FIRST.y + 120);
+    point(inside);
+    escape_key(true);
+    pins(pid, 0);
+    // The key is held: the process stays for its repeats and its release.
+    escape_key(true);
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        holder.try_wait().unwrap().is_none(),
+        "ended with the key down"
+    );
+    escape_key(true);
+    assert_eq!(listener.seen(), (0, 0));
+    escape_key(false);
+    assert!(ended(&mut holder));
+    assert_eq!(listener.seen(), (0, 0));
+    escape();
+    assert_eq!(listener.seen(), (1, 1));
 }
 
 #[test]
@@ -412,6 +532,110 @@ fn a_pin_is_left_out_of_a_screen_copy_until_the_setting_says_otherwise() {
     run.set("exclude_pins=true");
     wait("the pin to leave the copies", || {
         (screen(inside) != COLOUR).then_some(())
+    });
+    run.order(Order::CloseAll);
+    assert!(ended(&mut holder));
+}
+
+/// Where a drag at `at` snaps to with only this window's edges on offer, as the overlay works
+/// it out from the windows in front.
+fn snapped(at: Pt, hwnd: HWND, rect: Rect) -> Pt {
+    let displays: Vec<_> = mdcap_capture::displays()
+        .unwrap()
+        .into_iter()
+        .map(|display| display.rect)
+        .collect();
+    let bounds = displays.iter().copied().reduce(Rect::union).unwrap();
+    let desktop = Snapshot::sample()
+        .unwrap()
+        .read(Clock::new().unwrap(), bounds)
+        .unwrap();
+    let window = Window {
+        identity: (hwnd.0 as usize, std::process::id()),
+        rect,
+        rounded: None,
+        pass_through: None,
+    };
+    let limit = Duration::from_secs(5);
+    window_geometry(&[window], &desktop.stacking, &displays, limit)
+        .unwrap()
+        .snap(at, 8, None)
+}
+
+#[test]
+#[ignore = "shows a pin and a window on the desktop"]
+fn a_pin_left_out_of_captures_hides_nothing_under_it_from_the_overlay() {
+    let run = Run::new("under");
+    let stored = run.capture("Orders", FIRST);
+    point(Pt::new(5, 5));
+    // The pin covers this window's left edge.
+    let rect = Rect::new(FIRST.x + 60, FIRST.y + 30, 300, 100);
+    // SAFETY: a plain window of this thread.
+    let below = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("under a pin"),
+            WS_POPUP | WS_VISIBLE,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .unwrap();
+    let near = Pt::new(rect.x + 3, rect.y + 50);
+    let edge = Pt::new(rect.x, near.y);
+    assert_eq!(snapped(near, below, rect), edge, "without a pin");
+    let mut holder = run.start(&["--add", &stored.id.to_text()]);
+    pins(holder.id(), 1);
+    assert_eq!(snapped(near, below, rect), edge, "the pin hides the edge");
+    // One that is in the captures does hide it.
+    run.set("exclude_pins=false");
+    wait("the pin to cover the edge", || {
+        (snapped(near, below, rect) == near).then_some(())
+    });
+    run.order(Order::CloseAll);
+    assert!(ended(&mut holder));
+    // SAFETY: this thread's window.
+    unsafe { DestroyWindow(below) }.unwrap();
+}
+
+#[test]
+#[ignore = "shows pins on the desktop"]
+fn saved_pins_outlive_a_run_that_did_not_know_whether_to_bring_them_back() {
+    let run = Run::new("unknown");
+    run.set("restore_pins=true");
+    let (first, second) = (run.capture("Orders", FIRST), run.capture("Map", SECOND));
+    point(Pt::new(5, 5));
+    let mut holder = run.start(&["--add", &first.id.to_text()]);
+    pins(holder.id(), 1);
+    assert!(edge::close(Some(&run.name)));
+    assert!(ended(&mut holder));
+    // The setting cannot be read, so nothing is brought back and nothing is forgotten.
+    run.set("restore_pins=perhaps");
+    let mut holder = run.start(&["--add", &second.id.to_text()]);
+    assert_eq!(pins(holder.id(), 1)[0].1, framed(SECOND));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(windows(holder.id()).len(), 1);
+    // Now it can: the old one comes back beside the new one, and both are saved.
+    run.set("restore_pins=true");
+    pins(holder.id(), 2);
+    assert!(edge::close(Some(&run.name)));
+    assert!(ended(&mut holder));
+    let mut holder = run.start(&["--restore"]);
+    let back = pins(holder.id(), 2);
+    for rect in [FIRST, SECOND] {
+        assert!(back.iter().any(|(_, at)| *at == framed(rect)));
+    }
+    // Turned off, nothing is kept.
+    run.set("restore_pins=false");
+    wait("the saved pins to go", || {
+        (!run.root.join("pins").exists()).then_some(())
     });
     run.order(Order::CloseAll);
     assert!(ended(&mut holder));

@@ -48,14 +48,17 @@ The runner's desktop is interactive, so the strict list really captures the scre
   a hand on the mouse.
 
 - `mdcap-app --test pins` runs the pin process on that desktop with drawn pictures and synthetic
-  input (`SetCursorPos`, `SendInput`): a pin lies exactly over its capture, two commands share
-  one process, drag, wheel, the button that lets the mouse through and the tray's order that takes
-  it back (by Windows' own hit test), `Esc` for the pin under the pointer only, a double click that
-  ends the process with its last pin, and the active window unchanged by all of it. Screen copies
-  prove the exclusion and that the setting switches it live. Restarts prove what comes back, and
-  that a closed pin and a deleted capture do not. The menu closes on `Esc` and on a press elsewhere,
-  and its last item closes the pins. A scripted overlay pins with `Ctrl+P`. The other menu items,
-  Save as, more than one display and other scalings are not covered.
+  input (`SetCursorPos`, `SendInput`): a pin lies exactly over its capture, two commands share one
+  process, drag, wheel, the button that lets the mouse through and the tray's order that takes it
+  back (by Windows' own hit test), `Esc` for the pin under the pointer only, a double click that
+  ends the process with its last pin when its button comes up, and the active window unchanged by
+  all of it. A keyboard hook installed before the pin's proves that nothing of an `Esc` that
+  closed a pin gets past it. Screen copies prove the exclusion and that the setting switches it
+  live, and the overlay's own window edges that an excluded pin hides none. Restarts prove what
+  comes back, also after a run whose settings could not be read, and that a closed pin and a
+  deleted capture do not. The menu closes on `Esc` and on a press elsewhere, and its last item
+  closes the pins. A scripted overlay pins with `Ctrl+P`. The other menu items, Save as, more than
+  one display and other scalings are not covered.
 
 - Text recognition: the runner's Windows has the English (en-US) recognition language, measured
   on 2026-12-23. `mdcap-app --test recognise` draws interface text, reads it through the real
@@ -188,7 +191,7 @@ runner's test does not install, because the uninstall entry is the real user's.
 Not shown by any of it: a download of a real newer release from a press to the new version, the
 tray's notice on screen, a proxy, and a network with a sign-in page.
 
-## Flaky tests, fixed on 2026-12-16
+## Flaky tests, fixed on 2026-12-16 and 2026-12-23
 
 Recorder tests failed now and then on the hosted runner. Each had a cause, and each is
 fixed without retries or longer waits. Fifty runs of the `mdcap-app` unit suite on the
@@ -220,7 +223,12 @@ runner gave these failures on `main` before the fix and none after it:
   test now waits for the lease to be released before it runs recovery. It failed in
   earlier CI runs, not in these fifty.
 - `a_broken_pipe_during_discard_confirmation_keeps_the_recording` failed once in the fifty
-  runs on `main`, with no message kept, and passed all fifty after. Its cause is not
-  established; if it fails again, keep the log.
+  runs on `main`, with no message kept, and passed all fifty after. Cause found on 2026-12-23:
+  its second client sent only snapshot requests until a new fragment appeared, and the recorder
+  lets a client go that has sent nothing else for 5 seconds, 300 ms in the test build. The
+  fixture's fragments sometimes took longer. The client now watches first, as the tray does.
+- Sound tests of the recorder (`record::audio`) could fail with "prepare sound" (found on
+  2026-12-23): the setup thread has one second, and a busy runner may not schedule it in that
+  time. The tests now give it ten. The shipped limit is unchanged and has its own test.
 
 A failure in any of them is now worth reading, not rerunning.
