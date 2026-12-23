@@ -3,14 +3,19 @@
 //! relative to that image, with the origin at the top left and units in pixels.
 
 mod codes;
+mod fit;
+mod reader;
 mod sensitive;
 mod text;
 #[cfg(windows)]
 #[allow(unsafe_code)] // WinRT apartment initialization and teardown.
 mod winrt;
+pub mod wire;
 mod worker;
 
 pub use codes::{Code, CodeFormat, InspectedLink, LinkFlag, LinkScheme, inspect_link};
+pub use fit::{FitOcr, gray};
+pub use reader::{Card, LinkCard, Mark, MarkKind, Press, Reader, Redactions, told};
 pub use sensitive::{
     DetectorFailure, DetectorFailureReason, IncompleteGeometry, SensitiveDetector, SensitiveError,
     SensitiveKind, SensitiveRegion, SensitiveReport,
@@ -37,7 +42,8 @@ pub struct Rect {
 }
 
 impl Rect {
-    fn valid(self) -> bool {
+    /// Whether the rectangle covers anything: finite, and wider and higher than nothing.
+    pub fn valid(self) -> bool {
         [self.left, self.top, self.right, self.bottom]
             .iter()
             .all(|n| n.is_finite())

@@ -44,7 +44,7 @@ const MAX_CUSTOM_PATTERN_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_INPUT_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_OCR_LINES: usize = 8192;
 const MAX_WORDS_PER_LINE: usize = 2048;
-const MAX_MATCHES: usize = 8192;
+pub(crate) const MAX_MATCHES: usize = 8192;
 const ENTROPY_SAMPLE_BYTES: usize = 192;
 
 #[derive(Debug)]

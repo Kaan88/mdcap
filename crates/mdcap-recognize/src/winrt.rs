@@ -126,6 +126,7 @@ impl OcrEngine for WindowsOcr {
         control.check()?;
         let mut text = Text::new(Some(selected.LanguageTag()?.to_string()), direction, lines);
         if let Some(angle) = angle.filter(|&angle| angle != 0.) {
+            text.angle = Some(angle as f32);
             text.map_bounds(|rect| rotate_bounds(rect, width, height, angle as f32));
         }
         control.check()?;
