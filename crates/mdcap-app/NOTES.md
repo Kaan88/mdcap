@@ -29,7 +29,9 @@ The shot role serves one capture. In standby it prints Ready and waits on stdin 
 | `library.rs`, `thumbnails.rs` | The snapshot (`History`), hidden captures and the decode gate; the thumbnails for the page and the strip |
 | `outgoing.rs` | Copy, Copy as a file, Copy path, Markdown link, Save as, Show in the folder and the file drag, for one capture or many: `Shell::take_out`, `Shell::drag_out`. The open screenshot's picture leaves through `editor.rs`, which checks it against what is on the screen |
 | `removal.rs` | `Shell::star_captures`, `Shell::delete_captures`, Undo, and the toasts of the window (`Shell::say`) |
+| `recognise.rs` | Text recognition over the open screenshot: the mode's keys, its results as toasts and notes. The mode itself is `crate::recognise` |
 | `settings.rs` | The state of the settings: drafts, saving, workers, what Windows says about the keys. It draws nothing |
+| `cleanup.rs` | The question before cleaning starts, and what is saved with the answer: the decision and the limits together, never one alone |
 | `settings/rows.rs` | The pages in the left list and their rows. A row for a feature that is not offered yet has its place here |
 | `settings/keys.rs` | The key table: rows, lists, row menu, recording or typing a key |
 | `settings/page.rs` | The page on the screen: layout, drawing, mouse, keyboard and the accessible tree, all from the same rectangles |
@@ -45,7 +47,7 @@ A view is added or rebuilt in five places, all reading one rectangle struct:
 
 `Shell::settle` runs after every event, message and timer: it measures the title row's words, places the info bars and gives the preview its size. Nothing runs between events, so the window rests when idle.
 
-`Shell::search_changed` is called with every edit of the search field: the Library shows the results from whatever view, and Esc goes back there. `library_view::search` is the one function that says what a query finds.
+`Shell::search_changed` is called with every edit of the search field: the Library shows the results from whatever view, and Esc goes back there. What a query finds, how captures are counted and sorted, and which letters are marked is `mdcap_model::search`; the page keeps one `Index` and one `View` of it, and `Page::set_search` takes the words as typed.
 
 ### The library in the window
 

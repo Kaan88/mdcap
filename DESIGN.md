@@ -36,8 +36,6 @@ user can reach fails or says "Not built yet":
   hardware encoder, and the hand checks are in [Live batch](docs/live-batch.md#recording-options-and-cleanup-hand-checks).
 - `mdcap-app pin` prints "pin is not available in this version" and exits 1; no capture ends
   as pinned.
-- The search and the grouping of the library by day are logic without a page: nothing in the
-  main window leads to them yet.
 - Settings page (0.5.0): the rows for what this release does not act on are left off the page
   (`OFFER_UNBUILT`, `OFFER_CONSTANT_RATE`, `OFFER_QUALITY` in `ui/settings.rs`, their rows in
   `ui/settings/rows.rs`): save format, image encoding, picture quality, frame rate mode (the
@@ -1775,10 +1773,9 @@ block is readable by the same user only and writable by nobody else.
 - The window follows the toolkit's look: its own title row, acrylic behind the chrome (flat colours when unfocused, under high contrast or with transparency off), light, dark
   or the system's.
 
-**Status of the grid and its search (2026-12-23): the logic is built, the page is not.** Nothing
-of it is reachable yet. `mdcap_model::search` lists and searches the captures and
-`mdcap_library` feeds it (`search_items`, `bytes_on_disk`). The page is drawn separately. The rules,
-for the page and its tests:
+**Status of the grid and its search (2026-12-23): built.** `mdcap_model::search` lists and
+searches the captures, `mdcap_library` feeds it (`search_items`, `on_disk`), and the page is
+`ui/grid.rs` in `mdcap-app`. The rules:
 
 - **The list.** Kinds (all, screenshots, recordings, starred, annotated) and programs with their
   counts, programs with the most captures first. Two spellings of a program that differ only in
@@ -1801,9 +1798,10 @@ for the page and its tests:
   size is kept until the capture is finished, annotated or gone.
 - **Speed.** A keystroke over 10,000 captures takes about 1 ms at most in a release build on the Linux
   build machine (a budget of 5 ms). It has not been measured on Windows.
-- **A delete that can still be undone** is a hidden capture: `Index::hide` takes it out of every
-  list and count and writes nothing, and `Index::unhide` brings it back. `Index::set_starred` shows
-  a star before the library is read again. Writing the star and deleting are not part of this.
+- **A delete that can still be undone** is a hidden capture: it is in no list and no count, and
+  nothing is written. The window hides it in its own snapshot (`History::hide`), so the strip and
+  the open view leave it out too; `Index::hide`, `Index::unhide` and `Index::set_starred` do the
+  same for a caller that has only the index.
 
 ## Architecture
 
