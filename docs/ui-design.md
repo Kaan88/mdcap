@@ -8,7 +8,7 @@ toolkit at mdcap's pin:
 
 ```
 cd mockups
-cargo run                      # out/<nn>-<screen>-{light,dark}.png, 27 screens
+cargo run                      # out/<nn>-<screen>-{light,dark}.png, 29 screens
 cargo run -- --scale 2         # the same at 200 %, in out/2x/
 cargo run -- --only editor     # only screens whose name contains the word
 cargo run -- --old             # the stills of 2026-12-04, in out/old/
@@ -27,12 +27,12 @@ Other work can rely on these. Changing one means changing this document first.
 | S2 | The title row is 40 high and holds, left to right: mark and name, the **search field** (centred), **Capture** (a menu), the gear, the caption buttons. Nothing else is ever written in the title row: no status, no errors. |
 | S3 | Four views share the window: **Library**, **Editor** (a screenshot), **Recording** (a recording), **Settings**. Text mode is a state of the Editor, not a view. |
 | S4 | The left column is 128 wide in the Editor and the Recording view (the **strip**, owner-selected) and 208 wide in the Library and Settings (a **list**). The card takes the rest. |
-| S5 | Every card starts with one bar: 48 high over a capture (the **command bar**), 56 high in the Library (the **header**). What the thing is stands at its left, what can be done with it at its right. |
-| S6 | **One primary (accent) button a screen**, always the last button before More at the bar's right end: Copy (Editor, Library selection), Export (Recording). The empty library's "New screenshot" is the only other one. |
+| S5 | Every card starts with one bar: 48 high over a capture (the **command bar**), 60 high in the Library and in Settings (the **header**, its title's centre 32 down). What the thing is stands at its left, what can be done with it at its right. The left column's first row shares the bar's centre line: the strip's Library row with the command bar's (y 64), the lists' first row with the header title's (y 72). |
+| S6 | **One primary (accent) button a screen**: what the screen delivers. Copy (Editor, Library selection) and Export (Recording), the last button before More at the bar's right end; **Copy text** while text mode is on (in the text bar or the sheet; the bar's Copy is then a secondary); "New screenshot" in the empty library. Never two at once. |
 | S7 | The annotation tools are a **dock**: one floating panel centred at the stage's bottom, the tools in its lower row, the chosen tool's options in its upper row. It is `mdcap_draw::toolbar`, the same bar the overlay puts under the selection. |
 | S8 | The picture is fitted with 24 round it and the dock's room under it; it never lies under the dock at Fit. |
 | S9 | Status is words in the command bar's second line ("Saved", "Saving…", "Not saved", "View only"). Anything that needs a decision is an **info bar** at the stage's top (toolkit `infobar`). There is no status line at the window's bottom. |
-| S10 | The accent is mdcap's own violet (`#5B4BD6` light, `#B1A4FF` dark) through `tokens::accented`. Red means recording and is the default annotation colour; amber means a star or "looks sensitive". |
+| S10 | The accent is the logo's teal: `#136F84` light, `#56C2D6` dark, through `tokens::accented` (both pass unchanged). The logo itself (`packaging/logo`, the application's icon) is the mark in the title row. Red means recording and is the default annotation colour; amber (the logo's centre) means a star or "looks sensitive". |
 | S11 | Spacing is a 4 px grid (4, 8, 12, 16, 24, 32). Text has five sizes (11, 12, 13, 14, 20). Radii: 4 pictures and marks, 5 controls, 8 cards and popups, 10 the dock. |
 | S12 | Breakpoints (window width unless said): under 720 the strip goes and Back takes its place; under 820 the Library's and Settings' list goes; a card under 760 drops Save as to an icon. Window height under 600 drops the dock's options row and shortens the timeline. Minimum 560 × 360, default 1120 × 740 (unchanged: it fits a 1366 × 768 screen). |
 | S13 | Every feature being built has its place: see "Room for what is coming". |
@@ -92,7 +92,7 @@ group is the only card on the card.
 | Text | `pal.text` | Titles, labels, values |
 | Second text | `pal.muted` | Meta lines, counts, captions, day dates. 6.5:1 on the card in both themes, 5.4:1 or more on chrome and stage |
 | Faint | `pal.faint` | Disabled glyphs, separators' dots. 3.6:1: never for text that must be read |
-| Accent | `pal.accent` (`#5B4BD6` / `#B1A4FF`), text on it `pal.on_accent` | The primary button, the chosen tool, selection rings, focus, the playing waveform, progress |
+| Accent | `pal.accent` (`#136F84` / `#56C2D6`), text on it `pal.on_accent` (white / black) | The primary button, the chosen tool, selection rings, focus, the playing waveform, progress |
 | Accent tint | ground mixed with accent: 14 % light, 24 % dark | Chosen tool's cell, selected tile's plate, a toggled icon button |
 | Chosen row | chrome mixed with text: 7 % light, 9 % dark, plus a 3 px accent bar | The left list's selected row |
 | Hover | `pal.hover` on popups; ground mixed 5 % with text on chrome and card | Rows, tiles, cells |
@@ -103,9 +103,20 @@ group is the only card on the card.
 | Text selection | `pal.selection` at 38 % | Selected recognised text on the picture |
 | Marks over a picture | `#111214` at 82 % with white text | Length, HDR, quick actions, the star's disc |
 
-Why violet: screenshots are full of blue (links, selections, other programs' accents) and the
-annotations are red, so the application's own marks are neither and stay readable over any
-capture. Appearance offers "Accent: mdcap / Windows" for those who want the system's.
+Why teal: it is the logo's ground (`packaging/logo/mdcap-master.png`, `#17758A`), as mdmail's
+orange is its icon's, so the window and its taskbar button are one thing. The values:
+
+| Theme | Accent | On the card | On chrome | On the stage | Text on an accent fill |
+|---|---|---|---|---|---|
+| Light | `#136F84` (the logo's teal a step deeper) | 5.6:1 on `#FBFBFB` | 4.8:1 on `#E9E9E9` | 4.6:1 | white, 5.8:1 |
+| Dark | `#56C2D6` (the same hue lifted) | 7.3:1 on `#202020` | 6.5:1 on `#2E2E2E` | 8.8:1 | black, 10.1:1 |
+
+Both are over `tokens::ACCENT_CONTRAST` (4.5:1 against the page), so `accented` leaves them as
+written. The logo's own `#17758A` is not used for controls: it is 5.1:1 on the card but 4.4:1
+on chrome. Amber `#F2A31B` (the logo's centre `#FFB020`, a little deeper so it holds on white)
+is the star and nothing else in the chrome. Sample captures never use teal, so a capture's
+content is not taken for the application's marks. Appearance offers "Accent: mdcap / Windows"
+for those who want the system's.
 
 ### Type
 
@@ -226,7 +237,7 @@ Mockups: every screen. Narrow: `20-editor-narrow`, `22-editor-min`.
 | Part | Place and size | Drawn by |
 |---|---|---|
 | Ground | whole window, `pal.title` | `Painter::fill`; `frost` backdrop |
-| Mark | 18 × 18, radius 5, accent, centre x 21 | mdcap (the application icon's shape) |
+| Mark | the logo, 20 × 20, centre x 21 | the application's icon (`packaging/logo`) through `Painter::image`; nothing redrawn by hand |
 | Name "mdcap" | 13 Semibold at x 38; hidden under 720 | `Painter::text` |
 | Search field | 28 high, at most 440 wide, centred on the window; clamped between x 104 (44 when narrow) and Capture − 12. Search glyph 14 at +15, text at +30, a `Ctrl+F` hint 18 high at the right while empty and wider than 220, a clear button once there is text | `controls::field::FramedField` (`draw_frame`, `FieldInput`) |
 | Capture | 32 high: camera 16, "Capture" 13, chevron 12; the word is dropped under 720 | toolkit `menu_button` (needs a leading icon: see gaps); its menu is `menu::Menu` |
@@ -258,8 +269,8 @@ editor filling the rest, the strip switching to the grid.
 
 | Part | Measure | Notes |
 |---|---|---|
-| Library row | x 8, y 44, 32 high: grid icon at 22, "Library" 13 at 38, the count 12 muted right-aligned at 122 | The switch to the grid. Hover: 5 % fill, radius 5 |
-| Day label | 11 muted at x 13; 20 high; 4 extra above after the first | "Today", "Yesterday", a weekday, then "Last week", then the month |
+| Library row | x 8, 32 high, its centre the command bar's (y 64): grid icon at 20 (its left edge the thumbnails'), "Library" 13 at 36, the count 12 muted right-aligned at 116 (the thumbnails' right edge) | The switch to the grid. Hover: 5 % fill, radius 5 |
+| Day label | 11 muted at x 12, in a band 24 high (its centre 12 down); the first band starts at the command bar's line (y 89), so the first thumbnail starts at y 113, where a fitted picture does | "Today", "Yesterday", a weekday, then "Last week", then the month |
 | Thumbnail | 104 wide; height = 104 ÷ shape, held between 44 and 104; radius 4; 12 between | Cut to fill: a tall capture keeps its top, a wide one its middle (`Shots::cover`) |
 | Chosen | accent ring 2 wide, 2 from the picture | |
 | Hover | 5 % plate 4 round the picture; a tooltip after the toolkit's delay: title, program, time | |
@@ -284,10 +295,10 @@ Mockups: `01-editor` (the main one), `24-editor-wide`, `20-editor-narrow`, `22-e
 | Meta | 12 muted, centre y 34: `Fennel · Today 14:02 · 1624 × 920`, then ` · ` and the state. Under 760: `Fennel · 14:02` | `Painter::text` |
 | Star | 32 icon button; on = filled amber star | `icon_button` |
 | Text | 32 icon button; accent tint while text mode is on | `icon_button` |
-| Divider | 1 × 20, 8 each side | |
-| Drag out | 32 icon button; press and drag starts a file drag | `icon_button`, `dnd` |
+| Divider | 1 × 20, 8 before, 12 after | |
+| Drag out | the **drag chip**, 54 × 32, radius 5, a hairline frame: a six-dot grip at +9 and the capture's own thumbnail 30 × 20 at +17. Press and drag starts the file drag; the cursor is the grab hand; tooltip "Drag out". A selection's chip shows a second sheet behind. View only: faded, no hover | mdcap (`ds::drag_chip`), `dnd` |
 | Save as… | secondary button with icon; an icon button when the card is under 760 | `controls::button::draw_with_icon` |
-| Copy | **primary** button with icon, 8 after Save as | `controls::button` |
+| Copy | **primary** button with icon, 8 after Save as; a secondary while text mode is on (S6) | `controls::button` |
 | More | 32 icon button, 4 after Copy, 12 from the card's edge | `icon_button`, `menu::Menu` |
 
 State words in the meta line: `Saved`, `Saving…`, `Not saved` (with an info bar), `View only`
@@ -295,7 +306,7 @@ State words in the meta line: `Saved`, `Saving…`, `Not saved` (with an info ba
 apply and the card is 900 or wider.
 
 More menu: Copy as a file `Ctrl+Shift+C` · Copy path · Copy Markdown link | Pin to the screen
-`P` · Show in the folder · Export as… (other formats, HDR) | Fit to the window `Ctrl+0` · Actual
+`P` · Show in the folder | Fit to the window `Ctrl+0` · Actual
 size `Ctrl+1` | Details `Alt+Enter` | Delete `Del` (danger row).
 
 ### Stage
@@ -333,7 +344,14 @@ muted); six colours on a 26 pitch (8 px discs, the chosen one ringed in the acce
 "+" for the colour picker; four widths (30 cells, a stroke sample each); the tool's own
 choices as 30 cells (Arrow: ends; Redact: solid, pixelate, blur; Text: size). With an object
 selected, at the row's right end: Duplicate `Ctrl+D`, Send backward `[`, Bring forward `]`,
-Delete `Del`. What does not fit opens from a "…" cell at the row's end.
+Delete `Del`.
+
+What does not fit (`28-options-overflow`): groups leave the row in this order as the dock
+narrows: the tool's own choices, the widths, the arranging buttons, then colours from the right
+(the chosen colour and one more always stay). A "…" cell (30 wide) at the row's right end then
+opens a flyout 8 above it, right-aligned to it: a 38 high row for each group that left, its
+name (12 muted) at the left and the same cells at the right. The rule is `options_fit` in
+`mockups/src/next/editor.rs`: it takes widths and returns what shows, with no painter.
 
 Width rules: the dock is as wide as its tools (635 with all). When the stage is narrower than
 that + 32, the marking tools go behind More tools, then the drawing tools; Select, Crop, More
@@ -343,10 +361,10 @@ tools, Undo and Redo always stay. Tool keys always work.
 
 | State | What shows |
 |---|---|
-| Opening | the thumbnail scaled up and blurred in the picture's place, a spinner on a dark disc, the 2 px progress line under the bar, Copy and Save as disabled, no dock (`13-loading-capture`) |
+| Opening | the library thumbnail enlarged to the picture's rectangle with the picture's hairline and shadow (soft, nothing over it), the 2 px progress line under the bar the only thing that moves, "Opening…" in the meta line, Copy, Save as and Drag out disabled, no dock (`13-loading-capture`) |
 | Saving | "Saving…" in the meta line; Copy and Save as stay enabled only once the visible revision is acknowledged (as today) |
 | Save failed | "Not saved"; an error info bar "Changes not saved" with **Try again** and **Discard changes** (`Ctrl+R`) (`15-save-failed`) |
-| View only | "View only"; a warning info bar with the reason and, where the folder copy exists, **Show the copy**; Copy, Save as and Drag out disabled; no dock; zoom stays (`14-view-only`) |
+| View only | "View only"; a warning info bar with the reason (the four reasons and their words are under Microcopy) and, where the folder copy exists, **Show the copy**; Copy, Save as and Drag out disabled; no dock; zoom stays (`14-view-only`) |
 | Object selected | handles: 5.5 white disc with a 4 accent centre at each end or corner; the options row names the object |
 | Keyboard focus | the toolkit's focus ring on bar buttons; in the dock a 2 px accent ring inside the cell |
 | Deleted from elsewhere | the Editor moves to the next capture; a toast "Deleted · Undo" |
@@ -360,7 +378,7 @@ Mockups: `02-library` (three selected, one hovered), `03-library-rest`, `25-libr
 
 | Part | Measure | Notes |
 |---|---|---|
-| Kinds | rows from y 44: All captures, Screenshots, Recordings, Starred, Annotated; counts at the right | One is always chosen |
+| Kinds | 30 high rows on a 32 pitch from y 57 (the first row's centre is the header title's): All captures, Screenshots, Recordings, Starred, Annotated; counts at the right | One is always chosen |
 | Heading "Programs" | 11 Semibold muted, 32 high | |
 | Programs | one row a source program, most captures first, a 12 px rounded square in a colour derived from the name; as many as fit above the storage block, the rest under "More…" | Chosen together with a kind (program narrows the kind) |
 | Storage | the bottom 64: a line, "Library" and "6.2 of 20 GB", a 4 px progress bar, "Cleans after 90 days" (11 muted) | A press opens Settings › Library. This is where cleaning by age and size shows itself |
@@ -368,35 +386,40 @@ Mockups: `02-library` (three selected, one hovered), `03-library-rest`, `25-libr
 Rows are the toolkit's `rail` rows (chosen: fill and a 3 px accent bar; hover: 5 % fill). Under
 820 the list goes and the header's title becomes a menu of the same rows (`21-library-narrow`).
 
-### Header (56)
+### Header (60)
 
 | Part | Measure |
 |---|---|
-| Title | 20 Semibold at card x + 24: the chosen kind or program ("All captures", "Fennel"); "Results" while searching |
+| Title | 20 Semibold at card x + 24, centre 32 down: the chosen kind or program ("All captures", "Fennel"); "Results" while searching |
 | Count | 13 muted, 10 after the title: "214"; while searching "5 of 214 for “fennel”" |
 | Sort | subtle menu button at the right, 16 in: Newest first, Oldest first, Largest first |
 | Loading | the 2 px progress line at the header's bottom |
 
 With one or more captures selected the header becomes the **selection bar** (`02-library`):
-close (clears, `Esc`), "3 selected" (20 Semibold), then at the right Drag out, Star, Delete,
-Save as…, **Copy**, More. Copy of several captures copies them as files.
+close (clears, `Esc`), "3 selected" (20 Semibold), then at the right Star, Delete, the drag
+chip (stacked), Save as…, **Copy**, More. Copy of several captures copies them as files.
 
 ### Grid
 
-Tiles keep their shapes: **justified rows** by day.
+Tiles keep their shapes in **rows of one height**, by day.
 
 | Rule | Value |
 |---|---|
 | Padding | 24 at the sides (16 when the card is under 600) |
 | Day heading | 36 high: the name 14 Semibold, the date 12 muted 10 after it. It sticks to the top while its day scrolls (`sections`) |
-| Row height | 132; 112 when the card is under 600; 156 when it is 1200 or more |
-| Tile shape | the capture's own, held between 4:5 and 12:5; cut to fill (top of a tall one, middle of a wide one) |
-| Filling a row | tiles are added until the row is full; the row's height then changes by a quarter at most so that it fills the width; a day's last row keeps the plain height and stays left-aligned; a lone last tile joins the row above when that leaves the row at 78 % of the height or more |
+| Row height | 132 everywhere in a card; 112 when the card is under 600; 156 when it is 1200 or more. No row is ever another height |
+| Tile width | height × the capture's shape, the shape held between 4:5 and 11:5; cut to fill (top of a tall one, middle of a wide one) |
+| Filling a row | tiles are added until the next does not fit. One more is taken when narrowing the row for it is the smaller change. A row then within 6 % of the width is filled by widening or narrowing its tiles alike (a cut of the picture, never a stretch); any other row, and a day's last row, stays left-aligned at natural widths |
 | Gaps | 12 between tiles, 48 from one row's pictures to the next (40 for the two lines, 8 of air) |
 | Two lines | the window's title 13 (elided), then `program · time` 12 muted; a 12 px pencil at the first line's right when annotated |
 
-The function is `justify` in `mockups/src/next/library.rs` (pure; move it to `mdcap-model` or
-the app).
+Tried against the first version (rows fitted by changing their height by up to a quarter, 108
+to 132 in the sample): the fitted rows filled every day's width but each day had its own tile
+size, which read as an accident. Rows of one height give every day the same rhythm; a short
+day is simply a short row. Kept.
+
+The function is `justify` in `mockups/src/next/library.rs` (pure: indexes, x, y, width and
+height in, rectangles out; move it to `mdcap-model` or the app).
 
 Tile states:
 
@@ -419,8 +442,9 @@ Mockups: `04-search`, `05-search-none`.
 
 The field in the title row searches the library from any view. It matches the window's title,
 the program's name and dates ("today", "december", "23.12"). Recognised text is not searched
-(owner: not selected). Results keep the grouping by day and the list at the left narrows them
-further. Words: "Results", "5 of 214 for “fennel”"; nothing found: a search glyph on a 56 px
+(owner: not selected). Results are one flow, newest first, with no day headings (a few hits a
+day would put a heading over every tile); each tile's second line names its day instead:
+`Fennel · 14:02` today, `Fennel · Tue 16:05` this week, `Fennel · 16 Dec` before that. The list at the left narrows them further. Words: "Results", "5 of 214 for “fennel”"; nothing found: a search glyph on a 56 px
 disc, "No capture matches “quartely report”" (16 Semibold), "Search reads window titles, program
 names and dates." (13 muted), **Clear search** (secondary).
 
@@ -432,9 +456,8 @@ Delete `Del` (danger). With several selected: Open is disabled, the rest apply t
 
 ### Empty and warnings
 
-- **Nothing captured yet** (`11-empty`): a 72 px accent-tint tile with the camera, the line
-  "Nothing captured yet" (20 Semibold), "Captures land here. mdcap waits in the tray, so these
-  work anywhere:", the three keys as key caps with what each does, **New screenshot** (primary)
+- **Nothing captured yet** (`11-empty`): the logo at 72 px, the line
+  "Nothing captured yet" (20 Semibold), "mdcap waits in the tray. These keys work anywhere:", the three keys as key caps with what each does, **New screenshot** (primary)
   and **Record**, and "Change the keys in Settings."
 - **A filter with nothing in it**: the kind's icon on a 56 px disc and one line: "No starred
   captures. Press S on a capture to keep it from cleaning."
@@ -445,13 +468,14 @@ Delete `Del` (danger). With several selected: Open is disabled, the rest apply t
 
 ## Recording view
 
-Mockups: `06-recording`, `07-recording-export`, `26-recording-narrow`.
+Mockups: `06-recording`, `07-recording-exporting`, `26-recording-narrow`.
 
 Command bar as the Editor's, with: meta `Reel · Today 11:15 · 1920 × 1080 · 60 fps · H.264 ·
-HDR · 48.2 MB` (short form under 860: `Reel · 11:15 · 48.2 MB`); buttons Star | Drag out,
-**Save frame** (secondary; the frame on screen becomes a screenshot), **Export** (primary split
-button: the main half exports with the last settings, the chevron opens the export flyout),
-More.
+HDR · 48.2 MB` (short form under 860: `Reel · 11:15 · 48.2 MB`); buttons Star | the drag chip,
+**Export** (primary, with the download glyph), More. A recording exports to one thing, an MP4
+of the kept pieces, so Export is a plain button with no menu: it writes to the recordings
+folder of Settings, and asks where with the system's save dialog when that folder is not
+certain (as `ExportTo` does today).
 
 The picture is fitted with 24 round it between the bar and the timeline panel.
 
@@ -461,31 +485,27 @@ On the card, across its bottom: 196 high (152 in a window under 600: no sound la
 
 | Part | Measure |
 |---|---|
-| Transport row | centre 28 from the panel's top: previous frame, **Play** (a 32 px disc in the text colour, not the accent), next frame; the time `0:14.2 / 0:41.0` (Mono 13, the total muted). At the right: speed "1×", the sound button; a divider; **Put back** (subtle, disabled when the playhead is not in a cut), **Cut out** (secondary, with scissors), "0:03.2 marked" (12 muted) |
+| Transport row | centre 28 from the panel's top: previous frame, **Play** (a 32 px disc in the text colour, not the accent), next frame; the time `0:14.2 / 0:41.0` (Mono 13, the total muted). At the right: the preview's sound button; a divider; **Put back** (subtle, disabled when the playhead is not in a cut), **Cut out** (secondary, with scissors), "0:03.2 marked" (12 muted) |
 | Ruler | 54 from the top: a tick each second (4 high), a taller one and a label every 5 s (every 10 s under 700 wide) |
 | Frames | 72 from the top, 56 high: the recording's frames at 16:9, one a cell |
-| Sound | 2 under the frames, 30 high: the toolkit's `waveform`, accent before the playhead, faint after |
+| Sound | 2 under the frames, 30 high: the toolkit's `waveform` (a column a device pixel from the recording's peaks, so speech shows its syllables and silence is a hairline), accent before the playhead, faint after |
 | Not kept | the trimmed ends and each cut piece: 72 % of the card's colour over the lanes and the toolkit's hatch (pitch 6, stroke 1, 50 %) |
 | Kept range | a 2 px line above and below the lanes in the text colour, and a handle at each end: 10 wide, radius 3, a 2 × 14 grip |
 | Marked piece | 26 % accent over the lanes and a 2 px accent line at each end |
 | Playhead | a 2 px red line through ruler and lanes, a 12 × 12 red head on the ruler |
-| Summary | 20 under the lanes: "Keeps 0:31.4 of 0:41.0" (12 Semibold), "1 piece cut" (12 muted); at the right what Export will make: "MP4, cut at key frames · about 37 MB" |
+| Summary | 20 under the lanes: "Keeps 0:31.4 of 0:41.0" (12 Semibold), "1 piece cut" (12 muted); at the right the one fact about the result: "Cuts land on key frames · about 37 MB" |
 
 The lanes are mdcap's own widget (`mdcap-app`, later `mdcap-draw`); the transport's buttons,
 the waveform and the hatch are the toolkit's.
 
-Export flyout (`07-recording-export`, toolkit `flyout`, 336 wide): "Export"; a segmented
-control MP4 · Animated WebP · Frame; rows Cuts ("At key frames (instant)" / "Exact (encode
-again)"), Codec (disabled as "As recorded" unless Exact), Sound; a line; "About 37 MB",
-"31.4 s · 1920 × 1080"; **Export**. For WebP the rows are Size, Frames a second, Quality.
-
 Words that replace today's: "Export: 0.000 to 12.345 s (preceding keyframe; audio uses whole
-packets)" becomes the summary above, and the flyout's Cuts row carries the one fact a person
-needs ("At key frames (instant)": a tooltip adds "A piece can start up to a key frame early").
+packets)" becomes the summary above; its tooltip adds "A piece can start up to a key frame
+early".
 
-States: exporting shows the 2 px progress line under the bar and "Exporting… 62 %" in the meta
-line, Export becomes **Cancel** (secondary); done is a toast "Exported · Show in the folder";
-a recording still being recovered shows a warning info bar and no Export.
+States: exporting (`07-recording-exporting`) turns the bar's line into the progress (2 px,
+determinate), the meta line says "Exporting… 62 %", and Export becomes **Cancel** (secondary):
+there is no primary while nothing can be delivered. Done is a toast "Exported · Show in the
+folder"; a recording still being recovered shows a warning info bar and no Export.
 
 ## Settings
 
@@ -494,14 +514,18 @@ Mockups: `08-settings-keys`, `09-settings-recording`, `10-settings-library`,
 
 The list holds **Settings** (a Back row: arrow at 20, 14 Semibold) and the pages: Keys,
 Screenshots, Recording, Library, Text recognition, Appearance, Updates, About; the version at
-the bottom left (11 muted). The card holds one page: its title (20 Semibold, centre y 28), one
-line about it (13 muted, centre y 56), then from y 80 the page, at most 680 wide, 32 from the
-card's left. Under 820 the list goes and the title gets a Back button; the pages are then a
+the bottom left (11 muted, "mdcap 0.5.0"). The card holds one page: its title (20 Semibold,
+centre 32 down, exactly where the Library's stands) and from 60 down the page, at most 680
+wide, 24 from the card's left. Nothing is written under the title: the groups' headings say
+what a page is. Under 820 the list goes and the title gets a Back button; the pages are then a
 menu from the title.
 
 Pages are the toolkit's `settings::Form::inline` (groups as cards, rows with a help line,
 switches, segmented choices via `show_as_segments`, drop-downs via `show_as_dropdown`,
-buttons via `Row::action`). Changes apply at once; there is no Save.
+buttons via `Row::action`). Its `Style` is the classic one with `radius` 8,
+`neutral_segments` (the chosen segment is a raised neutral pill, not an accent fill) and a
+`segment_track` of the card mixed 6 to 7 % with the text colour, edge 11 to 13 %: on a page
+of choices only the switches carry the accent. Changes apply at once; there is no Save.
 
 | Page | Groups and rows |
 |---|---|
@@ -530,7 +554,7 @@ cannot work on this PC (no AV1 encoder) is shown disabled with its reason as the
 
 ## Text mode (recognised text, codes, sensitive text)
 
-Mockup: `19-text-mode`.
+Mockups: `19-text-mode`, `29-text-mode-narrow`.
 
 Text mode is the Editor with the Text button on (`Ctrl+T`). Recognition runs once on entering;
 nothing is read in the background.
@@ -538,12 +562,12 @@ nothing is read in the background.
 | Part | Rule |
 |---|---|
 | While reading | the 2 px progress line under the bar; the text bar says "Reading…" |
-| Words | not marked until used: the pointer becomes a text cursor over a word; a drag selects in reading order (`pal.selection` at 38 %); `Ctrl+A` selects all; `Ctrl+C` copies the selection with its line breaks (the bar's Copy still copies the picture) |
+| Words | not marked until used: the pointer becomes a text cursor over a word; a drag selects in reading order (`pal.selection` at 38 %); `Ctrl+A` selects all; `Ctrl+C` copies the selection with its line breaks (the bar's Copy, a secondary now, still copies the picture) |
 | Sensitive pieces | a deep amber outline (1.5 px, radius 3) with a 16 % amber fill; 34 % while its row in the panel is pointed at |
 | Codes | a 2 px accent outline 5 round the code with a tag ("QR", "Barcode") above its left corner; a click chooses its row in the panel |
-| Text bar | takes the dock's place: text glyph, the language (a menu of the installed ones), the word count, **Select all**, **Copy text** (secondary), close |
-| Panel | 288 wide at the card's right, on the card. **Looks sensitive** (count): a row each with a tick, the kind and the text found (Mono 11); **Redact 3** (secondary, the count of ticked rows) and "Each redaction can be removed again." **Codes** (count): the kind and its content in full (never opened unseen), **Copy** and, for a link, **Open link**. **Text**: the first lines and **Copy all text** |
-| Narrow | under 760 of card width the panel is a sheet over the stage's bottom half with the same sections |
+| Text bar | takes the dock's place: text glyph, the language (a menu of the installed ones), **Select all**, **Copy text** (the screen's **primary** while the mode is on: the selection, or everything when nothing is selected), close |
+| Panel | 288 wide at the card's right, on the card, 16 padding, a hairline between sections with 16 each side. **Looks sensitive** (count): 44 high rows with a tick, the kind and the text found (Mono 11); 8 under them **Redact 3** (secondary, the count of ticked rows; its tooltip: "Each can be removed again"). **Codes** (count): the kind and its content in full (never opened unseen), **Copy** and, for a link, **Open link**. **Text** (the word count at the right): the words in reading order down to the card's bottom, scrolling, the selection shown as on the picture. No section leaves the panel's rest empty |
+| Narrow | under 760 of card width (`29-text-mode-narrow`) the panel is a sheet across the stage's bottom, 46 % of the stage and between 180 and 238 high: a 42 high row of underline tabs (Sensitive 3 · Codes 1 · Text, toolkit `draw_segments_underline`) with **Copy text** (primary) and Close at its right, then the chosen section. There is no floating text bar then; the language is the Text tab's first row |
 | After Redact | each ticked piece gets a redaction object (solid, as the default); text mode stays on, the rows show "Redacted" with an Undo button |
 | Nothing found | the panel's sections say "No text found", "No codes", "Nothing looks sensitive" in 13 muted |
 | Errors | recognition stopped or failed: an error info bar "Could not read this capture" with **Try again**; codes found are still listed |
@@ -557,7 +581,7 @@ nothing is read in the background.
 | A selected object | Duplicate · Send backward · Bring forward · Delete |
 | Selected recognised text | Copy · Select all |
 | A row of the key table | Change the key · Remove |
-| The timeline | Mark from here `Shift+I` · Mark to here `Shift+O` · Cut out `X` · Put back `Shift+X` · Save frame |
+| The timeline | Mark from here `Shift+I` · Mark to here `Shift+O` · Cut out `X` · Put back `Shift+X` |
 | A text field | the toolkit's edit menu |
 
 All are `menu::Menu` (danger rows through `Item::danger`), opened by right click, the Menu key
@@ -604,8 +628,10 @@ Short, plain, specific; no full stops on labels; sentences only in help lines an
 |---|---|
 | Search field | Search captures |
 | Meta states | Saved · Saving… · Not saved · View only · Opening… · Exporting… 62 % |
-| View only | **View only** Never confirmed, so it can’t be copied, saved or annotated. The copy in your Screenshots folder is not affected. [Show the copy] |
-| View only, older capture | **View only** Taken by an earlier mdcap, so its place on the screen is unknown. The copy in your Screenshots folder is not affected. |
+| View only: the selection was never confirmed (also one recovered after a crash) | **View only** The selection was never finished, so this is the whole screen. It can’t be copied, saved or annotated. |
+| View only: a crop by an earlier mdcap whose place on the desktop is not in the journal | **View only** Taken by an older mdcap, so it can’t be copied, saved or annotated. The copy in your folder is fine. [Show the copy] (the second sentence and the button only while the flat copy exists) |
+| View only: its own used, deleted or annotated record is damaged | **View only** Its record in the library is damaged. [Repair library] |
+| View only: an annotation file that no intact record explains | **View only** Its annotations can’t be verified. [Repair library] |
 | Save failed | **Changes not saved** The disk the library is on is full. Your annotations are still here; nothing was lost. [Try again] [Discard changes] |
 | Build mismatch | **mdcap was updated** Restart it to carry on. [Restart] |
 | Toasts | Copied 1624 × 920 · Saved to Screenshots · Deleted · Undo · Exported · Show in the folder · Clipboard busy, try again |
@@ -624,6 +650,7 @@ Short, plain, specific; no full stops on labels; sentences only in help lines an
 | Height under 600 | no options row (options open as a flyout from the chosen tool's second press); dock room 72; timeline 152 without the sound lane | the list shows fewer programs |
 
 Checked at 560 × 360 (`22-editor-min`, `23-library-min`), 640 × 520 (`20`, `21`, `26`, `27`),
+640 × 640 (`28-options-overflow`, `29-text-mode-narrow`),
 1120 × 740 (all others) and 1720 × 960 (`24`, `25`).
 
 ## Which toolkit part draws each piece
@@ -641,7 +668,8 @@ Checked at 560 × 360 (`22-editor-min`, `23-library-min`), 640 × 520 (`20`, `21
 | Stage | `viewport` for pan and zoom, `Painter::image`, `soft_shadow` |
 | Dock | `mdcap_draw::toolbar` on `Painter`; `colour_picker` behind "+" |
 | Timeline | `waveform`, `Painter::hatch`, buttons; lanes by mdcap |
-| Export flyout | `flyout`, `segments`, `dropdown`, `button` |
+| Options overflow | `flyout` for placement; cells by `mdcap_draw::toolbar` |
+| Text mode's narrow sheet | `segments::draw_segments_underline`, `button` |
 | Settings pages | `settings::Form::inline`; key table by mdcap on the form's card measures, with `dropdown` |
 | Ticks, progress | `check::draw_tick`, `slider::draw_progress`, `draw_progress_indeterminate` |
 | Focus, accessibility | `focus`, `a11y` |
@@ -656,7 +684,9 @@ Checked at 560 × 360 (`22-editor-min`, `23-library-min`), 640 × 520 (`20`, `21
 | A disabled text button's frame | Copy, Save as disabled (`14-view-only`): the toolkit draws both as the same framed box, so the primary loses its place. Kept as the toolkit draws it | nothing required; a tinted disabled primary would read better |
 | An outline of a rounded rectangle | Selection rings, sensitive outlines: drawn here with `frame_dashed` and a dash of 1000 | `Painter::outline(r, radius, width, c)` |
 | A picture drawn cropped with rounded corners | Tiles and thumbnails cut to fill: `Painter::image` scales the whole picture, so the mockup paints the ground over the corners | a source rectangle for `Painter::image`, or mdcap keeps thumbnails already cut (cheaper; recommended) |
-| Justified rows | Grid | stays in mdcap (`justify`, 60 lines, pure) and feeds `sections`; offer upstream after |
+| Rows of one height | Grid | stays in mdcap (`justify`, 50 lines, pure) and feeds `sections`; offer upstream after |
+| A drag chip | Command bar, selection bar | 40 lines in mdcap (`ds::drag_chip`): a frame, six dots and `Painter::image`; `dnd` starts the drag |
+| The form's page title | Settings | none: mdcap draws the title itself and gives `Form` the rectangle under it |
 | A list row with a colour square and section headings | Programs in the list | check `rail::Item`: if it has no heading row or tinted lead, draw these rows with `pane` rows in mdcap |
 | A key cap | Settings, empty state | 20 lines in mdcap (`ds::keycap`); the toolkit has caps only inside a search field |
 | A video timeline | Recording | mdcap's own; the toolkit's `timeline` is a strip of dated points and `seek` a single bar |
@@ -679,7 +709,7 @@ directly over a card), which the key table follows rather than fights.
 | Pins | "Pin to the screen" in More and the capture menu, `P`; a "Pinned" kind in the list once pins persist |
 | Pointer as its own layer | Settings › Screenshots and Recording; in the Editor the pointer is an object (select, move, delete) named "Pointer" in the options row |
 | The grid with search | Library; the title row's search |
-| Updater | Settings › Updates; an info bar under the title row in every view when an update is ready ("mdcap 0.6.1 is ready" [Restart to update]) |
+| Updater | Settings › Updates; an info bar under the title row in every view when an update is ready ("mdcap 0.5.1 is ready" [Restart to update]) |
 | Accessibility | names and roles above; `F6` regions; focus rings; high contrast rules per surface |
 
 ## Behaviour that changes against DESIGN.md
@@ -691,7 +721,7 @@ it; every tool and key).
 | Today (DESIGN.md, "Main window") | Now | Why |
 |---|---|---|
 | The editor's toolbar is two rows under the title | A dock under the picture: tools below, options above, one panel | The picture starts 88 px from the window's top instead of 124; the dock is the overlay's bar, so one habit serves both; Copy no longer competes with twenty tool icons |
-| Copy as a file, the drag grip, Save As…, Copy at the tools row's right | Drag out, Save as…, Copy in the command bar; Copy as a file in More (key kept) | The bar says what the capture is and what to do with it; one primary |
+| Copy as a file, the drag grip, Save As…, Copy at the tools row's right | The drag chip (the grip with the capture's thumbnail), Save as…, Copy in the command bar; Copy as a file in More (key kept) | The bar says what the capture is and what to do with it; one primary |
 | Line, Measure and Colour picker are toolbar buttons | Behind **More tools** in the dock; keys unchanged | Fifteen cells instead of eighteen; these three are the least used and all have keys |
 | A status line: size, format, Saved, zoom | Size and state in the command bar's second line; zoom at the stage's bottom right; the format only in Details and Save as | No strip for four unrelated facts |
 | "Recent" over the strip, date and time under each thumbnail | A Library row, day labels where the day changes; time, title and program in the tooltip and the command bar | A day label is read at a glance; `23/12  14:02` under every picture is not |
@@ -702,10 +732,45 @@ it; every tool and key).
 | Partial-history warning and repair notes in the title bar, Repair library beside "Recent" | A warning info bar in the Library with Repair library; the repair's questions in a dialog | The title row carries no status (S2) |
 | Narrow: labels go, then items shrink, then marking and drawing tools go; options without a key are out of reach | Marking then drawing tools go behind More tools; options that do not fit open from "…" | Nothing is out of reach at any width |
 | Settings: a page with General, Appearance, About | Eight pages in the left list: Keys, Screenshots, Recording, Library, Text recognition, Appearance, Updates, About | DESIGN.md already lists six; text recognition and the updater need theirs |
-| Trim: Play and Export buttons, a debug sentence about key frames | Export is the bar's primary split button with a flyout; a summary line; the key-frame fact in the flyout's row and its tooltip | Internals leave the interface |
-| The accent follows Windows | mdcap's violet by default, Windows' as a choice | The marks stay apart from blue captures and red annotations |
+| Trim: Play and Export buttons, a debug sentence about key frames | Export is the bar's primary button; a summary line with the key-frame fact in five words and a tooltip | Internals leave the interface |
+| The accent follows Windows | The logo's teal by default, Windows' as a choice | The window and its icon are one thing, as in the owner's other applications |
 | The trim view names the recording in a row of its own | The command bar, as for a screenshot | One bar, one place |
 | New | Capture menu in the title row; empty, loading and no-results states; context menus; tooltips on every icon button; text mode's panel | The window had only its happy path |
+
+## Build order
+
+Checked against `crates/mdcap-app/src/ui.rs` (`Shell`, one `fn draw` of 230 lines that lays out
+from constants as it paints, `draw_strip`, `transport_rects`, `preview_rect`),
+`ui/library.rs` (thumbnails, copy, save, the dialogs: no grid yet), `ui/settings.rs` and
+`mdcap_draw::toolbar` (`Strip::layout` returns rectangles, `hit` and `draw` read them). The
+toolbar already works the way the whole window should: **a layout function without a painter
+returns rectangles; drawing, hit tests and the accessibility tree all read those rectangles**,
+so a picture and a click cannot disagree. Text widths go in as numbers (measured once by the
+caller), so every layout function is tested on Linux and on the Windows runner alike.
+
+Each step is one branch that merges on its own with CI green; the window works after every one.
+
+| # | Piece | Files | Layout function (no painter) and its tests |
+|---|---|---|---|
+| 1 | **Look**: the teal accent through `tokens::accented`, the surfaces (chrome, card, stage, hairline, tint), the type and spacing constants, the logo from the icon resource | new `mdcap-app/src/ui/look.rs`; `ui.rs` where `self.pal` is made; `ui/settings.rs` for the form's `Style` | No layout. Tests: both accents reach 4.5:1 on the page and `accented` returns them unchanged; the high-contrast palettes are left alone |
+| 2 | **Shell**: title row (logo, name, search field shown but inert until step 8, Capture menu, gear), left column, card | new `ui/shell.rs`; `ui.rs` `draw`, `caption`, `gear`, `strip_rect`, pointer and key handlers, the a11y tree | `shell(w, h, view, name_w, capture_w) -> ShellRects { mark, name, search, capture, gear, captions, left, card }`. Tests at 560, 640, 719, 720, 819, 820, 1120, 1720 wide: nothing overlaps, the search field stays between its clamps, the breakpoints of S12; every rectangle that is drawn is hit-tested by the same struct |
+| 3 | **Command bar and state words**: title, meta, Star, Text (hidden until step 11), drag chip, Save as, Copy, More with its menu; "Saved", "Saving…" in the meta line | new `ui/bar.rs`; `ui.rs` (the delivery buttons leave the tools row; `SaveStatus` feeds the words) | `command_bar(card, title_w, meta_w, flags) -> BarRects`. Tests: at 759 and 760 Save as is an icon or a button; Back appears under 720; the title's room never goes negative; `meta_words(entry, width, state)` returns the short and the long form; the bar's centre equals the strip's Library row's |
+| 4 | **Info bars** in place of title-bar status: view only (four reasons), save failed, restart notice, partial history | `ui.rs` (`output_error`, `restart_notice`, `history.error`, cleanup and stuck-copy notes move out of the title row) | `view_only_words(reason) -> (text, Option<action>)` for the four reasons of DESIGN.md; `info_rect(stage, bar_h)`. Tests: each reason gives its words; the picture is fitted under the bar |
+| 5 | **Stage**: the fitted picture with hairline and shadow, zoom control, the opening state (thumbnail enlarged) | `ui.rs` `preview_rect`, `draw_preview`, `paint_picture` | `fit(stage, aspect, max_w, bottom_room) -> Rect` and `zoom_rects(stage, dock_w)`. Tests: never under the dock at Fit, never over 100 %, whole pixels, zoom dropped when it would touch the dock |
+| 6 | **Dock**: tools row, options row, "…" overflow, More tools | `mdcap-draw/src/toolbar.rs` (add `Dock` beside `Strip`; nothing existing changes), `icons.rs`; then `ui.rs` switches the editor from two rows to the dock | `Dock::layout(stage, tools, options) -> Dock` with `hit` and `item` as `Strip` has; `options_fit(w, name_w, ends, object) -> Left`. Tests: the groups that go behind More tools at each width; the order options leave (ends, widths, arrange, colours; two colours always stay); every key still reaches its tool; hit equals drawn rectangle; `mdcap-draw`'s reference pictures for light and dark |
+| 7 | **Strip**: Library row, day labels, thumbnails of their own heights, marks, selection ring | `ui.rs` `draw_strip`, `draw_footer` (goes); thumbnails from `ui/library.rs` | `strip_rows(entries: &[(aspect, day)], top) -> Vec<StripRow { label, thumb }>` and `strip_hit`. Tests: heights held between 44 and 104; a label where the day changes; the first thumbnail at the stage's padding line; scrolling keeps the choice in view |
+| 8 | **Recording view**: transport, ruler, frames, sound, kept range, cuts, playhead, summary, Export and the exporting state | `ui/trim.rs`, `ui/strip.rs` (frame tiles), `ui/sound.rs` (peaks for `waveform`), `ui/export.rs` (progress and cancel are there), `ui.rs` `transport_rects`, `export_rect` | `timeline(panel, length, short) -> Lanes { transport, ruler, frames, sound, summary }` with `x_of(t)` and `t_of(x)`. Tests: `t_of(x_of(t))` is `t` within a pixel; handles and the marked piece hit where they are drawn; under 600 high the sound lane is absent; buttons leave in the order of the table above; summary words from kept pieces |
+| 9 | **Library**: list, header, grid by day, tile states, selection bar, search, empty, loading, no results | `justify` and `matches(entry, query)` in `mdcap-model` (pure crate, tested on Linux); new `ui/grid.rs`; `ui/library.rs` for thumbnails; `ui.rs` for the view switch (`Ctrl+L`, `Esc`) | `justify(shapes, x, y, width, h) -> Vec<Rect>`; `grid(card, days) -> Grid { headings, tiles }`; `tile_parts(tile) -> { tick, quick actions, lines }`. Tests: every row the same height; a filled row ends exactly at the right edge and was changed by 6 % at most; a day's last row is left-aligned; no tile wider than 11:5 or narrower than 4:5; tiles never overlap; search finds by title, program and date and marks the first match |
+| 10 | **Menus and tooltips**: capture menu, More, Capture, object and timeline menus; a tooltip on every icon button | `ui.rs`; one table `ui/commands.rs` of command, label, key, icon that menus, tooltips and the a11y names all read | No geometry of its own (the toolkit places menus). Tests: every command in a menu has a handler; every key hint equals the key that fires it |
+| 11 | **Settings**: the eight pages, the key table, built-but-off rows absent | `ui/settings.rs` | `key_table(area, rows) -> Vec<KeyRow { caps, kind, then, more }>`. Tests: under 640 the Then column is gone and its choice is in the row's menu; rows the release hides are absent, not disabled |
+| 12 | **Text mode**: Text button, text bar, panel and the narrow sheet, outlines on the picture, Redact | `mdcap-recognize` wired into `ui.rs`; new `ui/text.rs` | `text_panel(card) -> Side or Sheet` with section rectangles; `word_rects(picture, words)`. Tests: at 759 and 760 of card width the panel is a sheet or a side panel; a word's rectangle maps through zoom and pan; Redact makes one object a ticked piece |
+| 13 | **Sizes and access**: 100 to 200 % text, 560 × 360, high contrast, `F6` regions, focus rings, names | all of the above | The layout tests again at scale 1.5 and 2; the a11y tree is built from the same rectangle structs, tested for a name and a role on every hit target |
+
+Steps 1 to 5 change no behaviour and can merge in a day each; 6 is the first that moves the
+tools; 9 and 12 are the two that add features and wait on their engines (the grid's search,
+`mdcap-recognize`). `mockups/src/next/` holds a working version of each layout function named
+here (`editor::fit`, `editor::options_fit`, `library::justify`, `shell::strip`), written
+without the application's state so that it can be moved as it is.
 
 ## Not in phase one
 

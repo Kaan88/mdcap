@@ -261,14 +261,14 @@ pub fn grip(p: &mut Painter, cx: f32, cy: f32, c: Rgb) {
 }
 
 /// The width of [`drag_chip`].
-pub const DRAG_W: f32 = 50.0;
+pub const DRAG_W: f32 = 54.0;
 
 /// Drag out: a small copy of the capture itself with a grip before it, in a hairline frame.
 /// It is the thing to take, not a picture of a file: press and drag starts the file drag.
 /// `stack` draws a second sheet behind (several captures); `off` is a capture that cannot leave.
 pub fn drag_chip(p: &mut Painter, cx: &Cx, right: f32, cy: f32, shot: usize, ground: Rgb, stack: bool, st: St) -> Rect {
     let pal = cx.pal;
-    let r = Rect::new(right - DRAG_W, cy - 14.0, DRAG_W, 28.0);
+    let r = Rect::new(right - DRAG_W, cy - button::HEIGHT / 2.0, DRAG_W, button::HEIGHT);
     let off = st == St::Off;
     let fill = match st {
         St::Hover | St::Open => mix(ground, pal.text, 0.07),
@@ -276,7 +276,7 @@ pub fn drag_chip(p: &mut Painter, cx: &Cx, right: f32, cy: f32, shot: usize, gro
     };
     p.frame(r, R_CONTROL, fill, mix(ground, pal.text, if off { 0.10 } else if pal.dark { 0.22 } else { 0.20 }));
     grip(p, r.x + 9.0, cy, if off { pal.faint } else { pal.muted });
-    let t = Rect::new(r.x + 17.0, cy - 9.0, 27.0, 18.0);
+    let t = Rect::new(r.x + 17.0, cy - 10.0, 30.0, 20.0);
     let edge = mix(ground, pal.text, 0.34);
     if stack {
         p.rbox(Rect::new(t.x + 3.0, t.y - 2.5, t.w - 3.0, t.h), 2.0, edge);

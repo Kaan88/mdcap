@@ -174,7 +174,7 @@ pub fn context_menu(p: &mut Painter, cx: &Cx) {
         if t.i == 1 {
             at = (t.r.x + t.r.w * 0.55, t.r.y + t.r.h * 0.5);
         }
-        library::tile(p, cx, t, state, None, true);
+        library::tile(p, cx, t, state, None, false);
     }
     p.restore(old);
     library::selection_bar(p, cx, card, 1);

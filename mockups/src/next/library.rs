@@ -114,7 +114,7 @@ fn quick(p: &mut Painter, r: Rect, icon: &str, hot: bool) {
 
 /// A tile: the picture, its marks, and under it the window's title and the program and time.
 /// `mark` is a search word to mark in the two lines.
-pub fn tile(p: &mut Painter, cx: &Cx, t: &Tile, state: TileState, mark: Option<&str>, _any_selected: bool) {
+pub fn tile(p: &mut Painter, cx: &Cx, t: &Tile, state: TileState, mark: Option<&str>, with_day: bool) {
     let pal = cx.pal;
     let e = &ENTRIES[t.i];
     let ground = card(pal);
@@ -180,7 +180,14 @@ pub fn tile(p: &mut Painter, cx: &Cx, t: &Tile, state: TileState, mark: Option<&
     }
     let title_room = if e.annotated { room - 18.0 } else { room };
     marked(p, pal, Face::Ui, T_BODY, x, ty, e.title, pal.text, title_room, mark);
-    let second = format!("{} · {}", e.app, e.time);
+    // In search results there are no day headings: the time alone today, the weekday before it
+    // this week, the date in its place before that.
+    let second = match (with_day, e.day) {
+        (false, _) | (true, 0) => format!("{} · {}", e.app, e.time),
+        (true, 1) => format!("{} · Tue {}", e.app, e.time),
+        (true, 2) => format!("{} · Mon {}", e.app, e.time),
+        (true, _) => format!("{} · 16 Dec", e.app),
+    };
     marked(p, pal, Face::Ui, T_META, x, ty + 17.0, &second, pal.muted, room, mark);
     x += 0.0;
     let _ = x;
@@ -303,6 +310,16 @@ pub fn lay(p: &mut Painter, cx: &Cx, card: Rect, items: &[usize]) -> Vec<Tile> {
     tiles
 }
 
+/// Search results: one flow, newest first, with no day headings (a few hits a day would leave
+/// a heading over every tile); each tile's second line names its day instead.
+pub fn lay_flat(cx: &Cx, card: Rect, items: &[usize]) -> Vec<Tile> {
+    let pad = if card.w < 600.0 { S4 } else { S6 };
+    let (x, width) = (card.x + pad, card.w - 2.0 * pad - 4.0);
+    let h = if card.w < 600.0 { 112.0 } else if card.w >= 1200.0 { 156.0 } else { TILE_H };
+    let _ = cx;
+    justify(items, x, card.y + HEAD_H + S2, width, h).0
+}
+
 pub fn scrollbar(p: &mut Painter, pal: &Palette, card: Rect, cx: &Cx) {
     draw_scrollbar(
         p,
@@ -326,7 +343,7 @@ pub fn grid(p: &mut Painter, cx: &Cx) {
             4 => TileState::Hover,
             _ => TileState::Rest,
         };
-        tile(p, cx, t, state, None, true);
+        tile(p, cx, t, state, None, false);
     }
     p.restore(old);
     selection_bar(p, cx, card, 3);
@@ -354,9 +371,9 @@ pub fn search(p: &mut Painter, cx: &Cx) {
     let card = frame(p, cx, Title { query: Some("fennel"), search_focus: true, ..Default::default() }, 0);
     let hits: Vec<usize> = (0..ENTRIES.len()).filter(|i| ENTRIES[*i].app == "Fennel").collect();
     let old = p.clip(Rect::new(card.x + 1.0, card.y + HEAD_H, card.w, card.h));
-    let tiles = lay(p, cx, card, &hits);
+    let tiles = lay_flat(cx, card, &hits);
     for t in &tiles {
-        tile(p, cx, t, TileState::Rest, Some("Fennel"), false);
+        tile(p, cx, t, TileState::Rest, Some("Fennel"), true);
     }
     p.restore(old);
     header(p, cx, card, "Results", "5 of 214 for “fennel”", false);
