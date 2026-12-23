@@ -7,6 +7,8 @@
 //! mean the text only while the mode is on.
 
 use std::{
+    cell::RefCell,
+    rc::Rc,
     sync::{
         Arc,
         mpsc::{self, Receiver},
@@ -15,7 +17,6 @@ use std::{
 };
 
 use mdcap_capture::{Event, Key, Overlay, Wake};
-use std::rc::Rc;
 
 use mdcap_draw::{Draw, Sprite, scene::Screen};
 use mdcap_model::geom::{Pt, Rect};
@@ -41,6 +42,31 @@ pub(super) struct Text {
     pressed: Option<CardCommand>,
     /// The shell is being handed a link.
     opening: Option<Receiver<Result<(), String>>>,
+    /// What the bar shows, with what it was made from: each paint and pointer move asks for it.
+    view: RefCell<Option<(Made, Rc<TextView>)>>,
+}
+
+/// All that the bar's words depend on besides the picture: whether it has been read, and whether
+/// words are selected.
+type Made = (bool, bool);
+
+impl Text {
+    fn view(&self) -> Rc<TextView> {
+        let reader = self.mode.reader();
+        let made = (
+            reader.is_some(),
+            reader.is_some_and(|reader| reader.has_selection()),
+        );
+        let mut view = self.view.borrow_mut();
+        match &*view {
+            Some((from, view)) if *from == made => Rc::clone(view),
+            _ => {
+                let next = Rc::new(TextView::of(&self.mode));
+                *view = Some((made, Rc::clone(&next)));
+                next
+            }
+        }
+    }
 }
 
 /// The lines Redact all left, and their boxes in the layer.
@@ -165,6 +191,7 @@ impl Edit {
             froze,
             pressed: None,
             opening: None,
+            view: RefCell::default(),
         });
         Ok(())
     }
@@ -307,8 +334,8 @@ impl Edit {
     }
 
     /// What the text bar says and offers while the mode is on.
-    pub(in crate::shot) fn text_view(&self) -> Option<TextView> {
-        Some(TextView::of(&self.text.as_ref()?.mode))
+    pub(in crate::shot) fn text_view(&self) -> Option<Rc<TextView>> {
+        Some(self.text.as_ref()?.view())
     }
 
     pub(in crate::shot) fn text_card_sprite(
@@ -547,6 +574,7 @@ impl Edit {
             froze: true,
             pressed: None,
             opening: None,
+            view: RefCell::default(),
         });
         self.refresh_text();
     }

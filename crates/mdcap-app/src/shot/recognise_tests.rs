@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{rc::Rc, time::Instant};
 
 use mdcap_library::annotations::{Document, Geometry};
 use mdcap_model::geom::{Pt, Rect};
@@ -41,6 +41,7 @@ fn reading() -> Edit {
         froze: true,
         pressed: None,
         opening: None,
+        view: Default::default(),
     });
     edit.refresh_text();
     edit
@@ -255,6 +256,18 @@ fn the_bar_is_the_modes_while_it_is_on() {
     assert!(view.about.starts_with("3 words"), "{}", view.about);
     // One installed language is no choice, and it is not named when it is not known.
     assert!(view.languages.len() < 2);
+    // It is made once, and again only when words are selected or no longer are.
+    assert!(Rc::ptr_eq(&view, &edit.text_view().unwrap()));
+    edit.text.as_mut().unwrap().mode.select_all();
+    let selected = edit.text_view().unwrap();
+    assert!(selected.copy.starts_with("Copy the selected"));
+    assert!(Rc::ptr_eq(&selected, &edit.text_view().unwrap()));
+    edit.text
+        .as_mut()
+        .unwrap()
+        .mode
+        .press([1., 1.], 0., Instant::now());
+    assert_eq!(edit.text_view().unwrap(), view);
     edit.leave_text(false);
     assert!(edit.text_view().is_none());
 }

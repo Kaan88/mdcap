@@ -178,6 +178,42 @@ fn a_drag_and_a_selection_put_the_mode_bar_away() {
     assert!(!modes(&desk) && desk.chrome.panel.is_some());
 }
 
+/// A click there was meant for the window under the bar.
+#[test]
+fn the_mode_bar_waits_until_the_pointer_has_left_its_place() {
+    let displays = [(1, DESK), (2, Rect::new(0, 0, 1440, 810))].map(|(id, rect)| Display {
+        id,
+        rect,
+        dpi: 96,
+    });
+    let mut desk = Desk::new(&displays);
+    let place = |desk: &Desk<'_>| {
+        let panel = desk.chrome.panel.as_ref().expect("the bar is up");
+        panel.screen.device(panel.rect())
+    };
+    let first = place(&desk);
+    let on = Pt::new(first.x + first.w / 2, first.y + first.h / 2);
+    let to = |desk: &mut Desk<'_>, at: Pt| {
+        desk.aim.event(Event::Move(at, MODS, false));
+        desk.lay();
+        desk.chrome.panel.is_some()
+    };
+    // Once it is up the pointer comes to it as to any control.
+    assert!(to(&mut desk, on));
+    // It is away during a drag. Let go of on its place, it stays away and takes no press.
+    desk.chrome.panel = None;
+    desk.chrome.arrival = None;
+    assert!(!to(&mut desk, on) && !desk.chrome.covers(on));
+    assert_eq!(desk.send(Event::Down(on, MODS)), Answer::Pass);
+    assert!(!to(&mut desk, Pt::new(on.x + 4, on.y)));
+    assert!(to(&mut desk, Pt::new(on.x, first.bottom() + 40)));
+    assert!(to(&mut desk, on));
+    // On another display it comes up anew.
+    let other = Pt::new(on.x + 1440, on.y);
+    assert!(!to(&mut desk, other));
+    assert!(to(&mut desk, Pt::new(other.x, 400)) && to(&mut desk, other));
+}
+
 #[test]
 fn the_first_frame_has_no_words_and_the_bar_comes_after_it() {
     let mut chrome = Chrome::default();

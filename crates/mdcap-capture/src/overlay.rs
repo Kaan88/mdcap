@@ -567,6 +567,19 @@ impl Notice {
         unsafe { present(self.0.0, tile, opacity) }
     }
 
+    /// Lets presses through to what lies under the window, or takes them.
+    pub fn let_through(&self, through: bool) {
+        // SAFETY: The HWND is live and belongs to this thread; only its hit testing changes.
+        unsafe {
+            let style = GetWindowLongPtrW(self.0.0, GWL_EXSTYLE);
+            let bit = WS_EX_TRANSPARENT.0 as isize;
+            let next = if through { style | bit } else { style & !bit };
+            if next != style {
+                SetWindowLongPtrW(self.0.0, GWL_EXSTYLE, next);
+            }
+        }
+    }
+
     /// Tracks a press on the thumbnail until release or the start of the shell's drag.
     pub fn capture_pointer(&self, pressed: bool) {
         // SAFETY: This belongs to the interface thread. Capture never activates the window.
@@ -1256,6 +1269,9 @@ impl<'a> Overlay<'a> {
                 let _ = ShowWindow(hwnd.0, SW_HIDE);
             }
         }
+        // None of them shows anything now, so the next frame presents each one again.
+        self.showing.fill(None);
+        self.preview = None;
         self.early.0 = None;
         self.keys = None;
         self.wheel = None;

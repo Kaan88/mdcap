@@ -205,6 +205,22 @@ const WORDS_AFTER_MS: u32 = 12;
 const BAR_AFTER_MS: u32 = 120;
 const BAR_FADE_MS: u32 = 120;
 
+/// Something that comes up by itself where the pointer may already rest. A press there was meant
+/// for what was there before, so it does not count as pointed at until the pointer has been
+/// somewhere else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Arrival {
+    clear: bool,
+}
+
+impl Arrival {
+    /// Takes in where the pointer is, on it or not. Answers whether it may be used now.
+    pub fn clear(&mut self, on_it: bool) -> bool {
+        self.clear |= !on_it;
+        self.clear
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Chrome {
     pub stage: Stage,
@@ -218,6 +234,9 @@ pub(super) struct Chrome {
     pub pressed: Option<Control>,
     /// A press on a panel's own surface: it and its drag stay here.
     idle: bool,
+    /// The display the mode bar comes up on, and whether it may show there yet: it is on the
+    /// screen without being asked for.
+    arrival: Option<(mdcap_model::geom::Rect, Arrival)>,
 }
 
 /// What of the controls may show now.
@@ -265,6 +284,7 @@ impl Chrome {
     /// Lays out what is up now. Everything after this, painting and the pointer, reads it.
     pub fn lay(&mut self, aim: &Aim<'_>, host: &Host<'_>, draw: &mut Draw, shows: Shows) {
         self.panel = self.panel_for(aim, host, draw, shows);
+        self.hold_back_modes(aim.pointer);
         let from = |panel: &Panel, open: &Open| {
             panel.screen == open.screen && panel.item(open.from).is_some()
         };
@@ -286,6 +306,29 @@ impl Chrome {
             (self.pressed, self.idle, self.flyout) = (None, false, false);
         }
         self.point(aim.pointer);
+    }
+
+    /// Keeps the mode bar away from a display for as long as the pointer has not left the place
+    /// where it goes.
+    fn hold_back_modes(&mut self, pointer: Pt) {
+        let modes = self.panel.as_ref().filter(|panel| {
+            let Body::Bar(bar) = &panel.body else {
+                return false;
+            };
+            bar.item(Control::Mode(Mode::Region)).is_some()
+        });
+        let Some(panel) = modes else {
+            self.arrival = None;
+            return;
+        };
+        let (place, on_it) = (panel.screen.rect, panel.contains(pointer));
+        let same = self.arrival.filter(|(rect, _)| *rect == place);
+        let (_, arrival) = self
+            .arrival
+            .insert(same.unwrap_or((place, Arrival::default())));
+        if !arrival.clear(on_it) {
+            self.panel = None;
+        }
     }
 
     fn panel_for(
@@ -505,7 +548,7 @@ impl Chrome {
             Control::More => host.edit().map(more).unwrap_or_default(),
             Control::TextMore => {
                 let view = host.edit().and_then(Edit::text_view);
-                view.as_ref().map(text_rows).unwrap_or_default()
+                view.as_deref().map(text_rows).unwrap_or_default()
             }
             Control::Record(key @ (Choose::Sound | Choose::Rate | Choose::Codec)) => match host {
                 Host::Record { options, .. } => choices(key, options)
