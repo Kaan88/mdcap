@@ -1797,7 +1797,10 @@ fn take(
                         said_visible(visibility.take());
                         return Err(Told::tell(error.to_string(), Some(&id)));
                     }
-                    (Err(error), None) => return Err(error),
+                    (Err(error), None) => {
+                        said_visible(visibility.take());
+                        return Err(error);
+                    }
                 }
             };
             if pick.rect.is_none() {
@@ -1961,9 +1964,7 @@ fn take(
                 let Some(next) = next else { break };
                 if !next.stays() {
                     next.fade(clock, scripted)?;
-                } else if next.hold(staying, || worker.is_finished() && more.is_empty())?
-                    == Ended::Open
-                {
+                } else if next.hold(staying, || worker.is_finished())? == Ended::Open {
                     open_screenshot(&root, &options, &report.id)?;
                 }
             }
@@ -1993,6 +1994,7 @@ fn take(
                 let words = notice::words(message, Some(&reason), false);
                 let mut draw = options.draw();
                 if let Ok(Some(live)) = show_notice(&mut draw, &aim, words, false, Instant::now()) {
+                    // The original's writer is done: the worker waited for it, and is over.
                     live.hold(staying, || true)?;
                 }
                 Err(told)

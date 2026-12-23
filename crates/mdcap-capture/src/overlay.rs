@@ -699,6 +699,8 @@ impl EscapeKey {
 struct Keys {
     ids: Vec<i32>,
     warnings: Vec<String>,
+    /// Esc was not free, and is asked for again.
+    escape_later: bool,
 }
 impl Drop for Keys {
     fn drop(&mut self) {
@@ -707,6 +709,62 @@ impl Drop for Keys {
             for id in &self.ids {
                 let _ = UnregisterHotKey(None, *id);
             }
+            if self.escape_later {
+                late_escape_ends();
+                let _ = UnregisterHotKey(None, escape_id());
+            }
+        }
+    }
+}
+
+/// How long and how often Esc is asked for again when it was not free. The child that had it may
+/// be on its way out: the resident ends a notice and sends the next capture in one go.
+const ESCAPE_TRIES: u32 = 40;
+const ESCAPE_AGAIN_MS: u32 = 50;
+
+thread_local! {
+    /// The timer that asks for Esc again, and how often it still does.
+    static LATE_ESCAPE: Cell<Option<(usize, u32)>> = const { Cell::new(None) };
+}
+
+fn escape_id() -> i32 {
+    BINDINGS
+        .iter()
+        .position(|(_, _, key)| *key == Key::Escape)
+        .expect("Esc is bound") as i32
+}
+
+/// Asks for Esc again in a moment. [`next_event`] does it, so nothing waits for it.
+unsafe fn escape_later() {
+    // SAFETY: A timer without a window belongs to the calling thread, as the hotkeys do.
+    unsafe {
+        late_escape_ends();
+        let timer = SetTimer(None, 0, ESCAPE_AGAIN_MS, None);
+        if timer != 0 {
+            LATE_ESCAPE.set(Some((timer, ESCAPE_TRIES)));
+        }
+    }
+}
+
+unsafe fn late_escape_ends() {
+    if let Some((timer, _)) = LATE_ESCAPE.take() {
+        // SAFETY: The timer is this thread's own.
+        let _ = unsafe { KillTimer(None, timer) };
+    }
+}
+
+/// One more try, when `timer` is the one for it.
+unsafe fn escape_again(timer: usize) {
+    let Some((ours, left)) = LATE_ESCAPE.get().filter(|(ours, _)| *ours == timer) else {
+        return;
+    };
+    // SAFETY: The thread owns its hotkey queue. Keys removes the registration.
+    unsafe {
+        let taken = RegisterHotKey(None, escape_id(), MOD_NOREPEAT, u32::from(VK_ESCAPE.0)).is_ok();
+        if taken || left <= 1 {
+            late_escape_ends();
+        } else {
+            LATE_ESCAPE.set(Some((ours, left - 1)));
         }
     }
 }
@@ -1349,6 +1407,10 @@ pub fn next_event(timeout: Option<u32>) -> Result<Event> {
                 .map_or(Event::Wake, |b| Event::Key(b.2)),
             WM_QUIT | WM_DISPLAYCHANGE => Event::Close,
             WM_CLOSE | WAKE => Event::Wake,
+            WM_TIMER if message.hwnd.is_invalid() => {
+                escape_again(message.wParam.0);
+                Event::Wake
+            }
             _ => {
                 DispatchMessageW(&message);
                 Event::Wake
@@ -1783,6 +1845,7 @@ unsafe fn register_where(wanted: impl Fn(Key) -> bool) -> Keys {
     let mut result = Keys {
         ids: Vec::new(),
         warnings: Vec::new(),
+        escape_later: false,
     };
     for (i, &(vk, mods, key)) in BINDINGS.iter().enumerate() {
         if !wanted(key) {
@@ -1807,6 +1870,11 @@ unsafe fn register_where(wanted: impl Fn(Key) -> bool) -> Keys {
                 result.warnings.push(format!(
                     "Overlay key {key:?} (virtual key {vk}) is unavailable: {error}"
                 ));
+                if key == Key::Escape {
+                    result.escape_later = true;
+                    // SAFETY: The hotkey queue is this thread's.
+                    unsafe { escape_later() };
+                }
             }
         }
     }
@@ -1934,6 +2002,37 @@ mod tests {
         assert_eq!((held[0].0, held[0].1), (VK_ESCAPE.0, 0));
         let key = EscapeKey::register();
         assert!(key.0.ids.len() == 1 || key.warning().is_some());
+    }
+
+    #[test]
+    fn an_escape_that_another_child_still_holds_is_taken_when_it_lets_go() {
+        // The other child is a thread here: a hotkey belongs to its thread.
+        let (held, holds) = std::sync::mpsc::channel();
+        let (let_go, lets_go) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            let key = EscapeKey::register();
+            let _ = held.send(key.warning().is_none());
+            let _ = lets_go.recv();
+        });
+        if !holds.recv().unwrap() {
+            // Another test or program has the key.
+            let _ = let_go.send(());
+            other.join().unwrap();
+            return;
+        }
+        let key = EscapeKey::register();
+        assert!(key.warning().is_some() && LATE_ESCAPE.get().is_some());
+        let_go.send(()).unwrap();
+        other.join().unwrap();
+        let start = std::time::Instant::now();
+        while LATE_ESCAPE.get().is_some() && start.elapsed().as_secs() < 5 {
+            next_event(Some(20)).unwrap();
+        }
+        assert!(LATE_ESCAPE.get().is_none());
+        // The late registration goes with the guard.
+        drop(key);
+        // SAFETY: Nothing has the id on this thread any more.
+        assert!(unsafe { UnregisterHotKey(None, escape_id()) }.is_err());
     }
 
     #[test]

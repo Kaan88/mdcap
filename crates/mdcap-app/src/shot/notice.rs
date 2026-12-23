@@ -164,7 +164,8 @@ impl LiveNotice {
     }
 
     /// Leaves a problem up until it is pressed. `Esc` ends it as well, but is kept from the
-    /// other programs only for the first seconds.
+    /// other programs only for the first seconds, and not while there is work left: a capture
+    /// taken then has its overlay beside this child, and needs the key.
     ///
     /// The resident has been told how the capture ended before this: nothing may wait for a
     /// notice. Once `settled` says that the child's work is done, the resident hears that too,
@@ -172,8 +173,7 @@ impl LiveNotice {
     pub fn hold(self, staying: &mut Staying, settled: impl Fn() -> bool) -> ResultBox<Ended> {
         const KEY: std::time::Duration = std::time::Duration::from_secs(10);
         const LOOK: std::time::Duration = std::time::Duration::from_millis(100);
-        let start = Instant::now();
-        let mut key = Some(EscapeKey::register());
+        let mut key = None;
         let mut pressed = false;
         if !settled() {
             staying.in_use();
@@ -183,8 +183,11 @@ impl LiveNotice {
             if works && settled() {
                 works = false;
                 staying.notice();
+                key = Some((EscapeKey::register(), Instant::now()));
             }
-            let wait = key.as_ref().map(|_| KEY.saturating_sub(start.elapsed()));
+            let wait = key
+                .as_ref()
+                .map(|(_, since)| KEY.saturating_sub(since.elapsed()));
             let look = works.then_some(LOOK);
             let next = wait.into_iter().chain(look).min();
             let event = next_event(next.map(|left| left.as_millis() as u32))?;
