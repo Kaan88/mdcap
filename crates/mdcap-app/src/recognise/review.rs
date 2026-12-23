@@ -194,9 +194,10 @@ mod tests {
     }
 
     #[test]
-    fn a_language_without_a_name_is_its_tag() {
+    fn a_language_without_a_name_still_shows_its_tag() {
         assert!(!language_name("en-US").is_empty());
-        assert_eq!(language_name(""), language_name(""));
-        assert_eq!(language_name("x-nothing-here"), "x-nothing-here");
+        // Windows says "Unknown Language (x-nothing-here)" by itself; a tag it refuses is shown.
+        assert!(language_name("x-nothing-here").contains("x-nothing-here"));
+        assert_eq!(language_name("not a tag"), "not a tag");
     }
 }
