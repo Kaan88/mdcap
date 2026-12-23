@@ -3,7 +3,10 @@
 
 use super::*;
 use mdshared_ui::{
-    a11y::{self, accesskit::NodeId},
+    a11y::{
+        self,
+        accesskit::{Action, ActionRequest, NodeId},
+    },
     controls::field,
     cursor::Cursor,
     submenu::Outcome,
@@ -456,7 +459,16 @@ impl Shell {
     }
 
     /// A screen reader acted on a node of the shell. Returns whether it was one.
-    pub(super) fn shell_action(&mut self, cx: &mut Cx<'_, Msg>, target: NodeId) -> bool {
+    /// Only a click acts; moving a reader's focus onto a button is not a press on it.
+    pub(super) fn shell_action(&mut self, cx: &mut Cx<'_, Msg>, request: &ActionRequest) -> bool {
+        let target = request.target_node;
+        if request.action != Action::Click {
+            let search = target == node(Part::Search) && request.action == Action::Focus;
+            if search {
+                self.focus_search(cx, true);
+            }
+            return search;
+        }
         let part = self
             .rects(cx)
             .controls()

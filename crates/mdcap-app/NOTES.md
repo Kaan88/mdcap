@@ -4,6 +4,38 @@ The M5 codec role and its Save As and trim integration are described in the [cod
 
 The shot role serves one capture. In standby it prints Ready and waits on stdin before creating a window, a bitmap, a font, a painter or a device. The existing v1 protocol uses stdin and stdout. The resident can start it with no test flags, or supply them with MDCAP_TEST_ARGS. This variable accepts whitespace-separated flags and double-quoted paths and requires --no-clipboard plus explicit library and folder overrides. The direct --mode and --after entry point still works. Use `ui --open ID [--library DIR]` to open a recording. The `pin` role is not available in this version: it prints “pin is not available in this version” and exits with status 1.
 
+## The main window's modules
+
+`src/ui.rs` holds the window's state (`Shell`), its messages, the order in which an event is offered round (`route`) and the `App` calls. Everything else is a module in `src/ui/`:
+
+| Module | What it has |
+| --- | --- |
+| `look.rs`, `parts.rs` | Palette and surfaces (`Look`), type, spacing, radii, the logo; small shared parts: icon button, floating panel, key cap, plate, star, drag chip, `cover` |
+| `shell.rs` | `View`, `shell(w, h, view, words) -> ShellRects`, the breakpoints, `bar`, `head`, `under`, `list_row`; the title row, card and list rows drawn from them |
+| `title.rs` | What the shell's controls do: menu, search field, keys that work in every view, info bar presses, their accessibility nodes |
+| `notices.rs` | Info bars. `Shell::wanted_notices` says what to show; `Notices::room` is what they take of a view's content |
+| `capture_menu.rs` | The Capture menu's rows and the request to the resident |
+| `captures.rs` | The strip at the left of a capture |
+| `viewer.rs`, `editor.rs` | The open screenshot: `layout -> EditorRects`, its bars and picture; its events, saves and deliveries |
+| `recording.rs`, `trimming.rs`, `transport.rs` | The recording view: `layout -> RecordingRects`, drawing and pointer; edits and export; the playback clock |
+| `library_view.rs`, `library.rs` | The Library view: `layout -> LibraryRects`, a plain grid for now; the snapshot, the thumbnail batches and their decode gate |
+| `settings.rs` | The settings page. It takes one rectangle (`Shell::settings_area`) |
+| `open.rs`, `load.rs`, `closing.rs`, `repair.rs`, `deliver.rs` | Choosing and loading a capture, closing the window, repairing the journal, copying and saving out with the system's dialogs |
+
+A view is added or rebuilt in five places, all reading one rectangle struct:
+
+1. **Layout**: a function without a painter, `layout(&ShellRects, notices) -> Rects`, on `card` and `left`. Test it at the widths of `shell.rs`'s tests. `Shell::content` returns its content rectangle so that info bars know where to go.
+2. **Draw**: `draw_x(&self, p, &ShellRects)`, called from `App::draw` after the chrome and the card. Info bars, the title row and menus are drawn over it.
+3. **Pointer**: `x_event(&mut self, cx, &Event)`, called last by `route`. A pointer move over an info bar does not arrive, and an open menu takes everything.
+4. **Keys**: the same function. Keys for every view go in `shell_key`, which runs first; plain keys do not arrive while the search field has the keyboard.
+5. **Accessibility**: add nodes in `App::accessibility` from the same rectangles and answer them in `route` as `shell_action` does. Only `Action::Click` presses a button.
+
+`Shell::settle` runs after every event, message and timer: it measures the title row's words, places the info bars and gives the preview its size. Nothing runs between events, so the window rests when idle.
+
+`Shell::search_changed` is called with every edit of the search field and does nothing yet. `History::next_batch(range)` makes the thumbnails of whatever part of the entries a view shows; `Shell::shown_captures` says which part.
+
+Under wine, set `Managed` and `Decorated` to `N` in `HKCU\Software\Wine\X11 Driver`, or the title row is cut off the picture.
+
 ## Review fixes
 
 - The standby line is decoded and the DIB is captured before pointer imaging, display enumeration, window enumeration, desktop accessibility checks or any window creation. QPC records pipe delivery, dispatch, GDI setup, BitBlt plus GdiFlush, and post-copy metadata. The foreground HWND is sampled before the overlay and again after closing. Any WM_ACTIVATE or WM_SETFOCUS is counted and logged. A focus defect does not change the outcome of a copy that succeeded.

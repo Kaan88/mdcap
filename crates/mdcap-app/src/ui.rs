@@ -472,7 +472,7 @@ impl Shell {
             Event::Theme { dark } => return self.apply_appearance(cx, *dark),
             Event::Contrast(_) => return self.apply_appearance(cx, platform::system_is_dark()),
             Event::CloseRequested => return self.request_close(cx),
-            Event::Action(action) if self.shell_action(cx, action.target_node) => return,
+            Event::Action(action) if self.shell_action(cx, action) => return,
             // Coming to the front re-reads the library only when the journal changed since the
             // snapshot: one stat instead of a replay and a walk of every capture directory.
             Event::Focus(true)
@@ -730,9 +730,14 @@ impl Shell {
                         self.history.damaged = history.damaged;
                         if history.damaged != 0 && !self.repairing {
                             self.history.error = Some(format!(
-                                "{} damaged journal records. Captures listed here are safe. \
+                                "{} damaged journal {}. Captures listed here are safe. \
                                  Repairing rewrites the journal and keeps a copy.",
-                                history.damaged
+                                history.damaged,
+                                if history.damaged == 1 {
+                                    "record"
+                                } else {
+                                    "records"
+                                }
                             ));
                         } else if history.damaged == 0
                             && self

@@ -1605,15 +1605,17 @@ impl PageState {
     }
 
     pub(super) fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect) {
-        let form = Rect::new(area.x, area.y, area.w, (area.h - 34.).max(0.));
-        self.form.draw(p, pal, form, true);
-        self.status_bounds = Rect::new(
-            area.x + 16.,
-            area.bottom() - 34.,
-            (area.w - 32.).max(0.),
-            34.,
-        );
         let message = self.message();
+        let line = if message.is_empty() { 0. } else { 34. };
+        let form = Rect::new(area.x, area.y, area.w, (area.h - line).max(0.));
+        // The form dims what is round it, and the title row is not its to dim.
+        // Its dimming is as high as the form but starts at the window's top: the rest is here.
+        let clip = p.clip(form);
+        let rest = Rect::new(form.x, form.h, form.w, form.y);
+        p.fill_a(rest, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
+        self.form.draw(p, pal, form, true);
+        p.restore(clip);
+        self.status_bounds = Rect::new(area.x + 16., form.bottom(), (area.w - 32.).max(0.), line);
         if !message.is_empty() {
             p.text(
                 mdshared_ui::gfx::Face::Ui,
