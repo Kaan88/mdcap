@@ -1,0 +1,12 @@
+[package]
+name = "mdcap-update"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Version order and SHA-256, both already in the shipped graph through mdcap-app.
+mdshared-app.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Storage_FileSystem"] }

@@ -19,6 +19,7 @@ pub mod selftest;
 mod settings;
 mod shutdown;
 pub mod single;
+pub mod update;
 
 use std::path::{Path, PathBuf};
 

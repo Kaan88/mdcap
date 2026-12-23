@@ -128,6 +128,8 @@ pub(crate) enum Open {
     Recovered(CaptureId),
     /// The Settings page, for a Windows setting the user has to look at.
     Settings,
+    /// The Settings page's Updates, for a newer release.
+    Updates,
 }
 
 /// How long a balloon has to be confirmed on screen; after that a later notice may take

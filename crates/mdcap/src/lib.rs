@@ -26,6 +26,7 @@ pub mod startup;
 pub mod status;
 pub mod take;
 pub mod takeover;
+pub mod update;
 
 #[cfg(windows)]
 pub mod sys;

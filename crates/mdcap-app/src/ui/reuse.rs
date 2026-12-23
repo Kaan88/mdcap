@@ -54,6 +54,8 @@ const MAGIC: usize = 0x6d646375;
 pub(super) struct Open<'a> {
     pub id: Option<CaptureId>,
     pub settings: bool,
+    /// Settings, at its Updates page.
+    pub updates: bool,
     pub library: Option<PathBuf>,
     pub instance: Option<&'a str>,
 }
@@ -63,6 +65,7 @@ impl<'a> Open<'a> {
         let mut open = Self {
             id: None,
             settings: false,
+            updates: false,
             library: None,
             instance: None,
         };
@@ -70,7 +73,10 @@ impl<'a> Open<'a> {
             let [flag, value] = pair else { return None };
             match flag.to_str()? {
                 "--open" if open.id.is_none() => open.id = Some(CaptureId::parse(value.to_str()?)?),
-                "--page" if !open.settings && value == "settings" => open.settings = true,
+                "--page" if !open.settings && (value == "settings" || value == "updates") => {
+                    open.settings = true;
+                    open.updates = value == "updates";
+                }
                 "--library" if open.library.is_none() && !value.is_empty() => {
                     open.library = Some(PathBuf::from(value));
                 }
@@ -331,6 +337,8 @@ pub(super) enum Route {
     Main,
     Capture(CaptureId),
     Settings,
+    /// Settings, at its Updates page.
+    Updates,
 }
 
 impl From<Option<CaptureId>> for Route {
@@ -393,6 +401,7 @@ fn encode(sender: u32, deadline_tick: u64, route: impl Into<Route>) -> String {
             Route::Main => String::new(),
             Route::Capture(id) => id.to_text(),
             Route::Settings => "settings".into(),
+            Route::Updates => "updates".into(),
         }
     )
 }
@@ -405,6 +414,7 @@ enum Incoming {
     },
     Settings {
         sender: u32,
+        updates: bool,
     },
     /// Sent by another build, an older one's `pid:id` form included.
     VersionMismatch,
@@ -432,11 +442,14 @@ fn decode(bytes: &[u8], now_tick: u64) -> Incoming {
     ) else {
         return Incoming::Invalid;
     };
-    if id == "settings" {
+    if id == "settings" || id == "updates" {
         return if now_tick >= deadline {
             Incoming::Expired
         } else {
-            Incoming::Settings { sender }
+            Incoming::Settings {
+                sender,
+                updates: id == "updates",
+            }
         };
     }
     let id = match id {
@@ -722,7 +735,11 @@ fn answer(
     use mdcap::args::reply;
     let (sender, route) = match incoming {
         Incoming::Open { sender, id } => (sender, Route::from(id)),
-        Incoming::Settings { sender } => (sender, Route::Settings),
+        Incoming::Settings {
+            sender,
+            updates: false,
+        } => (sender, Route::Settings),
+        Incoming::Settings { sender, .. } => (sender, Route::Updates),
         Incoming::VersionMismatch => return (reply::VERSION_MISMATCH, None),
         Incoming::Expired | Incoming::Invalid => return (0, None),
     };
@@ -802,6 +819,24 @@ mod tests {
             (mdcap::args::reply::YES, Some(12))
         );
         assert_eq!(inbox.take(), vec![Route::Settings]);
+        assert_eq!(decode(payload.as_bytes(), 100), Incoming::Expired);
+    }
+
+    #[test]
+    fn the_updates_page_is_asked_for_like_settings() {
+        let args = ["--page", "updates"].map(OsString::from);
+        let open = Open::parse(&args).unwrap();
+        assert!(open.settings && open.updates);
+        assert!(Open::parse(&["--page".into(), "about".into()]).is_none());
+        let twice = ["--page", "updates", "--page", "settings"].map(OsString::from);
+        assert!(Open::parse(&twice).is_none());
+        let payload = encode(12, 100, Route::Updates);
+        let inbox = Inbox::default();
+        assert_eq!(
+            answer(decode(payload.as_bytes(), 99), &inbox, || true),
+            (mdcap::args::reply::YES, Some(12))
+        );
+        assert_eq!(inbox.take(), vec![Route::Updates]);
         assert_eq!(decode(payload.as_bytes(), 100), Incoming::Expired);
     }
 

@@ -23,3 +23,5 @@
 "crates/mdcap-app/tests/recognise.rs","mdcap-app","--test recognise","live_windows_reads_a_selection_one_text_line_high","1","","0","",""
 "crates/mdcap-recognize/src/winrt.rs","mdcap-recognize","--lib","winrt::tests::windows_ocr_installed_english_renders_and_reads_words","1","","0","",""
 "crates/mdcap-app/src/shot/recognise_tests.rs","mdcap-app","--bin mdcap-app","shot::annotate::recognise::tests::live_overlay_reads_copies_and_redacts_without_taking_focus","1","","0","",""
+"crates/mdcap-update/src/http.rs","mdcap-update","--lib","http::tests::the_newest_release_is_read_from_github","1","","0","",""
+"crates/mdcap-app/tests/update.rs","mdcap-app","--test update","the_newest_release_is_read_by_the_program_itself","1","","0","",""

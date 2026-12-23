@@ -183,24 +183,33 @@ pub struct Settings {
     pub theme: Theme,
     pub backdrop: Backdrop,
     pub start_with_windows: bool,
+    /// Ask GitHub for a newer release when mdcap starts. `false` also stands for "not decided":
+    /// the store tells the two apart, and only a decision makes mdcap use the network.
     pub check_updates_at_start: bool,
 }
 
 /// The fields whose value lets mdcap act outside its library: copy files to other folders or
-/// change Windows (two registry values, the Run entry), or delete captures inside it.
+/// change Windows (two registry values, the Run entry), use the network, or delete captures
+/// inside it.
 ///
 /// Only an explicit, verified record in the settings file decides them. A reader that finds no
 /// such record holds the value of [`Settings::default`], which is the one that does nothing.
-pub const SAFETY_FIELDS: [&str; 4] = [
+pub const SAFETY_FIELDS: [&str; 5] = [
     "folder_copy",
     "windows_key_takeover",
     "start_with_windows",
     "library_cleanup",
+    "check_updates_at_start",
 ];
 
 /// The safety fields a new installation decides. The cleanup is not one of them: it deletes
 /// captures for good, so only the user's own choice in Settings turns it on.
-pub const FRESH_FIELDS: [&str; 3] = ["folder_copy", "windows_key_takeover", "start_with_windows"];
+pub const FRESH_FIELDS: [&str; 4] = [
+    "folder_copy",
+    "windows_key_takeover",
+    "start_with_windows",
+    "check_updates_at_start",
+];
 
 /// The limits the user is shown when turning the cleanup on, and the floor under them. They are
 /// written with the decision, and without a record for each of the shown ones there is none: a
@@ -237,14 +246,15 @@ impl Default for Settings {
             theme: Theme::System,
             backdrop: Backdrop::Acrylic,
             start_with_windows: false,
-            check_updates_at_start: true,
+            check_updates_at_start: false,
         }
     }
 }
 
 impl Settings {
     /// The choices DESIGN.md gives a new installation: the folder copy for every capture, the
-    /// Windows capture keys taken, started at sign-in. The settings store writes them into
+    /// Windows capture keys taken, started at sign-in, a look for a newer release at the start.
+    /// The settings store writes them into
     /// the file once ([`FRESH_FIELDS`]), when it finds a profile mdcap has never used; nothing
     /// reads them as a fallback. The library cleanup stays undecided.
     pub fn fresh_install() -> Self {
@@ -256,6 +266,7 @@ impl Settings {
                 ..unstated.folder_copy
             },
             start_with_windows: true,
+            check_updates_at_start: true,
             ..unstated
         }
     }
@@ -278,6 +289,10 @@ mod tests {
         let settings = Settings::fresh_install();
         assert!(settings.windows_key_takeover);
         assert!(settings.start_with_windows);
+        // An upgrade does not start to use the network by itself; a new installation says it does.
+        assert!(!unstated.check_updates_at_start && settings.check_updates_at_start);
+        assert!(FRESH_FIELDS.contains(&"check_updates_at_start"));
+        assert!(SAFETY_FIELDS.contains(&"check_updates_at_start"));
         // Nothing but the user's own choice turns deleting on.
         assert!(!unstated.library_cleanup && !settings.library_cleanup);
         assert!(!FRESH_FIELDS.contains(&"library_cleanup"));

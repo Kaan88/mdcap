@@ -20,6 +20,11 @@ mod recognise;
 #[path = "../src/ui.rs"]
 mod ui;
 
+#[cfg(windows)]
+#[allow(dead_code, unused_imports)] // The Updates page comes with the editor's window.
+#[path = "../src/update.rs"]
+mod update;
+
 fn main() {
     #[cfg(windows)]
     if std::env::args().any(|arg| arg == "--run-live-r24") {
