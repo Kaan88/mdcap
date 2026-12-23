@@ -7,6 +7,8 @@
 //! mean the text only while the mode is on.
 
 use std::{
+    cell::RefCell,
+    rc::Rc,
     sync::{
         Arc,
         mpsc::{self, Receiver},
@@ -15,15 +17,15 @@ use std::{
 };
 
 use mdcap_capture::{Event, Key, Overlay, Wake};
-use mdcap_draw::{Draw, Sprite, toolbar::Row};
+
+use mdcap_draw::{Draw, Sprite, scene::Screen};
 use mdcap_model::geom::{Pt, Rect};
 use mdshared_text::image::Image;
-use mdshared_ui::gfx::Rect as BoxRect;
 
 use super::{super::ResultBox, Action, Aim, Command, Edit, PreviewCache, Tool};
 use crate::recognise::{
     CardAsk, CardCommand, CardView, Finished, Leftover, Overlaid, TextCommand, TextMode, draw_card,
-    launch,
+    language_name, launch,
 };
 
 /// The labels under which the overlay registers the mode's two keys.
@@ -40,12 +42,101 @@ pub(super) struct Text {
     pressed: Option<CardCommand>,
     /// The shell is being handed a link.
     opening: Option<Receiver<Result<(), String>>>,
+    /// What the bar shows, with what it was made from: each paint and pointer move asks for it.
+    view: RefCell<Option<(Made, Rc<TextView>)>>,
+}
+
+/// All that the bar's words depend on besides the picture: whether it has been read, and whether
+/// words are selected.
+type Made = (bool, bool);
+
+impl Text {
+    fn view(&self) -> Rc<TextView> {
+        let reader = self.mode.reader();
+        let made = (
+            reader.is_some(),
+            reader.is_some_and(|reader| reader.has_selection()),
+        );
+        let mut view = self.view.borrow_mut();
+        match &*view {
+            Some((from, view)) if *from == made => Rc::clone(view),
+            _ => {
+                let next = Rc::new(TextView::of(&self.mode));
+                *view = Some((made, Rc::clone(&next)));
+                next
+            }
+        }
+    }
 }
 
 /// The lines Redact all left, and their boxes in the layer.
 pub(super) struct Uncovered {
     lines: Leftover,
     overlaid: Overlaid,
+}
+
+/// The text mode as its bar shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(in crate::shot) struct TextView {
+    pub reading: bool,
+    /// How many words, and in which language they were read.
+    pub about: String,
+    pub has_text: bool,
+    /// The tooltip of Copy text.
+    pub copy: &'static str,
+    /// How many places Redact covers, and its tooltip or why it covers none.
+    pub sensitive: usize,
+    pub redact: String,
+    /// The codes that have no place in the picture: their number and what they are.
+    pub codes: Vec<(usize, &'static str)>,
+    /// The languages the picture can be read as, and which one was used.
+    pub languages: Vec<(String, bool)>,
+}
+
+impl TextView {
+    fn of(mode: &TextMode) -> Self {
+        let Some(reader) = mode.reader() else {
+            return Self {
+                reading: true,
+                about: "Reading…".into(),
+                ..Self::default()
+            };
+        };
+        let (sensitive, redact) = mode.redact_tip(reader);
+        let words = reader
+            .copy_all()
+            .map_or(0, |text| text.split_whitespace().count());
+        let (installed, used) = reader.languages();
+        let mut about = match words {
+            0 => "No text".to_owned(),
+            1 => "1 word".to_owned(),
+            n => format!("{n} words"),
+        };
+        if let Some(tag) = used.filter(|_| words > 0) {
+            about = format!("{about} · {}", language_name(tag));
+        }
+        let codes = reader.codes().iter().enumerate();
+        Self {
+            reading: false,
+            about,
+            has_text: reader.has_text(),
+            copy: if reader.has_selection() {
+                "Copy the selected text · Ctrl+C"
+            } else {
+                "Copy all the text · Ctrl+A, Ctrl+C"
+            },
+            sensitive,
+            redact,
+            codes: codes
+                .filter(|(_, code)| code.quad.is_none())
+                .filter_map(|(i, _)| Some((i, reader.card(i)?.title)))
+                .collect(),
+            languages: installed
+                .iter()
+                .map(|tag| (language_name(tag), used == Some(tag)))
+                .collect(),
+        }
+    }
 }
 
 /// What a wake came to.
@@ -83,6 +174,9 @@ impl Edit {
             self.note = Some(error.to_string());
             return Ok(());
         }
+        self.scale = (aim.selection.rect())
+            .and_then(|rect| aim.control_display(rect))
+            .map_or(1., |display| display.dpi as f32 / 96.);
         self.session.rest();
         self.session.reading = true;
         aim.size.clear();
@@ -97,6 +191,7 @@ impl Edit {
             froze,
             pressed: None,
             opening: None,
+            view: RefCell::default(),
         });
         Ok(())
     }
@@ -144,7 +239,7 @@ impl Edit {
     /// Brings the layer's boxes in line with the selection.
     fn refresh_text(&mut self) {
         if let Some(text) = &mut self.text {
-            let next = Overlaid::new(&text.mode.marks(), &text.mode.outlines());
+            let next = Overlaid::scaled(&text.mode.marks(), &text.mode.outlines(), self.scale);
             let changed = Overlaid::changed(text.overlaid.as_ref(), Some(&next));
             text.overlaid = Some(next);
             self.touch(changed);
@@ -162,7 +257,7 @@ impl Edit {
     /// Takes the box off each line that a redaction holds now.
     pub(super) fn refresh_leftover(&mut self) {
         if let Some(left) = &mut self.leftover {
-            let next = Overlaid::new(&left.lines.marks(&self.session.document), &[]);
+            let next = Overlaid::scaled(&left.lines.marks(&self.session.document), &[], self.scale);
             let changed = Overlaid::changed(Some(&left.overlaid), Some(&next));
             left.overlaid = next;
             self.touch(changed);
@@ -211,69 +306,50 @@ impl Edit {
     }
 
     /// The card, in the units of the display that has the controls, with that display.
-    fn text_card(&self, aim: &Aim<'_>) -> Option<(Rect, u32, CardView)> {
+    pub(super) fn text_card(&self, aim: &Aim<'_>) -> Option<(Screen, CardView)> {
         let text = self.text.as_ref()?;
         let rect = aim.selection.rect()?;
-        let display = aim.control_display(rect)?;
-        let scale = display.dpi as f32 / 96.;
-        let room = BoxRect::new(
-            0.,
-            0.,
-            display.rect.w as f32 / scale,
-            display.rect.h as f32 / scale,
-        );
-        let view = text.mode.card(room, |p| {
-            (
-                ((rect.x - display.rect.x) as f32 + p.x) / scale,
-                ((rect.y - display.rect.y) as f32 + p.y) / scale,
-            )
-        })?;
-        Some((display.rect, display.dpi, view))
+        let screen = aim.screen(&aim.control_display(rect)?);
+        let on = screen.logical(rect);
+        let scale = screen.scale();
+        let view = text
+            .mode
+            .card(screen.work(), |p| (on.x + p.x / scale, on.y + p.y / scale))?;
+        Some((screen, view))
     }
 
     /// The card item at a desktop point, and whether the card is there at all.
     fn text_card_at(&self, aim: &Aim<'_>, at: Pt) -> Option<(CardView, Option<CardCommand>)> {
-        let (display, dpi, view) = self.text_card(aim)?;
-        let scale = dpi as f32 / 96.;
-        let (x, y) = (
-            (at.x - display.x) as f32 / scale,
-            (at.y - display.y) as f32 / scale,
-        );
+        let (screen, view) = self.text_card(aim)?;
+        let (x, y) = screen.point(at);
         view.rect.contains(x, y).then(|| {
             let item = view.strip.hit(x, y);
             (view, item)
         })
     }
 
-    /// The options row while the mode is on, in place of a tool's.
-    pub(super) fn text_row(&self) -> Option<Row<Command>> {
-        let (left, right) = self.text.as_ref()?.mode.groups();
-        Some(Row { left, right })
+    /// Whether a press at a point is the card's, which lies over the controls.
+    pub(in crate::shot) fn on_card(&self, aim: &Aim<'_>, at: Pt) -> bool {
+        self.text_card_at(aim, at).is_some()
     }
 
-    /// The card and its rectangle in device pixels.
-    pub(super) fn card_place(&self, aim: &Aim<'_>) -> Option<(Rect, CardView)> {
-        let (display, dpi, view) = self.text_card(aim)?;
-        let device = |v: f32| (v * dpi as f32 / 96.).round() as i32;
-        let rect = Rect::new(
-            display.x + device(view.rect.x),
-            display.y + device(view.rect.y),
-            device(view.rect.w),
-            device(view.rect.h),
-        );
-        Some((rect, view))
+    /// What the text bar says and offers while the mode is on.
+    pub(in crate::shot) fn text_view(&self) -> Option<Rc<TextView>> {
+        Some(self.text.as_ref()?.view())
     }
 
-    pub(super) fn text_card_sprite(&self, draw: &mut Draw, aim: &Aim<'_>) -> Option<Sprite> {
-        let (display, dpi, _) = self.text_card(aim)?;
-        let (rect, view) = self.card_place(aim)?;
+    pub(in crate::shot) fn text_card_sprite(
+        &self,
+        draw: &mut Draw,
+        aim: &Aim<'_>,
+    ) -> Option<Rc<Sprite>> {
+        let (screen, view) = self.text_card(aim)?;
         let hover = self
             .text_card_at(aim, aim.pointer)
             .and_then(|(_, item)| item);
-        draw.panel_row(display, rect, dpi, |p, pal, _| {
-            let origin = p.offset(-view.rect.x, -view.rect.y);
+        let model = (view.rect, &view.rows, &view.host, &view.warnings, hover);
+        draw.panel(&screen, "card", view.rect, &model, |p, pal| {
             draw_card(p, pal, &view, hover);
-            p.restore_offset(origin);
         })
     }
 
@@ -333,8 +409,6 @@ impl Edit {
                     if let Some(text) = &mut self.text {
                         text.pressed = item;
                     }
-                } else if Self::panel_area(aim).is_some_and(|area| area.contains(at)) {
-                    return Ok(None);
                 } else if rect.contains(at) {
                     self.note = None;
                     if let Some(text) = &mut self.text {
@@ -473,6 +547,36 @@ impl Edit {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+impl Edit {
+    /// The mode on what was found, with the first code's card open and a drag made.
+    pub(super) fn read_as(
+        &mut self,
+        found: mdcap_recognize::Recognition,
+        drag: Option<([f32; 2], [f32; 2])>,
+    ) {
+        let base = &self.snapshot.as_ref().unwrap().base;
+        let mut mode = TextMode::shown(found, (base.width, base.height), &self.session.document);
+        let now = Instant::now();
+        if let Some((from, to)) = drag {
+            mode.press(from, 4., now);
+            mode.drag(to, 1.);
+            mode.release();
+            mode.show_code(0, now);
+        }
+        self.session.reading = true;
+        self.text = Some(Text {
+            mode,
+            overlaid: None,
+            froze: true,
+            pressed: None,
+            opening: None,
+            view: RefCell::default(),
+        });
+        self.refresh_text();
     }
 }
 

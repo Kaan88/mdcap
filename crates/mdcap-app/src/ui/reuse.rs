@@ -32,14 +32,21 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        System::{DataExchange::COPYDATASTRUCT, SystemInformation::GetTickCount64},
+        Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute},
+        System::{
+            DataExchange::COPYDATASTRUCT, SystemInformation::GetTickCount64,
+            Threading::GetCurrentThreadId,
+        },
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, FindWindowExW, HWND_MESSAGE, IsIconic,
-                MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MessageBoxW, SMTO_ABORTIFHUNG, SW_RESTORE,
-                SendMessageTimeoutW, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE,
-                WINDOW_STYLE, WM_COPYDATA,
+                CallNextHookEx, CreateWindowExW, DestroyWindow, FindWindowExW, GetForegroundWindow,
+                GetWindowPlacement, GetWindowThreadProcessId, HCBT_ACTIVATE, HHOOK, HWND_MESSAGE,
+                IsIconic, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MessageBoxW, SMTO_ABORTIFHUNG,
+                SW_MINIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+                SendMessageTimeoutW, SetForegroundWindow, SetWindowsHookExW, ShowWindow,
+                UnhookWindowsHookEx, WH_CBT, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT,
+                WM_COPYDATA, WPF_RESTORETOMAXIMIZED,
             },
         },
     },
@@ -247,6 +254,15 @@ pub(super) fn admission(instance: Option<&str>) -> Admission {
     mdcap::sys::single::editor_admission(instance, 75)
 }
 
+/// The answer as a window takes it that stepped aside for a capture: while that one counts down
+/// it is still to come, and the window would be in the picture.
+pub(super) fn aside(admission: Admission) -> Admission {
+    match admission {
+        Admission::Counting => Admission::Busy,
+        other => other,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Show {
     Defer,
@@ -277,7 +293,7 @@ pub(super) fn gate(
     background: bool,
 ) -> Gate {
     let admitted = match admission {
-        Admission::Admit | Admission::VersionMismatch => true,
+        Admission::Admit | Admission::Counting | Admission::VersionMismatch => true,
         Admission::Busy => false,
         Admission::Unanswered => unanswered_for >= UNANSWERED_LIMIT,
     };
@@ -529,22 +545,6 @@ pub(super) fn notify(error: &LaunchError) {
             MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
         );
     }
-}
-
-/// A yes/no question in a native box, No by default. Called from a worker thread.
-pub(super) fn ask_yes_no(text: &str) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_YESNO};
-    let text = mdcap::sys::wide(text);
-    // SAFETY: a modal box with live, terminated strings and no owner window.
-    let answer = unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(text.as_ptr()),
-            w!("mdcap"),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
-        )
-    };
-    answer == IDYES
 }
 
 /// How long a launcher tries to reach or become the host.
@@ -803,6 +803,124 @@ pub(super) fn activate(window: &impl HasWindowHandle) {
     }
 }
 
+/// Whether the window is minimized.
+pub(super) fn minimized(window: &impl HasWindowHandle) -> bool {
+    // SAFETY: this is the live host window.
+    hwnd(window).is_some_and(|hwnd| unsafe { IsIconic(hwnd) }.as_bool())
+}
+
+/// Minimizes the window at once, without the system's animation, so that a capture asked for from
+/// it does not show it. It is minimized and not hidden: whatever goes wrong after this, its
+/// taskbar button brings it back. False when it stayed.
+pub(super) fn step_aside(window: &impl HasWindowHandle, background: bool) -> bool {
+    let Some(hwnd) = hwnd(window) else {
+        return false;
+    };
+    let how = if background {
+        SW_SHOWMINNOACTIVE
+    } else {
+        SW_MINIMIZE
+    };
+    animate(hwnd, false);
+    // SAFETY: this is the live host window owned by the calling thread.
+    unsafe {
+        let _ = ShowWindow(hwnd, how);
+        IsIconic(hwnd).as_bool()
+    }
+}
+
+/// Waits until what is on the screen no longer shows a window that stepped aside.
+pub(super) fn wait_off_screen() {
+    // The first ends the frame that may still show it.
+    for _ in 0..2 {
+        // SAFETY: it only waits for the compositor, and fails without one.
+        let _ = unsafe { DwmFlush() };
+    }
+}
+
+/// Puts a minimized window back where it was. It does not take the keyboard from another program.
+pub(super) fn step_back(window: &impl HasWindowHandle) {
+    if let Some(hwnd) = hwnd(window) {
+        put_back(hwnd);
+        animate(hwnd, true);
+    }
+}
+
+fn put_back(hwnd: HWND) {
+    let mut place = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: this is the live host window owned by the calling thread, and the placement is
+    // writable and says its size.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let maximized = GetWindowPlacement(hwnd, &mut place).is_ok()
+                && place.flags.contains(WPF_RESTORETOMAXIMIZED);
+            if maximized {
+                // Only this command maximizes it again, and it gives it the keyboard as well.
+                let quiet = in_another_program().then(NoActivation::hold);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                drop(quiet);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+}
+
+/// Whether another program has the keyboard now.
+fn in_another_program() -> bool {
+    let mut owner = 0;
+    // SAFETY: both only read, and an invalid window leaves `owner` at zero.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut owner)) };
+    owner != 0 && owner != std::process::id()
+}
+
+/// While it is held, no window of this thread is activated.
+struct NoActivation(Option<HHOOK>);
+
+impl NoActivation {
+    fn hold() -> Self {
+        // SAFETY: the hook is this thread's alone, and is removed on it when this is dropped.
+        // Without it the window comes back all the same, with the keyboard if Windows gives it.
+        Self(unsafe {
+            SetWindowsHookExW(WH_CBT, Some(refuse_activation), None, GetCurrentThreadId()).ok()
+        })
+    }
+}
+
+impl Drop for NoActivation {
+    fn drop(&mut self) {
+        if let Some(hook) = self.0.take() {
+            // SAFETY: the hook was installed on this thread and is removed once.
+            let _ = unsafe { UnhookWindowsHookEx(hook) };
+        }
+    }
+}
+
+unsafe extern "system" fn refuse_activation(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HCBT_ACTIVATE as i32 {
+        return LRESULT(1);
+    }
+    // SAFETY: passes on what the system gave.
+    unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
+fn animate(hwnd: HWND, on: bool) {
+    let off = windows::core::BOOL::from(!on);
+    // SAFETY: the attribute is a BOOL, which outlives the call. Without it the window only
+    // takes longer to go.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const off).cast(),
+            size_of_val(&off) as u32,
+        )
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -969,6 +1087,14 @@ mod tests {
             Show::Activate
         );
         assert_eq!(show(gate(Admission::Admit, none, false, true)), Show::Stay);
+        // While a delayed capture counts down a window may open, but not one that stepped aside
+        // for it.
+        let counting = Admission::Counting;
+        assert_eq!(show(gate(counting, none, true, false)), Show::Reveal);
+        assert_eq!(show(gate(aside(counting), none, true, false)), Show::Defer);
+        for other in [Admission::Admit, Admission::Busy, Admission::Unanswered] {
+            assert_eq!(aside(other), other);
+        }
         // A silent resident defers only for a bounded time.
         let nearly = UNANSWERED_LIMIT - Duration::from_millis(1);
         assert_eq!(
@@ -991,6 +1117,46 @@ mod tests {
             }
         );
         assert!(!gate(Admission::Busy, none, true, false).restart_notice);
+    }
+
+    /// Two windows of this thread stand for the main window and for the program in front.
+    #[test]
+    fn a_maximized_window_comes_back_maximized_and_leaves_the_keyboard_where_it_is() {
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::GetActiveWindow,
+            WindowsAndMessaging::{IsZoomed, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WS_OVERLAPPEDWINDOW},
+        };
+        let window = |style| {
+            let (name, class) = (w!("mdcap put back test"), w!("STATIC"));
+            // SAFETY: a plain window of this thread, ended below.
+            unsafe {
+                let ex = WINDOW_EX_STYLE(0);
+                CreateWindowExW(
+                    ex, class, name, style, 60, 60, 300, 200, None, None, None, None,
+                )
+            }
+            .unwrap()
+        };
+        let (main, front) = (window(WS_OVERLAPPEDWINDOW), window(WS_OVERLAPPEDWINDOW));
+        // SAFETY: both windows are this thread's and live until the end.
+        unsafe {
+            let _ = ShowWindow(main, SW_SHOWMAXIMIZED);
+            let _ = ShowWindow(main, SW_MINIMIZE);
+            let _ = ShowWindow(front, SW_SHOWNORMAL);
+            assert!(IsIconic(main).as_bool() && GetActiveWindow() == front);
+            let quiet = NoActivation::hold();
+            assert!(quiet.0.is_some());
+            let _ = ShowWindow(main, SW_RESTORE);
+            drop(quiet);
+            assert!(!IsIconic(main).as_bool() && IsZoomed(main).as_bool());
+            assert!(GetActiveWindow() == front);
+            // With nobody else at the keyboard it may have it.
+            let _ = ShowWindow(main, SW_MINIMIZE);
+            put_back(main);
+            assert!(IsZoomed(main).as_bool());
+            let _ = DestroyWindow(main);
+            let _ = DestroyWindow(front);
+        }
     }
 
     #[test]

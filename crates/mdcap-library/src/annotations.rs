@@ -795,6 +795,20 @@ pub struct VerifiedOutput {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct BaseDigest(u32, u32, [u8; 32]);
 
+#[cfg(windows)]
+impl BaseDigest {
+    /// The evidence of these pixels, which are a capture's whole decoded base.
+    pub fn of(base: &Image) -> io::Result<Self> {
+        use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+        let mut digest = [0; 32];
+        // SAFETY: The pseudo-handle is the system SHA-256 provider and the slices stay live.
+        unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, &base.rgba, &mut digest) }
+            .ok()
+            .map_err(io::Error::other)?;
+        Ok(Self(base.width, base.height, digest))
+    }
+}
+
 impl VerifiedOutput {
     /// The desktop rectangle the picture shows: the selection, or what the crop left of it.
     pub fn place(&self) -> Rect {
@@ -833,13 +847,7 @@ impl VerifiedOutput {
 
     #[cfg(windows)]
     pub fn base_digest(&self) -> io::Result<BaseDigest> {
-        use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
-        let mut digest = [0; 32];
-        // SAFETY: The pseudo-handle is the system SHA-256 provider and the slices stay live.
-        unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, &self.base.rgba, &mut digest) }
-            .ok()
-            .map_err(io::Error::other)?;
-        Ok(BaseDigest(self.base.width, self.base.height, digest))
+        BaseDigest::of(&self.base)
     }
 
     /// Checks, without the journal lock, that the published screenshot is still exactly what

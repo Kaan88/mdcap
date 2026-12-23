@@ -71,7 +71,7 @@ The runner's desktop is interactive, so the strict list really captures the scre
 
 - Pins and an update: `mdcap-app --test pins` runs `mdcap --quit --wait`, which Setup runs before it
   replaces anything, while a pin is on the screen. The pin's process ends, the launch gate is free,
-  and the pin comes back with "Restore pins at startup" on and not with it off. With another process
+  and the pin comes back with "Bring pins back at start" on and not with it off. With another process
   of mdcap open, which stands for a window, it answers busy and the pin stays, without a tray
   program and with the real one and its standby child, which stays too. The test ends every
   mdcap of the account, so it does nothing outside a hosted runner.
@@ -222,6 +222,8 @@ runner gave these failures on `main` before the fix and none after it:
   a picture just after it could be skipped and lost. The pacer now counts from the
   picture (`mdcap-model`, `pacing.rs`), and the tests compare the file against the
   delivered pictures under the pacer's rules.
+  On 2026-12-23 the first of them failed once more, with 9 of the 10 pictures it wants in
+  its 1.5 seconds. The take now goes on until there are 10.
 - `record::tests::quiesce_drains_the_encoder_after_stop_fails`. A fragment write still
   in flight at the injected stop failure was acknowledged after the failure's snapshot,
   so the count was one higher. The test fixture now lets in-flight writes settle before

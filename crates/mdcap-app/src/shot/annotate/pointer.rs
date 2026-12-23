@@ -4,6 +4,8 @@
 //! above the frozen picture, for as long as the selection can still change. When the picture
 //! is confirmed or annotation begins it becomes an object under the other marks, the same as
 //! the editor's.
+use std::rc::Rc;
+
 use mdcap_capture::Cursor;
 use mdcap_draw::Sprite;
 use mdcap_library::annotations::{Object, pointer};
@@ -18,6 +20,8 @@ pub(super) struct Captured {
     at: Pt,
     /// Made when it is first shown, at its place on the desktop.
     object: Option<Object>,
+    /// Its tile, made when it is first shown.
+    tile: std::cell::OnceCell<Rc<Sprite>>,
 }
 
 impl Edit {
@@ -28,6 +32,7 @@ impl Edit {
                 picture: Image::new(cursor.width, cursor.height, cursor.rgba.clone())?,
                 at: Pt::new(tip.x - cursor.hotspot.x, tip.y - cursor.hotspot.y),
                 object: None,
+                tile: Default::default(),
             })
         });
     }
@@ -100,20 +105,21 @@ impl Edit {
     }
 
     /// The tile that shows the pointer while the selection can still change.
-    pub fn pointer_sprite(&self) -> Option<Sprite> {
+    pub fn pointer_sprite(&self) -> Option<Rc<Sprite>> {
         let captured = self.pointer.as_ref()?;
         self.session.pointer_waits.then(|| {
-            let mut bgra = vec![0; captured.picture.rgba.len()];
-            preview_bytes(&captured.picture.rgba, &mut bgra);
-            Sprite {
-                rect: Rect::new(
+            let tile = captured.tile.get_or_init(|| {
+                let mut bgra = vec![0; captured.picture.rgba.len()];
+                preview_bytes(&captured.picture.rgba, &mut bgra);
+                let rect = Rect::new(
                     captured.at.x,
                     captured.at.y,
                     captured.picture.width as i32,
                     captured.picture.height as i32,
-                ),
-                bgra,
-            }
+                );
+                Rc::new(Sprite::new(rect, bgra))
+            });
+            Rc::clone(tile)
         })
     }
 }

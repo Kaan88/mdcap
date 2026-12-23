@@ -2,8 +2,9 @@
 //! state in one line, what it would delete now, and the question asked before it is turned on.
 //!
 //! Turning it on is three steps, whatever the page looks like: [`prepare`] counts and words the
-//! question for the limits chosen, on a worker; the user answers [`Question::text`]; a yes is
-//! saved with [`turn_on`] and [`DECISION`], which write exactly [`Question::limits`]. The page
+//! question for the limits chosen, on a worker; the user answers [`Question::asked`]; a yes is
+//! saved with [`decide`] and [`DECISION`], which write exactly [`Question::limits`]. Limits that
+//! delete more than the ones in force ([`deletes_more`]) are asked about the same way. The page
 //! owns the rows, and `mdcap_library::retention` the rule.
 
 use std::path::Path;
@@ -43,8 +44,21 @@ pub(super) const DECISION: &[&str] = &[
 pub(super) struct Question {
     /// The limits it names: a yes is a yes to these and to no others.
     pub limits: Limits,
-    pub preview: Result<Preview, String>,
     pub text: String,
+}
+
+impl Question {
+    /// As the window asks it: the first line is the question, the rest what a yes means.
+    pub fn asked(&self) -> super::dialog::Question {
+        let (title, text) = self.text.split_once("\n\n").unwrap_or((&self.text, ""));
+        super::dialog::Question {
+            title: title.into(),
+            text: text.into(),
+            yes: "Use these limits",
+            no: "Cancel",
+            deletes: true,
+        }
+    }
 }
 
 /// Count what these limits would delete now. Reads the library, so not on the window's thread.
@@ -60,23 +74,27 @@ pub(super) fn prepare(root: &Path, limits: Limits) -> Question {
     Question {
         limits,
         text: question(limits, &preview),
-        preview,
     }
 }
 
-/// The user's yes: the decision with exactly the limits the question named, whatever the
-/// settings hold for them.
-pub(super) fn turn_on(settings: &mut Settings, limits: Limits) {
-    settings.library_cleanup = true;
+/// The user's decision with exactly the limits it was made for, whatever the settings hold for
+/// them: on by a yes to the question that named them, or off.
+pub(super) fn decide(settings: &mut Settings, limits: Limits, on: bool) {
+    settings.library_cleanup = on;
     settings.retention = limits;
 }
 
-/// Why the question cannot be asked: what the page shows is not what the file says.
+/// Whether some of these limits delete what the ones in force would have kept. 0 is no limit.
+pub(super) fn deletes_more(now: Limits, then: Limits) -> bool {
+    let tighter = |now: u64, then: u64| then != 0 && (now == 0 || then < now);
+    tighter(now.max_age_days.into(), then.max_age_days.into())
+        || tighter(now.max_bytes, then.max_bytes)
+        || tighter(now.unused_age_days.into(), then.unused_age_days.into())
+}
+
+/// Why the question cannot be asked: there is no file to save the answer in.
 pub(super) fn refusal(why: &str) -> String {
-    format!(
-        "Cleanup can't be turned on yet: {why}. Enter the limits again, or repair the settings \
-         file."
-    )
+    format!("Cleaning can't be changed now: {why}.")
 }
 
 /// The free space under which the size limit also deletes, as the page writes sizes.
@@ -87,8 +105,7 @@ fn low_disk() -> String {
 /// The help under the size limit.
 pub(super) fn size_help() -> String {
     format!(
-        "0 sets no size limit. The oldest captures go first. With a limit set they also go \
-         while the disk has less than {} free.",
+        "The oldest go first. With a limit they also go while the disk has less than {} free.",
         low_disk()
     )
 }
@@ -137,37 +154,6 @@ fn rules(limits: Limits) -> Vec<String> {
     rules
 }
 
-/// What turning cleanup on would do now, for the row under the limits while it is not on.
-/// `limits` are the ones a question may name, or why there are none.
-pub(super) fn forecast(
-    limits: Result<Limits, &str>,
-    preview: Option<&Result<Preview, String>>,
-) -> String {
-    let limits = match limits {
-        Ok(limits) => limits,
-        Err(why) => {
-            return format!(
-                "Cleanup is not on: nothing is deleted. It can't be turned on yet: {why}."
-            );
-        }
-    };
-    if rules(limits).is_empty() {
-        return "Cleanup is not on, and with no limit set it would delete nothing.".into();
-    }
-    let effect = match preview {
-        None => COUNTING.to_owned(),
-        Some(Err(why)) => format!("What these limits would delete now can't be counted: {why}"),
-        Some(Ok(preview)) if preview.captures == 0 => {
-            "With these limits nothing would be deleted now".to_owned()
-        }
-        Some(Ok(preview)) => format!(
-            "With these limits {} would be deleted now, for good",
-            captures(*preview)
-        ),
-    };
-    format!("Cleanup is not on: nothing is deleted. {effect}.").replace("\u{2026}.", "\u{2026}")
-}
-
 /// The question asked before cleanup is turned on. It names the limits, all that they delete,
 /// what they mean for this library now, and that nothing brings a capture back.
 fn question(limits: Limits, preview: &Result<Preview, String>) -> String {
@@ -192,7 +178,7 @@ fn question(limits: Limits, preview: &Result<Preview, String>) -> String {
         )
     };
     format!(
-        "Turn on cleanup?\n\n{what}{now}\n\nStarred captures, the five newest and captures \
+        "Clean the library with these limits?\n\n{what}{now}\n\nStarred captures, the five newest and captures \
          less than a day old always stay. Copies in other folders are not touched. A deleted \
          capture can't be brought back."
     )
@@ -235,6 +221,14 @@ mod tests {
     #[test]
     fn the_question_names_every_limit_the_count_and_that_it_is_final() {
         let text = question(LIMITS, &Ok(SOME));
+        // The window asks all of it.
+        let made = Question {
+            limits: LIMITS,
+            text: text.clone(),
+        };
+        let asked = made.asked();
+        assert_eq!(format!("{}\n\n{}", asked.title, asked.text), text);
+        assert!(asked.title.ends_with('?'));
         for part in [
             "older than 90 days",
             "larger than 20 GB",
@@ -259,28 +253,6 @@ mod tests {
         assert!(none.contains("No limit is set"));
     }
 
-    #[test]
-    fn the_forecast_says_nothing_is_deleted_yet_and_what_would_be() {
-        for preview in [
-            None,
-            Some(Ok(SOME)),
-            Some(Ok(Preview::default())),
-            Some(Err("the journal is damaged".to_owned())),
-        ] {
-            let text = forecast(Ok(LIMITS), preview.as_ref());
-            assert!(text.starts_with("Cleanup is not on"), "{text}");
-            assert!(!text.contains("\u{2026}."), "{text}");
-        }
-        assert!(forecast(Ok(LIMITS), Some(&Ok(SOME))).contains("12 captures (1.30 GB)"));
-        assert!(
-            forecast(Ok(Limits::new(0, 0, 0, DAY_MS)), None).contains("it would delete nothing")
-        );
-        // Without limits to name there is nothing to count either, whatever was counted.
-        let text = forecast(Err("retention_days is damaged"), Some(&Ok(SOME)));
-        assert!(text.starts_with("Cleanup is not on") && text.contains("retention_days"));
-        assert!(!text.contains("12 captures"), "{text}");
-    }
-
     /// A size limit also deletes below that size, for low disk space. A yes that was not told
     /// so is no yes to it.
     #[test]
@@ -300,7 +272,6 @@ mod tests {
         let low = |low_disk| Ok(Preview { low_disk, ..SOME });
         assert!(question(LIMITS, &low(3)).contains("(1.30 GB), 3 of them because the disk is low"));
         assert!(question(LIMITS, &low(12)).contains("(1.30 GB), because the disk is low"));
-        assert!(forecast(Ok(LIMITS), Some(&low(3))).contains("3 of them because"));
     }
 
     #[test]
@@ -310,12 +281,33 @@ mod tests {
         let question = prepare(&root, Limits::new(30, 5 * GB, 0, 1));
         assert!(!root.exists());
         assert_eq!(question.limits, Limits::new(30, 5 * GB, 0, DAY_MS));
-        assert_eq!(question.preview, Ok(Preview::default()));
         assert!(question.text.contains("30 days") && question.text.contains("5 GB"));
         let mut settings = Settings::default();
-        turn_on(&mut settings, question.limits);
+        decide(&mut settings, question.limits, true);
         assert!(settings.library_cleanup);
         assert_eq!(settings.retention, question.limits);
+    }
+
+    #[test]
+    fn a_limit_that_is_new_or_smaller_deletes_more_and_none_or_a_larger_one_does_not() {
+        for more in [
+            Limits::new(30, 20 * GB, 1, DAY_MS),
+            Limits::new(90, 10 * GB, 1, DAY_MS),
+            // One is looser, but the other is not.
+            Limits::new(0, 10 * GB, 1, DAY_MS),
+        ] {
+            assert!(deletes_more(LIMITS, more), "{more:?}");
+        }
+        for less in [
+            LIMITS,
+            Limits::new(365, 20 * GB, 7, DAY_MS),
+            Limits::new(0, 50 * GB, 0, DAY_MS),
+        ] {
+            assert!(!deletes_more(LIMITS, less), "{less:?}");
+        }
+        let none = Limits::new(0, 0, 0, DAY_MS);
+        assert!(deletes_more(none, Limits::new(0, 0, 1, DAY_MS)));
+        assert!(!deletes_more(LIMITS, none));
     }
 
     #[test]

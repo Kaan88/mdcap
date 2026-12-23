@@ -2,9 +2,9 @@
 //! something is wrong, and the question before a discard. Not the time, which changes all the
 //! while.
 
-use mdcap_model::recording::{Phase, Reason, Status};
+use mdcap_model::recording::{Phase, Status};
 
-use super::{Action, hdr_stop_message, sound_warning_label};
+use super::{Action, state_words};
 
 /// The name the bar's window is made with.
 pub(super) const BAR: &str = "mdcap recording controls";
@@ -12,29 +12,18 @@ pub(super) const BAR: &str = "mdcap recording controls";
 /// The bar's name. `confirm` is the question about discarding, `pause` the button beside Stop.
 pub(super) fn words(status: &Status, confirm: bool, pause: Option<Action>) -> String {
     if confirm {
-        return format!("{BAR}: Discard recording? Discard, Keep recording");
+        return format!("{BAR}: Discard this recording? Keep, Discard");
     }
     let controls = match pause {
         Some(Action::Pause) => "Pause, Stop, Discard",
         Some(Action::Resume) => "Resume, Stop, Discard",
         _ => "Stop, Discard",
     };
-    let paused = match (&status.phase, &status.reason) {
-        (Phase::Paused, Some(Reason::TargetMinimized)) => "Paused, the window is hidden",
-        (Phase::Paused, _) => "Paused",
-        _ => "",
-    };
     let mut words = format!("{BAR}: {controls}");
-    for state in [
-        paused,
-        hdr_stop_message(status).unwrap_or_default(),
-        sound_warning_label(status).trim(),
-        status.video_warning.as_deref().unwrap_or_default(),
-    ] {
-        if !state.is_empty() {
-            words.push_str(". ");
-            words.push_str(&mdcap_draw::spoken::sentences(state));
-        }
+    let (state, _) = state_words(status);
+    if !state.is_empty() {
+        words.push_str(". ");
+        words.push_str(&mdcap_draw::spoken::sentences(&state));
     }
     words
 }
@@ -45,12 +34,13 @@ pub(super) fn words(status: &Status, confirm: bool, pause: Option<Action>) -> St
 /// is there for a reader that looks.
 pub(super) fn aloud(words: &str, status: &Status, sound: bool) -> bool {
     let heard = sound && status.phase != Phase::Paused;
-    !heard && !words.ends_with(", Discard")
+    !heard && (words.contains('?') || !words.ends_with(", Discard"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mdcap_model::recording::Reason;
 
     fn status() -> Status {
         mdcap_model::recording::Recorder::new(mdcap_model::recording::SessionToken(3))
@@ -77,12 +67,12 @@ mod tests {
         status.video_warning = Some("HEVC unavailable \u{b7} H.264 SDR".into());
         assert_eq!(
             words(&status, false, None),
-            "mdcap recording controls: Stop, Discard. Paused, the window is hidden. \
-             Sound warning. HEVC unavailable. H.264 SDR"
+            "mdcap recording controls: Stop, Discard. HEVC unavailable. H.264 SDR. \
+             Paused: window hidden. Sound warning"
         );
         assert_eq!(
             words(&status, true, None),
-            "mdcap recording controls: Discard recording? Discard, Keep recording"
+            "mdcap recording controls: Discard this recording? Keep, Discard"
         );
     }
 
@@ -91,7 +81,7 @@ mod tests {
         let mut status = status();
         let paused = "mdcap recording controls: Resume, Stop, Discard. Paused";
         let running = "mdcap recording controls: Pause, Stop, Discard";
-        let question = "mdcap recording controls: Discard recording? Discard, Keep recording";
+        let question = "mdcap recording controls: Discard this recording? Keep, Discard";
         let wrong = "mdcap recording controls: Pause, Stop, Discard. Sound warning";
         let starting = "mdcap recording controls: Stop, Discard";
         for phase in [Phase::Starting, Phase::Running] {

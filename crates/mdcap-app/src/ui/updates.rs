@@ -2,8 +2,7 @@
 //!
 //! What is shown and what each press may do is [`Model`]'s, which draws nothing: the window's
 //! bar for a newer release is [`Updates::bar`], and a press on its button is [`Updates::press`].
-//! The page is made of the settings form's own rows, so a new look for the form changes nothing
-//! here. Everything that waits (the network, the disk, the registry) runs on workers and comes
+//! The page's rows are with those of the others, in `settings::rows`. Everything that waits (the network, the disk, the registry) runs on workers and comes
 //! back as [`Note`]s.
 //!
 //! A download that is done asks the window to close ([`Updates::take_close`]) in the ordinary
@@ -24,24 +23,16 @@ use mdcap_update::{
     stage::{Lock, Prepared},
     state::{Act, Bar},
 };
-use mdshared_ui::{
-    host::Proxy,
-    settings::{
-        Row,
-        pages::{Item, Page},
-    },
-};
+use mdshared_ui::host::Proxy;
 
 use super::{Msg, settings};
 use crate::update;
 
-/// The page's name in the list.
-pub(super) const TITLE: &str = "Updates";
 /// "Check when mdcap starts": the settings page saves it like its other rows.
 pub(super) const AT_START: u32 = 114;
 pub(super) const KEEP_OFF: u32 = 115;
-const CHECK: u32 = 302;
-const ACT: u32 = 310;
+pub(super) const CHECK: u32 = 302;
+pub(super) const ACT: u32 = 310;
 
 /// What the workers report.
 pub(super) enum Note {
@@ -234,7 +225,6 @@ impl Updates {
     }
 
     /// The bar for the top of the window while there is a newer release.
-    #[allow(dead_code)] // The main window's bars are drawn by the window's own design work.
     pub fn bar(&self) -> Option<Bar> {
         self.model.bar()
     }
@@ -321,51 +311,23 @@ impl Updates {
         true
     }
 
-    /// The page.
-    pub fn page(&self) -> Page {
-        let item = Item::new;
-        if !self.offered {
-            return Page::new(
-                TITLE,
-                vec![
-                    item(Row::action(
-                        CHECK,
-                        format!("{}. A named instance updates nothing", self.model.line()),
-                        "Check now",
-                    ))
-                    .stacked()
-                    .disabled("Only the ordinary mdcap updates itself"),
-                ],
-            );
-        }
-        let check = item(Row::action(CHECK, self.model.line(), "Check now")).stacked();
-        if self.model.hub() {
-            return Page::new(TITLE, vec![check.disabled("Updates come through Hub")]);
-        }
-        let mut rows = vec![if self.model.can_check() {
-            check
-        } else if self.model.checking() {
-            check.disabled("Checking")
-        } else {
-            check.disabled("Updating")
-        }];
-        if let (Some(line), Some(act)) = (self.model.offer_line(), self.model.act()) {
-            rows.push(item(Row::action(ACT, line, act.label())).stacked());
-        }
-        rows.push(item(
-            Row::toggle(AT_START, "Check when mdcap starts", self.at_start).help(
-                "Asks GitHub for the newest release once, when mdcap starts. Nothing about you \
-                 or this PC is sent, and nothing is installed until you press the button.",
-            ),
-        ));
-        if let Some(why) = &self.undecided {
-            rows.push(settings::keep_off(
-                KEEP_OFF,
-                "checking for updates when mdcap starts",
-                why,
-            ));
-        }
-        Page::new(TITLE, rows).help_under()
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    /// Whether this run updates itself at all: a named one does not.
+    pub fn offered(&self) -> bool {
+        self.offered
+    }
+
+    /// Whether the settings file has the check at start on.
+    pub fn at_start(&self) -> bool {
+        self.at_start
+    }
+
+    /// Why the settings file does not decide about that; `None` when it does.
+    pub fn undecided(&self) -> Option<&str> {
+        self.undecided.as_deref()
     }
 }
 
@@ -416,6 +378,12 @@ impl Updates {
         self.close = !self.withdrawn;
     }
 
+    /// A newer release for an installed copy.
+    pub(super) fn offer_fixture(&mut self) {
+        self.count = || 0;
+        tests::found(self, false, Place::Installed, tests::offer());
+    }
+
     pub(super) fn pin_fixture(&mut self) {
         self.count = || 2;
     }
@@ -425,6 +393,7 @@ impl Updates {
 mod tests {
     use super::*;
     use mdcap_update::Version;
+    use mdshared_ui::settings::Row;
 
     const SAMPLE: &str = include_str!("../../../mdcap-update/tests/samples/hub-0.5.0.txt");
 
@@ -451,21 +420,26 @@ mod tests {
         });
     }
 
-    /// Each row's id, its text, its button and whether it can be pressed.
+    /// Each row's id, its text with the line under it, its button and whether it can be pressed.
     fn rows(updates: &Updates) -> Vec<(u32, String, String, bool)> {
-        updates
-            .page()
-            .items
+        settings::updates_page(updates, updates.at_start())
             .iter()
             .map(|item| {
                 let (label, button) = match item.row() {
-                    Row::Action { label, button, .. } => (label.clone(), button.clone()),
+                    Row::Action { label, button, .. } => (said(label, item), button.clone()),
                     Row::Toggle { label, .. } => (label.clone(), String::new()),
                     _ => panic!("an unexpected row"),
                 };
                 (item.row().id().unwrap(), label, button, !item.is_disabled())
             })
             .collect()
+    }
+
+    fn said(label: &str, item: &settings::Item) -> String {
+        match item.help() {
+            "" => label.into(),
+            help => format!("{label}. {help}"),
+        }
     }
 
     fn ids(updates: &Updates) -> Vec<u32> {
@@ -548,7 +522,7 @@ mod tests {
         found(&mut updates, true, Place::Installed, offer());
         let row = rows(&updates);
         assert_eq!(row.len(), 1);
-        assert!(row[0].1.ends_with("Updates come through Hub") && !row[0].3);
+        assert!(row[0].1.ends_with("Updates come through Hub.") && !row[0].3);
         assert!(updates.bar().is_none());
         updates.press();
         assert!(!updates.take_close());

@@ -14,14 +14,11 @@ pub(super) enum UpdateStep {
 }
 
 impl Shell {
-    /// Whether a button is held on something that a close or another page would cut short.
+    /// Whether a button is held on something that a close or another page would cut short, or
+    /// the user is being asked something.
     fn in_hand(&self) -> bool {
         // Under Settings no gesture can end any more.
-        !self.settings.shown
-            && (self.grab.is_some()
-                || self.transport.slider.dragging()
-                || self.screenshot_strip_drag.is_some()
-                || matches!(&self.state, State::Screenshot(viewer) if viewer.edit.active()))
+        self.dialogs.is_open() || !self.settings.shown && (self.dragging() || self.drawing())
     }
 
     /// What is due for the updater. Asked after its reports and after every event, so a "Stop"
@@ -50,7 +47,6 @@ impl Shell {
     }
 
     /// The button of the window's bar for a newer release ([`updates::Updates::bar`]).
-    #[allow(dead_code)] // For the main window's bar, which comes with the window's design.
     pub(super) fn press_update(&mut self, cx: &mut Cx<'_, Msg>) {
         self.settings.press_update();
         self.update_step(cx);
@@ -97,26 +93,25 @@ impl Shell {
         }
     }
 
-    /// A copy, a save or a pin is on its way out: the close goes on when that is done. The
-    /// user's close stays the user's. Whether it waits.
+    /// A copy, a save or a pin is on its way out, from the editor or the Library: the close goes
+    /// on when that is done. The user's close stays the user's. Whether it waits.
     pub(super) fn waits_for_output(&mut self, closer: Closer) -> bool {
-        if self.screenshot_output {
-            if self.output_close != Some(Closer::User) {
-                self.output_close = Some(closer);
-            }
-            // The line is under the picture, which Settings covers.
-            self.settings.leave();
-            if let State::Screenshot(viewer) = &mut self.state {
-                viewer.note = "The window closes when this is done".into();
-            }
+        let waits = self.screenshot_output || self.library.taking;
+        if waits && self.output_close != Some(Closer::User) {
+            self.output_close = Some(closer);
         }
-        self.screenshot_output
+        waits
     }
 
-    /// An output has ended. The close that waited for it, unless there is something to read:
-    /// what failed was meant to leave the window, and the user has to know that it did not.
-    pub(super) fn close_after_output(&mut self, result: &Result<String, String>) -> Option<Closer> {
-        if result.as_deref() == Ok(PINNED) {
+    /// An output has ended; `pinned` is that it put a pin on the screen. The close that waited
+    /// for it, unless there is something to read: what failed was meant to leave the window, and
+    /// the user has to know that it did not.
+    pub(super) fn close_after_output(
+        &mut self,
+        pinned: bool,
+        result: &Result<String, String>,
+    ) -> Option<Closer> {
+        if pinned {
             self.settings.updates.pinned();
         }
         self.output_close.take().filter(|_| result.is_ok())
@@ -129,7 +124,7 @@ mod tests {
     use crate::annotation::{Command, TestDirectory, Tool};
 
     fn shell() -> Shell {
-        Shell::new(None, Ok(PathBuf::new()), LIGHT)
+        Shell::new(None, Ok(PathBuf::new()), Look::new(false))
     }
 
     fn drawing(directory: &TestDirectory) -> Shell {
@@ -143,7 +138,7 @@ mod tests {
         shell
     }
 
-    fn viewer(shell: &mut Shell) -> &mut library::Viewer {
+    fn viewer(shell: &mut Shell) -> &mut viewer::Viewer {
         let State::Screenshot(viewer) = &mut shell.state else {
             panic!("no screenshot");
         };
@@ -215,20 +210,29 @@ mod tests {
         let mut shell = drawing(&directory);
         assert!(!shell.waits_for_output(Closer::User));
         shell.screenshot_output = true;
-        shell.settings.shown = true;
         assert!(shell.waits_for_output(Closer::User) && shell.waits_for_output(Closer::Update));
-        assert!(!shell.settings.shown);
-        assert!(viewer(&mut shell).note.contains("closes when this is done"));
         let done = Ok("Copied".to_owned());
         shell.record_screenshot_output(&done);
-        assert_eq!(shell.close_after_output(&done), Some(Closer::User));
-        assert_eq!(shell.close_after_output(&done), None);
+        assert_eq!(shell.close_after_output(false, &done), Some(Closer::User));
+        assert_eq!(shell.close_after_output(false, &done), None);
 
         // One that failed is read first.
         shell.screenshot_output = true;
         assert!(shell.waits_for_output(Closer::Update));
-        assert_eq!(shell.close_after_output(&Err("Copy failed".into())), None);
+        assert_eq!(
+            shell.close_after_output(false, &Err("Copy failed".into())),
+            None
+        );
         assert_eq!(shell.output_close, None);
+        // The Library's own copies are waited for too.
+        shell.screenshot_output = false;
+        shell.library.taking = true;
+        assert!(shell.waits_for_output(Closer::Update));
+        shell.library.taking = false;
+        assert_eq!(
+            shell.close_after_output(false, &Ok(String::new())),
+            Some(Closer::Update)
+        );
         // "Stop" takes the updater's back, and not the user's.
         for closer in [Closer::User, Closer::Update] {
             shell.output_close = Some(closer);

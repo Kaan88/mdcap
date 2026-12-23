@@ -34,9 +34,14 @@ use std::{
 use mdcap::{args::reply, sys::pins as edge};
 use mdcap_capture::{
     Display, Notice, PinEvent, PinHost, PinMenuItem, PinWindow, Tile, displays, pin_events,
-    pin_key_down,
+    pin_key_down, work_area,
 };
-use mdcap_draw::{Draw, PinLook, Sprite, pin_margin};
+use mdcap_draw::{
+    Draw, PinLook, Sprite,
+    marks::{Bit, Plate},
+    pin_margin,
+    scene::Screen,
+};
 use mdcap_model::{
     geom::{Pt, Rect},
     ids::CaptureId,
@@ -615,10 +620,7 @@ impl Board {
         sprite.rect.x = at.x - m;
         sprite.rect.y = at.y - m;
         held.drawn = made.dpi;
-        let tile = Tile {
-            rect: sprite.rect,
-            bgra: &sprite.bgra,
-        };
+        let tile = tile(&sprite);
         match held.window.show(&tile, held.pin.alpha()) {
             Ok(()) => held.last = Some(made.pin.clone()),
             Err(error) => {
@@ -964,16 +966,7 @@ impl Board {
             return;
         };
         let draw = self.draw.get_or_insert_with(|| Draw::new(system_is_dark()));
-        let shown = draw
-            .tip(display.rect, at.x + 14, at.y + 18, text, display.dpi)
-            .and_then(|sprite| {
-                Notice::new(&Tile {
-                    rect: sprite.rect,
-                    bgra: &sprite.bgra,
-                })
-                .ok()
-            });
-        if let Some(window) = shown {
+        if let Some(window) = plate(draw, display, at, text) {
             window.says(text);
             self.notices += 1;
             self.notice = Some((self.notices, window));
@@ -1035,6 +1028,29 @@ fn menu_items(pin: &Pin) -> Vec<PinMenuItem> {
     ]
 }
 
+fn tile(sprite: &Sprite) -> Tile<'_> {
+    Tile {
+        rect: sprite.rect,
+        bgra: &sprite.bgra,
+        serial: sprite.serial,
+    }
+}
+
+/// Shows a line beside the pointer, on the plate of a finished capture's notice.
+fn plate(draw: &mut Draw, display: &Display, at: Pt, text: &str) -> Option<Notice> {
+    let screen = Screen {
+        rect: display.rect,
+        work: work_area(display.rect),
+        dpi: display.dpi,
+    };
+    let (x, y) = screen.point(at);
+    let tag = draw
+        .plate(&screen, Plate::Notice, vec![Bit::Text(text.into())])
+        .beside(x, y, screen.work());
+    let sprite = draw.own(&screen, tag.bounds(), |p, _| tag.draw(p))?;
+    Notice::new(&tile(&sprite)).ok()
+}
+
 /// A line for the user from a process that holds no pins and is about to end.
 fn say_alone(text: &str) {
     let Some(at) = mdcap_capture::pointer_position() else {
@@ -1046,14 +1062,7 @@ fn say_alone(text: &str) {
     else {
         return;
     };
-    let sprite =
-        Draw::new(system_is_dark()).tip(display.rect, at.x + 14, at.y + 18, text, display.dpi);
-    if let Some(sprite) = sprite
-        && let Ok(window) = Notice::new(&Tile {
-            rect: sprite.rect,
-            bgra: &sprite.bgra,
-        })
-    {
+    if let Some(window) = plate(&mut Draw::new(system_is_dark()), &display, at, text) {
         window.says(text);
         // A screen reader asks the window for the words, so its messages are served meanwhile.
         let until = Instant::now() + work::notice_time(text);

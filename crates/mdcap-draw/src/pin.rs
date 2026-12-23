@@ -11,24 +11,25 @@ use mdcap_model::{
 };
 use mdshared_text::image::Image;
 use mdshared_ui::{
-    gfx::{Face, Rect as BoxRect, Rgb},
+    gfx::{Rect as BoxRect, Rgb},
     glyph,
 };
 
-use crate::{Draw, Sprite, scale};
+use crate::{
+    Draw, Sprite,
+    look::FRAME,
+    marks::{Bit, Plate, TAG_H, Tag, draw_quick},
+    scale,
+};
 
 /// The frame's light line, the same in both themes because it lies on whatever is below.
 const LINE: Rgb = [0xff, 0xff, 0xff];
-/// The frame's line while the pointer is over the pin.
-const OVER: Rgb = [0x56, 0xc2, 0xd6];
 /// The dark line outside it, black at this strength of 255.
 const HALO: u8 = 97;
 /// The gaps of the dashed line, black at this strength of 255.
 const GAPS: u8 = 115;
-/// The dark plate the buttons and words lie on, and its lighter form under the pointer.
-const PLATE: Rgb = [0x11, 0x12, 0x14];
-const PLATE_OVER: Rgb = [0x3a, 0x3e, 0x45];
-const INK: Rgb = [0xff, 0xff, 0xff];
+/// How far a tag stays from the picture's edges, in logical px.
+const TAG_IN: f32 = 6.;
 
 /// How a pin looks right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,7 +209,7 @@ pub fn pin_picture(picture: &Image, w: i32, h: i32, dpi: u32, look: PinLook) -> 
             } else {
                 match look {
                     PinLook::Rest => ink(LINE, 255),
-                    PinLook::Over { .. } => ink(OVER, 255),
+                    PinLook::Over { .. } => ink(FRAME, 255),
                     // Six on and five off, along whichever side it is.
                     PinLook::Through if (x + y) / line % 11 < 6 => ink(LINE, 255),
                     PinLook::Through => ink([0; 3], GAPS),
@@ -221,10 +222,7 @@ pub fn pin_picture(picture: &Image, w: i32, h: i32, dpi: u32, look: PinLook) -> 
             (0..full_w).for_each(&mut edge);
         }
     }
-    Sprite {
-        rect: Rect::new(0, 0, full_w, full_h),
-        bgra,
-    }
+    Sprite::new(Rect::new(0, 0, full_w, full_h), bgra)
 }
 
 impl Draw {
@@ -234,62 +232,49 @@ impl Draw {
         let m = pin_margin(dpi);
         let (w, h) = (sprite.rect.w - 2 * m, sprite.rect.h - 2 * m);
         let area = Rect::new(m, m, w, h);
-        let px = |v: f32| (v * scale(dpi)).round() as i32;
         match look {
             PinLook::Rest => {}
             PinLook::Over { tool, zoom } => {
                 if let Some(places) = tools(w, h, dpi) {
                     for (at, item) in places.into_iter().zip(TOOLS) {
-                        let (icon, plate) = (
-                            match item {
-                                Tool::Copy => glyph::COPY,
-                                Tool::Through => glyph::LOCK,
-                                Tool::More => glyph::MORE,
-                                Tool::Close => glyph::CLOSE,
-                            },
-                            if tool == Some(item) {
-                                PLATE_OVER
-                            } else {
-                                PLATE
-                            },
-                        );
-                        self.pin_plate(sprite, area, at.translate(m, m), dpi, plate, icon);
+                        let icon = match item {
+                            Tool::Copy => glyph::COPY,
+                            Tool::Through => glyph::LOCK,
+                            Tool::More => glyph::MORE,
+                            Tool::Close => glyph::CLOSE,
+                        };
+                        let hot = tool == Some(item);
+                        self.pin_piece(sprite, area, at.translate(m, m), dpi, |p, r| {
+                            draw_quick(p, r, icon, hot);
+                        });
                     }
                 }
                 if zoom != 100 {
-                    let text = format!("{zoom} %");
-                    let width = px(12. * 4.2 + 14.);
-                    let at = Rect::new(m + px(6.), m + h - px(30.), width, px(24.));
-                    self.pin_words(sprite, area, at, dpi, &text);
+                    let bit = Bit::Text(format!("{zoom} %"));
+                    self.pin_tag(sprite, area, dpi, bit, false);
                 }
             }
             PinLook::Through => {
-                let side = px(24.);
-                let at = Rect::new(m + w - px(6.) - side, m + px(6.), side, side);
-                self.pin_plate(sprite, area, at, dpi, PLATE, glyph::LOCK);
+                let bit = Bit::Icon(glyph::LOCK, LINE);
+                self.pin_tag(sprite, area, dpi, bit, true);
             }
         }
     }
 
-    fn pin_plate(
-        &mut self,
-        sprite: &mut Sprite,
-        area: Rect,
-        at: Rect,
-        dpi: u32,
-        plate: Rgb,
-        icon: &str,
-    ) {
-        self.pin_piece(sprite, area, at, dpi, |p, r| {
-            p.rbox_a(r, 6., plate, 0.92);
-            p.icon(icon, 14., r.cx(), r.cy(), INK);
+    /// Lays a tag in the lower left corner of the picture, or in the upper right one.
+    fn pin_tag(&mut self, sprite: &mut Sprite, area: Rect, dpi: u32, bit: Bit, upper: bool) {
+        let tag = Tag::new(Plate::Tag, [bit], |face, size, words| {
+            self.measure(dpi, face, size, words)
         });
-    }
-
-    fn pin_words(&mut self, sprite: &mut Sprite, area: Rect, at: Rect, dpi: u32, text: &str) {
+        let px = |v: f32| (v * scale(dpi)).round() as i32;
+        let (w, h, inset) = (px(tag.rect().w), px(TAG_H), px(TAG_IN));
+        let at = if upper {
+            Rect::new(area.right() - inset - w, area.y + inset, w, h)
+        } else {
+            Rect::new(area.x + inset, area.bottom() - inset - h, w, h)
+        };
         self.pin_piece(sprite, area, at, dpi, |p, r| {
-            p.rbox_a(r, 5., PLATE, 0.92);
-            p.text_center(Face::Ui, 12., r, text, INK);
+            tag.clone().at(r.x, r.y).draw(p);
         });
     }
 
@@ -305,10 +290,8 @@ impl Draw {
         if area.intersect(at) != Some(at) {
             return;
         }
-        let mut out = Vec::new();
-        self.paint_piece(&mut out, area, at, dpi, |p, _, r| draw(p, r));
-        for piece in &out {
-            lay(&mut sprite.bgra, sprite.rect.w, piece);
+        if let Some(piece) = self.sprite(area, at, dpi, |p, _, r| draw(p, r)) {
+            lay(&mut sprite.bgra, sprite.rect.w, &piece);
         }
     }
 }
@@ -452,11 +435,11 @@ mod tests {
             assert_eq!(at(&rest, x, y), [128, 128, 128, 255]);
             assert!(at(&shown, x, y)[0] < 60, "a plate lies under each button");
         }
-        // The one under the pointer is lighter, and only that one.
+        // The one under the pointer is darker, and only that one.
         let hot = whole(&mut draw, &source, (200, 120), over(Some(Tool::Close), 100));
         let plate =
             |sprite: &Sprite, i: usize| at(sprite, places[i].x + m + 3, places[i].y + m + 13);
-        assert!(plate(&hot, 3)[0] > plate(&shown, 3)[0]);
+        assert!(plate(&hot, 3)[0] < plate(&shown, 3)[0]);
         assert_eq!(plate(&hot, 0), plate(&shown, 0));
         // The zoom is written only when there is one.
         let (x, y) = (m + 9, m + 120 - 18);
@@ -465,7 +448,7 @@ mod tests {
         assert!(at(&zoomed, x, y)[0] < 60);
         // The lock shows on one the mouse passes through, and nothing on one too small.
         let locked = whole(&mut draw, &source, (200, 120), PinLook::Through);
-        assert!(at(&locked, m + 200 - 27, m + 18)[0] < 60);
+        assert!(at(&locked, m + 200 - 34, m + 18)[0] < 60);
         let small = whole(&mut draw, &source, (20, 12), PinLook::Through);
         assert!(small.bgra == pin_picture(&source, 20, 12, 96, PinLook::Through).bgra);
         // The picture stays opaque under all of it.

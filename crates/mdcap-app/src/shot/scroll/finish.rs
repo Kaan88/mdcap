@@ -49,7 +49,7 @@ impl Cut {
         }
     }
 
-    /// What the finished page's bar says of it.
+    /// What the plate of the finished page says of it.
     pub fn words(&self) -> &'static str {
         match self {
             Self::NotStored(_) => "The end is missing: disk full",

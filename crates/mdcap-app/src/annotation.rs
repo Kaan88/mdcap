@@ -1,7 +1,7 @@
 use mdcap_clip::{FormatId, Formats, Pixels};
 use mdcap_draw::{
-    icons,
-    toolbar::{Group, Item},
+    dock, icons,
+    toolbar::{Art, Item},
 };
 use mdcap_library::annotations::{
     self, Crop, Document, Geometry, MAX_POINTS, Object, Point, Redaction,
@@ -19,6 +19,13 @@ pub(crate) fn shift_held() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
     // SAFETY: Queries the keyboard state for the current UI message queue.
     unsafe { GetKeyState(i32::from(VK_SHIFT.0)) < 0 }
+}
+
+/// Whether Space is held: a press then moves the picture.
+pub(crate) fn space_held() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SPACE};
+    // SAFETY: Queries the keyboard state for the current UI message queue.
+    unsafe { GetKeyState(i32::from(VK_SPACE.0)) < 0 }
 }
 
 pub(crate) fn picture_formats(
@@ -41,15 +48,29 @@ pub(crate) fn advertised() -> std::io::Result<Vec<std::path::PathBuf>> {
 }
 
 pub(crate) fn copy_file(path: &std::path::Path) -> Result<(), String> {
-    mdcap_capture::publish_clipboard(&file_formats(path)?).map_err(|e| e.to_string())
+    copy_files(&[path])
+}
+
+pub(crate) fn copy_files(paths: &[&std::path::Path]) -> Result<(), String> {
+    mdcap_capture::publish_clipboard(&files_formats(paths)?).map_err(|e| e.to_string())
 }
 
 pub(crate) fn file_formats(path: &std::path::Path) -> Result<Vec<(FormatId, Vec<u8>)>, String> {
-    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    let path = path
-        .to_str()
-        .ok_or("The file path cannot be represented as text")?;
-    Formats::files(&[path]).map_err(|e| format!("Invalid clipboard file path: {e:?}"))
+    files_formats(&[path])
+}
+
+fn files_formats(paths: &[&std::path::Path]) -> Result<Vec<(FormatId, Vec<u8>)>, String> {
+    let texts = paths
+        .iter()
+        .map(|path| {
+            let path = mdcap_capture::plain_path(path).map_err(|e| e.to_string())?;
+            path.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "The file path cannot be represented as text".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    Formats::files(&texts).map_err(|e| format!("Invalid clipboard file path: {e:?}"))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -259,7 +280,7 @@ fn nearest(table: &[f32], value: f32) -> usize {
 }
 
 /// The picture's visible part in document points: its low and high corners.
-type Frame = (Point, Point);
+pub(crate) type Frame = (Point, Point);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -312,15 +333,18 @@ impl Command {
     }
 }
 
-const COLOUR_NAMES: [&str; 6] = ["Red", "Yellow", "Green", "Blue", "White", "Black"];
-const COLOURS: [[u8; 3]; 6] = [
-    [229, 57, 53],
-    [255, 225, 40],
-    [0, 164, 83],
-    [47, 110, 235],
-    [255; 3],
-    [25; 3],
+/// The colours of the options row. The first is what the tools start with.
+const COLOURS: [([u8; 3], &str); 6] = [
+    ([0xE5, 0x48, 0x4D], "Red"),
+    ([0xF2, 0xA3, 0x1B], "Amber"),
+    ([0x2E, 0x9E, 0x5B], "Green"),
+    ([0x2F, 0x7B, 0xF6], "Blue"),
+    (BLACK, "Black"),
+    ([255; 3], "White"),
 ];
+const BLACK: [u8; 3] = [0x15, 0x17, 0x1A];
+/// What the highlighter starts with, in amber's place in its row.
+const YELLOW: [u8; 3] = [255, 225, 40];
 const WIDTHS: [f32; 6] = [2., 4., 8., 14., 24., 38.];
 const SIZES: [f32; 6] = [14., 18., 24., 32., 48., 72.];
 const BLOCKS: [f32; 4] = [8., 12., 16., 24.];
@@ -332,8 +356,38 @@ const ZOOMS: [f32; 3] = [2., 3., 4.];
 enum Gesture {
     Draw(usize),
     Move(usize, Point),
+    /// An object, the corner that stays and the one that is dragged, as they were.
     Resize(usize, Point, Point),
+    /// One end of a line, a step's pointer or a callout's tail.
+    End(usize, End),
     Crop(Point, Point),
+}
+
+/// A point of an object that is dragged by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    From,
+    To,
+}
+
+/// A place of the selected object to drag it by.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Handle {
+    at: Point,
+    /// The corner across, for one that sizes the object; none for an end.
+    across: Option<Point>,
+    end: End,
+}
+
+/// What an item of the editor's dock is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DockKey {
+    Do(Command),
+    /// The "More tools" cell and the options' "…" cell.
+    MoreTools,
+    MoreOptions,
+    /// "+": a colour that is not in the row.
+    Custom,
 }
 
 pub(crate) struct Session {
@@ -366,30 +420,30 @@ struct Style {
 impl Session {
     pub(crate) fn new(document: Document) -> Self {
         let mut styles = [Style {
-            colour: COLOURS[0],
+            colour: COLOURS[0].0,
             width: 1,
             font: 2,
         }; TOOLS.len()];
         styles[Tool::Highlighter as usize] = Style {
-            colour: COLOURS[1],
+            colour: YELLOW,
             width: 4,
             font: 2,
         };
         // Redaction starts solid, the only kind that is certain; it and the spotlight start
         // dark, and the measure starts thin.
         styles[Tool::Redact as usize] = Style {
-            colour: COLOURS[5],
+            colour: BLACK,
             width: 0,
             font: 1,
         };
         styles[Tool::Spotlight as usize] = Style {
-            colour: COLOURS[5],
+            colour: BLACK,
             width: 0,
             font: 1,
         };
         styles[Tool::Magnifier as usize].width = 0;
         styles[Tool::Measure as usize] = Style {
-            colour: COLOURS[0],
+            colour: COLOURS[0].0,
             width: 0,
             font: 0,
         };
@@ -455,6 +509,11 @@ impl Session {
 
     pub(crate) fn active(&self) -> bool {
         self.gesture.is_some()
+    }
+
+    /// Whether an edit made since the picture was opened can be taken back.
+    pub(crate) fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
     }
 
     pub(crate) fn command(&mut self, cmd: Command) {
@@ -576,7 +635,7 @@ impl Session {
         self.document
             .objects
             .extend(boxes.iter().map(|&(from, to)| Object {
-                colour: COLOURS[5],
+                colour: BLACK,
                 shape: Geometry::Redact {
                     from,
                     to,
@@ -586,6 +645,18 @@ impl Session {
             }));
         self.record(old);
         !boxes.is_empty() && self.document.objects.len() == count
+    }
+
+    /// Takes objects away again, in one undo step. Answers whether there was one of them.
+    pub(crate) fn take_away(&mut self, objects: &[Object]) -> bool {
+        self.rest();
+        let old = self.document.clone();
+        self.document
+            .objects
+            .retain(|object| !objects.contains(object));
+        let gone = old.objects.len() != self.document.objects.len();
+        self.record(old);
+        gone
     }
 
     fn record(&mut self, previous: Document) {
@@ -617,6 +688,17 @@ impl Session {
         }
     }
 
+    /// Esc with nothing being drawn: lets go of the selected object, else of the tool. False
+    /// when there was neither, so Esc goes on to the window.
+    pub(crate) fn step_back(&mut self) -> bool {
+        if self.selected.take().is_some() {
+            return true;
+        }
+        let held = self.tool != Tool::Select;
+        self.select_tool(Tool::Select);
+        held
+    }
+
     pub(crate) fn handle(&self) -> Option<(Point, Point)> {
         if let Some(Gesture::Crop(a, b)) = self.gesture {
             return Some(sorted(a, b));
@@ -624,6 +706,115 @@ impl Session {
         self.selected
             .and_then(|i| self.document.objects.get(i))
             .map(|o| o.shape.bounds())
+    }
+
+    /// The selected object's handles: both ends of a line, the corners of a frame. A tool that
+    /// draws many small strokes or marks beside each other shows none, because the next one
+    /// often starts at the last one's corner.
+    fn grips(&self) -> Vec<Handle> {
+        let quiet = matches!(
+            self.tool,
+            Tool::Pen | Tool::Highlighter | Tool::Text | Tool::Callout | Tool::Step
+        );
+        let object = self.selected.and_then(|i| self.document.objects.get(i));
+        let Some(object) = object.filter(|_| !quiet) else {
+            return Vec::new();
+        };
+        let end = |at, end| Handle {
+            at,
+            across: None,
+            end,
+        };
+        let corners = |a: Point, b: Point| {
+            let (low, high) = sorted(a, b);
+            [
+                (low, high),
+                ([high[0], low[1]], [low[0], high[1]]),
+                (high, low),
+                ([low[0], high[1]], [high[0], low[1]]),
+            ]
+            .map(|(at, across)| Handle {
+                at,
+                across: Some(across),
+                end: End::To,
+            })
+        };
+        match &object.shape {
+            &Geometry::Arrow { from, to, .. }
+            | &Geometry::Line { from, to, .. }
+            | &Geometry::Measure { from, to, .. } => vec![end(from, End::From), end(to, End::To)],
+            Geometry::Step { pointer, .. } => pointer.iter().map(|at| end(*at, End::To)).collect(),
+            &Geometry::Callout { from, to, tip, .. } => {
+                let mut all = corners(from, to).to_vec();
+                all.push(end(tip, End::To));
+                all
+            }
+            // Text has one size, which its last corner sets.
+            shape @ Geometry::Text { .. } => {
+                let (low, high) = shape.bounds();
+                vec![corners(low, high)[2]]
+            }
+            &Geometry::Magnifier { from, to, .. } => corners(from, to).to_vec(),
+            shape => {
+                let (low, high) = shape.bounds();
+                corners(low, high).to_vec()
+            }
+        }
+    }
+
+    /// Where the selected object's handles are drawn.
+    pub(crate) fn handles(&self) -> Vec<Point> {
+        self.grips().iter().map(|handle| handle.at).collect()
+    }
+
+    /// The frame drawn round a selected object whose own shape does not show where its corners
+    /// are, and round a crop that is being drawn.
+    pub(crate) fn outline(&self) -> Option<Frame> {
+        if let Some(Gesture::Crop(a, b)) = self.gesture {
+            return Some(sorted(a, b));
+        }
+        let shape = &self.document.objects.get(self.selected?)?.shape;
+        let (low, high) = shape.bounds();
+        match shape {
+            // The bounds are of the points: the ink reaches half its width further.
+            Geometry::Pen { width, .. } | Geometry::Highlighter { width, .. } => {
+                let r = width / 2.;
+                Some(([low[0] - r, low[1] - r], [high[0] + r, high[1] + r]))
+            }
+            // The bounds have room for the widest letters; most text fills about 0.6 of it.
+            Geometry::Text { .. } => Some((low, [low[0] + (high[0] - low[0]) * 0.6, high[1]])),
+            Geometry::Step { .. } | Geometry::Ellipse { .. } => Some((low, high)),
+            _ => None,
+        }
+    }
+
+    /// The colour the options show: the selected object's, or the next one's.
+    pub(crate) fn shown_colour(&self) -> [u8; 3] {
+        self.selected
+            .and_then(|i| self.document.objects.get(i))
+            .map_or(self.colour, |object| object.colour)
+    }
+
+    /// Whether an object is selected.
+    pub(crate) fn has_selection(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    /// Selects the object at a point, for its menu. Whether there is one.
+    pub(crate) fn select_at(&mut self, point: Point, tolerance: f32) -> bool {
+        self.cancel();
+        self.selected = self.hit(point, tolerance);
+        self.selected.is_some()
+    }
+
+    fn handle_at(&self, point: Point, tolerance: f32) -> Option<(usize, Handle)> {
+        let i = self.selected?;
+        let far = |handle: &Handle| (handle.at[0] - point[0]).hypot(handle.at[1] - point[1]);
+        let near = self
+            .grips()
+            .into_iter()
+            .min_by(|a, b| far(a).total_cmp(&far(b)))?;
+        (far(&near) <= tolerance).then_some((i, near))
     }
 
     fn hit(&self, point: Point, tolerance: f32) -> Option<usize> {
@@ -676,24 +867,24 @@ impl Session {
 
     pub(crate) fn press(&mut self, point: Point, tolerance: f32) {
         self.cancel();
+        if let Some((i, handle)) = self.handle_at(point, tolerance) {
+            self.start = Some(self.document.clone());
+            self.gesture = Some(match handle.across {
+                Some(corner) => Gesture::Resize(i, corner, handle.at),
+                None => Gesture::End(i, handle.end),
+            });
+            return;
+        }
         let style = self.styles[self.tool as usize];
         let width = WIDTHS[style.width];
         let from = point;
         let to = point;
         let shape = match self.tool {
             Tool::Select => {
-                if let Some(i) = self.selected
-                    && let Some((a, b)) = self.handle()
-                    && (point[0] - b[0]).hypot(point[1] - b[1]) <= tolerance
-                {
+                self.selected = self.hit(point, tolerance);
+                if let Some(i) = self.selected {
                     self.start = Some(self.document.clone());
-                    self.gesture = Some(Gesture::Resize(i, a, b));
-                } else {
-                    self.selected = self.hit(point, tolerance);
-                    if let Some(i) = self.selected {
-                        self.start = Some(self.document.clone());
-                        self.gesture = Some(Gesture::Move(i, point));
-                    }
+                    self.gesture = Some(Gesture::Move(i, point));
                 }
                 return;
             }
@@ -805,19 +996,20 @@ impl Session {
                 self.replace_loupe(&mut shape);
                 self.document.objects[i].shape = shape;
             }
-            Some(Gesture::Resize(i, low, high)) => {
+            Some(Gesture::Resize(i, fixed, held)) => {
                 let mut shape = self.start.as_ref().unwrap().objects[i].shape.clone();
                 if let Geometry::Text { size, .. } = &mut shape {
-                    *size =
-                        (*size * (point[1] - low[1]) / (high[1] - low[1]).max(1.)).clamp(1., 512.);
+                    let was = (held[1] - fixed[1]).max(1.);
+                    *size = (*size * (point[1] - fixed[1]) / was).clamp(1., 512.);
                 } else {
                     shape.transform(|mut p| {
                         for axis in 0..2 {
-                            let span = high[axis] - low[axis];
+                            let span = held[axis] - fixed[axis];
                             p[axis] = if span.abs() < 0.01 {
-                                p[axis] + point[axis] - high[axis]
+                                p[axis] + point[axis] - held[axis]
                             } else {
-                                low[axis] + (p[axis] - low[axis]) * (point[axis] - low[axis]) / span
+                                fixed[axis]
+                                    + (p[axis] - fixed[axis]) * (point[axis] - fixed[axis]) / span
                             };
                         }
                         p
@@ -826,6 +1018,23 @@ impl Session {
                 self.replace_loupe(&mut shape);
                 self.document.objects[i].shape = shape;
             }
+            Some(Gesture::End(i, end)) => match (&mut self.document.objects[i].shape, end) {
+                (
+                    Geometry::Arrow { from: p, .. }
+                    | Geometry::Line { from: p, .. }
+                    | Geometry::Measure { from: p, .. },
+                    End::From,
+                )
+                | (
+                    Geometry::Arrow { to: p, .. }
+                    | Geometry::Line { to: p, .. }
+                    | Geometry::Measure { to: p, .. }
+                    | Geometry::Callout { tip: p, .. },
+                    End::To,
+                ) => *p = point,
+                (Geometry::Step { pointer, .. }, End::To) => *pointer = Some(point),
+                _ => {}
+            },
             Some(Gesture::Crop(a, _)) => self.gesture = Some(Gesture::Crop(a, point)),
             None => {}
         }
@@ -846,14 +1055,18 @@ impl Session {
                 });
             }
         }
-        // A click with a frame tool draws nothing rather than an invisible object: a frame
-        // needs both sides, a measure some length.
+        // A click draws nothing rather than an invisible object: a frame needs both sides,
+        // the others some length.
         let empty = |shape: &Geometry| {
             let (w, h, frame) = match *shape {
                 Geometry::Redact { from, to, .. }
                 | Geometry::Spotlight { from, to, .. }
                 | Geometry::Magnifier { from, to, .. } => (to[0] - from[0], to[1] - from[1], true),
-                Geometry::Measure { from, to, .. } => (to[0] - from[0], to[1] - from[1], false),
+                Geometry::Measure { from, to, .. }
+                | Geometry::Arrow { from, to, .. }
+                | Geometry::Line { from, to, .. }
+                | Geometry::Rectangle { from, to, .. }
+                | Geometry::Ellipse { from, to, .. } => (to[0] - from[0], to[1] - from[1], false),
                 _ => return false,
             };
             let (w, h) = (w.abs() < 2., h.abs() < 2.);
@@ -920,87 +1133,17 @@ impl Session {
         self.command(Command::Pick(slot, (value + 1) % count));
     }
 
-    /// The tips of the chosen option values, as the toolbar shows them: "Width 4", "Solid".
+    /// The tips of the chosen option values, as the dock shows them: "Width 4", "Solid".
     #[cfg(test)]
     fn command_labels(&self) -> Vec<String> {
         self.option_groups()
             .into_iter()
-            .flat_map(|group| group.items)
+            .flatten()
             .filter(|item| item.on)
             .map(|item| item.tip)
             .collect()
     }
 
-    /// The tool groups of the toolbar: picking, drawing and the M4 marks, then Undo and Redo.
-    /// The overlay has no Crop (its selection is the crop) and no colour pick.
-    pub(crate) fn tool_groups(&self, editor: bool) -> Vec<Group<Command>> {
-        let item = |tool: Tool| {
-            let (icon, tip) = tool.face();
-            // In the overlay a plain `x` types a size, so Redact is Shift+X there.
-            let tip = if tool == Tool::Redact && !editor {
-                "Redact · Shift+X"
-            } else {
-                tip
-            };
-            Item::icon(Command::Tool(tool), icon, tip).on(self.tool == tool && !self.reading)
-        };
-        let mut first = vec![item(Tool::Select)];
-        if editor {
-            first.extend([item(Tool::Crop), item(Tool::Eyedropper)]);
-        }
-        first.push(
-            Item::icon(Command::Recognise, icons::RECOGNISE, "Select text · Ctrl+T")
-                .on(self.reading),
-        );
-        vec![
-            Group::new(first),
-            Group::new(
-                [
-                    Tool::Arrow,
-                    Tool::Line,
-                    Tool::Rectangle,
-                    Tool::Ellipse,
-                    Tool::Pen,
-                    Tool::Highlighter,
-                    Tool::Text,
-                ]
-                .map(item)
-                .into(),
-            ),
-            Group::new(
-                [
-                    Tool::Step,
-                    Tool::Callout,
-                    Tool::Redact,
-                    Tool::Spotlight,
-                    Tool::Magnifier,
-                    Tool::Measure,
-                ]
-                .map(item)
-                .into_iter()
-                .chain([Item::icon(
-                    Command::Pointer,
-                    icons::POINTER,
-                    "Show or hide the pointer · P",
-                )
-                .on(self.pointer_shown())])
-                .collect(),
-            ),
-            Group::new(vec![
-                Item::icon(Command::Undo, glyph::UNDO, "Undo · Ctrl+Z")
-                    .enabled(!self.undo.is_empty()),
-                Item::icon(Command::Redo, glyph::REDO, "Redo · Ctrl+Y")
-                    .enabled(!self.redo.is_empty()),
-            ])
-            // A narrow row gives up the marking and then the drawing tools first: they have
-            // keys, and an undo with no button is easy to miss.
-            .kept(),
-        ]
-    }
-
-    /// The colours and the options of the tool in use, or of the selected object: only those
-    /// the tool uses, each value a direct pick. Crop, the colour pick and Select with nothing
-    /// selected have none.
     /// The tool whose options the options row shows, or none when it shows none: the selected
     /// object's kind under Select.
     fn shown_tool(&self) -> Option<Tool> {
@@ -1023,23 +1166,17 @@ impl Session {
         tool.face().1.split(" · ").next().unwrap_or_default()
     }
 
-    pub(crate) fn option_groups(&self) -> Vec<Group<Command>> {
+    /// The colours and the options of the tool in use, or of the selected object: only those
+    /// the tool uses, each value a direct pick and a caption before each option. Crop, the colour
+    /// pick and Select with nothing selected have none.
+    pub(crate) fn option_groups(&self) -> Vec<Vec<Item<Command>>> {
         let tool = self.options_tool();
         let Some(shown) = self.shown_tool() else {
             return Vec::new();
         };
         let style = self.tool_style(tool);
-        let colour = self
-            .selected
-            .and_then(|i| self.document.objects.get(i))
-            .map_or(self.colour, |object| object.colour);
-        let mut groups = vec![Group::new(
-            COLOURS
-                .iter()
-                .zip(COLOUR_NAMES)
-                .map(|(&c, name)| Item::swatch(Command::Colour(c), c, name).on(c == colour))
-                .collect(),
-        )];
+        let colour = self.shown_colour();
+        let mut groups = vec![swatches(shown, colour)];
         let pick = |slot, i, item: Item<Command>| item.on(slot_value(style, slot) == i);
         let weights = |slot| {
             let mut items = vec![Item::caption("Width")];
@@ -1054,7 +1191,7 @@ impl Session {
                     ),
                 )
             }));
-            Group::joined(items)
+            items
         };
         let texts = |slot, caption: &str, values: &[(String, String)]| {
             let mut items = vec![Item::caption(caption)];
@@ -1065,7 +1202,7 @@ impl Session {
                     Item::text(Command::Pick(slot, i), label.clone(), tip.clone()),
                 )
             }));
-            Group::joined(items)
+            items
         };
         let numbers = |table: &[f32], name: &str, unit: &str| -> Vec<(String, String)> {
             table
@@ -1112,40 +1249,163 @@ impl Session {
         groups
     }
 
-    /// Duplicate, Back, Front and Delete, usable while an object is selected. The overlay has
-    /// no keys for Back and Front (`[` and `]` are not on every layout's unshifted keys, and its
-    /// hotkeys go by key, not by character), so their tips name none there.
-    pub(crate) fn selection_group(&self, editor: bool) -> Group<Command> {
-        let on = self.selected.is_some();
-        let (back, front) = if editor {
-            ("Send backward · [", "Bring forward · ]")
-        } else {
-            ("Send backward", "Bring forward")
+    /// The editor's dock: every tool, and with `options` the options of the tool in use or the
+    /// selected object. `open` is the cell whose menu or flyout is open.
+    pub(crate) fn dock(&self, options: bool, open: Option<DockKey>) -> dock::Spec<DockKey> {
+        let tool = |tool: Tool| {
+            let (icon, tip) = tool.face();
+            Item::icon(DockKey::Do(Command::Tool(tool)), icon, tip).on(self.tool == tool)
         };
-        Group::new(vec![
+        let history = [
+            Item::icon(Command::Undo, glyph::UNDO, "Undo · Ctrl+Z").enabled(self.can_undo()),
+            Item::icon(Command::Redo, glyph::REDO, "Redo · Ctrl+Y").enabled(!self.redo.is_empty()),
+        ];
+        dock::Spec {
+            tools: vec![
+                [Tool::Select, Tool::Crop].map(tool).into(),
+                [
+                    Tool::Arrow,
+                    Tool::Rectangle,
+                    Tool::Ellipse,
+                    Tool::Pen,
+                    Tool::Highlighter,
+                    Tool::Text,
+                ]
+                .map(tool)
+                .into(),
+                [
+                    Tool::Step,
+                    Tool::Callout,
+                    Tool::Redact,
+                    Tool::Spotlight,
+                    Tool::Magnifier,
+                ]
+                .map(tool)
+                .into(),
+            ],
+            more: dock::More {
+                key: DockKey::MoreTools,
+                items: [Tool::Line, Tool::Measure, Tool::Eyedropper]
+                    .map(tool)
+                    .into(),
+                open: open == Some(DockKey::MoreTools),
+            },
+            history: docked(history),
+            options: options.then(|| self.dock_options(open)).flatten(),
+            deliver: None,
+        }
+    }
+
+    /// The dock on the overlay, before what it adds of its own: no Crop, whose place the
+    /// selection has, and no colour pick.
+    pub(crate) fn overlay_dock(&self, open: Option<DockKey>) -> dock::Spec<DockKey> {
+        let mut spec = self.dock(true, open);
+        let elsewhere = |item: &Item<DockKey>| {
+            !matches!(
+                item.key,
+                Some(DockKey::Do(Command::Tool(Tool::Crop | Tool::Eyedropper)))
+            )
+        };
+        for group in spec.tools.iter_mut().chain([&mut spec.more.items]) {
+            group.retain(elsewhere);
+        }
+        if self.reading {
+            for item in spec.tools.iter_mut().flatten() {
+                item.on = false;
+            }
+        }
+        spec
+    }
+
+    fn dock_options(&self, open: Option<DockKey>) -> Option<dock::Options<DockKey>> {
+        let shown = self.shown_tool()?;
+        let mut groups = self.option_groups().into_iter();
+        let colours = docked(groups.next()?);
+        let mut widths = Vec::new();
+        let mut choices = Vec::new();
+        for group in groups {
+            let mut items = group.into_iter();
+            let Some(Art::Caption(name)) = items.next().map(|item| item.art) else {
+                continue;
+            };
+            let items = docked(items);
+            if name == "Width" {
+                widths = four(items, shown);
+            } else {
+                choices.push(dock::Choice { name, items });
+            }
+        }
+        Some(dock::Options {
+            name: self.options_caption().into(),
+            colours,
+            custom: Some(Item::icon(DockKey::Custom, glyph::PLUS, "Another colour")),
+            widths,
+            choices,
+            arrange: if self.has_selection() {
+                docked(self.selection_items())
+            } else {
+                Vec::new()
+            },
+            rest: DockKey::MoreOptions,
+            open: open == Some(DockKey::MoreOptions),
+        })
+    }
+
+    /// Duplicate, Back, Front and Delete, usable while an object is selected.
+    fn selection_items(&self) -> [Item<Command>; 4] {
+        let on = self.selected.is_some();
+        [
             Item::icon(Command::Duplicate, icons::DUPLICATE, "Duplicate · Ctrl+D").enabled(on),
-            Item::icon(Command::Backward, icons::BACKWARD, back).enabled(on),
-            Item::icon(Command::Forward, icons::FORWARD, front).enabled(on),
+            Item::icon(Command::Backward, icons::BACKWARD, "Send backward · [").enabled(on),
+            Item::icon(Command::Forward, icons::FORWARD, "Bring forward · ]").enabled(on),
             Item::icon(Command::Delete, glyph::DELETE, "Delete · Del").enabled(on),
-        ])
+        ]
     }
+}
 
-    /// Pin to the screen, with the key it has where it is shown.
-    pub(crate) fn pin_group(tip: &str) -> Group<Command> {
-        Group::new(vec![Item::icon(Command::Pin, glyph::PIN, tip)])
+/// The colours a tool offers, `colour` chosen. One that is not among them stands last.
+fn swatches(tool: Tool, colour: [u8; 3]) -> Vec<Item<Command>> {
+    let mut row = COLOURS;
+    if tool == Tool::Highlighter {
+        row[1] = (YELLOW, "Yellow");
     }
+    let own = !row.iter().any(|(c, _)| *c == colour);
+    row.into_iter()
+        .chain(own.then_some((colour, "This colour")))
+        .map(|(c, name)| Item::swatch(Command::Colour(c), c, name).on(c == colour))
+        .collect()
+}
 
-    /// Copy as a file and drag the file out.
-    pub(crate) fn file_group() -> Group<Command> {
-        Group::new(vec![
-            Item::icon(
-                Command::File,
-                icons::COPY_FILE,
-                "Copy as a file · Ctrl+Shift+C",
-            ),
-            Item::icon(Command::Drag, icons::DRAG, "Drag the file into another app"),
-        ])
+/// Items that ask for a command as the dock's.
+fn docked(items: impl IntoIterator<Item = Item<Command>>) -> Vec<Item<DockKey>> {
+    let items = items.into_iter();
+    items
+        .map(|item| Item {
+            key: item.key.map(DockKey::Do),
+            art: item.art,
+            tip: item.tip,
+            on: item.on,
+            enabled: item.enabled,
+        })
+        .collect()
+}
+
+/// The four widths the dock shows of all there are: the thin ones, or the broad ones for the
+/// highlighter, moved along as far as shows the chosen one. They are drawn as four strokes
+/// that tell apart, whatever they measure.
+fn four(mut items: Vec<Item<DockKey>>, tool: Tool) -> Vec<Item<DockKey>> {
+    const SHOWN: usize = 4;
+    let last = items.len().saturating_sub(SHOWN);
+    let mut from = if tool == Tool::Highlighter { last } else { 0 };
+    if let Some(on) = items.iter().position(|item| item.on) {
+        from = from.clamp((on + 1).saturating_sub(SHOWN), on.min(last));
     }
+    items.drain(..from);
+    items.truncate(SHOWN);
+    for (item, w) in items.iter_mut().zip([2., 4., 6., 9.]) {
+        item.art = Art::Weight(w);
+    }
+    items
 }
 
 /// Which of a tool's two options a pick sets.
@@ -1325,6 +1585,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stepping_back_lets_go_of_the_object_then_of_the_tool_and_changes_no_edit() {
+        let mut edit = Session::new(Document::default());
+        assert!(!edit.step_back());
+        edit.command(Command::Tool(Tool::Rectangle));
+        edit.press([4., 4.], 6.);
+        edit.moved([30., 22.], false);
+        edit.release();
+        let drawn = edit.document.clone();
+        assert!(edit.handle().is_some());
+        assert!(edit.step_back());
+        assert!(edit.handle().is_none() && edit.tool == Tool::Rectangle);
+        assert!(edit.step_back());
+        assert!(edit.tool == Tool::Select);
+        assert!(!edit.step_back());
+        assert_eq!(edit.document, drawn);
+    }
+
+    #[test]
     fn editing_an_object_and_cropping_are_independent_undo_steps() {
         let mut edit = Session::new(Document::default());
         edit.command(Command::Tool(Tool::Rectangle));
@@ -1425,7 +1703,7 @@ mod tests {
 
         // Redaction starts solid and dark; a click alone draws nothing.
         edit.command(Command::Tool(Tool::Redact));
-        assert_eq!(edit.colour, COLOURS[5]);
+        assert_eq!(edit.colour, BLACK);
         edit.press([10., 10.], 6.);
         edit.release();
         assert!(edit.document.objects.is_empty());
@@ -1669,6 +1947,74 @@ mod tests {
         edit.moved([80., 10.], false);
         edit.release();
         assert_eq!(edit.document.objects.len(), 1);
+    }
+
+    #[test]
+    fn a_click_with_a_tool_that_is_dragged_draws_nothing_and_is_no_step_to_undo() {
+        for tool in [
+            Tool::Arrow,
+            Tool::Line,
+            Tool::Rectangle,
+            Tool::Ellipse,
+            Tool::Redact,
+            Tool::Spotlight,
+            Tool::Magnifier,
+            Tool::Measure,
+        ] {
+            let mut edit = Session::new(Document::default());
+            edit.command(Command::Tool(tool));
+            edit.press([10., 10.], 6.);
+            edit.moved([10., 11.], false);
+            edit.release();
+            assert!(edit.document.objects.is_empty(), "{tool:?}");
+            assert!(edit.undo.is_empty() && !edit.has_selection(), "{tool:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_has_a_handle_at_each_end_and_a_frame_at_each_corner() {
+        let mut edit = Session::new(Document::default());
+        edit.command(Command::Tool(Tool::Arrow));
+        edit.press([10., 40.], 6.);
+        edit.moved([80., 20.], false);
+        edit.release();
+        assert_eq!(edit.handles().len(), 2);
+        // The start is pulled away; the head stays.
+        edit.press([10., 40.], 6.);
+        edit.moved([15., 60.], false);
+        edit.release();
+        assert_eq!(edit.document.objects.len(), 1);
+        assert!(matches!(
+            edit.document.objects[0].shape,
+            Geometry::Arrow {
+                from: [15., 60.],
+                to: [80., 20.],
+                ..
+            }
+        ));
+        edit.command(Command::Tool(Tool::Rectangle));
+        edit.press([100., 100.], 6.);
+        edit.moved([160., 150.], false);
+        edit.release();
+        assert_eq!(edit.handles().len(), 4);
+        // Its top left corner is pulled in; the bottom right one stays.
+        edit.press([100., 100.], 6.);
+        edit.moved([120., 110.], false);
+        edit.release();
+        let bounds = edit.document.objects[1].shape.bounds();
+        assert_eq!(bounds, ([120., 110.], [160., 150.]));
+    }
+
+    #[test]
+    fn the_frame_of_a_stroke_goes_round_its_ink() {
+        let mut edit = Session::new(Document::default());
+        edit.command(Command::Tool(Tool::Highlighter));
+        edit.press([20., 30.], 6.);
+        edit.moved([80., 30.], false);
+        edit.release();
+        let (low, high) = edit.outline().unwrap();
+        assert!(high[1] - low[1] > 4., "{low:?} {high:?}");
+        assert!(low[0] < 20. && high[0] > 80.);
     }
 
     #[test]

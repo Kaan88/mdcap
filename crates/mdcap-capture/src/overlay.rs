@@ -42,29 +42,93 @@ pub fn work_area(display: Rect) -> Rect {
 
 /// Offers an existing file to the shell's drag loop. Call on a dedicated thread.
 pub fn drag_file(path: &std::path::Path) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::{
-        System::{
-            Com::{IBindCtx, IDataObject},
-            Ole::{DROPEFFECT_COPY, IDropSource, OleInitialize, OleUninitialize},
-        },
-        UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName, SHDoDragDrop},
+    drag_files(&[path])
+}
+
+/// Offers existing files to the shell's drag loop, all in one drag. Call on a dedicated thread.
+pub fn drag_files(paths: &[&std::path::Path]) -> Result<()> {
+    use windows::Win32::System::Ole::{
+        DROPEFFECT_COPY, IDropSource, OleInitialize, OleUninitialize,
     };
-    let path =
-        std::path::absolute(path).map_err(|error| Error::new(E_INVALIDARG, error.to_string()))?;
-    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    use windows::Win32::UI::Shell::SHDoDragDrop;
     // SAFETY: The shell objects and apartment belong to this dedicated worker.
     unsafe {
         OleInitialize(None)?;
-        let result = (|| {
-            let item: IShellItem =
-                SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None::<&IBindCtx>)?;
-            let data: IDataObject = item.BindToHandler(None::<&IBindCtx>, &BHID_DataObject)?;
-            SHDoDragDrop(None, &data, None::<&IDropSource>, DROPEFFECT_COPY)?;
-            Ok(())
-        })();
+        let result = file_data(paths).and_then(|data| {
+            SHDoDragDrop(None, &data, None::<&IDropSource>, DROPEFFECT_COPY).map(|_| ())
+        });
         OleUninitialize();
         result
+    }
+}
+
+/// The absolute path as the shell and other programs take it: `\\?\C:\x`, which a canonical
+/// library path is, becomes `C:\x`, and `\\?\UNC\server\share` becomes `\\server\share`.
+pub fn plain_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::path::{Component, Prefix};
+    let path = std::path::absolute(path)?;
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Ok(path);
+    };
+    let start = match prefix.kind() {
+        Prefix::VerbatimDisk(letter) => format!(r"{}:\", char::from(letter)),
+        Prefix::VerbatimUNC(server, share) => format!(
+            r"\\{}\{}\",
+            server.to_string_lossy(),
+            share.to_string_lossy()
+        ),
+        _ => return Ok(path),
+    };
+    let mut plain = std::path::PathBuf::from(start);
+    plain.extend(parts.filter(|part| !matches!(part, Component::RootDir)));
+    Ok(plain)
+}
+
+/// The shell's own data object for these files, as Explorer makes one for a selection.
+fn file_data(paths: &[&std::path::Path]) -> Result<windows::Win32::System::Com::IDataObject> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::{
+        System::Com::{CoTaskMemFree, IBindCtx},
+        UI::Shell::{
+            BHID_DataObject, Common::ITEMIDLIST, IShellItem, SHCreateItemFromParsingName,
+            SHCreateShellItemArrayFromIDLists, SHGetIDListFromObject,
+        },
+    };
+    struct Lists(Vec<*const ITEMIDLIST>);
+    impl Drop for Lists {
+        fn drop(&mut self) {
+            for list in &self.0 {
+                // SAFETY: each list came from the shell, which leaves it to the caller to free.
+                unsafe { CoTaskMemFree(Some(list.cast())) };
+            }
+        }
+    }
+    let mut items = Vec::with_capacity(paths.len());
+    for path in paths {
+        let path = plain_path(path).map_err(|error| Error::new(E_INVALIDARG, error.to_string()))?;
+        let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: the terminated name outlives the call, in the caller's apartment.
+        items.push(unsafe {
+            SHCreateItemFromParsingName::<_, _, IShellItem>(
+                PCWSTR(name.as_ptr()),
+                None::<&IBindCtx>,
+            )?
+        });
+    }
+    if let [item] = items.as_slice() {
+        // SAFETY: the item is alive and belongs to this apartment.
+        return unsafe { item.BindToHandler(None::<&IBindCtx>, &BHID_DataObject) };
+    }
+    let mut lists = Lists(Vec::with_capacity(items.len()));
+    for item in &items {
+        // SAFETY: as above; the list is freed by `Lists`.
+        lists.0.push(unsafe { SHGetIDListFromObject(item)? });
+    }
+    // SAFETY: the lists live until the array has copied them.
+    unsafe {
+        SHCreateShellItemArrayFromIDLists(&lists.0)?
+            .BindToHandler(None::<&IBindCtx>, &BHID_DataObject)
     }
 }
 
@@ -194,6 +258,67 @@ pub struct Tile<'a> {
     pub rect: Rect,
     /// Four bytes per pixel, top-down, with premultiplied alpha.
     pub bgra: &'a [u8],
+    /// Names these pixels: a window that shows them already is left alone. 0 names nothing.
+    pub serial: u64,
+}
+
+/// How much of black the dimming plane has, of 255: 45 %.
+pub const SHADE_ALPHA: u8 = 115;
+
+/// The pointer's shape over the overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PointerShape {
+    /// The system's thin cross, until the overlay's own lines are there.
+    #[default]
+    Cross,
+    /// None: a crosshair is drawn in its place.
+    Hidden,
+    Arrow,
+    Move,
+    /// Along an edge or a corner that is dragged.
+    Vertical,
+    Horizontal,
+    /// From the upper left to the lower right, and the other way.
+    Falling,
+    Rising,
+    Text,
+}
+
+thread_local! {
+    static CURSOR: Cell<PointerShape> = const { Cell::new(PointerShape::Cross) };
+}
+
+/// Shows a cursor over the overlay's windows from now on. USER asks again at each move.
+pub fn set_pointer_shape(cursor: PointerShape) {
+    if CURSOR.replace(cursor) != cursor {
+        // SAFETY: Only sets this thread's cursor, which shows while the pointer is over its
+        // windows.
+        unsafe { show_cursor(cursor) };
+    }
+}
+
+unsafe fn show_cursor(cursor: PointerShape) {
+    let name = match cursor {
+        PointerShape::Cross => IDC_CROSS,
+        PointerShape::Arrow => IDC_ARROW,
+        PointerShape::Move => IDC_SIZEALL,
+        PointerShape::Vertical => IDC_SIZENS,
+        PointerShape::Horizontal => IDC_SIZEWE,
+        PointerShape::Falling => IDC_SIZENWSE,
+        PointerShape::Rising => IDC_SIZENESW,
+        PointerShape::Text => IDC_IBEAM,
+        PointerShape::Hidden => {
+            // SAFETY: No handle hides the cursor over this thread's windows.
+            unsafe { SetCursor(None) };
+            return;
+        }
+    };
+    // SAFETY: The system's own cursors are shared and never freed.
+    unsafe {
+        if let Ok(handle) = LoadCursorW(None, name) {
+            SetCursor(Some(handle));
+        }
+    }
 }
 
 pub(crate) struct Hwnd(pub(crate) HWND);
@@ -448,6 +573,19 @@ impl Notice {
         unsafe { present(self.0.0, tile, opacity) }
     }
 
+    /// Lets presses through to what lies under the window, or takes them.
+    pub fn let_through(&self, through: bool) {
+        // SAFETY: The HWND is live and belongs to this thread; only its hit testing changes.
+        unsafe {
+            let style = GetWindowLongPtrW(self.0.0, GWL_EXSTYLE);
+            let bit = WS_EX_TRANSPARENT.0 as isize;
+            let next = if through { style | bit } else { style & !bit };
+            if next != style {
+                SetWindowLongPtrW(self.0.0, GWL_EXSTYLE, next);
+            }
+        }
+    }
+
     /// Tracks a press on the thumbnail until release or the start of the shell's drag.
     pub fn capture_pointer(&self, pressed: bool) {
         // SAFETY: This belongs to the interface thread. Capture never activates the window.
@@ -507,6 +645,7 @@ impl Witness {
                 &Tile {
                     rect: self.rect,
                     bgra: &self.pixels,
+                    serial: 0,
                 },
                 255,
             )
@@ -596,6 +735,8 @@ pub struct Suspended {
 struct Keys {
     ids: Vec<i32>,
     warnings: Vec<String>,
+    /// Esc was not free, and is asked for again.
+    escape_later: bool,
 }
 impl Drop for Keys {
     fn drop(&mut self) {
@@ -604,8 +745,65 @@ impl Drop for Keys {
             for id in &self.ids {
                 let _ = UnregisterHotKey(None, *id);
             }
+            if self.escape_later {
+                late_escape_ends();
+                let _ = UnregisterHotKey(None, escape_id());
+            }
         }
     }
+}
+
+/// How long and how often Esc is asked for again when it was not free. The child that had it may
+/// be on its way out: the resident ends a notice and sends the next capture in one go.
+const ESCAPE_TRIES: u32 = 40;
+const ESCAPE_AGAIN_MS: u32 = 50;
+
+thread_local! {
+    /// The timer that asks for Esc again, and how often it still does.
+    static LATE_ESCAPE: Cell<Option<(usize, u32)>> = const { Cell::new(None) };
+}
+
+fn escape_id() -> i32 {
+    BINDINGS
+        .iter()
+        .position(|(_, _, key)| *key == Key::Escape)
+        .expect("Esc is bound") as i32
+}
+
+/// Asks for Esc again in a moment. [`next_event`] does it, so nothing waits for it.
+unsafe fn escape_later() {
+    // SAFETY: A timer without a window belongs to the calling thread, as the hotkeys do.
+    unsafe {
+        late_escape_ends();
+        let timer = SetTimer(None, 0, ESCAPE_AGAIN_MS, None);
+        if timer != 0 {
+            LATE_ESCAPE.set(Some((timer, ESCAPE_TRIES)));
+        }
+    }
+}
+
+unsafe fn late_escape_ends() {
+    if let Some((timer, _)) = LATE_ESCAPE.take() {
+        // SAFETY: The timer is this thread's own.
+        let _ = unsafe { KillTimer(None, timer) };
+    }
+}
+
+/// One more try, when `timer` is the one for it. False is that the timer is somebody else's.
+unsafe fn escape_again(timer: usize) -> bool {
+    let Some((ours, left)) = LATE_ESCAPE.get().filter(|(ours, _)| *ours == timer) else {
+        return false;
+    };
+    // SAFETY: The thread owns its hotkey queue. Keys removes the registration.
+    unsafe {
+        let taken = RegisterHotKey(None, escape_id(), MOD_NOREPEAT, u32::from(VK_ESCAPE.0)).is_ok();
+        if taken || left <= 1 {
+            late_escape_ends();
+        } else {
+            LATE_ESCAPE.set(Some((ours, left - 1)));
+        }
+    }
+    true
 }
 
 struct Wheel(HHOOK);
@@ -668,6 +866,8 @@ pub struct Overlay<'a> {
     /// The annotation layer's bitmap, kept between frames.
     preview: Option<Canvas>,
     pub(crate) controls: Vec<Hwnd>,
+    /// What each of them shows: the tile's serial, its place and the opacity.
+    showing: Vec<Option<(u64, Rect, u8)>>,
     early: EarlyKeys,
     keys: Option<Keys>,
     wheel_enabled: bool,
@@ -714,6 +914,7 @@ impl<'a> Overlay<'a> {
             };
             lap(0);
             CLOSE_REQUESTED.set(false);
+            CURSOR.set(PointerShape::Cross);
             let mut surfaces = Vec::new();
             for &rect in displays {
                 let pair = hidden
@@ -758,7 +959,7 @@ impl<'a> Overlay<'a> {
                     None => make(SHADE, rect, WS_EX_LAYERED | WS_EX_TRANSPARENT)?,
                 };
                 lap(3);
-                SetLayeredWindowAttributes(shade.0, COLORREF(0), 82, LWA_ALPHA)?;
+                SetLayeredWindowAttributes(shade.0, COLORREF(0), SHADE_ALPHA, LWA_ALPHA)?;
                 lap(4);
                 surfaces.push(Surface {
                     rect,
@@ -794,6 +995,7 @@ impl<'a> Overlay<'a> {
                 preview: None,
                 surfaces,
                 controls: Vec::new(),
+                showing: Vec::new(),
                 early,
                 keys: None,
                 wheel_enabled: false,
@@ -861,7 +1063,14 @@ impl<'a> Overlay<'a> {
         };
         match bytes {
             // SAFETY: The bitmap is validated and borrowed synchronously.
-            Some(bgra) => unsafe { with_bitmap(&Tile { rect: r, bgra }, |dc| show(dc, r)) },
+            Some(bgra) => unsafe {
+                let tile = Tile {
+                    rect: r,
+                    bgra,
+                    serial: 0,
+                };
+                with_bitmap(&tile, |dc| show(dc, r))
+            },
             // The upload submits the update. Do not wait for a refresh in the hook owner's pump.
             None => show(self._capture.dc, self._capture.rect),
         }
@@ -1093,7 +1302,9 @@ impl<'a> Overlay<'a> {
                 self.controls
                     .push(make(TILE, rect, WS_EX_LAYERED | WS_EX_TRANSPARENT)?);
             }
+            self.showing.resize(self.controls.len(), None);
             if let Some(layer) = preview {
+                self.showing[0] = Some((0, layer.rect, alpha));
                 let fresh = self
                     .preview
                     .as_ref()
@@ -1118,11 +1329,21 @@ impl<'a> Overlay<'a> {
             } else {
                 self.preview = None;
             }
-            for (image, control) in images.iter().zip(&self.controls[layers..]) {
+            let windows = self.controls.iter().zip(&mut self.showing);
+            let mut windows = windows.skip(layers);
+            for (image, (control, showing)) in images.iter().zip(windows.by_ref()) {
+                let wanted = Some((image.serial, image.rect, alpha));
+                if image.serial != 0 && *showing == wanted {
+                    continue;
+                }
+                *showing = None;
                 present(control.0, image, alpha)?;
+                *showing = wanted;
             }
-            for unused in &self.controls[images.len() + layers..] {
-                let _ = ShowWindow(unused.0, SW_HIDE);
+            for (unused, showing) in windows {
+                if showing.take().is_some() {
+                    let _ = ShowWindow(unused.0, SW_HIDE);
+                }
             }
         }
         Ok(())
@@ -1143,6 +1364,9 @@ impl<'a> Overlay<'a> {
                 let _ = ShowWindow(hwnd.0, SW_HIDE);
             }
         }
+        // None of them shows anything now, so the next frame presents each one again.
+        self.showing.fill(None);
+        self.preview = None;
         self.early.0 = None;
         self.keys = None;
         self.wheel = None;
@@ -1252,6 +1476,7 @@ pub fn next_event(timeout: Option<u32>) -> Result<Event> {
                 .map_or(Event::Wake, |b| Event::Key(b.2)),
             WM_QUIT | WM_DISPLAYCHANGE => Event::Close,
             WM_CLOSE | WAKE => Event::Wake,
+            WM_TIMER if message.hwnd.is_invalid() && escape_again(message.wParam.0) => Event::Wake,
             _ => {
                 DispatchMessageW(&message);
                 Event::Wake
@@ -1265,6 +1490,7 @@ unsafe fn classes() -> Result<()> {
     unsafe {
         let module = GetModuleHandleW(None)?.into();
         let cross = LoadCursorW(None, IDC_CROSS)?;
+        let arrow = LoadCursorW(None, IDC_ARROW)?;
         for (name, cursor, brush) in [
             (IMAGE, cross, HBRUSH::default()),
             (
@@ -1272,7 +1498,7 @@ unsafe fn classes() -> Result<()> {
                 HCURSOR::default(),
                 HBRUSH(GetStockObject(BLACK_BRUSH).0),
             ),
-            (TILE, HCURSOR::default(), HBRUSH::default()),
+            (TILE, arrow, HBRUSH::default()),
         ] {
             let class = WNDCLASSW {
                 lpfnWndProc: Some(window_proc),
@@ -1329,9 +1555,25 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             LRESULT(0)
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => LRESULT(0),
+        // Only the windows over the whole display say what the pointer looks like; a thumbnail
+        // keeps the arrow of its class.
+        WM_SETCURSOR if l.0 as u32 & 0xffff == HTCLIENT && covers(hwnd) => {
+            // SAFETY: Sets a shared system cursor on the owning thread.
+            unsafe { show_cursor(CURSOR.get()) };
+            LRESULT(1)
+        }
         // SAFETY: USER supplied these arguments on the owning thread.
         _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
     }
+}
+
+/// Whether a window is of the class that covers a display.
+fn covers(hwnd: HWND) -> bool {
+    let mut name = [0u16; 64];
+    // SAFETY: The buffer's length goes with it.
+    let len = unsafe { GetClassNameW(hwnd, &mut name) };
+    // SAFETY: The class's name is a constant with an end.
+    len > 0 && name[..len as usize] == *unsafe { IMAGE.as_wide() }
 }
 
 unsafe fn shade_region(
@@ -1673,6 +1915,7 @@ unsafe fn register_where(wanted: impl Fn(Key) -> bool) -> Keys {
     let mut result = Keys {
         ids: Vec::new(),
         warnings: Vec::new(),
+        escape_later: false,
     };
     for (i, &(vk, mods, key)) in BINDINGS.iter().enumerate() {
         if !wanted(key) {
@@ -1697,6 +1940,11 @@ unsafe fn register_where(wanted: impl Fn(Key) -> bool) -> Keys {
                 result.warnings.push(format!(
                     "Overlay key {key:?} (virtual key {vk}) is unavailable: {error}"
                 ));
+                if key == Key::Escape {
+                    result.escape_later = true;
+                    // SAFETY: The hotkey queue is this thread's.
+                    unsafe { escape_later() };
+                }
             }
         }
     }
@@ -1706,6 +1954,85 @@ unsafe fn register_where(wanted: impl Fn(Key) -> bool) -> Keys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_canonical_path_is_given_to_the_shell_without_its_prefix() {
+        let plain = |text: &str| plain_path(std::path::Path::new(text)).unwrap();
+        for (canonical, wanted) in [
+            (r"\\?\C:\library\a b.png", r"C:\library\a b.png"),
+            (r"\\?\UNC\server\share\a.png", r"\\server\share\a.png"),
+            (r"C:\library\a.png", r"C:\library\a.png"),
+            (r"\\server\share\a.png", r"\\server\share\a.png"),
+        ] {
+            assert_eq!(plain(canonical).as_os_str(), wanted);
+        }
+    }
+
+    #[test]
+    fn several_files_are_one_data_object_that_names_each() {
+        use windows::Win32::System::{
+            Com::{
+                COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, DVASPECT_CONTENT,
+                FORMATETC, TYMED_HGLOBAL,
+            },
+            Ole::{CF_HDROP, ReleaseStgMedium},
+        };
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+        let dir = std::env::temp_dir().join(format!("mdcap-drag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let paths = ["one.png", "two.png", "three.mp4"].map(|name| dir.join(name));
+        for path in &paths {
+            std::fs::write(path, b"x").unwrap();
+        }
+        for count in [1, 3] {
+            let some: Vec<&std::path::Path> = paths[..count].iter().map(|p| p.as_path()).collect();
+            // SAFETY: the apartment, the object and its medium are this test's own, and the
+            // medium is released once, after the last look at it.
+            let named = unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
+                let named = {
+                    let data = match file_data(&some) {
+                        Ok(data) => data,
+                        // Wine has no data object for shell items; Windows has.
+                        Err(error) if error.code() == windows::Win32::Foundation::E_NOTIMPL => {
+                            eprintln!("skipped: {error}");
+                            return;
+                        }
+                        Err(error) => panic!("{count} files: {error}"),
+                    };
+                    let format = FORMATETC {
+                        cfFormat: CF_HDROP.0,
+                        ptd: std::ptr::null_mut(),
+                        dwAspect: DVASPECT_CONTENT.0,
+                        lindex: -1,
+                        tymed: TYMED_HGLOBAL.0 as u32,
+                    };
+                    let mut medium = data.GetData(&format).unwrap();
+                    let drop = HDROP(medium.u.hGlobal.0);
+                    let mut named = Vec::new();
+                    for index in 0..DragQueryFileW(drop, u32::MAX, None) {
+                        let mut name = [0u16; 512];
+                        let len = DragQueryFileW(drop, index, Some(&mut name)) as usize;
+                        named.push(String::from_utf16_lossy(&name[..len]));
+                    }
+                    ReleaseStgMedium(&mut medium);
+                    named
+                };
+                CoUninitialize();
+                named
+            };
+            let wanted: Vec<_> = some
+                .iter()
+                .map(|p| plain_path(p).unwrap().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(named.len(), count);
+            for (named, wanted) in named.iter().zip(&wanted) {
+                assert!(named.eq_ignore_ascii_case(wanted), "{named} {wanted}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_recording_picker_keys_are_bound_to_the_labels_it_matches() {
@@ -1757,6 +2084,37 @@ mod tests {
         assert_eq!((held[0].0, held[0].1), (VK_ESCAPE.0, 0));
         let key = EscapeKey::register();
         assert!(key.0.ids.len() == 1 || key.warning().is_some());
+    }
+
+    #[test]
+    fn an_escape_that_another_child_still_holds_is_taken_when_it_lets_go() {
+        // The other child is a thread here: a hotkey belongs to its thread.
+        let (held, holds) = std::sync::mpsc::channel();
+        let (let_go, lets_go) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            let key = EscapeKey::register();
+            let _ = held.send(key.warning().is_none());
+            let _ = lets_go.recv();
+        });
+        if !holds.recv().unwrap() {
+            // Another test or program has the key.
+            let _ = let_go.send(());
+            other.join().unwrap();
+            return;
+        }
+        let key = EscapeKey::register();
+        assert!(key.warning().is_some() && LATE_ESCAPE.get().is_some());
+        let_go.send(()).unwrap();
+        other.join().unwrap();
+        let start = std::time::Instant::now();
+        while LATE_ESCAPE.get().is_some() && start.elapsed().as_secs() < 5 {
+            next_event(Some(20)).unwrap();
+        }
+        assert!(LATE_ESCAPE.get().is_none());
+        // The late registration goes with the guard.
+        drop(key);
+        // SAFETY: Nothing has the id on this thread any more.
+        assert!(unsafe { UnregisterHotKey(None, escape_id()) }.is_err());
     }
 
     #[test]

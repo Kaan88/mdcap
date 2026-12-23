@@ -242,7 +242,8 @@ impl Default for Settings {
             exclude_pins: true,
             restore_pins: false,
             library_cleanup: false,
-            retention: Limits::new(90, 20_000_000_000, 1, DAY_MS),
+            // No limit stands until the user chooses one, so a choice of one never brings another.
+            retention: Limits::new(0, 0, 1, DAY_MS),
             theme: Theme::System,
             backdrop: Backdrop::Acrylic,
             start_with_windows: false,
@@ -309,7 +310,8 @@ mod tests {
             After::Quiet
         );
         assert_eq!(settings.recording, RecordingSettings::default());
-        assert_eq!(settings.retention.max_age_days, 90);
+        assert_eq!(settings.retention.max_age_days, 0);
+        assert_eq!(settings.retention.max_bytes, 0);
         assert_eq!(settings.retention.unused_age_days, 1);
     }
 }

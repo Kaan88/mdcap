@@ -1,4 +1,5 @@
 use super::*;
+use mdcap_proto::exit;
 
 fn shot(qpc: u64) -> Shot {
     Shot {
@@ -171,7 +172,8 @@ fn done_ends_the_capture_starts_the_next_child_at_once_and_the_old_one_lingers()
     let out = done(&mut m, Outcome::Copied, 150);
     assert_eq!(starts(&out), vec![2]);
     assert_eq!(m.captures(), 1);
-    assert_eq!(m.lingering(), &[(1, 150)]);
+    let until = Some(150 + LINGER_MS);
+    assert_eq!(m.lingering(), &[Lingering { child: 1, until }]);
     assert_eq!(m.current(), Some(2));
     // The lingering child's exit is only logged.
     let out = m.step(Event::Exited(1, 0), 200);
@@ -375,11 +377,106 @@ fn a_capture_that_exits_before_done_is_a_failure() {
 fn a_reported_failure_with_the_failed_exit_code_is_replaced_without_counting() {
     let mut m = busy_machine();
     let c = cur(&m);
-    m.step(Event::Failed(c, String::from("clipboard busy")), 150);
+    let out = m.step(Event::Failed(c, String::from("clipboard busy")), 150);
+    assert_eq!(starts(&out), vec![c + 1]);
     let out = m.step(Event::Exited(c, exit::FAILED as u32), 160);
     assert_eq!(m.failures(), 0);
-    assert_eq!(starts(&out).len(), 1);
+    assert!(starts(&out).is_empty());
     assert_eq!(m.last_failure(), Some("clipboard busy"));
+    assert_eq!(m.captures(), 0);
+}
+
+/// A machine whose first capture failed and whose child holds the notice of it.
+fn noticing_machine() -> Standby {
+    let mut m = busy_machine();
+    visible(&mut m, 130);
+    m.step(Event::Failed(1, String::from("the disk is full")), 150);
+    m.step(Event::Staying(1, Stay::Notice), 200);
+    m
+}
+
+#[test]
+fn a_notice_that_waits_to_be_read_never_costs_a_key() {
+    let mut m = noticing_machine();
+    assert!(!m.capture_pending() && m.only_a_notice(1));
+    ready(&mut m, 220);
+    // It may be read for as long as it takes, and no timer runs for it.
+    assert_eq!(m.deadline(), None);
+    assert!(m.step(Event::Tick, 10_000_000).is_empty());
+    // The next key takes its picture and replaces the notice.
+    let out = m.step(Event::Hotkey(shot(2)), 10_000_001);
+    assert_eq!(kills(&out), vec![1]);
+    assert_eq!(sends(&out), vec![shot(2)]);
+    assert!(m.lingering().is_empty());
+}
+
+#[test]
+fn a_key_pressed_before_the_next_child_is_ready_replaces_the_notice_too() {
+    let mut m = noticing_machine();
+    m.step(Event::Hotkey(shot(2)), 210);
+    assert!(m.only_a_notice(1));
+    let out = ready(&mut m, 220);
+    assert_eq!(kills(&out), vec![1]);
+    assert_eq!(sends(&out), vec![shot(2)]);
+}
+
+#[test]
+fn a_notice_that_comes_to_rest_during_the_next_capture_goes() {
+    let mut m = busy_machine();
+    m.step(Event::Failed(1, String::from("the disk is full")), 150);
+    ready(&mut m, 160);
+    // The child still finishes its work when the key is pressed again.
+    assert!(kills(&m.step(Event::Hotkey(shot(2)), 170)).is_empty());
+    assert_eq!(
+        kills(&m.step(Event::Staying(1, Stay::Notice), 180)),
+        vec![1]
+    );
+    assert_eq!(m.word(), "busy");
+}
+
+#[test]
+fn a_quit_ends_a_notice_and_no_other_child() {
+    let mut m = noticing_machine();
+    ready(&mut m, 220);
+    m.step(Event::Hotkey(shot(2)), 230);
+    done(&mut m, Outcome::Copied, 240);
+    ready(&mut m, 245);
+    m.step(Event::Staying(2, Stay::InUse), 250);
+    let before = m.clone();
+    assert!(m.step(Event::EndNotices, 260).is_empty());
+    assert_eq!(m, before);
+    m.step(Event::Staying(2, Stay::Notice), 270);
+    assert_eq!(kills(&m.step(Event::EndNotices, 280)), vec![2]);
+    assert!(m.lingering().is_empty());
+}
+
+#[test]
+fn a_child_in_use_outlives_the_linger_time_for_as_long_as_it_says_so() {
+    let mut m = busy_machine();
+    visible(&mut m, 130);
+    done(&mut m, Outcome::Copied, 150);
+    ready(&mut m, 170);
+    for now in [9_000, 29_000, 49_000, 69_000] {
+        m.step(Event::Staying(1, Stay::InUse), now);
+        assert!(m.step(Event::Tick, now + 20_000).is_empty());
+        assert_eq!(m.deadline(), Some(now + IN_USE_MS));
+    }
+    // Another capture leaves it alone: something of the user's is still to be done.
+    assert!(kills(&m.step(Event::Hotkey(shot(2)), 90_000)).is_empty());
+    visible(&mut m, 90_030);
+    // One that hangs falls silent, and is ended.
+    assert_eq!(kills(&m.step(Event::Tick, 69_000 + IN_USE_MS)), vec![1]);
+}
+
+#[test]
+fn a_child_can_only_stay_once_its_capture_is_over() {
+    for stay in [Stay::InUse, Stay::Notice] {
+        let mut m = busy_machine();
+        let before = m.clone();
+        let out = m.step(Event::Staying(1, stay), 120);
+        assert!(matches!(out.as_slice(), [Action::Log(_)]));
+        assert_eq!(m, before);
+    }
 }
 
 #[test]
@@ -607,9 +704,14 @@ fn random_runs_against_a_simulated_edge_keep_every_rule() {
                 );
             }
             // While quitting, the job object ends lingering children, not a tick.
-            for &(_, done) in m.lingering().iter().filter(|_| m.word() != "quitting") {
+            for until in m
+                .lingering()
+                .iter()
+                .filter(|_| m.word() != "quitting")
+                .filter_map(|l| l.until)
+            {
                 assert!(
-                    now < done + LINGER_MS + 3_000,
+                    now < until + 3_000,
                     "seed {seed}: a child lingered too long"
                 );
             }
@@ -620,7 +722,7 @@ fn random_runs_against_a_simulated_edge_keep_every_rule() {
             now += rng.next() % 3_000;
             let ids: Vec<ChildId> = alive.keys().copied().collect();
             let pick = ids.get((rng.next() as usize) % ids.len().max(1)).copied();
-            let event = match (rng.next() % 11, pick) {
+            let event = match (rng.next() % 12, pick) {
                 (0, _) => {
                     hotkeys += 1;
                     Event::Hotkey(shot(hotkeys))
@@ -647,6 +749,9 @@ fn random_runs_against_a_simulated_edge_keep_every_rule() {
                     Event::Exited(c, (rng.next() % 3) as u32)
                 }
                 (5, Some(c)) => Event::Failed(c, String::from("f")),
+                (11, Some(c)) if rng.next().is_multiple_of(2) => Event::Staying(c, Stay::InUse),
+                (11, Some(c)) => Event::Staying(c, Stay::Notice),
+                (9, _) if rng.next().is_multiple_of(8) => Event::EndNotices,
                 (6, _) if rng.next().is_multiple_of(50) => Event::Quit,
                 _ => Event::Tick,
             };

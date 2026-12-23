@@ -222,19 +222,6 @@ impl Loaded {
         Cleanup::On(self.settings.retention.at_least_a_day())
     }
 
-    /// The limits a question about turning cleanup on may name: what this reading of the file
-    /// holds, with the default for a limit it leaves out. The error says why there are none: a
-    /// limit is damaged, so what the page shows for it (an earlier value, or the default) is
-    /// not what the file says.
-    pub fn cleanup_limits(&self) -> Result<Limits, String> {
-        CLEANUP_LIMITS
-            .iter()
-            .chain(&["retention_min_age_ms"])
-            .find(|limit| !self.trusted(limit))
-            .and_then(|limit| self.undecided_reason(limit))
-            .map_or(Ok(self.settings.retention.at_least_a_day()), Err)
-    }
-
     /// The folder-copy settings, only when nothing about them is in doubt: the mode is
     /// decided, the folder and the template read, and a folder the file does not state is
     /// the system's default only when the file holds no unknown name (which might be the
@@ -400,7 +387,31 @@ impl Snapshot {
             })
     }
 
+    /// The limits that a save which turns the cleanup on writes beside those it changes: each
+    /// one the file leaves out. "No limit" is what a reader holds for a missing record too, so
+    /// nothing else would put it in the file, and a decision without a record for each limit
+    /// is in doubt. A damaged one is left as it is: the decision stays in doubt until the user
+    /// has seen that limit.
+    fn unstated_limits(&self, settings: &Settings) -> Vec<&'static str> {
+        let loaded = &self.view.loaded;
+        CLEANUP_LIMITS
+            .into_iter()
+            .filter(|_| self.turns_cleanup_on(settings))
+            .filter(|limit| !loaded.stated.contains(limit) && !loaded.invalid.contains(limit))
+            .collect()
+    }
+
+    fn turns_cleanup_on(&self, settings: &Settings) -> bool {
+        settings.library_cleanup && !self.view.loaded.settings.library_cleanup
+    }
+
     fn apply(&mut self, settings: &Settings, explicit: &[&str]) -> io::Result<()> {
+        let with_limits: Vec<&str> = explicit
+            .iter()
+            .copied()
+            .chain(self.unstated_limits(settings))
+            .collect();
+        let explicit = &with_limits[..];
         let mut changes = encode_changes(&self.view.loaded.settings, settings, explicit);
         // A recording edit was validated against values the legacy picker file supplies.
         // They are written with it, so the file never states a combination only the legacy
@@ -668,7 +679,12 @@ impl Store {
             let mut settings = before.clone();
             edit(&mut settings)?;
             let now = Baseline::of(&snapshot.view.loaded);
-            for name in encode_changes(&before, &settings, explicit).into_keys() {
+            let mut seen = explicit.to_vec();
+            if snapshot.turns_cleanup_on(&settings) {
+                // The decision is one for all of the limits, so each has to be the one seen.
+                seen.extend(CLEANUP_LIMITS);
+            }
+            for name in encode_changes(&before, &settings, &seen).into_keys() {
                 if base.fields.get(name) != now.fields.get(name) {
                     return Err(EditError::Changed(name));
                 }
@@ -1980,44 +1996,6 @@ mod cleanup_tests {
         }
     }
 
-    /// Only limits the file holds, or leaves out, can be asked about; never a damaged one.
-    #[test]
-    fn a_damaged_limit_leaves_nothing_to_ask_about() {
-        let limits = |text: &str| {
-            decode(&Document::parse(text.as_bytes()))
-                .loaded
-                .cleanup_limits()
-        };
-        assert_eq!(
-            limits(&format!("version=1\n{LIMITS}retention_min_age_ms=1\n")),
-            Ok(Limits::new(3650, 0, 1, DAY_MS))
-        );
-        assert_eq!(
-            limits("version=1\ntheme=purple\n"),
-            Ok(Settings::default().retention)
-        );
-        for (text, why) in [
-            ("version=1\nretention_days=ten\n", "retention_days"),
-            ("version=1\nretention_bytes=-1\n", "retention_bytes"),
-            (
-                "version=1\nretention_unused_days=\n",
-                "retention_unused_days",
-            ),
-            (
-                "version=1\nretention_min_age_ms=x\n",
-                "retention_min_age_ms",
-            ),
-            (
-                "version=1\nretention_days=1\nretention_days=2\n",
-                "relied on",
-            ),
-            ("version=9\nretention_days=1\n", "relied on"),
-        ] {
-            let reason = limits(text).unwrap_err();
-            assert!(reason.contains(why), "{text:?}: {reason}");
-        }
-    }
-
     #[test]
     fn any_doubt_about_the_file_suspends_a_decision_to_clean() {
         let head = "version=1\nlibrary_cleanup=true\n";
@@ -2383,7 +2361,11 @@ mod tests {
                 });
             }
         });
-        assert_eq!(store.load().unwrap().settings.retention.max_age_days, 250);
+        let first = Settings::default().retention.max_age_days;
+        assert_eq!(
+            store.load().unwrap().settings.retention.max_age_days,
+            first + 160
+        );
     }
     #[test]
     fn concurrent_process_worker() {
@@ -2412,7 +2394,11 @@ mod tests {
         for child in &mut children {
             assert!(child.wait().unwrap().success());
         }
-        assert_eq!(store.load().unwrap().settings.retention.max_age_days, 135);
+        let first = Settings::default().retention.max_age_days;
+        assert_eq!(
+            store.load().unwrap().settings.retention.max_age_days,
+            first + 45
+        );
     }
     #[test]
     fn directory_notification_signals_and_rearms() {
@@ -3020,6 +3006,91 @@ mod tests {
         let after = store.load().unwrap().settings;
         assert_eq!(after.theme, Theme::Dark);
         assert_eq!(after.backdrop, Backdrop::Acrylic);
+    }
+
+    /// The usual choice is one limit. The other one is then written as none, because a decision
+    /// that leaves one out is in doubt and cleans nothing.
+    #[test]
+    fn turning_the_cleanup_on_states_every_limit_also_the_ones_that_are_none() {
+        const DAY_MS: u64 = mdcap_model::retention::DAY_MS;
+        for limits in [
+            Limits::new(30, 0, 1, DAY_MS),
+            Limits::new(0, 5_000_000_000, 1, DAY_MS),
+            Limits::new(30, 5_000_000_000, 0, DAY_MS),
+            Settings::default().retention,
+        ] {
+            let on = |settings: &mut Settings| {
+                settings.library_cleanup = true;
+                settings.retention = limits;
+            };
+            for drafted in [false, true] {
+                let dir = Fixture::new();
+                let store = dir.store();
+                store
+                    .update(|settings| settings.theme = Theme::Dark)
+                    .unwrap();
+                if drafted {
+                    let base = store.load().unwrap().baseline();
+                    store
+                        .edit(&base, &[], |settings| {
+                            on(settings);
+                            Ok(())
+                        })
+                        .unwrap();
+                } else {
+                    store.update(on).unwrap();
+                }
+                assert_eq!(store.cleanup().unwrap(), Cleanup::On(limits));
+                let text = fs::read_to_string(store.path()).unwrap();
+                for limit in CLEANUP_LIMITS {
+                    assert_eq!(text.matches(&format!("{limit}=")).count(), 1, "{text}");
+                }
+            }
+        }
+    }
+
+    /// Only the choice itself settles a limit. A damaged one stays damaged, one that went
+    /// missing later is not filled in by a save of something else, and one that somebody wrote
+    /// since the draft is not agreed to unseen.
+    #[test]
+    fn a_limit_in_doubt_is_not_settled_by_the_way() {
+        let dir = Fixture::new();
+        let store = dir.store();
+        let write = |text: &str| fs::write(store.path(), text).unwrap();
+
+        write("version=1\nretention_bytes=lots\n");
+        store
+            .update(|settings| {
+                settings.library_cleanup = true;
+                settings.retention.max_age_days = 30;
+            })
+            .unwrap();
+        assert!(matches!(store.cleanup().unwrap(), Cleanup::Doubt(_)));
+        let text = fs::read_to_string(store.path()).unwrap();
+        assert!(text.contains("retention_bytes=lots"), "{text}");
+
+        write("version=1\nlibrary_cleanup=true\nretention_days=30\nretention_unused_days=1\n");
+        store
+            .update(|settings| settings.theme = Theme::Dark)
+            .unwrap();
+        store
+            .update(|settings| settings.retention.max_age_days = 60)
+            .unwrap();
+        let Cleanup::Doubt(why) = store.cleanup().unwrap() else {
+            panic!("the missing limit was filled in");
+        };
+        assert!(why.contains("retention_bytes"), "{why}");
+
+        write("version=1\n");
+        let base = store.load().unwrap().baseline();
+        write("version=1\nretention_bytes=1\n");
+        let refused = store.edit(&base, &["library_cleanup"], |settings| {
+            settings.library_cleanup = true;
+            settings.retention.max_age_days = 30;
+            Ok(())
+        });
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(!store.load().unwrap().settings.library_cleanup);
     }
 
     #[test]

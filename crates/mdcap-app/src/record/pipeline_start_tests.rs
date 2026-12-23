@@ -423,13 +423,14 @@ fn take(name: &str, codec: RecordingCodec, works: bool, first_after: Duration) {
     let before_gate = audio::qpc(clock);
     pipeline.start().unwrap();
     let after_gate = audio::qpc(clock);
-    // Long enough for the checks below, however late a busy runner gets to the pictures.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while audio::qpc(clock) - after_gate < 15_000_000 || delivered.lock().unwrap().len() < 10 {
-        assert!(
-            Instant::now() < deadline,
-            "the source handed out no pictures"
-        );
+    // A runner that is short of time delivers its pictures late: the take goes on until there are
+    // enough to compare, but not for ever.
+    loop {
+        let taken = audio::qpc(clock) - after_gate;
+        let enough = delivered.lock().unwrap().len() >= 10;
+        if taken >= 100_000_000 || taken >= 15_000_000 && enough {
+            break;
+        }
         assert!(pipeline.step(&mut notify).unwrap());
     }
     pipeline.stop(&mut notify).unwrap();

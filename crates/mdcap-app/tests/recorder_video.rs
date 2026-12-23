@@ -846,10 +846,7 @@ fn live_controls_are_excluded_and_do_not_activate() {
             Graphics::Gdi::*,
             System::LibraryLoader::GetModuleHandleW,
             UI::{
-                HiDpi::{
-                    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
-                    SetThreadDpiAwarenessContext,
-                },
+                HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
                 WindowsAndMessaging::*,
             },
         },
@@ -884,18 +881,27 @@ fn live_controls_are_excluded_and_do_not_activate() {
             r
         }
     }
-    unsafe fn click(hwnd: HWND, button: usize) {
+    const STOP: &str = "stop";
+    const DISCARD: &str = "discard";
+    const PAUSE: &str = "pause";
+    const KEEP: &str = "keep";
+    const THROW: &str = "throw";
+    /// Where the bar says a control is, as presented, once it offers it.
+    unsafe fn point(hwnd: HWND, control: &str) -> (usize, usize) {
+        let name = windows::core::HSTRING::from(format!("mdcap.control.{control}"));
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let value = unsafe { GetPropW(hwnd, &name) }.0 as usize;
+            if value > 0 {
+                return ((value - 1) & 0xffff, (value - 1) >> 16);
+            }
+            assert!(Instant::now() < deadline, "{control} is not offered");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    unsafe fn click(hwnd: HWND, control: &str) {
         unsafe {
-            let r = rect(hwnd);
-            let buttons = mdcap_draw::recording_control_buttons_px(
-                r.right - r.left,
-                r.bottom - r.top,
-                GetDpiForWindow(hwnd),
-            );
-            let slot = buttons[button];
-            assert!(slot.w > 0 && slot.h > 0, "button unavailable: {slot:?}");
-            let x = slot.x + slot.w / 2;
-            let y = slot.y + slot.h / 2;
+            let (x, y) = point(hwnd, control);
             let _ = SendMessageW(
                 hwnd,
                 WM_LBUTTONDOWN,
@@ -1062,7 +1068,7 @@ fn live_controls_are_excluded_and_do_not_activate() {
             ),
             LRESULT(MA_NOACTIVATE as isize)
         );
-        click(region_bar, 2);
+        click(region_bar, PAUSE);
         region_recorder.until(|s| s.phase == Phase::Paused);
         let deadline = Instant::now() + TIMEOUT;
         while !region_recorder
@@ -1081,29 +1087,38 @@ fn live_controls_are_excluded_and_do_not_activate() {
             region_recorder.request(Command::Snapshot).elapsed_100ns,
             paused.elapsed_100ns
         );
-        click(region_bar, 2);
+        click(region_bar, PAUSE);
         let resumed = region_recorder.until(|s| s.phase == Phase::Running);
         region_recorder.until(|s| s.elapsed_100ns > resumed.elapsed_100ns);
         // Allow the controls thread to present the resumed state before the next click.
         thread::sleep(Duration::from_millis(350));
         assert_eq!(GetForegroundWindow(), foreground);
-        click(region_bar, 1);
+        click(region_bar, DISCARD);
         let confirming = region_recorder.until(|s| s.discard_confirmation.is_some());
         assert_eq!(confirming.phase, Phase::Running);
-        click(region_bar, 0);
+        click(region_bar, THROW);
         let guarded = region_recorder.request(Command::Snapshot);
         assert_eq!(guarded.phase, Phase::Running);
         assert!(guarded.discard_confirmation.is_some());
         thread::sleep(Duration::from_millis(350));
-        click(region_bar, 1);
+        click(region_bar, KEEP);
         region_recorder.until(|s| s.discard_confirmation.is_none());
         thread::sleep(Duration::from_millis(350));
         assert_eq!(GetForegroundWindow(), foreground);
         region_recorder.disconnect();
         thread::sleep(Duration::from_millis(100));
-        click(region_bar, 0);
+        click(region_bar, STOP);
         region_recorder.disconnect_and_wait();
-        click(display_bar, 0);
+        // A whole display's bar rests by now; the pointer opens it.
+        let _ = SendMessageW(
+            display_bar,
+            WM_MOUSEMOVE,
+            Some(WPARAM(0)),
+            Some(LPARAM((10 << 16) | 10)),
+        );
+        point(display_bar, STOP);
+        thread::sleep(Duration::from_millis(350));
+        click(display_bar, STOP);
         display_recorder.until(|s| s.phase == Phase::Finished);
         assert_eq!(GetForegroundWindow(), foreground);
         let clip = find_file(&display_recorder.root, CLIP_FILE).unwrap();

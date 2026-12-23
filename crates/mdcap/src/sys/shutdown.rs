@@ -1,7 +1,7 @@
 //! Per-user process check used by Setup and Uninstall. Only the resident in this
 //! session can receive the request. Every mdcap process of this account must exit.
 //!
-//! Quitting closes the pins, and without "Restore pins at startup" they are gone for good. So
+//! Quitting closes the pins, and without "Bring pins back at start" they are gone for good. So
 //! nobody is asked to quit while something else of mdcap would keep Setup from going on, such
 //! as an open window: Setup hears that mdcap is busy, and everything stays as it is.
 

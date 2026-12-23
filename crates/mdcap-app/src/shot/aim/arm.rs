@@ -40,6 +40,63 @@ impl Aim<'_> {
         self.presets = presets;
     }
 
+    pub fn presets(&self) -> &[Preset] {
+        &self.presets
+    }
+
+    /// Arms the preset at a place of the list, from the mode bar's menu.
+    pub fn arm_preset(&mut self, place: usize) {
+        if let Some(preset) = self.presets.get(place).cloned() {
+            self.disarm();
+            self.arm(Tool::Preset {
+                preset,
+                digit: None,
+                still_at: None,
+            });
+        }
+    }
+
+    /// Puts away what the next press would use. The selection that was up comes back.
+    pub fn put_away(&mut self) {
+        self.disarm();
+    }
+
+    /// Whether the next press draws an outline.
+    pub fn drawing(&self) -> bool {
+        matches!(
+            &self.armed,
+            Some(Armed {
+                tool: Tool::Outline(_),
+                ..
+            })
+        )
+    }
+
+    /// The preset in hand, as its measure.
+    pub fn armed_size(&self) -> Option<String> {
+        match &self.armed.as_ref()?.tool {
+            Tool::Preset { preset, .. } => Some(crate::shot::chrome::measure(&preset.measure())),
+            Tool::Outline(_) => None,
+        }
+    }
+
+    /// What there is to say beside the pointer. A key that has nothing to do here says nothing.
+    pub fn said(&self) -> Option<String> {
+        let hint = self.hint.filter(|hint| {
+            matches!(
+                *hint,
+                "No previous region"
+                    | "Live capture unavailable"
+                    | "Confirm again when the live frame is frozen"
+                    | "The display was repainted. Confirm again"
+                    | "Sharing is blocked: the display could not be repainted"
+                    | "Colour copy failed"
+                    | "Colour copied"
+            )
+        });
+        self.caption().or_else(|| hint.map(Into::into))
+    }
+
     /// Arms the preset a key row names. When there is none, says so beside the pointer and
     /// leaves the ordinary aiming in place: the picture is already taken.
     pub fn arm_named(&mut self, name: &str) -> bool {
@@ -74,6 +131,7 @@ impl Aim<'_> {
         if self.showing_live() {
             self.note = Some("Freeze the picture with Tab before drawing an outline".into());
         } else {
+            self.scrolling = false;
             self.arm(Tool::Outline(Stroke::default()));
         }
     }
@@ -162,10 +220,8 @@ impl Aim<'_> {
                 .frame(self.pointer, self.display_at(self.pointer))
                 .is_none()
                 .then(|| format!("{} is larger than this display", preset.measure())),
-            Tool::Outline(_) => self
-                .down
-                .is_none()
-                .then(|| "Draw round what to capture".into()),
+            // The bar and the pointer say that a line is to be drawn.
+            Tool::Outline(_) => None,
         }
     }
 
@@ -580,7 +636,7 @@ mod tests {
         let displays = displays();
         let mut aim = aim(&displays, "");
         key(&mut aim, O);
-        assert_eq!(aim.caption().unwrap(), "Draw round what to capture");
+        assert_eq!(aim.caption(), None);
         assert_eq!(aim.stroke(), None);
         aim.event(Event::Down(Pt::new(100, 100), MODS));
         aim.event(Event::Move(Pt::new(300, 100), MODS, true));

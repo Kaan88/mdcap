@@ -256,8 +256,10 @@ native menu at the pointer, and the stage ends REVIEW with that one reason
 (click the icon by hand once). Menu items are found in the open popup by
 command id (`MN_GETHMENU`, `GetMenuItemRect`) and clicked at their centre.
 The recording controls publish the centre of each offered button as window
-properties (`mdcap.control.stop`, `.discard`, `.pause`), so the bar and the
-display pill are clicked without knowing their layout. Message box buttons
+properties (`mdcap.control.stop`, `.discard`, `.pause`, and `.keep` and
+`.throw` for the discard question), so the bar is clicked without knowing its
+layout. A whole display's bar rests as a pill and offers none of them; the
+harness moves the pointer onto it first, which opens it. Message box buttons
 are found by control id. Every wait is bounded and fails with the name of
 the step.
 
@@ -313,7 +315,7 @@ of the unattended run. Record them next to the stage results.
 - [x] **Two builds.** Run a resident with `--app` pointing at an
   `mdcap-app.exe` whose `MDCAP_BUILD_ID` differs. The tray shows "mdcap was
   updated; restart it" once, Record and the capture items stay enabled, and
-  the main window of the other build appears with the notice in its title.
+  the main window of the other build appears with the notice in an info bar.
 - [x] **Start refusals.** Recorder-busy refusal, missing media support and
   start refusal on low space, using controlled laptop setups; the named R26
   disk cases give the deterministic disk coverage.
@@ -652,8 +654,8 @@ on the machine.
 | `survival_probe_picker`, `survival_probe_recorder` | Child processes of the process survival assertion. The caller supplies their environment and synchronization. |
 | `launcher_probe_parent`, `launcher_probe_child` | Parent/child fixtures of the recorder isolation assertion. |
 | `window::live_minimize_helper` | Child of the cross-process minimize case. The assertion supplies its target HWND. |
-| `specimen` | Generates images for visual inspection. |
-| `measure_3440x1440_preview_playback`, `time_per_frame_at_3440x1440` | Timing benchmarks. |
+| `specimen_of_the_*` | Generate images for visual inspection. |
+| `measure_3440x1440_preview_playback`, `time_per_frame_at_3440x1440`, `paint_times` | Timing benchmarks. |
 | `ffmpeg_lag` | AAC priming diagnostic with a fixed Shutter Encoder path. |
 
 ### Hand-check after the machine run
@@ -692,8 +694,8 @@ outcome, or REVIEW with the observed behavior and capture ID. Use
 
 | Stage | What to verify on the laptop |
 | --- | --- |
-| `main-window-empty-library` | Open mdcap from the tray with an empty library. The recent strip and the empty message appear. Take a screenshot and use Open again. The screenshot appears in the same window. |
-| `main-window-populated-library` | Include an old unused screenshot, a committed exact PNG, an original-only screenshot with an offset selection and a recovered MP4. Verify newest-first order, thumbnails or appropriate placeholders, selection after scrolling, and the recording duration badge. Compare Copy and Save As PNG to the confirmed pixels, including transparent gaps, and compare the original file hash before and after viewing. An unused screenshot can be viewed and shows Copy and Save As disabled with the reason in the status line. A legacy original-only crop without a journaled desktop origin or confirmed corner geometry is view-only in the same way, and so is a capture next to a damaged journal line, while captures taken after the damage keep both outputs. In the disposable library, remove or damage an asset and verify the pane reports it while other items still open. |
+| `main-window-empty-library` | Open mdcap from the tray with an empty library. The Library says that nothing is captured yet and names the keys. Press New screenshot: the window minimizes before the screen freezes and is not in the picture. Cancel with `Esc`; the window comes back where it was, also when it was maximized, and what is typed meanwhile goes on to the other program. Do it again and take the screenshot; it appears in the same window. Ask for Region after 3 seconds and Record a region from the Capture menu: the window stays away until the capture or the recording is over. |
+| `main-window-populated-library` | Include an old unused screenshot, a committed exact PNG, an original-only screenshot with an offset selection and a recovered MP4. Verify newest-first order, thumbnails or appropriate placeholders, selection after scrolling, and the recording duration badge. Compare Copy and Save As PNG to the confirmed pixels, including transparent gaps, and compare the original file hash before and after viewing. An unused screenshot can be viewed and shows Copy and Save As disabled with the reason in an info bar. A legacy original-only crop without a journaled desktop origin or confirmed corner geometry is view-only in the same way, and so is a capture next to a damaged journal line, while captures taken after the damage keep both outputs. In the disposable library, remove or damage an asset and verify the pane reports it while other items still open. |
 | `main-window-repeated-open` | Open twice quickly, then select a different item, minimize, and choose Open again. Verify one main window for the library and instance, restored with its selection intact. Repeat with a direct open-by-ID and verify the requested item is selected in that window. |
 | `main-window-thumbnail-and-key-edit` | Click a quiet screenshot thumbnail after it appears. Verify the viewer opens the matching capture. Repeat using Ctrl+E after selecting a region and with a per-key Open editor action. Verify wheel zoom, drag pan, Fit and PNG output. |
 | `main-window-foreground-and-deferral` | With another app active, verify an ordinary capture keeps that app in front. Use tray Open and verify the window comes forward. Finish a recording or request Edit while a later capture is active, and verify the editor waits for capture to finish. Verify a recovered clip from the tray selects the same window once capture is idle. |
@@ -719,18 +721,37 @@ rows record REVIEW and send no synthetic input. Use
 | `main-window-annotation-copy-file-lifetime` | In the editor use Copy as file on an annotated capture. Verify the clipboard's file is in `<library>\handoff\` and the capture's folder gained no file. Close the editor, run `mdcap-app clean --library <dir>`, then paste into Explorer and into a chat client: the file arrives with the previewed pixels. Copy something else, set the handoff file's last-write time two hours back, run `clean` again and verify the file is gone; repeat with the file still on the clipboard and verify it stays. Put a foreign `notes.txt` in `handoff\` and verify `clean` reports it and leaves it. |
 | `main-window-annotation-drag-lifetime` | Drag from the quiet thumbnail and keep the button down for more than ten seconds before dropping on the fixture target: the file arrives, and the `shot` process and its foreground presence stay until the drop (Task Manager, and `mdcap-app clean` reports "deferred"). Start a drag and press Esc: the process ends promptly. Repeat the long hold from the overlay grip and from the editor's recent strip. |
 | `main-window-annotation-shown-picture` | On an HDR display (the laptop has none: run where one is), aim so that a rebuilt preview appears, move the pointer to another display and back so a second preview is requested, then confirm Copy without annotating. The loupe colour at three points of the selection equals the clipboard PNG's pixel at those points. Repeat with the scripted `repaint` injection, which makes a repaint fail: the log has `repaint skipped`, the display shows the key-time picture, and the clipboard PNG equals that picture, not the earlier preview. |
-| `main-window-annotation-conflict` | Open the same capture in two editor windows (two `--instance` names, one `--library`). Draw and let the first save. Draw in the second: it reports the conflict, keeps the drawing on screen, refuses Copy and switching captures, and offers "Discard my changes and reload" by button and `Ctrl+R`. Close once: the note says closing discards; close again: the window closes. Reopen and verify the first window's revision. |
+| `main-window-annotation-conflict` | Open the same capture in two editor windows (two `--instance` names, one `--library`). Draw and let the first save. Draw in the second: it reports the conflict, keeps the drawing on screen, refuses Copy and switching captures, and offers **Discard changes** by button and `Ctrl+R`. Close once: the note says closing discards; close again: the window closes. Reopen and verify the first window's revision. |
 | `main-window-annotation-interrupted-save` | In a disposable library, kill the editor process repeatedly while it saves pen strokes (a script that draws and kills at random delays). After each kill reopen the capture: it opens editable with either the last acknowledged revision or the one being saved, never an error, and `objects.pending` is gone after the open unless the save never committed. Run `mdcap-app clean` and verify the capture is not reported as held once it reopened cleanly; a capture whose save never committed is reported as "holds <id>: interrupted drawing save, objects.pending" and listed in `retention-status`. |
 | `main-window-annotation-pen-large-selection` | Select across two displays (or the largest single display) and draw long pen and highlighter strokes for thirty seconds. The stroke follows the pointer without visible lag, the process's private bytes stay flat (no growth per stroke beyond the document), and Copy afterwards matches the preview. |
 | `main-window-annotation-hotkey-during-handoff` | While the editor stages a Copy as file of a large capture in a loop (script), press the screenshot hotkey twenty times: every capture opens its overlay; none fails with a journal lock timeout in `log\shot-*.log`. Repeat while the editor saves pen strokes in a loop: the same holds, `log\annotation-save.log` has one line per save, and the row records the largest `lock_held_us`. |
 
+### New main window hand checks (2026-12-23)
+
+Not batch rows and not in the way of a merge: what the Windows runner cannot see. Tick a line
+when it works by hand, or report what was seen.
+
+- [ ] **Copy, save, drag.** From the Editor, the strip, one tile and three selected tiles: Copy
+  pastes into a chat and into Explorer, Save as writes where it was told, a drag drops the files.
+- [ ] **Delete and Undo.** Delete a capture that is open and three in the Library. Undo brings
+  them back where they were. After seven seconds their folders are gone; the copies in the
+  user's folder are not. Delete one and close the window at once: it is gone at the next start.
+- [ ] **A capture taken meanwhile.** With the Library open, take a screenshot: it is the first
+  tile a moment later, and the page has not moved.
+- [ ] **Recording.** Play, mark and cut a piece, put it back, Export, Show in the folder; the
+  waveform is there a moment after opening.
+- [ ] **Keyboard and Narrator.** `F6`, `Tab`, arrows, `Enter`, the menu key and `Esc` alone reach
+  and leave everything in the four views; Narrator reads names, not numbers.
+- [ ] **Looks.** 100 % and 150 %, light, dark and a contrast theme, the window as narrow as it
+  goes and maximised: nothing is cut off, blurry or flickers.
+
 ### Toolbar hand checks (redesign of 2026-12-16)
 
-The editor and the overlay share one toolbar (`mdcap_draw::toolbar`); Windows CI checks that a
-press lands on the item drawn there. Ticked on the owner's word of 2026-12-23 (see the top of
-this file). These are not
-batch rows: tick them by hand, at 100 % and at 150 % scale, light and dark. Pictures of the
-intended look are `mockups/out/main-editor-*.png` and `mockups/out/overlay-annotate-*.png`.
+The main window and the overlay's panel these describe were replaced on 2026-12-23. For the
+overlay see [the checks of its new look](#overlay-and-recording-controls-hand-checks).
+
+Ticked on the owner's word of 2026-12-23 (see the top of
+this file). They are not batch rows.
 
 - [x] **Editor tools row.** Every tool icon is recognisable and its tooltip appears after a short
   hover with the right name and key; the chosen tool is tinted; Undo and Redo grey out when
@@ -764,6 +785,44 @@ intended look are `mockups/out/main-editor-*.png` and `mockups/out/overlay-annot
   pressed look.
 - [x] **Trim pane.** Play shows a play icon and turns into Pause while playing; Export is the
   accent button and Cancel while exporting; the recording's title does not run under Export.
+
+### Overlay and recording controls hand checks
+
+The look of 2026-12-23 (`mockups/out/40-*` to `72-*`). CI and Linux compare the drawing of every
+state; what follows needs a real desktop. Tick by hand, at 100 %, 150 % and 200 %, light and dark.
+
+- [ ] **First paint.** `PrtSc` a few times over a video and over a still page: the picture freezes
+  as fast as before, the crosshair is there at once, and the bar at the top fades in after it
+  without a flash. The pointer's own arrow or cross is not seen on top of the crosshair.
+- [ ] **Moving.** Move the pointer fast across the whole display, a 4K one too: crosshair, loupe
+  and outline follow without lag, and nothing is left behind.
+- [ ] **Mode bar.** With the pointer at the top middle when the key is pressed, it comes only once
+  the pointer has left its place. Each cell does what its key does. Window outlines whole windows; Whole screen,
+  Freeform, Size with each preset, "Edit sizes…" (opens Settings). Delay 3 s ends the overlay and
+  the countdown starts; Video ends it and the recording picker opens. All of it with a menu of
+  the program underneath still open, and that program active before and after.
+- [ ] **Dock.** Under a selection in the middle, over one at the bottom, inside a whole display,
+  whole beside a tiny one at each edge. The options open on the far side and the tools stay where
+  they were. A click between two items or on the shadow does not change the selection.
+- [ ] **Menus.** "More tools", "…" and Size open and close by press and by `Esc`, which closes only
+  the menu. The arrow keys and `Enter` work in them, and the program underneath gets none of it.
+- [ ] **Two displays with different scale.** A selection over both has its frame and handles right
+  on each, and the dock is whole on one of them. The bar follows the pointer to the other display.
+- [ ] **Contrast theme.** Frame, dock, bar, menus and tooltips have the theme's colours and every
+  item can be told apart.
+- [ ] **Recording bar.** Region, window and whole display: the bar and frame are not in the video,
+  nor are its tooltip and shadow. A click on the shadow goes to the program under it. The pill
+  opens under the pointer and rests again two seconds after. Pause turns the frame white and
+  dashed. Discard asks, Keep goes on, Discard ends it. The sound level moves with the sound.
+- [ ] **Quiet card.** It rises without a jump and takes no focus. Under the pointer it stays. Edit,
+  Close and a drag work, also a drag held for more than ten seconds. Delete says "Deleted" with
+  Undo: Undo keeps the capture; without it the capture is gone from the library after five
+  seconds, also when the pointer was on the card for half a minute before. With a quiet whole
+  screen key and the pointer resting in the corner, a click goes to the window under the card.
+- [ ] **Notices.** "Copied" beside the pointer goes by itself and clicks go through it. A failed
+  copy (another program holds the clipboard) stays until it is pressed, and Open opens mdcap.
+  While it is up the next capture key works, `Esc` closes that overlay, and the notice is gone.
+  Quit from the tray works while it is up.
 
 ### Delay, preset, freeform and pointer hand checks
 
@@ -827,7 +886,7 @@ CI proves these on one display at 100 % with drawn pictures; nothing here was tr
   the PC to sleep: the pin is always reachable and comes back to its place.
 - [ ] **Above.** Restart Explorer; open a borderless full-screen program, a video and an exclusive
   full-screen game: the pin stays above the first two and does not disturb the third.
-- [ ] **Coming back.** With "Restore pins at startup" on: sign out and in, and quit and start mdcap.
+- [ ] **Coming back.** With "Bring pins back at start" on: sign out and in, and quit and start mdcap.
   Place, zoom and opacity are the same. A pin that was closed, and one whose capture was deleted,
   are not there, and `<library>\pins` is gone after the last is closed. A capture cropped in the
   editor is pinned over the cropped part and comes back like the others.
@@ -847,9 +906,9 @@ link, other languages, HDR and real pages have not been tried, and nobody has us
 - [ ] **Overlay, leave.** `Esc` leaves the text and the selection can be changed again; `Esc` again
   works as before. `Ctrl+C` with no text shown copies the picture.
 - [ ] **Turkish text.** With a Turkish recognition language installed, ı, ş, ğ and İ are read. With
-  two languages installed the options row offers both.
+  two languages installed the "…" menu of the text bar offers both.
 - [ ] **Code.** Outline and card of a QR code on a web page. The first click opens nothing; Open
-  link opens the browser and the overlay closes.
+  on the card opens the browser and the overlay closes.
 - [ ] **Redact all.** On a page with an e-mail address and a card number: the boxes cover the whole
   words, one undo takes them back, and the pasted picture shows nothing of them.
 - [ ] **Broken over lines.** In a narrow terminal, a long token that goes over two or three lines:
@@ -858,6 +917,9 @@ link, other languages, HDR and real pages have not been tried, and nobody has us
   the words.
 - [ ] **Editor.** The same on a stored capture, cropped and zoomed. After a restart the redactions
   are still there and can be moved.
+- [ ] **Editor, the panel.** Untick a row, press Redact, then Undo on a row and `Ctrl+Z`. Copy text
+  after a redaction: the covered words are "[redacted]". A drag through the panel's text selects
+  the same words on the picture. Under 890 wide the panel is a sheet with tabs.
 - [ ] **HDR display.** `Ctrl+T` on an HDR window reads the picture that is shown.
 
 ### Scrolling capture hand checks
@@ -980,14 +1042,14 @@ Use a named instance with its own library for the cleanup rows.
   trimming and exporting still work.
 - [ ] **Cleanup stays undecided after the upgrade.** With an existing library and settings file,
   start the new version, take screenshots and a recording, and restart the computer. Settings ▸
-  Library says "Not decided yet", every capture is still there, and the resident log has no
-  `cleanup: started` line.
-- [ ] **Turning cleanup on.** In a disposable library set limits that some captures are over.
-  The page counts them, turning it on says "Counting" and then asks with the same count, naming
-  the low disk rule beside a size limit, and No changes nothing. Closing Settings while it still
-  counts asks nothing. After Yes
-  and the next screenshots the log shows the passes, and after ten minutes a pass deletes what the
-  count named. Turning it off stops that.
+  Library says "Never" and "No limit", "Clean now" is disabled, every capture is still there, and
+  the resident log has no `cleanup: started` line.
+- [ ] **Turning cleanup on.** In a disposable library choose an age or a size that some captures
+  are over. The row says "Counting", then a question names the limit and the count, and the low
+  disk rule beside a size limit. No changes nothing. Closing Settings while it still counts asks
+  nothing. After Yes and the next screenshots the log shows the passes, and after ten minutes a
+  pass deletes what the count named. The Library's storage line shows the limits. "Never" and "No
+  limit" stop it without a question.
 
 ### Updater hand checks
 
@@ -1013,7 +1075,7 @@ published release that is newer than the installed one.
   under it says why. The first close by hand says to close again, the second closes and installs.
 - [ ] **While recording.** Press it during a recording: it is refused at once, and the recording
   goes on.
-- [ ] **With pins.** With two pins on the screen and "Restore pins at startup" off, the line beside
+- [ ] **With pins.** With two pins on the screen and "Bring pins back at start" off, the line beside
   the button says that they close and stay closed. With it on nothing is said, and after the
   update both are back in their places.
 - [ ] **A pin made during the download.** With it off, press "Restart to update" and pin something
@@ -1046,11 +1108,11 @@ use operator input and do not inject SendInput.
 
 | Row | Evidence for passing |
 |---|---|
-| settings-page-and-single-window | Open Settings from the tray twice with the main window already open and minimized. Confirm the same window is restored, the Settings page opens, and Esc returns to the prior selection. Walk all groups with the keyboard and Narrator, including hotkey row names, Add and Remove, disabled options, status messages and Open settings file. Check at high DPI and with a Windows contrast theme. Change one item and compare the file byte for byte to confirm that only its record changed. Not decided: with the seeded file, confirm that Folder copy, Use the Windows capture keys and Start at sign-in each show "Not decided yet" with a reason and a Keep off button, that a capture taken now leaves nothing outside the library, and that Keep off writes exactly one record (`folder_copy=off` and so on) and removes the notice. Missing file: with the page open, delete the settings file, change Theme, and confirm that nothing is created, the page says the file is missing and keeps showing the last settings; put the file back and confirm the page follows it. Stale draft: type a new Recording folder without leaving the field, change `recordings_folder` in the file with an editor, then leave the field; the page must refuse the draft, say the folder was changed elsewhere, and the file must keep the editor's value. Legacy codec: with `codec=hevc` in the library's `record-choices.txt` and no `record_codec` in the settings file, turn on Keep HDR; it must save, and the file must then state both `record_codec=hevc` and `record_hdr=true`. Library group: set the three limits (a non-number is refused with the draft kept), press Clean now with no capture or recorder running and read the result line and the library size (the seeded unknown field makes the cleaner refuse the limits and say so; remove that line to see a pass run); with a `retention-status` whose stop is the clock's (after a pass, set the laptop's clock back a day and run `mdcap-app clean --library <run> --instance <name>` twice; set the clock right again afterwards), confirm "Cleanup paused: ..." in Settings and in the main window's title bar, and that The clock is right shows the date and time and on Yes turns the status into "waiting". |
+| settings-page-and-single-window | Open Settings from the tray twice with the main window already open and minimized. Confirm the same window is restored, the Settings page opens, and Esc returns to the prior selection. Walk all groups with the keyboard and Narrator, including hotkey row names, Add and Remove, disabled options, status messages and Open settings file. Check at high DPI and with a Windows contrast theme. Change one item and compare the file byte for byte to confirm that only its record changed. Not decided: with the seeded file, confirm that Folder copy, Use the Windows capture keys and Start at sign-in each show "Not decided yet" with a reason and a Keep off button, that a capture taken now leaves nothing outside the library, and that Keep off writes exactly one record (`folder_copy=off` and so on) and removes the notice. Missing file: with the page open, delete the settings file, change Theme, and confirm that nothing is created, the page says the file is missing and keeps showing the last settings; put the file back and confirm the page follows it. Stale draft: type a new Recording folder without leaving the field, change `recordings_folder` in the file with an editor, then leave the field; the page must refuse the draft, say the folder was changed elsewhere, and the file must keep the editor's value. Legacy codec: with `codec=hevc` in the library's `record-choices.txt` and no `record_codec` in the settings file, turn on Keep HDR; it must save, and the file must then state both `record_codec=hevc` and `record_hdr=true`. Library group: set the three limits (a non-number is refused with the draft kept), press Clean now with no capture or recorder running and read the result line and the library size (the seeded unknown field makes the cleaner refuse the limits and say so; remove that line to see a pass run); with a `retention-status` whose stop is the clock's (after a pass, set the laptop's clock back a day and run `mdcap-app clean --library <run> --instance <name>` twice; set the clock right again afterwards), confirm "Cleanup paused: ..." in Settings and in the main window's info bar, and that The clock is right shows the date and time and on Yes turns the status into "waiting". |
 | settings-hotkeys-live-reload | Add, change and remove a row. Reject a duplicate and a bare printable key. Open a conflicting chord registration in a private fixture and verify the row shows the Windows refusal. Replace the settings file externally and verify the new chord and inherited screenshot after-action apply with the same resident PID. Compare idle CPU and thread count with the established resident baseline after the reload finishes. |
 | settings-recording-and-folder-copy | Use product capture routes to exercise the saved frame rate, countdown, sound and pointer choices. Verify All, Explicit saves only, and Off, with both folder paths under the run and a template with a title and counter. Confirm separate library files survive with Off and that the quiet thumbnail still opens the right capture. Compare the recording options on a second take after editing the file. Decision at capture: start a recording with the recording folder set to a folder under the run, and before stopping rename that folder away and create a new empty folder of the same name; after the stop the new folder must stay empty, the recording must be in the library, and the completion log must say the folder is not the one chosen when the recording was taken. Rename the folders back and run `mdcap-app complete --library <run> --instance <name> --retry`: the copy must now appear. Editor export: open a recording, make the settings file unreadable for the page (for example put a second `version=` line in it), press Export, and confirm a Save dialog asks for the place instead of writing to Videos; cancel it and confirm nothing was written. Picker: with HEVC and Keep HDR, aim at a window and confirm the overlay says "Keep HDR requires a display or region target". |
 | settings-startup-and-windows-keys | Run the journalled registry check with the resident closed. It runs on the laptop's real registry with batch-owned settings and backup directories. It exercises startup on and off, takeover and restore, and compares raw type, bytes and absence. The commands run in the batch's kill-on-close job. The run journal records each value's raw original first, then for every write (the row's own or one an mdcap command makes) a sequence number and the result that write may leave before it is made, and the exact value it left once it is checked; each record is flushed before the command or edit. Only the latest write's result is the row's, and the one before it while the latest write may not have happened; an older result the user sets again later is theirs. Normal cleanup and `-Restore` replay it value by value: a value is written back only while it still holds what the row's latest write left, a value the row never reached or that already holds its original is left alone, and a value changed to anything else is kept and reported as a conflict. Each settled value is marked and flushed at once, so a replay after a later cleanup failure writes nothing again. `scripts/live-batch-unit.ps1` covers these cases over an in-memory registry, including the Run entry's delete, on and off sequence, and Windows CI runs it. A journal of the earlier format is closed with a report and writes nothing. The automated row sends no input and does not restart Explorer. Record Search, Run and Print Screen behavior separately after an operator-approved Explorer restart inside a journalled session. In that same journalled session, with the default-instance resident running on batch-owned `APPDATA` and `LOCALAPPDATA` (no `--instance`, so it follows the settings file into the registry; quit any other mdcap first, and seed `%APPDATA%\mdcap\settings.txt` as above), check by hand: (1) with the seeded "not decided" file the resident changes no registry value, creates no Run entry and does not hold Print Screen; (2) turning Use the Windows capture keys on in Settings sets both values, `takeover-backup.txt` begins with `mdcap-owned-registry 1` and lists both as `applied`, and Print Screen reaches mdcap; (3) setting `PrintScreenKeyForSnippingEnabled` back to its original with `reg add` and restarting the resident leaves the value alone, Settings shows "changed outside mdcap" with Keep the Windows values and Take the keys again, Print Screen is not held, one warning balloon names the change (clicking it opens Settings) and the tray keeps its warning icon until it is settled; (4) Keep the Windows values restores `DisabledHotkeys`, leaves the Print Screen value as set by hand, removes the journal and writes `windows_key_takeover=false`; (5) with a backup file of the first format (the two original lines only) and the registry holding `SR` and 0, the resident reports the keys as taken and Restore Windows keys puts the originals back; (6) suspending a process that holds the settings writers' mutex or `Global\mdcap-windows-settings-<sid>` (for example a paused `mdcap.exe --takeover` under a debugger) leaves the tray menu and a non-Windows hotkey responsive, and the log shows the pass being tried again; with the Windows settings call itself held for more than ten seconds, the log says Windows is not answering, the Settings page says so beside the Windows rows, and a change made then says it waits and is made once the call returns. |
-| settings-owed-copies-and-network-folders | In the named run, record a short clip with folder copy on, then remove the folder it was copied to and edit its `meta.txt` so that `export.pending` is back and the copy is owed (or interrupt the copy and remove the folder). Open Settings › Library: the recording is listed with the reason ("… is missing or isn't the folder chosen then"), the main window's title bar says one recording still owes a folder copy, and nothing is created in the removed folder. Copy now copies it to the current recording folder (in a named run, the library's `exports`) and the list empties; with a second such recording, Choose folder… opens the folder picker and copies it to the folder picked. On the default instance, type a `\\server\share` path and a mapped network drive as the Recording folder: both are refused with "Network folders can't receive copies: mdcap can't verify that it's still the same folder." and the file keeps its folder; a local folder that is a directory link to a share is refused the same way. Put the removed folder's drive back instead (a USB stick used as the recording folder): the retry copies it there and the list empties; pressing Copy now on a list still showing it says where it already is. |
+| settings-owed-copies-and-network-folders | In the named run, record a short clip with folder copy on, then remove the folder it was copied to and edit its `meta.txt` so that `export.pending` is back and the copy is owed (or interrupt the copy and remove the folder). Open Settings › Library: the recording is listed with the reason ("… is missing or isn't the folder chosen then"), an info bar in the main window says one recording still owes a folder copy, and nothing is created in the removed folder. Copy now copies it to the current recording folder (in a named run, the library's `exports`) and the list empties; with a second such recording, Choose folder… opens the folder picker and copies it to the folder picked. On the default instance, type a `\\server\share` path and a mapped network drive as the Recording folder: both are refused with "Network folders can't receive copies: mdcap can't verify that it's still the same folder." and the file keeps its folder; a local folder that is a directory link to a share is refused the same way. Put the removed folder's drive back instead (a USB stick used as the recording folder): the retry copies it there and the list empties; pressing Copy now on a list still showing it says where it already is. |
 
 Quit only the named resident and its fixture tools. Remove only files and
 directories created for these cases. Do not rename or overwrite the laptop's

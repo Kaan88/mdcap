@@ -2423,6 +2423,9 @@ fn an_intent_reads_back_only_as_exactly_what_was_written() {
     assert_eq!(unsealed(&text), None);
 }
 
+#[path = "retention/user_tests.rs"]
+mod user;
+
 /// Every file under the library with its bytes and its last write.
 fn everything(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
     let mut found = BTreeMap::new();
@@ -2549,8 +2552,9 @@ fn a_decision_withdrawn_during_a_pass_stops_it_before_the_next_deletion() {
     lib.recent();
     let asked = Cell::new(0);
     let withdrawn = || {
+        // Twice for the first: before it is read, and before its deletion is written.
         asked.set(asked.get() + 1);
-        asked.get() <= 1
+        asked.get() <= 2
     };
     let report = clean_in(
         &lib.root,
@@ -2565,6 +2569,25 @@ fn a_decision_withdrawn_during_a_pass_stops_it_before_the_next_deletion() {
     assert_eq!(report.deleted, [ids[0]]);
     assert!(!lib.exists(ids[0]) && lib.exists(ids[1]) && lib.exists(ids[2]));
     assert!(!lib.pending(), "nothing is left half done");
+    // Withdrawn while the next one was being read: it stays, and nothing is left half done.
+    asked.set(1);
+    let withdrawn = || {
+        asked.set(asked.get() + 1);
+        asked.get() <= 2
+    };
+    let report = clean_in(
+        &lib.root,
+        AGE,
+        &Env {
+            decided: &withdrawn,
+            ..env(&PLENTY, &|| false)
+        },
+    );
+    assert!(
+        report.deleted.is_empty() && lib.exists(ids[1]),
+        "{report:?}"
+    );
+    assert!(!lib.pending());
     // Withdrawn from the start: nothing goes.
     let report = clean_in(
         &lib.root,

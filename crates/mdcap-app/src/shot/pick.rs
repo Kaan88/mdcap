@@ -6,27 +6,34 @@
 
 use super::{
     ResultBox,
-    aim::{Action, Aim},
+    aim::{Action, Aim, Follow},
+    chrome::{Answer, Asked, Chrome, Control, Host, Row, mode_key},
+    scene::{self, Count, View},
     script,
 };
 use mdcap_capture::{
     Capture, Clock, EarlyKeys, Event, HINT_CODEC, HINT_COUNTDOWN, HINT_HDR, HINT_POINTER,
-    HINT_RATE, HINT_SOUND, Key, Overlay, Snapshot, Spoken, Tile, Wake, display_bounds, next_event,
+    HINT_RATE, HINT_SOUND, Key, Overlay, Snapshot, Spoken, Wake, display_bounds, next_event,
     window_process_created,
 };
-use mdcap_draw::{Cell, Draw, Look, RecordBar};
+use mdcap_draw::{
+    Draw,
+    chooser::{Choice, Choose},
+    modes::Mode as Aiming,
+};
 use mdcap_model::{
     geom::{Pt, Rect},
     keytable::Mode,
     overlay::RegionDisplay,
     picker::{
-        Decision, Picked, Reject, arm_monitor, countdown_digit, countdown_wait_ms, decide,
-        hdr_offered, next_codec, next_frame_rate, toggle_sound,
+        COUNTDOWN_SECONDS, Decision, Picked, Reject, arm_monitor, countdown_digit,
+        countdown_wait_ms, decide, hdr_offered, next_codec, next_frame_rate, toggle_sound,
     },
-    recording::{Codec, Options, ProcessIdentity, Sound, Target},
+    recording::{Codec, Options, ProcessIdentity, Target},
     select::parse_size,
 };
 use mdcap_proto::FromChild;
+use mdshared_ui::platform::motion_reduced;
 use std::{
     path::{Path, PathBuf},
     sync::mpsc,
@@ -115,18 +122,10 @@ pub(super) struct Session {
     /// The displays in HDR mode, once the lookup has answered.
     hdr: Option<Vec<Rect>>,
     phase: Phase,
-    pressed: Option<Cell>,
+    /// The mode bar, the bar of choices and its menus.
+    pub chrome: Chrome,
     sent: Option<Target>,
     dirty: bool,
-}
-
-pub(super) fn bar_for(aim: &Aim<'_>, selected: bool) -> Option<RecordBar> {
-    if !selected || aim.dragging() {
-        return None;
-    }
-    let rect = aim.selection.rect()?;
-    let display = aim.control_display(rect)?;
-    RecordBar::place(display.rect, rect, display.dpi)
 }
 
 impl Session {
@@ -135,7 +134,7 @@ impl Session {
             options,
             hdr: None,
             phase: Phase::Choosing,
-            pressed: None,
+            chrome: Chrome::default(),
             sent: None,
             dirty: false,
         }
@@ -180,8 +179,8 @@ impl Session {
 
     /// The codec in the bar, and off with Keep HDR where the new one cannot hold it: the two
     /// are never saved as a pair nothing can record.
-    fn take_next_codec(&mut self) {
-        self.options.codec = next_codec(self.options.codec);
+    fn set_codec(&mut self, codec: Codec) {
+        self.options.codec = codec;
         self.options.keep_hdr &= self.options.codec != Codec::H264;
     }
 
@@ -203,8 +202,25 @@ impl Session {
         matches!(self.phase, Phase::Counting { .. })
     }
 
-    pub fn pressed(&self) -> Option<Cell> {
-        self.pressed
+    /// What the bar shows for the present pick.
+    pub fn host(&self, aim: &Aim<'_>) -> Host<'static> {
+        Host::Record {
+            options: self.effective(aim),
+            hdr: self.hdr_offered(aim),
+        }
+    }
+
+    /// The countdown as it shows now.
+    pub fn count(&self, now_ms: u64) -> Option<Count> {
+        let Phase::Counting { began_ms, .. } = self.phase else {
+            return None;
+        };
+        let total = (COUNTDOWN_SECONDS * 1000) as f32;
+        let gone = now_ms.saturating_sub(began_ms) as f32 / total;
+        Some(Count {
+            digit: self.digit(now_ms)?,
+            left: (1. - gone).clamp(0., 1.),
+        })
     }
 
     /// The overlay is visible: arm the recorder on the display under the pointer.
@@ -304,25 +320,44 @@ impl Session {
         }
     }
 
-    fn cell(
+    /// Does what a control or a row of its menu says.
+    fn asked(
         &mut self,
-        cell: Cell,
+        asked: Asked,
         aim: &mut Aim<'_>,
         now_ms: u64,
         probe: Probe<'_>,
         link: &mut dyn RecorderLink,
     ) -> Option<Outcome> {
-        match cell {
-            Cell::Sound(system) => {
-                self.options.sound = if system { Sound::System } else { Sound::Off }
-            }
-            Cell::ApplicationSound => self.options.sound = Sound::RegionApplication,
-            Cell::Rate(rate) => self.options.frame_rate = rate,
-            Cell::Pointer => self.options.cursor = !self.options.cursor,
-            Cell::Countdown => self.options.countdown = !self.options.countdown,
-            Cell::Codec => self.take_next_codec(),
-            Cell::Hdr => self.toggle_hdr(aim),
-            Cell::Record => return self.try_accept(aim, now_ms, probe, link),
+        match asked {
+            Asked::Control(Control::Record(choose)) => match choose {
+                Choose::Pointer => self.options.cursor = !self.options.cursor,
+                Choose::Countdown => self.options.countdown = !self.options.countdown,
+                Choose::Hdr => self.toggle_hdr(aim),
+                Choose::Record => return self.try_accept(aim, now_ms, probe, link),
+                Choose::Close => return self.cancel(link),
+                // These open a menu, which was done.
+                Choose::Sound | Choose::Rate | Choose::Codec => {}
+            },
+            Asked::Row(Row::Record(choice)) => match choice {
+                Choice::Sound(sound) => self.options.sound = sound,
+                Choice::Rate(rate) => self.options.frame_rate = rate,
+                Choice::Codec(codec) => self.set_codec(codec),
+            },
+            Asked::Control(Control::Mode(mode)) => match mode {
+                Aiming::Region | Aiming::Window => aim.outline_windows(mode == Aiming::Window),
+                Aiming::Picture => {
+                    aim.follow = Some(Follow::Capture(Mode::Select));
+                    return self.cancel(link);
+                }
+                mode => {
+                    if let Some(key) = mode_key(mode) {
+                        aim.wants_last = false;
+                        aim.event(Event::Key(key));
+                    }
+                }
+            },
+            _ => {}
         }
         None
     }
@@ -347,26 +382,28 @@ impl Session {
         if !matches!(event, Event::Wake | Event::Key(Key::Swallow)) {
             aim.hint = None;
         }
-        let bar = bar_for(aim, true);
-        let hit = |at| bar.as_ref().and_then(|b| b.hit(at));
-        let outcome = match event {
-            Event::Down(at, _) if hit(at).is_some() => {
-                aim.pointer = at;
-                self.pressed = hit(at);
-                None
-            }
-            Event::Move(at, _, _) if self.pressed.is_some() => {
-                aim.pointer = at;
-                None
-            }
-            Event::Up(at, _) if self.pressed.is_some() => {
-                aim.pointer = at;
-                let pressed = self.pressed.take();
-                match pressed.filter(|p| hit(at) == Some(*p)) {
-                    Some(cell) => self.cell(cell, aim, now_ms, probe, link),
-                    None => None,
-                }
-            }
+        let host = self.host(aim);
+        let outcome = match self.chrome.event(event, aim, &host) {
+            Answer::Taken => None,
+            Answer::Asked(asked) => self.asked(asked, aim, now_ms, probe, link),
+            Answer::Pass => self.aimed(aim, event, now_ms, probe, link),
+        };
+        if outcome.is_none() && !aim.dragging() && !matches!(event, Event::Move(..) | Event::Wake) {
+            self.retarget(aim, probe, link);
+        }
+        outcome
+    }
+
+    /// An event the controls did not take.
+    fn aimed(
+        &mut self,
+        aim: &mut Aim<'_>,
+        event: Event,
+        now_ms: u64,
+        probe: Probe<'_>,
+        link: &mut dyn RecorderLink,
+    ) -> Option<Outcome> {
+        match event {
             // Keys the screenshot table reserves for other features carry the recording choices
             // here: S sound, R rate, P pointer, T countdown, V video codec, H Keep HDR.
             Event::Key(Key::Unavailable(HINT_SOUND)) => {
@@ -386,7 +423,7 @@ impl Session {
                 None
             }
             Event::Key(Key::Unavailable(HINT_CODEC)) => {
-                self.take_next_codec();
+                self.set_codec(next_codec(self.options.codec));
                 None
             }
             Event::Key(Key::Unavailable(HINT_HDR)) => {
@@ -413,11 +450,7 @@ impl Session {
                     None => None,
                 }
             }
-        };
-        if outcome.is_none() && !aim.dragging() && !matches!(event, Event::Move(..) | Event::Wake) {
-            self.retarget(aim, probe, link);
         }
-        outcome
     }
 
     pub fn retarget(&mut self, aim: &Aim<'_>, probe: Probe<'_>, link: &mut dyn RecorderLink) {
@@ -608,9 +641,40 @@ fn with_copied<C, R>(
     present(&capture)
 }
 
+/// What a pick leaves to its caller, once the recorder and the resident know how it ended.
+#[derive(Default)]
+pub(super) struct Left {
+    /// What the mode bar asked for instead.
+    pub follow: Option<Follow>,
+    /// The notice that the recording did not start, up until it is read.
+    pub problem: Option<super::LiveNotice>,
+}
+
+/// Says that the recording did not start. In a scripted run it goes by itself.
+fn not_started(
+    draw: &mut mdcap_draw::Draw,
+    aim: &Aim<'_>,
+    reason: &str,
+    scripted: bool,
+    clock: Clock,
+) -> Option<super::LiveNotice> {
+    let words = super::notice::words("Recording did not start", Some(reason), false);
+    let now = std::time::Instant::now();
+    let live = super::show_notice(draw, aim, words, scripted, now).ok()??;
+    if live.stays() {
+        return Some(live);
+    }
+    let _ = live.fade(clock, scripted);
+    None
+}
+
 /// Shows the frozen overlay and runs the picker until a decision or a cancel. Writes no library
-/// entry; only the saved choices file.
-pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox<Outcome> {
+/// entry; only the saved choices file. `left` is what the caller still has to do.
+pub(super) fn run(
+    options: RunOptions,
+    link: &mut dyn RecorderLink,
+    left: &mut Left,
+) -> ResultBox<Outcome> {
     let clock = Clock::new()?;
     let start = options.stamp.unwrap_or_else(|| clock.now());
     let scripted = options.script.is_some();
@@ -718,28 +782,26 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
             };
             let link = &mut guarded;
             session.start(&aim, link);
-            let mut draw = Draw::recording(!options.light);
+            let theme = store
+                .as_ref()
+                .and_then(|store| store.load().ok())
+                .map(|loaded| loaded.effective(None).theme);
+            let mut draw = super::renderer(options.light, theme);
+            let still = motion_reduced();
             let probe = |hwnd: usize, pid: u32| window_process_created(hwnd, pid);
             overlay.install_wheel()?;
             let mut last_digit = None;
             let mut pending = None;
             let mut pending_since: Option<std::time::Instant> = None;
-            paint(&mut overlay, &aim, &mut draw, &session, 0)?;
+            paint(&mut overlay, &aim, &mut draw, &mut session, 0)?;
+            aim.find_works();
             let outcome = loop {
                 link.ui_tick();
                 if let Some(event) = link.poll() {
                     match resolve_link(event, pending) {
                         Err(reason) => {
                             overlay.hide();
-                            if let Ok(Some(notice)) = super::show_notice(
-                                &mut draw,
-                                &aim,
-                                &reason,
-                                scripted,
-                                std::time::Instant::now(),
-                            ) {
-                                let _ = notice.fade(clock, scripted);
-                            }
+                            left.problem = not_started(&mut draw, &aim, &reason, scripted, clock);
                             return Err(reason.into());
                         }
                         Ok(outcome) => break outcome,
@@ -756,15 +818,7 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
                             Ok(outcome) => break outcome,
                             Err(reason) => reason,
                         };
-                        if let Ok(Some(notice)) = super::show_notice(
-                            &mut draw,
-                            &aim,
-                            reason,
-                            scripted,
-                            std::time::Instant::now(),
-                        ) {
-                            let _ = notice.fade(clock, scripted);
-                        }
+                        left.problem = not_started(&mut draw, &aim, reason, scripted, clock);
                         return Err(reason.into());
                     }
                     next_event(Some(50))?;
@@ -790,8 +844,10 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
                     continue;
                 }
                 repaint |= session.take_dirty();
+                let (more, next_part) = session.chrome.advance(now as u32, still);
+                repaint |= more;
                 if repaint {
-                    paint(&mut overlay, &aim, &mut draw, &session, now)?;
+                    paint(&mut overlay, &aim, &mut draw, &mut session, now)?;
                 }
                 let from_script = script.as_mut().and_then(|events| match events.front() {
                     Some((ms, _)) if u64::from(*ms) <= now => events.pop_front().map(|(_, e)| e),
@@ -813,7 +869,9 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
                             .or(Some(50)),
                         None => None,
                     };
-                    let deadline = [deadline, session.wait_ms(now), Some(1000)]
+                    // The ring of the countdown moves between the digits.
+                    let ring = (session.counting() && !still).then_some(33);
+                    let deadline = [deadline, session.wait_ms(now), ring, next_part, Some(1000)]
                         .into_iter()
                         .flatten()
                         .min();
@@ -849,12 +907,14 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
                     (pending, pending_since) = begin_pending(out, || overlay.hide());
                     continue;
                 }
-                if event_needs_repaint(event, session.digit(now), last_digit) {
+                let turning = session.counting() && !still;
+                if turning || event_needs_repaint(event, session.digit(now), last_digit) {
                     last_digit = session.digit(now);
-                    paint(&mut overlay, &aim, &mut draw, &session, now)?;
+                    paint(&mut overlay, &aim, &mut draw, &mut session, now)?;
                 }
             };
             overlay.hide();
+            left.follow = aim.follow.take();
             if matches!(&outcome, Outcome::Decision(_))
                 && let Some(store) = &store
                 && session.options != initial
@@ -929,134 +989,60 @@ fn paint(
     overlay: &mut Overlay<'_>,
     aim: &Aim<'_>,
     draw: &mut Draw,
-    session: &Session,
+    session: &mut Session,
     now_ms: u64,
 ) -> ResultBox<()> {
-    let counting = session.counting();
-    let selected = aim.selection.rect();
-    let proposed = (selected.is_none() && !aim.dragging())
-        .then(|| aim.hover().map(|w| w.rect))
-        .flatten();
-    let rounded = if selected.is_some() {
-        aim.rounded
-    } else {
-        aim.hover().and_then(|w| w.rounded)
+    let host = session.host(aim);
+    let view = View {
+        live: false,
+        quiet: false,
+        annotation: false,
     };
-    let pieces = aim.repeat.as_ref().map(|r| r.pieces.as_slice());
-    overlay.selection_pieces(pieces.unwrap_or(selected.or(proposed).as_slice()), rounded)?;
-    let bar = bar_for(aim, !counting).map(|bar| bar.with_hdr(session.hdr_offered(aim)));
-    let hover = bar.as_ref().and_then(|b| b.hit(aim.pointer));
-    let owner = selected.or(proposed).and_then(|r| aim.control_display(r));
-    // Over the bar the crosshair would sit on the controls; park it off screen.
-    let pointer = if hover.is_some() {
-        Pt::new(i32::MIN / 2, i32::MIN / 2)
-    } else {
-        aim.pointer
-    };
-    // Hints show on the display holding the selection (so a refused Record click is seen even
-    // when the pointer is elsewhere), else under the pointer.
-    let hint_display = owner
-        .or_else(|| {
-            aim.displays
-                .iter()
-                .copied()
-                .find(|d| d.rect.contains(aim.pointer))
-        })
-        .or_else(|| aim.displays.first().copied());
-    let mut sprites = Vec::new();
-    for d in aim.displays {
-        let owns = owner == Some(*d);
-        sprites.extend(draw.aim_pieces(
-            &Look {
-                bounds: d.rect,
-                dpi: d.dpi,
-                pointer,
-                selected,
-                proposed,
-                rounded,
-                bar: None,
-                size_label: owns && !counting,
-                frame_only: counting,
-                hint: None,
-                pressed: None,
-                size: &aim.size,
-            },
-            pieces,
-        ));
-        if hint_display == Some(*d)
-            && let Some(hint) = aim.hint
-        {
-            let anchor = if d.rect.contains(aim.pointer) {
-                aim.pointer
-            } else {
-                let r = bar.as_ref().map_or(d.rect, RecordBar::rect);
-                Pt::new(r.x + r.w / 2, r.y)
-            };
-            if let Some(hint) = shown_hint(hint) {
-                sprites.extend(draw.notice(d.rect, anchor, d.dpi, hint));
-            }
-        }
-        if owns {
-            if let Some(bar) = &bar {
-                sprites.extend(draw.record_bar(
-                    d.rect,
-                    d.dpi,
-                    bar,
-                    &session.effective(aim),
-                    hover,
-                    session.pressed(),
-                ));
-            }
-            if let (Some(digit), Some(rect)) = (session.digit(now_ms), selected) {
-                let centre = Pt::new(rect.x + rect.w / 2, rect.y + rect.h / 2);
-                sprites.extend(draw.countdown(d.rect, d.dpi, centre, digit));
-            }
-        }
-    }
-    let tiles: Vec<_> = sprites
-        .iter()
-        .map(|s| Tile {
-            rect: s.rect,
-            bgra: &s.bgra,
-        })
-        .collect();
-    overlay.controls(&tiles, 255)?;
+    let said = aim.hint.and_then(shown_hint).map(String::from);
+    let about = (view, session.count(now_ms), said);
+    let scene = scene::scene(draw, aim, &host, &mut session.chrome, about, |at| {
+        overlay.shown_pixel(at)
+    });
+    super::brighten(overlay, &scene)?;
+    overlay.controls(&scene.tiles(), 255)?;
+    mdcap_capture::set_pointer_shape(scene.cursor);
     if !aim.dragging() {
-        overlay.spoken(&words(aim, session, now_ms, bar.as_ref()));
+        overlay.spoken(&words(aim, session, now_ms));
     }
     Ok(())
 }
 
-/// What a screen reader is told of the picker.
-fn words(aim: &Aim<'_>, session: &Session, now_ms: u64, bar: Option<&RecordBar>) -> Spoken {
+/// What a screen reader is told of the picker, after its controls were laid out.
+fn words(aim: &Aim<'_>, session: &Session, now_ms: u64) -> Spoken {
+    use mdcap_draw::spoken::{MODES, RECORD_OPTIONS, sentences};
     let (stage, detail) = match (session.digit(now_ms), aim.selection.rect()) {
         (Some(digit), _) => ("starts in", digit.to_string()),
         (None, Some(rect)) => ("selected", format!("{} \u{d7} {}", rect.w, rect.h)),
         (None, None) => ("select what to record", String::new()),
     };
+    let title = if aim.selection.rect().is_some() {
+        RECORD_OPTIONS
+    } else {
+        MODES
+    };
     Spoken {
         title: "mdcap recording",
         stage,
         detail,
-        said: aim
-            .hint
-            .and_then(shown_hint)
-            .map(mdcap_draw::spoken::sentences),
-        panels: bar
-            .map(|bar| (bar.rect(), bar.spoken(&session.effective(aim))))
-            .into_iter()
-            .collect(),
+        said: aim.hint.and_then(shown_hint).map(sentences),
+        panels: session.chrome.spoken(title),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::chrome::{Shows, Stage};
     use super::*;
     use mdcap_capture::{Display, Modifiers, Window};
     use mdcap_model::{
         geom::Rect,
         keytable::Mode,
-        recording::{Codec, FrameRate},
+        recording::{Codec, FrameRate, Sound},
     };
 
     #[derive(Default)]
@@ -1287,20 +1273,62 @@ mod tests {
             Pt::new(500, 400),
             &mut link,
         );
-        let bar = bar_for(&aim, true).expect("bar fits");
-        let click = |s: &mut Session, aim: &mut Aim<'_>, cell: Cell, link: &mut Fake| {
-            let r = bar.cell_rect(cell).unwrap();
-            let at = Pt::new(r.x + r.w / 2, r.y + r.h / 2);
-            let m = Modifiers::default();
-            s.event(aim, Event::Down(at, m), 0, &alive, link);
-            s.event(aim, Event::Up(at, m), 0, &alive, link)
+        use super::super::chrome::tests::{choose, click};
+        let mut draw = Draw::new(true);
+        let mut press = |s: &mut Session, aim: &mut Aim<'_>, choose, link: &mut Fake| {
+            let mut shown = |s: &mut Session, aim: &Aim<'_>| {
+                let host = s.host(aim);
+                let shows = Shows {
+                    modes: true,
+                    dock: true,
+                };
+                s.chrome.stage = Stage::FULL;
+                s.chrome.lay(aim, &host, &mut draw, shows);
+            };
+            shown(s, aim);
+            let mut out = None;
+            for event in click(&s.chrome, Control::Record(choose)) {
+                out = s.event(aim, event, 0, &alive, link);
+            }
+            shown(s, aim);
+            out
         };
-        click(&mut s, &mut aim, Cell::Rate(FrameRate::Display), &mut link);
+        press(&mut s, &mut aim, Choose::Rate, &mut link);
+        let rate = Row::Record(Choice::Rate(FrameRate::Display));
+        for event in choose(&s.chrome, rate) {
+            s.event(&mut aim, event, 0, &alive, &mut link);
+        }
         assert_eq!(s.options.frame_rate, FrameRate::Display);
-        click(&mut s, &mut aim, Cell::Sound(true), &mut link);
+        press(&mut s, &mut aim, Choose::Sound, &mut link);
+        for event in choose(&s.chrome, Row::Record(Choice::Sound(Sound::System))) {
+            s.event(&mut aim, event, 0, &alive, &mut link);
+        }
         assert_eq!(s.options.sound, Sound::System);
-        assert!(click(&mut s, &mut aim, Cell::Record, &mut link).is_none());
+        press(&mut s, &mut aim, Choose::Pointer, &mut link);
+        assert!(!s.options.cursor);
+        assert!(press(&mut s, &mut aim, Choose::Record, &mut link).is_none());
         assert!(s.counting());
+    }
+
+    #[test]
+    fn the_bars_picture_ends_the_picker_for_a_screenshot() {
+        use super::super::chrome::tests::click;
+        let d = displays();
+        let mut aim = setup(&[], &d);
+        let mut link = Fake::default();
+        let mut s = Session::new(Options::default());
+        s.chrome.stage = Stage::FULL;
+        let host = s.host(&aim);
+        let shows = Shows {
+            modes: true,
+            dock: true,
+        };
+        s.chrome.lay(&aim, &host, &mut Draw::new(false), shows);
+        let [down, up] = click(&s.chrome, Control::Mode(Aiming::Picture));
+        assert!(s.event(&mut aim, down, 0, &alive, &mut link).is_none());
+        let out = s.event(&mut aim, up, 0, &alive, &mut link);
+        assert_eq!(out, Some(Outcome::Cancelled));
+        assert_eq!(aim.follow, Some(Follow::Capture(Mode::Select)));
     }
 
     #[test]

@@ -4,6 +4,69 @@ The M5 codec role and its Save As and trim integration are described in the [cod
 
 The shot role serves one capture. In standby it prints Ready and waits on stdin before creating a window, a bitmap, a font, a painter or a device. The existing v1 protocol uses stdin and stdout. The resident can start it with no test flags, or supply them with MDCAP_TEST_ARGS. This variable accepts whitespace-separated flags and double-quoted paths and requires --no-clipboard plus explicit library and folder overrides. The direct --mode and --after entry point still works. Use `ui --open ID [--library DIR]` to open a recording. The `pin` role is not available in this version: it prints “pin is not available in this version” and exits with status 1.
 
+## The main window's modules
+
+`src/ui.rs` holds the window's state (`Shell`), its messages, the order in which an event is offered round (`route`) and the `App` calls. Everything else is a module in `src/ui/`:
+
+| Module | What it has |
+| --- | --- |
+| `look.rs`, `parts.rs` | Palette and surfaces (`Look`), type, spacing, radii, the logo; small shared parts: icon button, floating panel, key cap, plate, star, drag chip, `cover` |
+| `shell.rs` | `View`, `shell(w, h, view, words) -> ShellRects`, the breakpoints, `bar`, `head`, `under`, `list_row`; the title row, card and list rows drawn from them |
+| `title.rs` | What the shell's controls do: menu, search field, keys that work in every view, info bar presses, their accessibility nodes |
+| `notices.rs` | Info bars. `Shell::wanted_notices` says what to show; `Notices::room` is what they take of a view's content |
+| `capture_menu.rs` | The Capture menu's rows and the request to the resident. The window steps aside before it asks (`reuse::step_aside`) and looks for the end with the question a waiting window asks (`Shell::look_for_the_end`, in `title.rs`); a countdown counts as one that is still in the way (`reuse::aside`) |
+| `bar.rs` | The command bar over one capture, for the Editor and the Recording view alike: `Content` (title, meta, state words, a list of `Part`s) and `Bar::layout`, which folds and drops by width; `About`, the title and facts of a capture; `date` and `today` |
+| `commands.rs` | One table of what can be done with a capture (`Command`: label, key, icon). Every menu, button, tooltip and name reads it, in the Library too. Also how an open menu takes events, and the keys of a view of one capture (`capture_key`, `F6` regions) |
+| `captures.rs` | The strip at the left of a capture: `strip_rows` places days and thumbnails of their own heights, `Strip` scrolls and draws them |
+| `access.rs` | What a screen reader finds in a view of one capture, and its presses |
+| `viewer.rs`, `editor.rs` | The open screenshot. `Laid::new` lays out the bar, the stage, the dock and the zoom control; drawing, hits, tips, Tab and names all read it. `Desk` is what is open over it: the colour picker, Details, the dock's flyout; then its events, saves and deliveries |
+| `recording.rs` | The recording view: `layout -> RecordingRects`, its command bar, stage, pointer, keys and accessibility nodes. `Laid` is the view as drawn and hit |
+| `timeline.rs` | The panel under a recording: `timeline(panel, length, short, sound) -> Lanes` (`x_of`, `t_of`), `transport`, and `Timeline`, which is all that is drawn |
+| `trimming.rs`, `transport.rs`, `export.rs` | Edits, what export will write (`settle_written`), results and errors; the playback clock; the export |
+| `sound.rs`, `strip.rs` | The sound of a preview and its waveform (`outline`, made once a recording on its own thread, eight kept); the frame tiles |
+| `grid.rs`, `grid/*` | The library page (`Page`): what is listed, selected and scrolled to, its layout, drawing, input and accessibility nodes. It knows no window; it answers with `Action`s |
+| `library_view.rs` | The page in the window: its captures, the search, its menus, `F6`, what it asks for |
+| `library.rs`, `thumbnails.rs` | The snapshot (`History`), hidden captures and the decode gate; the thumbnails for the page and the strip |
+| `outgoing.rs` | Copy, Copy as a file, Copy path, Markdown link, Save as, Show in the folder and the file drag, for one capture or many: `Shell::take_out`, `Shell::drag_out`. The open screenshot's picture leaves through `editor.rs`, which checks it against what is on the screen |
+| `removal.rs` | `Shell::star_captures`, `Shell::delete_captures`, Undo, and the toasts of the window (`Shell::say`) |
+| `text.rs` | The text mode as it is shown: `split` shares the card between the stage and the review, `Found` is what a reading came to (plain data), `Panel` how the user stands on it (ticks, tab, scrolling, since when things have stood still), `Laid::new` places the review and the bar without a painter; the marks on the picture |
+| `recognise.rs` | The text mode's events and what it does to the picture: `Reading` is the mode, the panel and the redactions made from it (`follows`, `refresh`). The reading itself is `crate::recognise`, which the overlay shares; what only the editor needs of it is `recognise/review.rs` |
+| `dialog.rs` | A question over the window: `dialog::ask` blocks the worker that asks, and a window that closes answers no |
+| `settings.rs` | The state of the settings: drafts, saving, workers, what Windows says about the keys. It draws nothing |
+| `cleanup.rs` | The question before cleaning starts, and what is saved with the answer: the decision and the limits together, never one alone |
+| `settings/rows.rs` | The pages in the left list and their rows. A row for a feature that is not offered yet has its place here |
+| `settings/keys.rs` | The key table: rows, lists, row menu, recording or typing a key |
+| `settings/page.rs` | The page on the screen: layout, drawing, mouse, keyboard and the accessible tree, all from the same rectangles |
+| `open.rs`, `load.rs`, `closing.rs`, `repair.rs`, `deliver.rs` | Choosing and loading a capture, closing the window, repairing the journal, copying and saving out with the system's dialogs |
+
+A view is added or rebuilt in five places, all reading one rectangle struct:
+
+1. **Layout**: a function without a painter, `layout(&ShellRects, notices) -> Rects`, on `card` and `left`. Test it at the widths of `shell.rs`'s tests. `Shell::content` returns its content rectangle so that info bars know where to go.
+2. **Draw**: `draw_x(&self, p, &ShellRects)`, called from `App::draw` after the chrome and the card. Info bars, the title row and menus are drawn over it.
+3. **Pointer**: `x_event(&mut self, cx, &Event)`, called last by `route`. A pointer move over an info bar does not arrive, and an open menu takes everything (`commands::menu_outcome`). Tooltips go through `Shell::hover` with a `viewer::Hit`; `draw_floating` draws the one there is, over the toasts and under the menus.
+4. **Keys**: the same function. Keys for every view go in `shell_key`, which runs first; plain keys do not arrive while the search field has the keyboard.
+5. **Accessibility**: add nodes in `App::accessibility` from the same rectangles and answer them in `route` as `shell_action` does. Only `Action::Click` presses a button.
+
+`Shell::settle` runs after every event, message and timer: it measures the title row's words, places the info bars and gives the preview its size. Nothing runs between events, so the window rests when idle.
+
+`Shell::search_changed` is called with every edit of the search field: the Library shows the results from whatever view, and Esc goes back there. What a query finds, how captures are counted and sorted, and which letters are marked is `mdcap_model::search`; the page keeps one `Index` and one `View` of it, and `Page::set_search` takes the words as typed.
+
+### The library in the window
+
+- **Reading.** A worker reads the journal and walks the folders (`refresh_history`); a file watcher on `journal.txt` asks for it again, 250 ms after the last change and not while the window is hidden. A second worker then looks into each new or changed folder for its size and an HDR original. The page lists the captures without that until it is known, and the storage line stays empty.
+- **Thumbnails.** What the open view shows is the whole request (`Shell::visible_thumbnails`, after each drawn frame of the page and after events of the other views): in view first, a row beyond after it. It replaces the last one, so a capture that scrolled away leaves the queue and a decode begun for it stops at its next row. Two workers report one by one and end with the queue. Every job ends as a picture or as `Failed`; one that was cut short is asked for again if it is wanted. 64 MiB are kept beside what is shown. A thumbnail is 156 px high at 100 % and at least 117 wide, so the strip can cut 104 px at any of its heights from it, at every scale. It is made from the snapshot's entry without replaying the journal; whatever leaves the window is verified when it leaves, and a drag is refused when its pixels are no longer the thumbnail's.
+- **Deleting.** `History::hide` takes the captures off every list, the open one is left for its neighbour, and the toast offers Undo for seven seconds. Then the window's own in-use mark is released and `retention::delete_all` runs on a worker. What it keeps is listed again, with the reason in an info bar. An open request for a capture on its way out is an Undo.
+- **Closing during the seven seconds deletes at once.** The person asked for the deletion and closing is not Undo. The window hides, and the process waits up to 8 s for the deletion (`removal::finish_deletions`; the library itself waits 5 s for a file another program holds). A process that is killed has written nothing, and the captures are there next time. One killed in the middle leaves the library's own record of the deletion, which the next deletion or cleanup finishes.
+- **Cost.** 5,000 captures, release build under wine: listing them 20 to 40 ms on the window thread, a frame 3 ms at the median and 11 ms at the 95th percentile while scrolling, a letter typed into the search 16 ms. Reading the library is off the window thread. Nothing is drawn at rest.
+
+Wine's own limits here: a capture's folder cannot be held for deletion, so a deletion ends as "Another program is using its files"; `SHDoDragDrop` needs a drop source; and a recording cannot be opened without the stub named below. `mdcap-app`'s tests want `--test-threads=1` there.
+
+Under wine, set `Managed` and `Decorated` to `N` in `HKCU\Software\Wine\X11 Driver`, or the title row is cut off the picture.
+
+`cargo test -p mdcap-app specimen_of_the_text_mode -- --ignored` draws the text mode in every state and size, since the engine cannot run under wine: `MDCAP_SAMPLES` is a folder with `invoice-880x1152.rgba`, a picture's bare pixels, and `specimen_of_the_question` a question.
+
+`cargo test -p mdcap-app specimen_of_the_recording_view -- --ignored` draws the whole recording view into PNGs. `MDCAP_SPECIMEN` is the folder for them, `MDCAP_SAMPLES` one with `frame*.png`, and `MDCAP_ONLY` picks by name. Opening a recording ends the app under wine at `RoOriginateErrorW`, which wine lacks; with a stub for it video and sound play.
+
 ## Review fixes
 
 - The standby line is decoded and the DIB is captured before pointer imaging, display enumeration, window enumeration, desktop accessibility checks or any window creation. QPC records pipe delivery, dispatch, GDI setup, BitBlt plus GdiFlush, and post-copy metadata. The foreground HWND is sampled before the overlay and again after closing. Any WM_ACTIVATE or WM_SETFOCUS is counted and logged. A focus defect does not change the outcome of a copy that succeeded.
@@ -34,7 +97,7 @@ The pure crates are unchanged. The library keeps selection and outcome in Used.e
 
 The script syntax uses timed move, drag, down, up, right, close, and key events. Drag modifiers are ctrl, shift and space. The --script and --inject test hooks require --no-clipboard and explicit --library and --folder. The automated runs used paths under this crate’s target and sent no system input. Clipboard-busy coverage is intentionally skipped. A private format does not provide a private clipboard lock, and opening the owner’s shared clipboard would interfere with their applications.
 
-The draw tests compare exact reference PNG pixels for normal, hover and pressed toolbar states, the size label, the crosshair plate, handles, outline, notice and both tooltips at 96 and 144 DPI in light and dark. Their reference atlases are in mdcap-draw/tests/reference. To regenerate them run cargo test -p mdcap-draw reference with MDCAP_REGEN_PIXELS=1. The ignored specimen test creates larger visual examples.
+The draw tests compare exact reference PNG pixels of the frame, handles, crosshair, loupe and panels without words at 96 and 144 DPI in light and dark. The atlases are in mdcap-draw/tests/reference; to regenerate them run cargo test -p mdcap-draw reference with MDCAP_REGEN_PIXELS=1. Every state of the overlay is a picture too: `shot::scene::tests::specimen_of_the_overlay` and `specimen_of_the_card_and_the_notices` (ignored) lay the app's own scene over the mockups' desktops named by MDCAP_DESK, at 100, 150 and 200 %.
 
 The library tests terminate child processes without running destructors at eight publish checkpoints, recover their libraries, verify new ids and remove abandoned temporaries. A separate test tears the creation batch at its record boundary. The app selftest exercises injected error and panic exits, folder failure with a stored id, a scripted display change, and the prior selection, focus, PNG and journal checks.
 
@@ -255,7 +318,9 @@ In the earlier 450 ms confirmation run, the successful shot committed at 146 ms 
 
 ## Cleanup and display interest
 
-The notice fades after the child sends Done, while outstanding GPU acquisition and preview threads finish. The child then gives worker shutdown and one background library recovery pass a shared 50 ms grace period. A later capture can retry a scan interrupted by process exit.
+Once the child has sent Done or Failed, it gives worker shutdown and one background library recovery pass a shared 50 ms grace period, before a notice is held or the card is shown. A later capture can retry a scan interrupted by process exit. The library worker describes and compresses this capture's original and then one adopted one, beside the notice or the card.
+
+The resident is told before the user reads (`Told` in `shot.rs`, `shot/staying.rs`): a notice of a problem or the card may outlive the ten seconds a finished child has, and must say so. A deletion from the card waits for the worker first, because a capture that is still being written counts as in use. `LiveNotice::hold` says `staying notice` only once the worker is done, and gives up the GPU markers and the foreground announcement with it: the resident may then end the process at any moment. A window that comes up by itself where the pointer rests (`chrome::Arrival`: the mode bar, the card) takes no press until the pointer has left it.
 
 An aged quarantine marker can identify an orphan even when its contents are unreadable. Recovery removes the folder only when its ID has no journal record or pending reservation and all files in the folder belong to the capture writer and are at least 24 hours old. A recognizable torn record leaves only matching uncertain IDs deferred. Journal damage that makes the ID lookup unsafe is logged and retains the markers. A folder error is logged and the scan continues with its siblings.
 
@@ -273,7 +338,9 @@ One exit guard covers successful deliveries, early errors, and panics after the 
 
 ## Overlay controls and live aiming
 
-The aiming overlay paints an 11 × 11 loupe with the centre colour in hex and RGB and the pointer's device coordinates. C copies the hex value through the clipboard worker. The loupe moves to a quadrant with room and hides once there is a selection. The three existing actions use the toolkit's icon buttons and retain their tooltips. The light and dark reference sheets at 96 and 144 DPI now include the loupe, rounded edge, icon states and quiet thumbnail.
+The aiming overlay paints an 11 × 11 loupe with the centre colour in hex and the pointer's device coordinates. C copies the hex value through the clipboard worker. The loupe moves to a quadrant with room and hides once there is a selection.
+
+What the overlay shows is made in three steps. `shot/aim.rs` keeps what is aimed at, `shot/chrome.rs` the controls (mode bar, dock or text bar, menus) and `shot/scene.rs` turns both into sprites, without a window. A sprite that did not change keeps its serial, and `mdcap_capture::Overlay` does not present it again. `Stage` decides what a paint may contain: the first one has the frame and the crosshair only, words follow after 12 ms and the bar after 120 ms. The recording picker uses the same scene through `Host::Record`; pins and scrolling capture add a cell to `modes.rs` and to the delivery cells in `annotation.rs`.
 
 Window picks apply the DWM corner preference at the window's DPI, using the 8- and 4-pixel Windows 11 radii. The exported PNG and HDR selection share the mask, and a manual edit of the rectangle clears it. Fullscreen, maximized and layered windows use square corners. Frames that meet two work-area edges use square corners as a proxy for snap state. DWM exposes a preference, so custom frames and manually flush windows can differ from the estimate. [Windows 11 geometry](https://learn.microsoft.com/en-us/windows/apps/design/signature-experiences/geometry), [DWM corner preferences](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/ui/apply-rounded-corners)
 
@@ -493,11 +560,10 @@ module of `shot/annotate.rs`, because it works on the frozen selection and its l
   joined text and the lines' boxes; its tests break every kind of item at every place.
 - On the overlay the wake for a finished reading comes through `Event::Wake`, as every worker's
   does. `Woken::Close` becomes the user's own close key.
-- `MDCAP_TEXT_MODE_OUT=<file.png>` makes the editor's toolbar test write what it drew.
 
 ## Updates
 
-`ui/updates.rs` is the Updates page and its workers; the words and what a press may do are
+`ui/updates.rs` has the updater's workers, `updates_page` in `ui/settings/rows.rs` its page; the words and what a press may do are
 `mdcap_update::Model`'s, which a test drives without a window. The settings page hands it its own
 actions and notes, and `ui/closer.rs` looks after each note and each event what is due
 (`Shell::update_due`): that is where a close waits for a stroke in hand, and where "Stop", wherever
@@ -505,9 +571,11 @@ it was pressed, takes a waiting one back (`update_withdrawn`). That close is `Cl
 retries a save, but neither warns nor discards (`Viewer::update_requested`), and one that fails is
 taken back. `take_back_close` asks the preview for its picture again, because its answers are
 dropped while the window closes. `close_for` and `close` count the pins first
-(`update_costs_more`). `output_close` is the close that waits for a copy, save or pin. A close that stays undone leaves Settings, for the
-user as well, because the reason is drawn under the picture. For the main window's info bar
-there are `Updates::bar` (title, text, button, or none) and `Shell::press_update`.
+(`update_costs_more`). `output_close` is the close that waits for a copy, save, drag or pin, the Library's
+(`library.taking`) included. A close that stays undone shows the open capture (`Shell::show_why`),
+for the user as well: the reason is in an info bar that only the capture's own view has, and
+unseen, the next close would discard. The window's bar is `Updates::bar`, made a `Topic::Update`
+notice in `wanted_notices`; its button is `Shell::press_update`.
 
 `update.rs` has the two processes. The runner is recognised before anything else in `main`,
 because it must not hold the launch gate Setup takes. The window's process keeps the updater's
@@ -559,7 +627,11 @@ place, the saved text), `mdcap_draw::pin_picture` the pixels, `mdcap_capture::Pi
 - `finish::Cut` is why a page may end too early. It is read from the joiner's last step, not from
   the bar's phase, which waits 300 ms before it speaks of trouble.
 - The state's words are in `mdcap_model::scroll`, with the rules of the automatic mode and the
-  layout. All of it takes the time as an argument.
+  strip's place. All of it takes the time as an argument. The bars, the plate and the strip are
+  drawn by `mdcap_draw::scroll`.
+- Everything that starts one is `Action::Scroll` in `interact`: `S`, the row in the dock's menu,
+  and, while `Aim::scrolling` is on (the mode bar's cell, or `Mode::Scroll` from the window's menu or
+  a key), the first event after which there is a selection.
 - `join.rs` in the model has the method and its limits in its module comment. `many_pages`,
   `many_sites` and `speed` are ignored tests for changes to it: run them with `--release`, and
   `SEEDS=1500` for the first, `SEEDS=100` for the second. On a loaded 2.1 GHz virtual machine a
@@ -570,8 +642,8 @@ place, the saved text), `mdcap_draw::pin_picture` the pixels, `mdcap_capture::Pi
 ## Screen readers
 
 Each window that never takes the focus is told what it is by one call beside the one that draws it:
-`edit.spoken` in `paint`, `overlay.spoken` in the picker and the scrolled page, `Notice::says` and
+`edit.spoken` in `paint`, after the chrome was laid out, `overlay.spoken` in the picker and the scrolled page, `Notice::says` and
 `Notice::called`, `PinWindow::called`, and `window_says` in the recording bar. The words are in
 `shot/spoken.rs`, `pin/spoken.rs`, `record/spoken.rs` and `words` in `shot/pick.rs`; DESIGN.md has
-the table. A mode bar is to use `mdcap_draw::spoken::MODES`. A window of this program's own that
+the table. `Chrome::spoken` names the panel and the menu as they were laid out. A window of this program's own that
 `window_says` spoke for calls `window_goes` before it is destroyed; mdcap-capture's do it themselves.

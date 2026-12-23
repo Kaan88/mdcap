@@ -799,6 +799,7 @@ mod tests {
                 &Tile {
                     rect: Rect::new(-9000, -9000, 2, 1),
                     bgra: &[0; 8],
+                    serial: 0,
                 },
                 255,
             )

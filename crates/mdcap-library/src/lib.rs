@@ -2713,19 +2713,24 @@ fn read_captures(root: &Path) -> io::Result<journal::Replayed> {
 mod pins;
 pub use pins::{Back, PinStore, Pinned, Restored, pinned_picture};
 mod shelf;
-pub use shelf::{bytes_on_disk, search_items};
+pub use shelf::{OnDisk, on_disk, search_items};
 #[cfg(windows)]
 pub use shelf::{local_moment, today};
 mod history;
 pub use history::{
-    History, HistoryEntry, Output, ScreenshotSource, ViewOnly, history, history_entry,
-    load_screenshot, load_stored_screenshot, screenshot_picture, screenshot_source,
+    History, HistoryEntry, Output, ScreenshotSource, ViewOnly, confirmed_size, history,
+    history_entry, load_screenshot, load_stored_screenshot, screenshot_picture, screenshot_source,
     stored_screenshot_source, thumbnail_picture, verify_screenshot_output,
 };
 mod repair;
 pub use repair::{JournalStamp, Repair, journal_stamp, repair_journal};
 #[cfg(windows)]
 pub use repair::{remove_stale_status, save_png_as_from, sweep_save_as};
+#[cfg(windows)]
+mod star;
+#[cfg(windows)]
+pub use star::{star, star_all};
+
 #[cfg(windows)]
 mod status;
 #[cfg(windows)]

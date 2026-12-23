@@ -6,7 +6,7 @@
 //! hash of the sources: that would rebuild every crate on every edit.
 
 /// Raised whenever a message's shape or meaning changes.
-const WIRE_REVISION: u32 = 2;
+const WIRE_REVISION: u32 = 3;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");

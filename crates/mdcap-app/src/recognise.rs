@@ -12,28 +12,26 @@ mod draw;
 mod helper;
 #[path = "recognise/open.rs"]
 mod open;
+#[path = "recognise/review.rs"]
+mod review;
 
-pub(crate) use draw::{Overlaid, draw_card, draw_marks};
+pub(crate) use draw::{Overlaid, draw_card};
 pub(crate) use helper::{MODE, run_worker};
 pub(crate) use open::{finish as finish_opening, launch};
+pub(crate) use review::{CodeWords, Read, language_name};
 
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use mdcap_draw::{
-    icons,
-    toolbar::{Group, Item, Strip},
-};
+use mdcap_draw::toolbar::{Item, Strip};
 use mdcap_library::annotations::{Crop, Document, Geometry, Object, Point as DocumentPoint};
 use mdcap_recognize::{Card, LinkCard, Mark, MarkKind, Point, Press, Reader, Rect as Area};
 use mdshared_text::image::Image;
 use mdshared_ui::{gfx::Rect, glyph};
 
-use crate::annotation::Command;
-
-/// What the options row offers while the mode is on.
+/// What the overlay's text bar offers while the mode is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TextCommand {
     /// Copy the selected words, or all of the text when none are selected.
@@ -68,8 +66,6 @@ pub(crate) enum CardAsk {
 /// How long a card must have been up before its link can be opened: past a double-click, so
 /// the click that showed the card never opens what it shows.
 const OPEN_AFTER: Duration = Duration::from_millis(700);
-/// How many of the installed languages the options row offers.
-const LANGUAGES: usize = 4;
 
 /// The language the user last picked, for the rest of this process. Without a pick Windows
 /// uses its own order.
@@ -78,6 +74,8 @@ static LANGUAGE: Mutex<Option<String>> = Mutex::new(None);
 enum State {
     Reading(helper::Pending),
     Shown(Box<Reader>),
+    /// Nothing could be read, and why. Only the editor stays on for it.
+    Failed(String),
 }
 
 struct Shown {
@@ -181,17 +179,17 @@ impl TextMode {
         self.document == *document
     }
 
-    fn reader(&self) -> Option<&Reader> {
+    pub(crate) fn reader(&self) -> Option<&Reader> {
         match &self.state {
             State::Shown(reader) => Some(reader),
-            State::Reading(_) => None,
+            State::Reading(_) | State::Failed(_) => None,
         }
     }
 
-    fn reader_mut(&mut self) -> Option<&mut Reader> {
+    pub(crate) fn reader_mut(&mut self) -> Option<&mut Reader> {
         match &mut self.state {
             State::Shown(reader) => Some(reader),
-            State::Reading(_) => None,
+            State::Reading(_) | State::Failed(_) => None,
         }
     }
 
@@ -262,94 +260,8 @@ impl TextMode {
             .unwrap_or_default()
     }
 
-    /// The options row while the mode is on: what to do with the text, then the way out.
-    pub(crate) fn groups(&self) -> (Vec<Group<Command>>, Vec<Group<Command>>) {
-        let text = |command| Command::Text(command);
-        let mut left = vec![Group::new(vec![Item::caption(
-            if self.reader().is_some() {
-                "Text"
-            } else {
-                "Reading the text…"
-            },
-        )])];
-        if let Some(reader) = self.reader() {
-            let (label, tip) = if reader.has_selection() {
-                ("Copy selected", "Copy the selected text · Ctrl+C")
-            } else {
-                ("Copy all text", "Copy all the text · Ctrl+A, Ctrl+C")
-            };
-            let (count, tip_redact) = self.redact_tip(reader);
-            left.push(Group::new(vec![
-                Item::button(
-                    text(TextCommand::Copy),
-                    Some(glyph::COPY),
-                    label,
-                    false,
-                    tip,
-                )
-                .enabled(reader.has_text()),
-                Item::button(
-                    text(TextCommand::RedactAll),
-                    Some(icons::REDACT),
-                    if count > 0 {
-                        format!("Redact all ({count})")
-                    } else {
-                        "Redact all".into()
-                    },
-                    false,
-                    tip_redact,
-                )
-                .enabled(count > 0),
-            ]));
-            let unplaced: Vec<_> = reader
-                .codes()
-                .iter()
-                .enumerate()
-                .filter(|(_, code)| code.quad.is_none())
-                .take(3)
-                .filter_map(|(i, _)| Some((i, reader.card(i)?)))
-                .map(|(i, card)| {
-                    Item::text(
-                        text(TextCommand::Code(i)),
-                        card.title,
-                        "Show what this code says",
-                    )
-                })
-                .collect();
-            if !unplaced.is_empty() {
-                left.push(Group::new(unplaced));
-            }
-            let (installed, used) = reader.languages();
-            if installed.len() > 1 {
-                let mut items = vec![Item::caption("Read as")];
-                items.extend(
-                    installed
-                        .iter()
-                        .take(LANGUAGES)
-                        .enumerate()
-                        .map(|(i, tag)| {
-                            Item::text(
-                                text(TextCommand::Language(i)),
-                                tag.clone(),
-                                format!("Read the text again as {tag}"),
-                            )
-                            .on(used == Some(tag))
-                        }),
-                );
-                left.push(Group::joined(items));
-            }
-        }
-        let right = vec![Group::new(vec![Item::button(
-            text(TextCommand::Leave),
-            None,
-            "Done",
-            false,
-            "Back to the picture · Esc",
-        )])];
-        (left, right)
-    }
-
-    fn redact_tip(&self, reader: &Reader) -> (usize, String) {
+    /// How many places Redact covers, and what it does or why it covers none.
+    pub(crate) fn redact_tip(&self, reader: &Reader) -> (usize, String) {
         match reader.redactions(self.size) {
             None => (
                 0,
@@ -401,11 +313,21 @@ impl TextMode {
         document: &Document,
         [x, y]: DocumentPoint,
     ) -> Option<Covering> {
+        self.redactions_of(document, [x, y], |_| true)
+    }
+
+    /// The same for the pieces the user picked, by their places in [`Reader::pieces`].
+    pub(crate) fn redactions_of(
+        &self,
+        document: &Document,
+        [x, y]: DocumentPoint,
+        picked: impl Fn(usize) -> bool,
+    ) -> Option<Covering> {
         if !self.reads(document) {
             return None;
         }
         let reader = self.reader()?;
-        let plan = reader.redactions(self.size)?;
+        let plan = reader.redactions_of(self.size, picked)?;
         (!plan.boxes.is_empty()).then(|| Covering {
             leftover: Leftover::new(&reader.marks(), document.crop),
             boxes: plan
@@ -533,7 +455,12 @@ fn point([x, y]: DocumentPoint) -> Point {
     Point { x, y }
 }
 
-const CARD_W: f32 = 440.;
+const CARD_W: f32 = 292.;
+/// What a link gets that would need more than [`NARROW_ROWS`] rows.
+const WIDE_W: f32 = 440.;
+const NARROW_ROWS: usize = 4;
+/// Between the outline of a code and its card.
+const CARD_GAP: f32 = 15.;
 const CARD_PAD: f32 = 12.;
 const TITLE_ROW: f32 = 22.;
 const ROW: f32 = 17.;
@@ -559,7 +486,9 @@ pub(crate) struct CardView {
 
 impl CardView {
     fn layout(card: Card, room: Rect, anchor: Option<Rect>) -> Option<Self> {
-        let w = CARD_W.min(room.w - 16.);
+        let fits = |w: f32| ((w - 2. * CARD_PAD) / COLUMN).floor() as usize * NARROW_ROWS;
+        let long = card.text.chars().count() > fits(CARD_W);
+        let w = if long { WIDE_W } else { CARD_W }.min(room.w - 16.);
         let columns = ((w - 2. * CARD_PAD) / COLUMN).floor();
         if columns < 12. || room.h < 140. {
             return None;
@@ -598,7 +527,12 @@ impl CardView {
             }
         };
         let h = height(rows.len(), host.len() + warnings.len());
+        // Beside the code, where it covers neither the text nor the bar under the selection.
         let (x, y) = match anchor {
+            Some(a) if a.right() + CARD_GAP + w <= room.right() - 8. => {
+                (a.right() + CARD_GAP, a.y - 9.)
+            }
+            Some(a) if a.x - CARD_GAP - w >= room.x + 8. => (a.x - CARD_GAP - w, a.y - 9.),
             Some(a) if a.bottom() + 8. + h <= room.bottom() - 8. => (a.x, a.bottom() + 8.),
             Some(a) if a.y - 8. - h >= room.y + 8. => (a.x, a.y - 8. - h),
             Some(a) => (a.right() + 8., a.y),
@@ -611,23 +545,17 @@ impl CardView {
             w,
             h,
         );
-        let mut items = Vec::new();
-        if target.is_some() {
-            items.push(Item::button(
-                CardCommand::Open,
-                None,
-                "Open link",
-                false,
-                "",
-            ));
-        }
-        items.push(Item::button(
+        // Neither is the accent's: that is the bar's Copy text.
+        let mut items = vec![Item::button(
             CardCommand::Copy,
             Some(glyph::COPY),
             "Copy",
-            true,
+            false,
             "",
-        ));
+        )];
+        if target.is_some() {
+            items.push(Item::button(CardCommand::Open, None, "Open", false, ""));
+        }
         items.push(Item::icon(CardCommand::Close, glyph::CLOSE, "Close"));
         let strip = Strip::layout(
             Rect::new(
@@ -636,10 +564,7 @@ impl CardView {
                 rect.w - 8.,
                 BUTTONS,
             ),
-            mdcap_draw::toolbar::Row {
-                left: Vec::new(),
-                right: vec![Group::new(items)],
-            },
+            items,
         );
         Some(Self {
             rect,

@@ -192,6 +192,7 @@ fn every_mode_round_trips_through_its_text() {
         Mode::Preset(String::from("Portrait 9:16")),
         Mode::SelectAfterDelay(0),
         Mode::SelectAfterDelay(10),
+        Mode::Scroll,
         Mode::Record,
         Mode::RecordLastRegion,
     ];
@@ -677,6 +678,7 @@ fn a_table_of_every_mode_and_after_round_trips() {
         Mode::Display,
         Mode::AllDisplays,
         Mode::LastRegion,
+        Mode::Scroll,
         Mode::Record,
         Mode::RecordLastRegion,
     ];
@@ -803,6 +805,7 @@ fn preset_rows_are_read_with_their_name_and_every_aiming_mode_says_so() {
         (Mode::Select, true),
         (Mode::Preset("x".into()), true),
         (Mode::SelectAfterDelay(3), true),
+        (Mode::Scroll, true),
         (Mode::Window, false),
         (Mode::LastRegion, false),
         (Mode::Record, false),

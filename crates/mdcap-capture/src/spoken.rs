@@ -352,7 +352,11 @@ mod tests {
     fn tile(rect: Rect) -> Tile<'static> {
         const CLEAR: [u8; 40 * 20 * 4] = [0; 40 * 20 * 4];
         assert_eq!((rect.w, rect.h), (40, 20));
-        Tile { rect, bgra: &CLEAR }
+        Tile {
+            rect,
+            bgra: &CLEAR,
+            serial: 0,
+        }
     }
 
     #[test]

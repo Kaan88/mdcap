@@ -96,7 +96,7 @@ impl Model {
     }
 
     /// How many pins an installation closes for good: Setup ends every mdcap process, the one
-    /// that holds the pins too, and only "Restore pins at startup" brings them back. Whether
+    /// that holds the pins too, and only "Bring pins back at start" brings them back. Whether
     /// what is shown changed.
     pub fn set_pins(&mut self, pins: usize) -> bool {
         let changed = self.installs() && self.pins != pins;
@@ -145,7 +145,7 @@ impl Model {
             n => format!("The {n} pins on the screen close"),
         };
         self.installs()
-            .then(|| format!("{what} and stay closed unless \"Restore pins at startup\" is on"))
+            .then(|| format!("{what} and stay closed unless \"Bring pins back at start\" is on"))
     }
 
     /// Whether Hub manages the updates. While it does there is nothing to press here.
@@ -432,7 +432,7 @@ mod tests {
         m.checked(&newer("0.5.1"));
         let line = m.offer_line().unwrap();
         assert!(line.ends_with(
-            "The 2 pins on the screen close and stay closed unless \"Restore pins at startup\" is on"
+            "The 2 pins on the screen close and stay closed unless \"Bring pins back at start\" is on"
         ));
         assert!(m.bar().unwrap().text.starts_with("The 2 pins"));
         assert!(!m.set_pins(2) && m.set_pins(1));

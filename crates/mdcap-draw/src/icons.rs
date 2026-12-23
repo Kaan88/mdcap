@@ -22,15 +22,31 @@ pub const SPOTLIGHT: &str = "M2 3h12v10H2zM5.5 8a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0
 pub const MAGNIFIER: &str = "M1.5 2.5h6v4.5h-6zM8.5 10.5a3 3 0 1 0 6 0a3 3 0 1 0-6 0zM6 6l3.4 3.4";
 pub const MEASURE: &str =
     "M2 10.5l8.5-8.5 3.5 3.5-8.5 8.5zM5 8.5l1.5 1.5M7 6.5l1.5 1.5M9 4.5l1.5 1.5";
-/// The mouse pointer in the corners of a frame: a part of the picture, not a tool.
-pub const POINTER: &str = "M2.5 5V2.5H5M11 2.5h2.5V5M13.5 11v2.5H11M5 13.5H2.5V11M6 4.5v6.5l1.8-1.6 1.2 2.6 1.1-.5-1.2-2.5h2.4z";
 pub const DUPLICATE: &str = "M5.5 5.5h8v8h-8zM2.5 10.5v-8h8";
 pub const FORWARD: &str = "M8 14V6M4.5 9.5L8 6l3.5 3.5M3 2.5h10";
 pub const BACKWARD: &str = "M8 2v8M4.5 6.5L8 10l3.5-3.5M3 13.5h10";
 pub const COPY_FILE: &str =
     "M4 1.5h5L12.5 5v9a.5 .5 0 0 1-.5 .5H4a.5 .5 0 0 1-.5-.5V2a.5 .5 0 0 1 .5-.5zM9 1.5V5h3.5";
-pub const DRAG: &str =
-    "M8 1.5v13M1.5 8h13M6 3.5L8 1.5l2 2M6 12.5l2 2 2-2M3.5 6L1.5 8l2 2M12.5 6l2 2-2 2";
 pub const FIT: &str = "M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10";
-/// Lines of text inside the corners of a frame.
-pub const RECOGNISE: &str = "M2 5V2h3M11 2h3v3M14 11v3h-3M5 14H2v-3M5 6h6M5 8.5h6M5 11h3.5";
+
+/// Recognise the text in the picture: a T between the corners of a frame.
+pub const TEXT_SCAN: &str = "M2.5 5V3a.5 .5 0 0 1 .5-.5h2M11 2.5h2a.5 .5 0 0 1 .5 .5v2M13.5 11v2a.5 .5 0 0 1-.5 .5h-2M5 13.5H3a.5 .5 0 0 1-.5-.5v-2M5.5 5.5h5M8 5.5v5";
+/// Six dots: the grip of something that is dragged out.
+pub const GRIP: &str = "M5.575 4a.425 .425 0 1 0 .85 0a.425 .425 0 1 0-.85 0zM9.575 4a.425 .425 0 1 0 .85 0a.425 .425 0 1 0-.85 0zM5.575 8a.425 .425 0 1 0 .85 0a.425 .425 0 1 0-.85 0zM9.575 8a.425 .425 0 1 0 .85 0a.425 .425 0 1 0-.85 0zM5.575 12a.425 .425 0 1 0 .85 0a.425 .425 0 1 0-.85 0zM9.575 12a.425 .425 0 1 0 .85 0a.425 .425 0 1 0-.85 0z";
+pub const CAMERA: &str = "M2.5 4.5h2.2l1-1.5h4.6l1 1.5h2.2a.5 .5 0 0 1 .5 .5v7a.5 .5 0 0 1-.5 .5h-11a.5 .5 0 0 1-.5-.5V5a.5 .5 0 0 1 .5-.5zM5.7 8.5a2.3 2.3 0 1 0 4.6 0a2.3 2.3 0 1 0-4.6 0z";
+pub const VIDEO: &str = "M2.5 4.5h7a.5 .5 0 0 1 .5 .5v6a.5 .5 0 0 1-.5 .5h-7a.5 .5 0 0 1-.5-.5V5a.5 .5 0 0 1 .5-.5zM10 7l4-2v6l-4-2z";
+pub const QR: &str = "M2.5 2.5h4v4h-4zM9.5 2.5h4v4h-4zM2.5 9.5h4v4h-4zM9.5 9.5h1.5M13.5 9.5V11M9.5 12v1.5M12 13.5h1.5";
+/// A region: the four corners of a rectangle.
+pub const REGION: &str = "M2.5 5.5V3a.5 .5 0 0 1 .5-.5h2.5M10.5 2.5H13a.5 .5 0 0 1 .5 .5v2.5M13.5 10.5V13a.5 .5 0 0 1-.5 .5h-2.5M5.5 13.5H3a.5 .5 0 0 1-.5-.5v-2.5";
+/// A window: a frame with a title row.
+pub const WINDOW: &str = "M3 2.5h10a.5 .5 0 0 1 .5 .5v10a.5 .5 0 0 1-.5 .5H3a.5 .5 0 0 1-.5-.5V3a.5 .5 0 0 1 .5-.5zM2.5 5.5h11";
+/// A whole screen: a display on its foot.
+pub const SCREEN: &str = "M2.5 2.5h11a.5 .5 0 0 1 .5 .5v7a.5 .5 0 0 1-.5 .5h-11a.5 .5 0 0 1-.5-.5V3a.5 .5 0 0 1 .5-.5zM5.5 13.5h5M8 10.5v3";
+/// Freeform: a lasso with its loose end.
+pub const LASSO: &str = "M8 2.5c3.3 0 5.5 1.6 5.5 3.8S11.3 10 8 10 2.5 8.5 2.5 6.3 4.7 2.5 8 2.5zM4.8 9.3c-1.5 1-1.3 2.5 .2 2.7s1.5 1.3 .5 2";
+/// The mouse pointer as a part of the picture.
+pub const POINTER: &str = "M4 2.5l8 5.5-3.6 .7 2 3.8-1.7 .9-2-3.8L4 12z";
+/// A fixed size: a rectangle with its two measures.
+pub const SIZE: &str = "M1.5 2.5h8v6h-8zM1.5 12.5h8M1.5 11v3M9.5 11v3M13.5 2.5v6M12 2.5h3M12 8.5h3";
+/// A page that is scrolled: a sheet with an arrow down it.
+pub const SCROLL: &str = "M4 2.5h8a.5 .5 0 0 1 .5 .5v10a.5 .5 0 0 1-.5 .5H4a.5 .5 0 0 1-.5-.5V3a.5 .5 0 0 1 .5-.5zM8 5v6M5.8 8.8L8 11l2.2-2.2";

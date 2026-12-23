@@ -8,130 +8,245 @@ use mdcap_capture::{
     Display, Event, HINT_PIN, Key, Overlay, RegionCopy, Spoken, Tile, Wake, work_area,
 };
 use mdcap_draw::{
-    Draw, Sprite, icons,
-    spoken::{PAGE, panel},
-    toolbar::{Group, Item, ROW, Row, Strip},
+    Draw, Sprite, bar, dock, icons,
+    scene::{Frame, Screen},
+    scroll::{Page, page_bar, size},
+    spoken::{self, PAGE},
 };
 use mdcap_library::annotations::Document;
 use mdcap_model::{
     geom::{Pt, Rect},
-    scroll::{TAG_H, fitted},
+    scroll::fitted,
 };
-use mdshared_ui::{gfx::Rect as BoxRect, glyph};
+use mdshared_ui::{
+    glyph,
+    menu::{self, Menu},
+    overlay::Side,
+};
 
-use super::{Action, Host, Input, Ready, Request, ResultBox, finish::Cut};
+use super::{super::chrome::menu_on, Action, Host, Input, Ready, Request, ResultBox, finish::Cut};
 use crate::recognise::{Finished, TextMode};
 
 /// Room round the page at 96 dots per inch: at the sides, over it for the plate, and under it
 /// for the bar.
 const SIDE: f32 = 32.;
-const OVER: f32 = 20. + TAG_H;
-const UNDER: f32 = ROW + 28.;
-const GAP: f32 = 12.;
-const BAR_W: f32 = 622.;
-/// The longest note the bar has room for beside its buttons. A longer one, as the reader of the
-/// text can give, is on a plate over the bar.
-const NOTE: usize = 40;
+const OVER: f32 = 44.;
+const UNDER: f32 = dock::HANG + bar::HEIGHT + 22.;
 const STORED: &str = "In the library";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Choice {
-    Edit,
-    Text,
-    Pin,
-    Save,
-    Copy,
-    Close,
-}
-
-fn px(display: Display, v: f32) -> i32 {
-    (v * display.dpi as f32 / 96.).round() as i32
+fn screen(display: Display) -> Screen {
+    Screen {
+        rect: display.rect,
+        work: work_area(display.rect),
+        dpi: display.dpi,
+    }
 }
 
 /// Where the page may be shown on a display.
-fn space(display: Display) -> Rect {
-    let area = work_area(display.rect);
-    let (side, over, under) = (px(display, SIDE), px(display, OVER), px(display, UNDER));
+fn space(screen: &Screen) -> Rect {
+    let px = |v: f32| (v * screen.scale()).round() as i32;
+    let (area, side) = (screen.work, px(SIDE));
     Rect::new(
         area.x + side,
-        area.y + over,
+        area.y + px(OVER),
         (area.w - 2 * side).max(1),
-        (area.h - over - under).max(1),
+        (area.h - px(OVER) - px(UNDER)).max(1),
     )
 }
 
 /// The largest size a page is shown in on a display.
 pub(super) fn room(display: Display) -> (u32, u32) {
-    let space = space(display);
+    let space = space(&screen(display));
     (space.w as u32, space.h as u32)
 }
 
-fn items(rect: Rect, dpi: u32, note: &str, reading: bool) -> Strip<Choice> {
-    let scale = dpi as f32 / 96.;
-    Strip::layout(
-        BoxRect::new(0., 0., rect.w as f32 / scale, rect.h as f32 / scale),
-        Row {
-            left: vec![Group::new(vec![Item::caption(note)])],
-            right: vec![
-                Group::new(vec![
-                    Item::button(
-                        Choice::Edit,
-                        None,
-                        "Edit",
-                        false,
-                        "Edit in the main window \u{b7} Ctrl+E",
-                    ),
-                    Item::icon(
-                        Choice::Text,
-                        icons::RECOGNISE,
-                        "Copy the text \u{b7} Ctrl+T",
-                    )
-                    .enabled(!reading),
-                    Item::icon(Choice::Pin, glyph::PIN, "Pin to the screen \u{b7} Ctrl+P"),
-                    Item::icon(Choice::Save, glyph::SAVE, "Save \u{b7} Ctrl+S"),
-                ]),
-                Group::new(vec![
-                    Item::button(
-                        Choice::Copy,
-                        Some(glyph::COPY),
-                        "Copy",
-                        true,
-                        "Copy \u{b7} Ctrl+C",
-                    ),
-                    Item::icon(Choice::Close, glyph::CLOSE, "Close \u{b7} Esc"),
-                ]),
-            ],
-        },
-    )
-}
-
-fn hit(rect: Rect, dpi: u32, items: &Strip<Choice>, at: Pt) -> Option<Choice> {
-    let scale = dpi as f32 / 96.;
-    rect.contains(at).then(|| {
-        items.hit(
-            (at.x - rect.x) as f32 / scale,
-            (at.y - rect.y) as f32 / scale,
-        )
-    })?
+/// What is asked for here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asked {
+    Page(Action),
+    /// Read the page's text and copy it.
+    Text,
 }
 
 /// What a key asks for. Enter does what it does on the overlay.
-fn meant(event: Event, open_editor: bool) -> Option<Result<Action, Choice>> {
+fn meant(event: Event, open_editor: bool) -> Option<Asked> {
     let Event::Key(key) = event else {
         return None;
     };
     Some(match key {
-        Key::Enter if open_editor => Ok(Action::Edit),
-        Key::Enter | Key::Copy => Ok(Action::Copy),
-        Key::CopyFile => Ok(Action::CopyFile),
-        Key::Save => Ok(Action::Save),
-        Key::Edit => Ok(Action::Edit),
-        Key::Discard => Ok(Action::Discard),
-        Key::Escape | Key::Close => Ok(Action::Keep),
-        Key::Unavailable(HINT_PIN) => Ok(Action::Pin),
-        Key::Unavailable("Recognise text") => Err(Choice::Text),
+        Key::Enter if open_editor => Asked::Page(Action::Edit),
+        Key::Enter | Key::Copy => Asked::Page(Action::Copy),
+        Key::CopyFile => Asked::Page(Action::CopyFile),
+        Key::Save => Asked::Page(Action::Save),
+        Key::Edit => Asked::Page(Action::Edit),
+        Key::Discard => Asked::Page(Action::Discard),
+        Key::Escape | Key::Close => Asked::Page(Action::Keep),
+        Key::Unavailable(HINT_PIN) => Asked::Page(Action::Pin),
+        Key::Unavailable("Recognise text") => Asked::Text,
         _ => return None,
     })
+}
+
+/// What is done with a page less often than the bar's own buttons.
+fn more() -> Vec<menu::Item<Action>> {
+    vec![
+        menu::Item::new(Action::CopyFile, "Copy as a file")
+            .icon(icons::COPY_FILE)
+            .hint("Ctrl+Shift+C"),
+        menu::Item::new(Action::Pin, "Pin to the screen")
+            .icon(glyph::PIN)
+            .hint("Ctrl+P"),
+        menu::Item::new(Action::Discard, "Discard")
+            .icon(glyph::DELETE)
+            .hint("Shift+Esc")
+            .sep(),
+    ]
+}
+
+/// What an event came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Heard {
+    Nothing,
+    /// Something looks different now.
+    Paint,
+    Asked(Asked),
+}
+
+/// The bar under the page and its menu, with the pointer's part in them.
+struct Controls {
+    screen: Screen,
+    bar: bar::Bar<Page>,
+    menu: Option<Menu<Action>>,
+    pointer: Pt,
+    hover: Option<Page>,
+    pressed: Option<Page>,
+    /// Counts the changes of the menu's highlight.
+    turn: u32,
+}
+
+impl Controls {
+    /// The bar as it hangs on `page`.
+    fn lay(draw: &mut Draw, screen: &Screen, page: Rect, reading: bool) -> bar::Bar<Page> {
+        page_bar(reading, |face, size, words| {
+            draw.measure(screen.dpi, face, size, words)
+        })
+        .on(screen.logical(page), screen.work(), 0.)
+    }
+
+    fn new(screen: Screen, bar: bar::Bar<Page>) -> Self {
+        Self {
+            screen,
+            bar,
+            menu: None,
+            pointer: Pt::new(i32::MIN, i32::MIN),
+            hover: None,
+            pressed: None,
+            turn: 0,
+        }
+    }
+
+    fn event(&mut self, event: Event, draw: &mut Draw, open_editor: bool) -> Heard {
+        if let Event::Move(at, ..) | Event::Down(at, _) | Event::Up(at, _) = event {
+            self.pointer = at;
+        }
+        let (x, y) = self.screen.point(self.pointer);
+        if self.menu.is_some()
+            && let Some(heard) = self.menu_event(event, (x, y))
+        {
+            return heard;
+        }
+        if let Some(asked) = meant(event, open_editor) {
+            return Heard::Asked(asked);
+        }
+        match event {
+            Event::Move(..) => {
+                let before = std::mem::replace(&mut self.hover, self.bar.over(x, y));
+                if self.hover == before {
+                    Heard::Nothing
+                } else {
+                    Heard::Paint
+                }
+            }
+            Event::Down(..) => {
+                self.hover = self.bar.over(x, y);
+                self.pressed = self.bar.hit(x, y);
+                Heard::Paint
+            }
+            Event::Up(..) => {
+                let hit = self.bar.hit(x, y);
+                match self.pressed.take().filter(|&key| Some(key) == hit) {
+                    None => Heard::Paint,
+                    Some(Page::More) => {
+                        self.open(draw);
+                        Heard::Paint
+                    }
+                    Some(Page::Text) => Heard::Asked(Asked::Text),
+                    Some(Page::Edit) => Heard::Asked(Asked::Page(Action::Edit)),
+                    Some(Page::Save) => Heard::Asked(Asked::Page(Action::Save)),
+                    Some(Page::Copy) => Heard::Asked(Asked::Page(Action::Copy)),
+                    Some(Page::Close) => Heard::Asked(Asked::Page(Action::Keep)),
+                }
+            }
+            _ => Heard::Nothing,
+        }
+    }
+
+    /// An event while the menu is open. None is for what lies under it.
+    fn menu_event(&mut self, event: Event, (x, y): (f32, f32)) -> Option<Heard> {
+        let menu = self.menu.as_mut()?;
+        let on_menu = menu.contains(x, y);
+        let chosen = |menu: Option<Action>| {
+            menu.map_or(Heard::Nothing, |action| Heard::Asked(Asked::Page(action)))
+        };
+        match event {
+            Event::Move(..) if menu.pointer(x, y) => self.turn += 1,
+            Event::Move(..) => return Some(Heard::Nothing),
+            Event::Down(..) if on_menu => {}
+            Event::Down(..) => {
+                // A press on another control goes on to it.
+                self.menu = None;
+                let hit = self.bar.hit(x, y).filter(|&key| key != Page::More);
+                return hit.is_none().then_some(Heard::Paint);
+            }
+            Event::Up(..) if on_menu => {
+                menu.pointer(x, y);
+                return Some(chosen(menu.chosen()));
+            }
+            Event::Up(..) => {}
+            Event::Key(Key::Nudge(_, dy, false)) if dy != 0 => {
+                menu.step(dy > 0);
+                self.turn += 1;
+            }
+            Event::Key(Key::Enter) => return Some(chosen(menu.chosen())),
+            Event::Key(Key::Escape) | Event::Right => self.menu = None,
+            Event::Wake | Event::Key(Key::Swallow) => return Some(Heard::Nothing),
+            // A key that does something else does it, and the menu goes.
+            _ => {
+                self.menu = None;
+                return None;
+            }
+        }
+        Some(Heard::Paint)
+    }
+
+    fn open(&mut self, draw: &mut Draw) {
+        let Some(item) = self.bar.item(Page::More) else {
+            return;
+        };
+        let up = self.bar.opens_up();
+        let mut menu = menu_on(more(), item, self.bar.rect(), self.screen.work(), up);
+        draw.place_menu(&self.screen, &mut menu);
+        self.menu = Some(menu);
+    }
+
+    /// What a screen reader finds here: the bar, and over it the menu.
+    fn panels(&self) -> Vec<(Rect, String)> {
+        let device = |r| self.screen.device(r);
+        let bar = (device(self.bar.rect()), spoken::bar(PAGE, &self.bar));
+        let menu = self.menu.as_ref();
+        let menu = menu.map(|menu| (device(menu.rect()), spoken::menu(menu)));
+        std::iter::once(bar).chain(menu).collect()
+    }
 }
 
 /// Shows the page and waits for the choice.
@@ -165,98 +280,78 @@ pub(super) fn choose(
     }
     overlay.selection(None)?;
 
-    let (dpi, area) = (display.dpi, work_area(display.rect));
-    let page = fitted(space(display), ready.small.width, ready.small.height);
+    let screen = screen(display);
+    let page = fitted(space(&screen), ready.small.width, ready.small.height);
     let picture = sprite(page, &ready.small);
-    let line = px(display, 1.).max(1);
-    let frame: Vec<Sprite> = [
-        Rect::new(page.x - line, page.y - line, line, page.h + 2 * line),
-        Rect::new(page.x - line, page.y - line, page.w + 2 * line, line),
-        Rect::new(page.right(), page.y - line, line, page.h + 2 * line),
-        Rect::new(page.x - line, page.bottom(), page.w + 2 * line, line),
-    ]
-    .into_iter()
-    .filter_map(|edge| draw.scroll_edge(edge, dpi, false))
-    .collect();
-    let size = format!("{} \u{d7} {}", ready.picture.width, ready.picture.height);
-    let tag = draw.scroll_tag(
-        area,
-        Pt::new(page.x - line, page.y - px(display, 7.)),
-        dpi,
-        &size,
-    );
-    let wide = px(display, BAR_W).min(area.w);
-    let bar = Rect::new(
-        page.x + (page.w - wide) / 2,
-        page.bottom() + px(display, GAP),
-        wide,
-        px(display, ROW),
-    )
-    .clamp_into(area);
+    let frame = Frame::new(page, 1., draw.frame_colour());
+    let frame = draw.frame(&screen, 0, &frame);
+    let pixels = size(ready.picture.width.into(), ready.picture.height.into());
+    // What is missing stays on the plate, whatever is said at the bar.
+    let wrong = ready.cut.as_ref().map(Cut::words);
+    if let Some(Cut::NotStored(error)) = &ready.cut {
+        request.log(format!("Scrolling capture: {error}"));
+    }
+    let tag = draw.scroll_tag(&screen, page, &pixels, wrong);
+    let tag = draw.tag(&screen, "size", &tag);
 
-    // It stays there when a longer note is on the plate over it.
-    let stored = match &ready.cut {
-        Some(cut) => {
-            if let Cut::NotStored(error) = cut {
-                request.log(format!("Scrolling capture: {error}"));
-            }
-            cut.words()
-        }
-        None => STORED,
-    };
-    let mut note = stored.to_owned();
-    let mut pointer = Pt::new(i32::MIN, i32::MIN);
-    let mut pressed = None;
+    let bar = Controls::lay(draw, &screen, page, false);
+    let mut controls = Controls::new(screen, bar);
+    // What is said at the bar until the pointer goes on to something else.
+    let mut note: Option<String> = None;
     let mut reading: Option<TextMode> = None;
     let nothing = Document::default();
     loop {
-        let long = note.chars().count() > NOTE;
-        let strip = items(
-            bar,
-            dpi,
-            if long { stored } else { &note },
-            reading.is_some(),
-        );
-        let hover = hit(bar, dpi, &strip, pointer);
-        let row = draw.panel_row(area, bar, dpi, |p, pal, _| {
-            strip.draw(p, pal, hover, pressed);
-        });
-        let over = bar.y - px(display, mdcap_draw::TIP_H) - 4;
-        let tip = match hover.and_then(|key| strip.item(key)) {
-            Some((item, at)) => {
-                let x = bar.x + (at.x * dpi as f32 / 96.).round() as i32;
-                draw.tip(area, x, over, &item.tip, dpi)
-            }
-            None if long => draw.tip(area, bar.x, over, &note, dpi),
-            None => None,
+        controls.bar = Controls::lay(draw, &screen, page, reading.is_some());
+        let open = controls.menu.is_some();
+        let state = bar::State {
+            hover: controls.hover.filter(|_| !open),
+            pressed: controls.pressed,
+            open: open.then_some(Page::More),
+            high_contrast: false,
         };
+        let row = draw.bar(&screen, "bar", &controls.bar, &state);
+        let over = match (&controls.menu, &note) {
+            (Some(menu), _) => draw.menu(&screen, menu, &controls.turn),
+            (None, Some(text)) => {
+                let side = if controls.bar.opens_up() {
+                    Side::Above
+                } else {
+                    Side::Below
+                };
+                let anchor = controls.bar.rect();
+                draw.tip(&screen, dock::Tip { text, anchor, side })
+            }
+            (None, None) => state
+                .hover
+                .filter(|_| state.pressed.is_none())
+                .and_then(|key| controls.bar.tip(key))
+                .and_then(|tip| draw.tip(&screen, tip)),
+        };
+        let pieces = frame.iter().chain(&tag).chain(&row).chain(&over);
         let tiles: Vec<Tile<'_>> = std::iter::once(&picture)
-            .chain(&frame)
-            .chain(&tag)
-            .chain(&row)
-            .chain(&tip)
-            .map(|sprite| Tile {
+            .chain(pieces.map(AsRef::as_ref))
+            .map(|sprite: &Sprite| Tile {
                 rect: sprite.rect,
                 bgra: &sprite.bgra,
+                serial: sprite.serial,
             })
             .collect();
         overlay.controls(&tiles, 255)?;
-        let words = panel(PAGE, strip.items().map(|(item, _)| item));
         overlay.spoken(&Spoken {
             title: "mdcap scrolled page",
             stage: "ready",
-            detail: size.clone(),
-            said: Some(note.clone()),
-            panels: vec![(bar, words)],
+            detail: pixels.clone(),
+            said: Some(note.as_deref().or(wrong).unwrap_or(STORED).to_owned()),
+            panels: controls.panels(),
         });
 
         // Wait for something that changes the picture or ends it.
-        let chosen = loop {
+        let asked = loop {
             let event = input(None)?;
             if let Some(mode) = &mut reading
                 && let Some(finished) = mode.poll(&nothing)
             {
-                note = match finished {
+                note = Some(match finished {
                     Finished::Ended(why) => why,
                     Finished::Shown(_) => match mode.copy_item() {
                         Ok(text) => {
@@ -265,53 +360,35 @@ pub(super) fn choose(
                         }
                         Err(why) => why.into(),
                     },
-                };
+                });
                 reading = None;
                 break None;
             }
             if let Ok((said, _)) = host.deliveries.try_recv() {
-                note = said;
+                note = Some(said);
                 break None;
             }
-            if let Some(action) = meant(event, host.open_editor) {
-                break Some(action);
+            if matches!(event, Event::Close) {
+                return Ok(Action::Keep);
             }
-            match event {
-                Event::Close => return Ok(Action::Keep),
-                Event::Move(at, ..) => {
-                    let before = hit(bar, dpi, &strip, pointer);
-                    pointer = at;
-                    if hit(bar, dpi, &strip, at) != before {
-                        break None;
+            let hover = controls.hover;
+            match controls.event(event, draw, host.open_editor) {
+                Heard::Nothing => {}
+                Heard::Paint => {
+                    // A finished note makes room for the tip of the next control.
+                    if controls.hover != hover && reading.is_none() {
+                        note = None;
                     }
-                }
-                Event::Down(at, _) => {
-                    pointer = at;
-                    pressed = hit(bar, dpi, &strip, at);
                     break None;
                 }
-                Event::Up(at, _) => {
-                    pointer = at;
-                    let key = pressed
-                        .take()
-                        .filter(|&key| hit(bar, dpi, &strip, at) == Some(key));
-                    break key.map(|key| match key {
-                        Choice::Edit => Ok(Action::Edit),
-                        Choice::Pin => Ok(Action::Pin),
-                        Choice::Save => Ok(Action::Save),
-                        Choice::Copy => Ok(Action::Copy),
-                        Choice::Close => Ok(Action::Keep),
-                        Choice::Text => Err(key),
-                    });
-                }
-                _ => {}
+                Heard::Asked(asked) => break Some(asked),
             }
         };
-        match chosen {
-            Some(Ok(action)) => return Ok(action),
-            Some(Err(_)) if reading.is_none() => {
+        match asked {
+            Some(Asked::Page(action)) => return Ok(action),
+            Some(Asked::Text) if reading.is_none() => {
                 let wake = Wake::current();
-                note = "Reading the text\u{2026}".into();
+                note = Some("Reading the text\u{2026}".into());
                 reading = Some(TextMode::start(
                     Arc::clone(&ready.picture),
                     &nothing,
@@ -337,58 +414,111 @@ fn sprite(rect: Rect, picture: &mdshared_text::image::Image) -> Sprite {
             bgra.extend_from_slice(&[b, g, r, 255]);
         }
     }
-    Sprite { rect, bgra }
+    Sprite::new(rect, bgra)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mdcap_capture::Modifiers;
 
-    #[test]
-    fn the_longest_note_leaves_the_buttons_their_words() {
-        let bar = Rect::new(0, 0, BAR_W as i32, ROW as i32);
-        let long = "Nothing was found here, so try it again.";
-        assert_eq!(long.len(), NOTE);
-        let (short, long) = (items(bar, 96, "", false), items(bar, 96, long, false));
-        for key in [Choice::Edit, Choice::Copy, Choice::Close] {
-            assert_eq!(short.item(key).unwrap().1.w, long.item(key).unwrap().1.w);
-        }
-        for cut in [
-            Cut::NotStored(String::new()),
-            Cut::Full,
-            Cut::Lost,
-            Cut::Unsure,
-        ] {
-            assert!(cut.words().len() <= NOTE, "{cut:?}");
+    fn big(dpi: u32) -> Screen {
+        Screen {
+            rect: Rect::new(-1920, 0, 1920, 1080),
+            work: Rect::new(-1920, 0, 1920, 1032),
+            dpi,
         }
     }
 
     #[test]
     fn a_page_is_shown_between_the_plate_and_the_bar() {
-        let display = Display {
-            rect: Rect::new(-1920, 0, 1920, 1080),
-            dpi: 144,
-            id: 0,
-        };
-        let (w, h) = room(display);
-        assert!(w < 1920 && h < 1080 - 144);
-        assert!(space(display).x >= -1920 + 48);
+        let mut draw = Draw::new(true);
+        for dpi in [96, 144] {
+            let screen = big(dpi);
+            for (w, h) in [(400, 12_000), (1800, 1000), (300, 90)] {
+                let page = fitted(space(&screen), w, h);
+                assert!(page.x >= -1920 + 32);
+                let bar = Controls::lay(&mut draw, &screen, page, false);
+                let bar = screen.device(bar.rect());
+                assert_eq!(bar.intersect(page), None);
+                assert_eq!(screen.work.intersect(bar), Some(bar));
+                let tag = draw.scroll_tag(&screen, page, "400 \u{d7} 12,000", None);
+                assert_eq!(screen.device(tag.rect()).intersect(page), None);
+            }
+        }
     }
 
     #[test]
     fn enter_and_the_keys_of_the_overlay_choose_and_others_do_nothing() {
         let key = |key| meant(Event::Key(key), false);
-        assert_eq!(key(Key::Enter), Some(Ok(Action::Copy)));
-        assert_eq!(meant(Event::Key(Key::Enter), true), Some(Ok(Action::Edit)));
-        assert_eq!(key(Key::Escape), Some(Ok(Action::Keep)));
-        assert_eq!(key(Key::Discard), Some(Ok(Action::Discard)));
-        assert_eq!(
-            key(Key::Unavailable("Recognise text")),
-            Some(Err(Choice::Text))
-        );
-        assert_eq!(key(Key::Unavailable(HINT_PIN)), Some(Ok(Action::Pin)));
+        let page = |action| Some(Asked::Page(action));
+        assert_eq!(key(Key::Enter), page(Action::Copy));
+        assert_eq!(meant(Event::Key(Key::Enter), true), page(Action::Edit));
+        assert_eq!(key(Key::Escape), page(Action::Keep));
+        assert_eq!(key(Key::Discard), page(Action::Discard));
+        assert_eq!(key(Key::Unavailable("Recognise text")), Some(Asked::Text));
+        assert_eq!(key(Key::Unavailable(HINT_PIN)), page(Action::Pin));
         assert_eq!(key(Key::Full), None);
         assert_eq!(meant(Event::Wake, false), None);
+    }
+
+    #[test]
+    fn the_bar_and_its_menu_answer_the_pointer_and_the_keys() {
+        let mut draw = Draw::new(true);
+        let screen = big(96);
+        let page = fitted(space(&screen), 400, 1180);
+        let bar = Controls::lay(&mut draw, &screen, page, false);
+        let mut controls = Controls::new(screen, bar);
+        let mods = Modifiers::default();
+        let centre = |r: mdshared_ui::gfx::Rect| {
+            let r = screen.device(r);
+            Pt::new(r.x + r.w / 2, r.y + r.h / 2)
+        };
+        let mut click = |controls: &mut Controls, at: Pt| {
+            controls.event(Event::Move(at, mods, false), &mut draw, false);
+            controls.event(Event::Down(at, mods), &mut draw, false);
+            controls.event(Event::Up(at, mods), &mut draw, false)
+        };
+        let item = |controls: &Controls, key| centre(controls.bar.item(key).unwrap());
+        for (key, asked) in [
+            (Page::Edit, Asked::Page(Action::Edit)),
+            (Page::Text, Asked::Text),
+            (Page::Save, Asked::Page(Action::Save)),
+            (Page::Copy, Asked::Page(Action::Copy)),
+            (Page::Close, Asked::Page(Action::Keep)),
+        ] {
+            let at = item(&controls, key);
+            assert_eq!(click(&mut controls, at), Heard::Asked(asked));
+        }
+        let more = item(&controls, Page::More);
+        assert_eq!(click(&mut controls, more), Heard::Paint);
+        assert_eq!(controls.panels().len(), 2);
+        let menu = controls.menu.as_ref().unwrap().rect();
+        assert_eq!(
+            screen
+                .device(menu)
+                .intersect(screen.device(controls.bar.rect())),
+            None
+        );
+        // Esc closes the menu and not the page.
+        let escape = Event::Key(Key::Escape);
+        assert_eq!(controls.event(escape, &mut draw, false), Heard::Paint);
+        assert!(controls.menu.is_none());
+        controls.open(&mut draw);
+        let down = Event::Key(Key::Nudge(0, 1, false));
+        controls.event(down, &mut draw, false);
+        controls.event(down, &mut draw, false);
+        let enter = Event::Key(Key::Enter);
+        assert_eq!(
+            controls.event(enter, &mut draw, false),
+            Heard::Asked(Asked::Page(Action::Pin))
+        );
+        // A key that chooses does so with the menu open too.
+        controls.open(&mut draw);
+        assert_eq!(
+            controls.event(Event::Key(Key::Save), &mut draw, false),
+            Heard::Asked(Asked::Page(Action::Save))
+        );
     }
 
     #[test]

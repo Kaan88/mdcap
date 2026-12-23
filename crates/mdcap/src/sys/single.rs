@@ -101,6 +101,10 @@ pub fn window_pid(hwnd: HWND) -> u32 {
 pub enum Admission {
     /// No capture or recording is in the way, or no resident runs.
     Admit,
+    /// It may open, but a delayed capture is counting down: the window would be in the picture.
+    /// That is the user's choice for a window they ask for, and wrong for one that stepped aside
+    /// for this capture.
+    Counting,
     /// The resident said a capture or recording is in the way. Ask again.
     Busy,
     /// A resident exists but did not answer in time (starting, quitting or hung). Ask again,
@@ -127,13 +131,14 @@ pub fn editor_admission(instance: Option<&str>, timeout_ms: u32) -> Admission {
 
 /// The meaning of the resident's raw answer to [`Request::EditorAdmission`].
 ///
-/// Only the two answers this build defines are trusted. Anything else, including the zero an
+/// Only the answers this build defines are trusted. Anything else, including the zero an
 /// older resident gives a request it does not know, is a different build.
 pub fn admission_of(answer: Option<usize>) -> Admission {
     use crate::args::reply;
     match answer {
         Some(reply::YES) => Admission::Admit,
         Some(reply::BUSY) => Admission::Busy,
+        Some(reply::COUNTING) => Admission::Counting,
         None => Admission::Unanswered,
         Some(_) => Admission::VersionMismatch,
     }
@@ -331,9 +336,10 @@ mod tests {
     fn only_defined_admission_answers_are_trusted() {
         assert_eq!(admission_of(Some(1)), Admission::Admit);
         assert_eq!(admission_of(Some(2)), Admission::Busy);
+        assert_eq!(admission_of(Some(4)), Admission::Counting);
         assert_eq!(admission_of(None), Admission::Unanswered);
         // Zero is what an older resident answers to a request it does not know.
-        for other in [0, 3, 4, usize::MAX] {
+        for other in [0, 3, 5, usize::MAX] {
             assert_eq!(admission_of(Some(other)), Admission::VersionMismatch);
         }
     }

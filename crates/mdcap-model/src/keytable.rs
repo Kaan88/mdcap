@@ -409,6 +409,8 @@ pub enum Mode {
     Preset(String),
     /// Freeze the desktop after a delay of this many seconds, then aim.
     SelectAfterDelay(u32),
+    /// Freeze the desktop and let the user aim at what is then scrolled and joined to one page.
+    Scroll,
     /// Record the region or window the user chooses.
     Record,
     /// Record the region used last time.
@@ -420,7 +422,7 @@ impl Mode {
     pub fn aims(&self) -> bool {
         matches!(
             self,
-            Self::Select | Self::Preset(_) | Self::SelectAfterDelay(_)
+            Self::Select | Self::Preset(_) | Self::SelectAfterDelay(_) | Self::Scroll
         )
     }
 
@@ -445,6 +447,7 @@ impl Mode {
             Mode::LastRegion => String::from("last-region"),
             Mode::Preset(name) => format!("preset:{name}"),
             Mode::SelectAfterDelay(seconds) => format!("delay:{seconds}"),
+            Mode::Scroll => String::from("scroll"),
             Mode::Record => String::from("record"),
             Mode::RecordLastRegion => String::from("record-last-region"),
         }
@@ -486,6 +489,7 @@ impl Mode {
             "display" => Ok(Mode::Display),
             "all-displays" => Ok(Mode::AllDisplays),
             "last-region" => Ok(Mode::LastRegion),
+            "scroll" => Ok(Mode::Scroll),
             "record" => Ok(Mode::Record),
             "record-last-region" => Ok(Mode::RecordLastRegion),
             _ => Err(format!("unknown mode \"{text}\"")),

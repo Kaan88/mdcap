@@ -26,7 +26,7 @@ use mdcap_capture::{
     Event, HINT_ARROW, HINT_SOUND, Key, Overlay, ScrollKeys, Wake, WheelError, WheelTarget,
     next_event, pin_at, pointer_position, wait_for_composition,
 };
-use mdcap_draw::Draw;
+use mdcap_draw::{Draw, scroll::Scroll as BarKey};
 use mdcap_library::scroll::Rows;
 use mdcap_model::{
     geom::{Pt, Rect},
@@ -35,7 +35,7 @@ use mdcap_model::{
 
 use super::{Action, Aim, Request, Requests, ResultBox};
 pub(super) use finish::{Finished, Ready, commit, deliver};
-use view::{Bar, BarKey, View};
+use view::{Bar, View};
 use watch::{Page, Watcher};
 
 /// What this side asks of the thread that owns the library.
@@ -242,7 +242,7 @@ fn follow(region: Rect, rows: Rows, view: &mut View<'_>, input: Input<'_>) -> Re
                 Err(error) => Ended::Failed(error),
             });
         }
-        let (phase, bar) = {
+        let phase = {
             let seen = view.take(&watcher.seen());
             let phase = seen.phase;
             if seen.moved != moved {
@@ -252,15 +252,18 @@ fn follow(region: Rect, rows: Rows, view: &mut View<'_>, input: Input<'_>) -> Re
                     None => note = None,
                 }
             }
-            let bar = Bar {
-                words: note
-                    .filter(|_| !phase.trouble() && !phase.over())
-                    .unwrap_or(phase.words()),
-                auto: auto.is_some(),
-                busy: false,
-            };
-            view.show(&seen, bar);
-            (phase, bar)
+            let said = note.filter(|_| !phase.trouble() && !phase.over());
+            view.show(
+                &seen,
+                Bar {
+                    words: said.unwrap_or(phase.words()),
+                    usual: said.is_none() && matches!(phase, Phase::Ready | Phase::Joining),
+                    trouble: phase.trouble(),
+                    auto: auto.is_some(),
+                    busy: false,
+                },
+            );
+            phase
         };
         let mut patience = 200;
         if let Some((turning, target)) = &mut auto {
@@ -299,10 +302,10 @@ fn follow(region: Rect, rows: Rows, view: &mut View<'_>, input: Input<'_>) -> Re
                 None
             }
             Event::Down(at, _) => {
-                view.down(at, bar);
+                view.down(at);
                 None
             }
-            Event::Up(at, _) => view.up(at, bar),
+            Event::Up(at, _) => view.up(at),
             // The displays changed, so the region is not where it was.
             Event::Close => {
                 return Ok(done(watcher, automatic, true));
@@ -318,6 +321,8 @@ fn follow(region: Rect, rows: Rows, view: &mut View<'_>, input: Input<'_>) -> Re
             Some(BarKey::Done) => {
                 view.say(Bar {
                     words: "Storing the page\u{2026}",
+                    usual: false,
+                    trouble: false,
                     auto: false,
                     busy: true,
                 });

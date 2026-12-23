@@ -1,28 +1,32 @@
 //! What is drawn over the picture: lines that were read, the selection, sensitive items,
-//! code outlines, and a code's card. The editor draws the boxes with its painter; the overlay
-//! blends them into its annotation layer, because each of its controls is a window.
+//! code outlines, and a code's card. The overlay blends the boxes into its annotation layer,
+//! because each of its controls is a window; the editor has its own in `ui/text.rs`.
 
 use std::collections::HashSet;
 
+use mdcap_draw::look::AMBER;
 use mdcap_model::geom::Rect as Pixels;
 use mdcap_recognize::{Mark, MarkKind, Point};
 use mdshared_ui::{
-    gfx::{Face, Painter, Rect},
+    gfx::{Face, Painter},
     theme::Palette,
 };
 
 use super::{CARD_PAD, CardCommand, CardView, ROW, TITLE_ROW, whole};
 
-const CODE: [u8; 3] = [0, 164, 83];
+/// A code's outline is the frame's colour.
+const CODE: [u8; 3] = mdcap_draw::look::FRAME;
+/// The edge of a sensitive piece.
+const DEEP: [u8; 3] = [0xC2, 0x7A, 0];
 
-/// A mark's colour, how strongly it fills, and whether it has an edge. The colours are the
-/// annotation tools' own, which read on light and dark pictures alike.
+/// A mark's colour, how strongly it fills, and whether it has an edge. Lines that were read
+/// have nothing on them: the text pointer says that they can be selected.
 fn look(kind: MarkKind) -> ([u8; 3], f32, bool) {
     match kind {
-        MarkKind::Line => ([47, 110, 235], 0.10, false),
-        MarkKind::Selected => ([47, 110, 235], 0.38, false),
-        MarkKind::Sensitive => ([229, 57, 53], 0.18, true),
-        MarkKind::Doubtful => ([255, 185, 0], 0.18, true),
+        MarkKind::Line => ([0; 3], 0., false),
+        MarkKind::Selected => ([0x2F, 0x7B, 0xF6], 0.34, false),
+        MarkKind::Sensitive => (AMBER, 0.26, true),
+        MarkKind::Doubtful => (AMBER, 0.10, true),
     }
 }
 
@@ -30,25 +34,44 @@ fn look(kind: MarkKind) -> ([u8; 3], f32, bool) {
 pub(crate) struct Overlaid {
     marks: Vec<(Pixels, MarkKind)>,
     codes: Vec<([Point; 4], Pixels)>,
+    /// Device pixels in a logical one, which the edges are drawn by.
+    scale: f32,
 }
 
-/// Half the width of a drawn outline, in picture pixels.
-const EDGE: f32 = 1.5;
+/// How far outside of what it marks an edge is, in logical pixels.
+const ROOM: f32 = 3.;
+/// Half a code's outline with the dark line round it.
+const EDGE: f32 = 2.;
+/// The corners of an edged mark.
+const CORNER: f32 = 3.;
 
 impl Overlaid {
     pub(crate) fn new(marks: &[Mark], codes: &[[Point; 4]]) -> Self {
+        Self::scaled(marks, codes, 1.)
+    }
+
+    /// The same for a display of another scale than 100 %.
+    pub(crate) fn scaled(marks: &[Mark], codes: &[[Point; 4]], scale: f32) -> Self {
+        let room = (ROOM * scale).round();
         Self {
+            scale,
             marks: marks
                 .iter()
-                .map(|mark| (whole(mark.bounds), mark.kind))
+                .map(|mark| {
+                    let r = whole(mark.bounds);
+                    let grow = if look(mark.kind).2 { room as i32 } else { 0 };
+                    let (w, h) = (r.w + 2 * grow, r.h + 2 * grow);
+                    (Pixels::new(r.x - grow, r.y - grow, w, h), mark.kind)
+                })
                 .collect(),
             codes: codes
                 .iter()
                 .map(|&quad| {
+                    let quad = grown(quad, room);
                     let x = quad.map(|p| p.x);
                     let y = quad.map(|p| p.y);
-                    let low = |v: [f32; 4]| v.into_iter().fold(f32::MAX, f32::min) - EDGE;
-                    let high = |v: [f32; 4]| v.into_iter().fold(f32::MIN, f32::max) + EDGE;
+                    let low = |v: [f32; 4]| v.into_iter().fold(f32::MAX, f32::min) - EDGE * scale;
+                    let high = |v: [f32; 4]| v.into_iter().fold(f32::MIN, f32::max) + EDGE * scale;
                     let bounds = whole(mdcap_recognize::Rect {
                         left: low(x),
                         top: low(y),
@@ -106,12 +129,15 @@ impl Overlaid {
             let (colour, alpha, edged) = look(kind);
             if !edged {
                 over(r.x, r.right(), colour, alpha);
-            } else if y < r.y + 2 || y >= r.bottom() - 2 {
-                over(r.x, r.right(), colour, 0.9);
-            } else {
-                over(r.x, r.x + 2, colour, 0.9);
-                over(r.x + 2, r.right() - 2, colour, alpha);
-                over((r.right() - 2).max(r.x + 2), r.right(), colour, 0.9);
+                continue;
+            }
+            let round = CORNER * self.scale;
+            for at in r.x.max(x)..r.right().min(end) {
+                let out = outside(r, round, at, y);
+                let inner = (0.5 - out - self.scale).clamp(0., 1.);
+                let edge = (0.5 - out).clamp(0., 1.) - inner;
+                over(at, at + 1, colour, alpha * inner);
+                over(at, at + 1, DEEP, edge);
             }
         }
         for (quad, bounds) in &self.codes {
@@ -123,10 +149,13 @@ impl Overlaid {
                     x: at as f32 + 0.5,
                     y: y as f32 + 0.5,
                 };
-                let near = (0..4).any(|i| distance(centre, quad[i], quad[(i + 1) % 4]) <= EDGE);
-                if near {
-                    over(at, at + 1, CODE, 0.95);
-                }
+                let near = (0..4)
+                    .map(|i| distance(centre, quad[i], quad[(i + 1) % 4]))
+                    .fold(f32::MAX, f32::min);
+                let line = (self.scale + 0.5 - near).clamp(0., 1.);
+                let dark = (EDGE * self.scale - near).clamp(0., 1.) * 0.35;
+                over(at, at + 1, [0; 3], dark);
+                over(at, at + 1, CODE, line);
             }
         }
     }
@@ -136,6 +165,30 @@ fn put(pixel: &mut [u8; 4], [r, g, b]: [u8; 3], alpha: f32) {
     for (channel, value) in pixel.iter_mut().zip([b, g, r, 255]) {
         *channel = (f32::from(*channel) * (1. - alpha) + f32::from(value) * alpha).round() as u8;
     }
+}
+
+/// How far the middle of a pixel is outside of a rounded box; less than 0 is inside.
+fn outside(r: Pixels, round: f32, x: i32, y: i32) -> f32 {
+    let half = |size: i32| size as f32 / 2.;
+    let round = round.min(half(r.w)).min(half(r.h));
+    let dx = (x as f32 + 0.5 - r.x as f32 - half(r.w)).abs() - half(r.w) + round;
+    let dy = (y as f32 + 0.5 - r.y as f32 - half(r.h)).abs() - half(r.h) + round;
+    dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - round
+}
+
+/// A code's corners moved away from its middle.
+fn grown(quad: [Point; 4], room: f32) -> [Point; 4] {
+    let mean = |v: [f32; 4]| v.into_iter().sum::<f32>() / 4.;
+    let (cx, cy) = (mean(quad.map(|p| p.x)), mean(quad.map(|p| p.y)));
+    quad.map(|p| {
+        let (dx, dy) = (p.x - cx, p.y - cy);
+        // The sides move by `room`, so the corners by its diagonal.
+        let k = room * std::f32::consts::SQRT_2 / dx.hypot(dy).max(1.);
+        Point {
+            x: p.x + dx * k,
+            y: p.y + dy * k,
+        }
+    })
 }
 
 /// How far a point is from a line segment.
@@ -148,57 +201,6 @@ fn distance(p: Point, a: Point, b: Point) -> f32 {
         0.
     };
     (p.x - a.x - dx * along).hypot(p.y - a.y - dy * along)
-}
-
-/// Draws the marks and outlines in the editor. `place` turns picture pixels into the
-/// window's. The caller clips to the canvas.
-pub(crate) fn draw_marks(
-    p: &mut Painter,
-    marks: &[Mark],
-    codes: &[[Point; 4]],
-    place: impl Fn(Point) -> (f32, f32),
-) {
-    for mark in marks {
-        let (colour, alpha, edged) = look(mark.kind);
-        let (x, y) = place(Point {
-            x: mark.bounds.left,
-            y: mark.bounds.top,
-        });
-        let (right, bottom) = place(Point {
-            x: mark.bounds.right,
-            y: mark.bounds.bottom,
-        });
-        let rect = Rect::new(x, y, right - x, bottom - y);
-        p.fill_a(rect, colour, alpha);
-        if edged {
-            p.outline(rect.inset(-1.), 1., colour);
-        }
-    }
-    for quad in codes {
-        let points = quad.map(&place);
-        for i in 0..4 {
-            segment(p, points[i], points[(i + 1) % 4]);
-        }
-    }
-}
-
-/// One side of a code's outline, as a thin four-cornered shape.
-fn segment(p: &mut Painter, a: (f32, f32), b: (f32, f32)) {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let length = dx.hypot(dy);
-    if length <= 0. {
-        return;
-    }
-    let (nx, ny) = (-dy / length, dx / length);
-    p.polygon(
-        &[
-            (a.0 + nx, a.1 + ny),
-            (b.0 + nx, b.1 + ny),
-            (b.0 - nx, b.1 - ny),
-            (a.0 - nx, a.1 - ny),
-        ],
-        CODE,
-    );
 }
 
 /// Draws a row that is `wide` at size 12 in `w`, in smaller letters where it needs them.
@@ -256,5 +258,5 @@ pub(crate) fn draw_card(
         p.text(Face::Ui, 12., x, y + ROW / 2., warning, pal.warn, w);
         y += ROW;
     }
-    view.strip.draw(p, pal, hover, None);
+    view.strip.draw(p, pal, hover);
 }

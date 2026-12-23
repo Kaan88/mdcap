@@ -1,29 +1,28 @@
 //! What a panel says of itself in words. The panels never take the focus, so a screen reader
 //! has no controls to walk through: each panel is one window, and its name lists what is on it.
 //!
-//! The words come from the same [`Item`]s the panel is drawn from ([`toolbar::Strip::items`] and
-//! whatever else lays them out), so a name cannot say something the panel does not show.
-//!
-//! [`toolbar::Strip::items`]: crate::toolbar::Strip::items
+//! The words come from the same parts the panel is drawn from ([`Bar::parts`], [`Dock::items`]
+//! and the rows of a menu), so a name cannot say something the panel does not show.
 
-use mdcap_model::recording::Options;
+use mdshared_ui::menu;
 
 use crate::{
-    BUTTONS, Cell, RecordBar,
+    bar::{Bar, Part},
+    dock::{self, Dock},
+    look::Cell,
     toolbar::{Art, Item},
 };
 
 /// The names of the panels, before the list of their controls.
 pub const TOOLS: &str = "mdcap capture tools";
-pub const OPTIONS: &str = "mdcap capture options";
-/// The mode bar of the overlay's design; nothing draws it yet.
 pub const MODES: &str = "mdcap capture modes";
-pub const DELIVERY: &str = "mdcap capture actions";
 pub const TEXT: &str = "mdcap text tools";
 pub const CODE: &str = "mdcap code";
 pub const RECORD_OPTIONS: &str = "mdcap recording options";
+pub const RECORDING: &str = "mdcap recording controls";
 pub const SCROLLING: &str = "mdcap scrolling capture controls";
 pub const PAGE: &str = "mdcap scrolled page actions";
+pub const MENU: &str = "mdcap menu";
 
 /// Words of the screen as they are read out: what the dot parts are sentences of their own.
 pub fn sentences(text: &str) -> String {
@@ -31,7 +30,7 @@ pub fn sentences(text: &str) -> String {
 }
 
 /// The part of a tip before its key: "Arrow · A" is "Arrow".
-fn before_key(tip: &str) -> &str {
+pub fn before_key(tip: &str) -> &str {
     tip.split('\u{b7}').next().unwrap_or_default().trim()
 }
 
@@ -48,7 +47,7 @@ fn word<K>(item: &Item<K>) -> &str {
     }
 }
 
-fn list<'a>(title: &str, words: impl IntoIterator<Item = (&'a str, bool)>) -> String {
+fn list(title: &str, words: impl IntoIterator<Item = (String, bool)>) -> String {
     let words: Vec<String> = words
         .into_iter()
         .filter(|(word, _)| !word.is_empty())
@@ -56,7 +55,7 @@ fn list<'a>(title: &str, words: impl IntoIterator<Item = (&'a str, bool)>) -> St
             if on {
                 format!("{word} (selected)")
             } else {
-                word.to_owned()
+                word
             }
         })
         .collect();
@@ -74,50 +73,77 @@ pub fn panel<'a, K: 'a>(title: &str, items: impl IntoIterator<Item = &'a Item<K>
         items
             .into_iter()
             .filter(|item| item.enabled)
-            .map(|item| (word(item), item.on)),
+            .map(|item| (word(item).to_owned(), item.on)),
     )
 }
 
-/// The name of the three delivery buttons at the end of the overlay's tools.
-pub fn delivery() -> String {
-    list(
-        DELIVERY,
-        BUTTONS.map(|button| (before_key(button.hint()), false)),
+/// The dock's name. The tools behind "More tools" are its menu's; the options of the tool in use
+/// come after the tools and what is done with the capture, wherever their row is.
+pub fn dock<K: Copy + PartialEq>(title: &str, dock: &Dock<K>) -> String {
+    let options = |part| matches!(part, dock::Part::Option | dock::Part::Flyout);
+    let (options, tools): (Vec<_>, Vec<_>) = dock.items().partition(|placed| options(placed.part));
+    panel(
+        title,
+        tools.into_iter().chain(options).map(|placed| &placed.item),
     )
 }
 
-impl RecordBar {
-    /// The bar's name with the options as they are.
-    pub fn spoken(&self, options: &Options) -> String {
-        list(
-            RECORD_OPTIONS,
-            self.cells
-                .iter()
-                .filter(|(cell, _)| *cell != Cell::Hdr || self.hdr)
-                .map(|(cell, _)| (cell.words(options), cell.on(options))),
-        )
-    }
-}
-
-impl Cell {
-    /// The label where it says enough by itself, and more where it is short to fit.
-    fn words(self, options: &Options) -> &'static str {
-        match self {
-            Self::Hdr => "Keep HDR",
-            Self::Countdown => "Countdown",
-            cell => cell.label(options, false),
+/// A bar's name. A value is said with what it is of: "Rate" is on no bar, "60 fps" is.
+pub fn bar<K: Copy + PartialEq>(title: &str, bar: &Bar<K>) -> String {
+    let on = |state: &Cell| matches!(state, Cell::On | Cell::Red);
+    let words = bar.parts().iter().flat_map(|placed| match &placed.part {
+        Part::Cell { state, .. } | Part::Value { state, .. } if *state == Cell::Off => Vec::new(),
+        Part::Cell { state, tip, .. } => vec![(before_key(tip).to_owned(), on(state))],
+        Part::Value {
+            label, state, tip, ..
+        } => {
+            let name = before_key(tip);
+            let word = if name.is_empty() || name.contains(label.as_str()) {
+                name.to_owned()
+            } else {
+                format!("{name}: {label}")
+            };
+            vec![(
+                if word.is_empty() { label.clone() } else { word },
+                on(state),
+            )]
         }
-    }
+        Part::Button { label, .. } => vec![(label.clone(), false)],
+        Part::Switch { tips, second, .. } => {
+            vec![(tips[0].to_owned(), !second), (tips[1].to_owned(), *second)]
+        }
+        _ => Vec::new(),
+    });
+    list(title, words)
+}
+
+/// An open menu's name: its rows, with the one the arrow keys are on.
+pub fn menu<T: Clone>(menu: &menu::Menu<T>) -> String {
+    let at = menu.hover;
+    let rows = menu.items.iter().enumerate();
+    list(
+        MENU,
+        rows.filter(|(_, row)| row.enabled)
+            .map(|(i, row)| (row.label.to_string(), at == Some(i))),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdcap_model::{
-        geom::Rect,
-        recording::{Codec, Sound},
+    use crate::{
+        bar::Fill,
+        chooser::chooser,
+        modes::{Mode, Modes},
+        toolbar::Item,
     };
+    use mdcap_model::recording::{Codec, Options, Sound};
+    use mdshared_ui::gfx::{Face, Rect};
     use mdshared_ui::glyph;
+
+    fn measure(_: Face, size: f32, words: &str) -> f32 {
+        words.chars().count() as f32 * size * 0.6
+    }
 
     #[test]
     fn a_panel_lists_what_can_be_used_and_what_is_chosen() {
@@ -139,34 +165,112 @@ mod tests {
             sentences("Lost the place \u{b7} Scroll back up a little"),
             "Lost the place. Scroll back up a little"
         );
-        assert_eq!(delivery(), "mdcap capture actions: Copy, Save, Close");
+    }
+
+    #[test]
+    fn the_mode_bar_says_what_a_drag_would_do() {
+        let modes = Modes {
+            mode: Mode::Window,
+            size: Some("1280 \u{d7} 720".into()),
+            delay: None,
+            video: false,
+        };
+        let area = Rect::new(0., 0., 1920., 1080.);
+        let words = bar(MODES, &modes.layout(area, measure));
+        assert!(
+            words.starts_with("mdcap capture modes: Region, Window (selected), Whole screen, "),
+            "{words}"
+        );
+        assert!(
+            words.contains("Size: 1280 \u{d7} 720 (selected), Delay, "),
+            "{words}"
+        );
+        assert!(
+            words.ends_with("Screenshot (selected), Recording"),
+            "{words}"
+        );
+        // What a recording cannot do is not read out.
+        let video = Modes {
+            video: true,
+            mode: Mode::Region,
+            ..modes
+        };
+        let words = bar(MODES, &video.layout(area, measure));
+        assert!(!words.contains("Freeform") && words.ends_with("Recording (selected)"));
     }
 
     #[test]
     fn the_recording_options_say_what_is_on() {
-        let bar = RecordBar::place(
-            Rect::new(0, 0, 1920, 1080),
-            Rect::new(100, 100, 800, 500),
-            96,
-        )
-        .unwrap();
         let mut options = Options {
             sound: Sound::System,
             countdown: true,
             codec: Codec::Hevc,
             ..Options::default()
         };
-        let words = bar.spoken(&options);
-        assert!(words.starts_with("mdcap recording options: No sound, System sound (selected), "));
+        let words = |options: &Options, hdr| {
+            bar(
+                RECORD_OPTIONS,
+                &chooser(options, hdr, 4000., measure).unwrap(),
+            )
+        };
+        let said = words(&options, false);
         assert!(
-            words.contains("Countdown (selected), HEVC (selected)"),
-            "{words}"
+            said.starts_with("mdcap recording options: Sound: System sound, "),
+            "{said}"
         );
-        // Keep HDR is drawn faint where it cannot be chosen, and left out here.
-        assert!(!words.contains("HDR,") && words.ends_with("Record"));
+        assert!(
+            said.contains("Counts 3, 2, 1 first: 3 s (selected), Format: HEVC, "),
+            "{said}"
+        );
+        assert!(
+            !said.contains("HDR") && said.ends_with("Record, Close"),
+            "{said}"
+        );
         options.sound = Sound::Off;
-        let words = bar.with_hdr(true).spoken(&options);
-        assert!(words.contains(": No sound (selected), System sound, "));
-        assert!(words.ends_with("Keep HDR, Record"), "{words}");
+        let said = words(&options, true);
+        assert!(
+            said.contains(": Sound: No sound, ") && said.contains("Keep HDR, "),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_menu_says_its_rows_and_where_the_arrow_keys_are() {
+        let rows = vec![
+            menu::Item::new(1, "Copy as a file"),
+            menu::Item::new(2, "Pin").enabled(false),
+            menu::Item::new(3, "Discard"),
+        ];
+        let mut open = menu::Menu::new(rows, 0., 0., false);
+        assert_eq!(super::menu(&open), "mdcap menu: Copy as a file, Discard");
+        open.highlight(2);
+        assert_eq!(
+            super::menu(&open),
+            "mdcap menu: Copy as a file, Discard (selected)"
+        );
+    }
+
+    #[test]
+    fn a_bars_words_are_not_controls() {
+        let parts = vec![
+            Part::words("Text", Face::Semibold, 13., crate::bar::Ink::Text),
+            Part::Button {
+                key: 1,
+                icon: None,
+                label: "Done".into(),
+                fill: Fill::Primary,
+                tip: "Done \u{b7} Enter".into(),
+            },
+            Part::Cell {
+                key: 2,
+                icon: glyph::CLOSE,
+                state: Cell::Off,
+                tip: "Close".into(),
+            },
+        ];
+        assert_eq!(
+            bar(SCROLLING, &Bar::new(parts, measure)),
+            format!("{SCROLLING}: Done")
+        );
     }
 }

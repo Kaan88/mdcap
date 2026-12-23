@@ -4,7 +4,7 @@
 //! annotations and redactions are burned in and what the selection cut out is transparent. The
 //! pin keeps it in memory, so deleting the capture does not take the pin off the screen.
 //!
-//! **The saved state** exists only while "Restore pins at startup" is on, in `<library>\pins`:
+//! **The saved state** exists only while "Bring pins back at start" is on, in `<library>\pins`:
 //! `pins.txt` (places, zoom, opacity; no titles) and one PNG for each pin, because the picture a
 //! capture gives can change after it was pinned. A PNG is written before the line that names it
 //! and removed after it. At a restore the journal is asked first: a capture that was deleted is
@@ -167,7 +167,7 @@ impl PinStore {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     "the pins saved earlier are damaged or from a later version. Turn \
-                     \"Restore pins at startup\" off and on to start anew",
+                     \"Bring pins back at start\" off and on to start anew",
                 )
             })
     }

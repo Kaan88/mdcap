@@ -46,8 +46,9 @@ pub use mdcap_recorder_ipc::{
 pub use overlay::{
     EarlyKeys, EscapeKey, Event, HINT_CODEC, HINT_COUNTDOWN, HINT_FREEFORM, HINT_HDR, HINT_PIN,
     HINT_POINTER, HINT_RATE, HINT_SOUND, HiddenSurfaces, Key, Modifiers, Notice, Overlay,
-    PreviewLayer, Raster, Shown, Tile, Wake, Witness, activation_count, close_requested, drag_file,
-    input_tick, next_event, tick_now, wait_for_composition, work_area,
+    PointerShape, PreviewLayer, Raster, Shown, Tile, Wake, Witness, activation_count,
+    close_requested, drag_file, drag_files, input_tick, next_event, plain_path, set_pointer_shape,
+    tick_now, wait_for_composition, work_area,
 };
 pub use overlay::{HINT_ARROW, ScrollKeys, Suspended};
 pub use pins::{

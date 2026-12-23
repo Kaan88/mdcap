@@ -211,85 +211,26 @@ impl Auto {
     }
 }
 
-/// Where the windows round the region go, in device pixels. None lies over the region, unless
-/// the region leaves no room beside it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Layout {
-    /// Left, top, right and bottom line of the frame, outside the region. A line off the
-    /// display is empty.
-    pub frame: [Rect; 4],
-    /// The small picture of the page, or none where neither side has room.
-    pub strip: Option<Rect>,
-    pub bar: Rect,
-    /// Where the plate with the size begins: its left edge and its lower one.
-    pub tag: Pt,
-}
-
-/// Sizes at 96 dots per inch.
-const FRAME: f32 = 2.;
-const STRIP: f32 = 100.;
+/// The strip's sizes at 96 dots per inch: the small picture, the panel round it, and the
+/// picture's distance from the region.
+const STRIP: f32 = 92.;
+const STRIP_PAD: f32 = 4.;
 const STRIP_GAP: f32 = 14.;
-const BAR_GAP: f32 = 12.;
-/// The least height of a strip that shows anything.
+/// The least height of a small picture that shows anything.
 const STRIP_LEAST: f32 = 96.;
-/// The height of the plate with the size, and its distance from the region.
-pub const TAG_H: f32 = 24.;
-const TAG_GAP: f32 = 7.;
 
-impl Layout {
-    /// `area` is the display's work area and `bar` the size of the bar in device pixels.
-    pub fn new(display: Rect, area: Rect, region: Rect, dpi: u32, bar: (i32, i32)) -> Self {
-        let px = |v: f32| (v * dpi as f32 / 96.).round() as i32;
-        let line = px(FRAME).max(1);
-        let outer = Rect::new(
-            region.x - line,
-            region.y - line,
-            region.w + 2 * line,
-            region.h + 2 * line,
-        );
-        let frame = [
-            Rect::new(outer.x, outer.y, line, outer.h),
-            Rect::new(outer.x, outer.y, outer.w, line),
-            Rect::new(region.right(), outer.y, line, outer.h),
-            Rect::new(outer.x, region.bottom(), outer.w, line),
-        ]
-        .map(|edge| edge.intersect(display).unwrap_or_default());
-
-        let (wide, gap) = (px(STRIP), px(STRIP_GAP));
-        let high = region.h.max(px(STRIP_LEAST)).min(area.h);
-        let top = region.y.clamp(area.y, area.bottom() - high);
-        let strip = [region.right() + gap, region.x - gap - wide]
-            .into_iter()
-            .map(|x| Rect::new(x, top, wide, high))
-            .find(|strip| area.intersect(*strip) == Some(*strip));
-
-        let both = strip.map_or(region, |strip| region.union(strip));
-        let gap = px(BAR_GAP);
-        let (w, h) = (bar.0.min(area.w), bar.1.min(area.h));
-        let below = both.bottom() + gap;
-        let above = region.y - gap - h - px(TAG_H + TAG_GAP);
-        let y = if below + h <= area.bottom() {
-            below
-        } else if above >= area.y {
-            above
-        } else {
-            region.bottom() - gap - h
-        };
-        let bar = Rect::new(both.x + (both.w - w) / 2, y, w, h).clamp_into(area);
-
-        let above = region.y - px(TAG_GAP);
-        let tag = if above - px(TAG_H) >= area.y {
-            Pt::new(region.x - line, above)
-        } else {
-            Pt::new(region.x + px(8.), region.y + px(8. + TAG_H))
-        };
-        Self {
-            frame,
-            strip,
-            bar,
-            tag,
-        }
-    }
+/// Where the strip with the small picture of the page goes: right of the region, or left of it,
+/// or nowhere when neither side has room. `area` is the display's work area.
+pub fn strip_place(area: Rect, region: Rect, dpi: u32) -> Option<Rect> {
+    let px = |v: f32| (v * dpi as f32 / 96.).round() as i32;
+    let (pad, gap) = (px(STRIP_PAD), px(STRIP_GAP));
+    let wide = px(STRIP) + 2 * pad;
+    let high = (region.h.max(px(STRIP_LEAST)) + 2 * pad).min(area.h);
+    let top = (region.y - pad).clamp(area.y, area.bottom() - high);
+    [region.right() + gap - pad, region.x - gap + pad - wide]
+        .into_iter()
+        .map(|x| Rect::new(x, top, wide, high))
+        .find(|strip| area.intersect(*strip) == Some(*strip))
 }
 
 /// Which part of a small picture `rows` high a strip of `room` rows shows, so that the row
@@ -436,43 +377,28 @@ mod tests {
     }
 
     #[test]
-    fn nothing_lies_over_a_region_with_room_beside_it() {
+    fn the_strip_stands_beside_the_region_and_on_the_display() {
         for dpi in [96, 144] {
-            for region in [
-                Rect::new(300, 200, 400, 300),
-                // At the right edge the strip goes to the left, at the bottom the bar goes up.
-                Rect::new(1000, 100, 440, 300),
-                Rect::new(300, 560, 400, 290),
+            for (region, right) in [
+                (Rect::new(300, 200, 400, 300), true),
+                // At the right edge it goes to the left.
+                (Rect::new(1000, 100, 440, 300), false),
+                (Rect::new(300, 560, 400, 290), true),
+                (Rect::new(300, 0, 400, 852), true),
             ] {
-                let layout = Layout::new(SCREEN, AREA, region, dpi, (500, 60));
-                let strip = layout.strip.unwrap();
+                let strip = strip_place(AREA, region, dpi).unwrap();
                 assert_eq!(strip.intersect(region), None);
-                assert_eq!(layout.bar.intersect(region), None);
-                assert_eq!(layout.bar.intersect(strip), None);
-                assert_eq!(AREA.intersect(layout.bar), Some(layout.bar));
+                assert_eq!(strip.x > region.x, right);
                 assert_eq!(AREA.intersect(strip), Some(strip));
-                for edge in layout.frame {
-                    assert!(edge.is_empty() || edge.intersect(region).is_none());
-                }
-                assert!(layout.tag.y < region.y);
             }
         }
-    }
-
-    #[test]
-    fn a_whole_display_keeps_its_bar_inside_and_has_no_strip() {
-        let layout = Layout::new(SCREEN, AREA, SCREEN, 96, (500, 40));
-        assert_eq!(layout.strip, None);
-        assert_eq!(AREA.intersect(layout.bar), Some(layout.bar));
-        assert_eq!(layout.frame, [Rect::default(); 4]);
-        assert!(SCREEN.contains(layout.tag));
-        // A bar wider than the display is cut to it.
-        let layout = Layout::new(SCREEN, AREA, SCREEN, 96, (5000, 40));
-        assert_eq!(layout.bar.w, AREA.w);
-        // A low region gets a strip that still shows something.
-        let low = Layout::new(SCREEN, AREA, Rect::new(300, 800, 400, 64), 96, (500, 40));
-        assert_eq!(low.strip.unwrap().h, 96);
-        assert_eq!(AREA.intersect(low.strip.unwrap()), low.strip);
+        let strip = strip_place(AREA, Rect::new(300, 200, 400, 300), 96);
+        assert_eq!(strip, Some(Rect::new(710, 196, 100, 308)));
+        // A whole display has no room for one.
+        assert_eq!(strip_place(AREA, SCREEN, 96), None);
+        // A low region gets one that still shows something.
+        let low = strip_place(AREA, Rect::new(300, 800, 400, 64), 96).unwrap();
+        assert_eq!((low.h, AREA.intersect(low)), (104, Some(low)));
     }
 
     #[test]

@@ -249,7 +249,7 @@ impl TextLine {
             .all(char::is_whitespace)
             .then_some((first, end))
     }
-    fn copy_words(&self, first: usize, last: usize) -> String {
+    pub(crate) fn copy_words(&self, first: usize, last: usize) -> String {
         if first == 0 && last == self.words.len() - 1 {
             return self.text.clone();
         }

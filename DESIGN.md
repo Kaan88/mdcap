@@ -22,8 +22,8 @@ user can reach fails or says "Not built yet":
 - Screenshot overlay: with a selection, the tool keys work (V, A, Shift+A, R, E, D, H, T,
   Shift+X, N, B, G, M, U), and so do Delete, Ctrl+D, Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z. The keys
   of what is not built (I, K, Ctrl+Shift+S, Shift+F, Shift+I) are
-  still swallowed and do nothing. Ctrl+P pins the selection. Ctrl+T reads the text of the selection; while text is shown,
-  Ctrl+A and Ctrl+C mean the text, and otherwise Ctrl+A does nothing and Ctrl+C copies the
+  still swallowed and do nothing. Ctrl+P pins the selection. Ctrl+T reads its text; while text is
+  shown, Ctrl+A and Ctrl+C mean the text, and otherwise Ctrl+A does nothing and Ctrl+C copies the
   picture. In the recording picker, S, P, R, T, V and H are the sound, pointer, rate, countdown,
   codec and Keep HDR keys, and O does nothing. Typing a size still works; a first `x` is
   ignored, so Redact is Shift+X on the overlay (the editor takes X too).
@@ -34,17 +34,16 @@ user can reach fails or says "Not built yet":
   hardware since the choices were opened:** an AV1, HEVC or HDR10 take made through the picker,
   and playing one in the trim editor. CI runs the paths against fakes; its machines have no
   hardware encoder, and the hand checks are in [Live batch](docs/live-batch.md#recording-options-and-cleanup-hand-checks).
-- Pins are open (after 0.5.0): `Ctrl+P` and a toolbar item on the overlay, a toolbar item in the
-  editor, "Pins" in the tray menu, and the two pin rows in Settings. See [Pins](#pins) for what
-  was never tried on real hardware.
-- Scrolling capture is open (after 0.5.0): `S` on a selection, `A` for the automatic mode. See
-  [Scrolling](#scrolling).
-- The search and the grouping of the library by day are logic without a page: nothing in the
-  main window leads to them yet.
-- Settings page (0.5.0): the rows for what this release does not act on are left off the page
-  (`OFFER_UNBUILT`, `OFFER_CONSTANT_RATE`, `OFFER_QUALITY` in `ui/settings.rs`): save format,
-  image encoding, picture quality, frame rate mode (the recorder only writes
-  variable rate) and recording quality (there is one).
+- Pins are open (after 0.5.0): `Ctrl+P` and the dock's Pin on the overlay, `P` and "Pin to the
+  screen" in the main window, Pin on the quiet flow's card, "Pins" in the tray menu, and the two
+  pin rows in Settings ▸ Screenshots. See [Pins](#pins) for what was never tried on real hardware.
+- Scrolling capture is open (after 0.5.0): "Scrolling" in the mode bar, `S` or "…" on a selection,
+  "Scrolling capture…" in the main window's Capture menu, and `scroll` as a mode in the key table
+  and in `--capture`. See [Scrolling](#scrolling).
+- Settings page: the rows for what this release does not act on are left off the page
+  (`OFFER_UNBUILT`, `OFFER_CONSTANT_RATE`, `OFFER_QUALITY` in `ui/settings.rs`, their rows in
+  `ui/settings/rows.rs`): save format, image encoding, picture quality, frame rate mode (the
+  recorder only writes variable rate) and recording quality (there is one).
 - Updates (after 0.5.0): Settings ▸ Updates looks for a newer release, and installs it when
   its button is pressed. mdcap looks by itself once at its start only where the user decided
   so; an upgrade from 0.5.0 decides nothing. See [Updating](#updating).
@@ -80,8 +79,8 @@ documentation and experience. The spikes' results and what is left of them are u
 [Spikes](#spikes-what-must-be-proved-first). Pictures of the screens are in `mockups/out/`
 (drawn with the toolkit; stills, nothing takes input).
 
-**Main window status.** The tray opens one window per library and instance. The recent strip
-opens screenshots and recordings. The screenshot editor supports zoom, pan, fit, the thirteen annotation
+**Main window status.** The tray opens one window per library and instance, with the four views
+of [Main window](#main-window). The strip and the Library open screenshots and recordings. The screenshot editor supports zoom, pan, fit, the thirteen annotation
 tools (arrow, line, rectangle, ellipse, pen, highlighter, text, step, callout, redact, spotlight,
 magnifier, measure) with Select, crop, an eyedropper, Copy, Save As PNG, and file handoff. It opens from the quiet thumbnail
 and capture Edit actions. Objects reopen from their committed revision. An uncertain selection,
@@ -206,8 +205,8 @@ Answers the owner gave on 2026-12-04, in the order asked.
 | Name | `mdcap` |
 | This phase | This document plus stills of every screen drawn with the toolkit |
 | Main window | A strip of recent captures at the left, the editor filling the rest; the strip can become a grid |
-| Overlay toolbar | One horizontal bar under the selection; a slim row of the chosen tool's options above it |
-| Recording controls | A bar on the recorded region's frame; a pill at the top of the screen when the whole screen is recorded |
+| Overlay toolbar | One horizontal bar under the selection, Copy as its accent button; the chosen tool's options in a slim row on its far side (approved by the owner on 2026-12-23; before that the options were above) |
+| Recording controls | A bar on the recorded region's frame; at the top of the screen when the whole screen is recorded, where it rests as a small pill |
 | Typing text | The overlay takes the keyboard only while a text annotation is being typed |
 | Recognition engine | The one built into Windows, behind an interface so a better model can replace it in the helper |
 | Recording defaults | H.264, 60 frames a second; 120 and the display's own rate chosen per recording (codec changed from AV1 on 2026-12-05, below) |
@@ -243,7 +242,7 @@ installed one before the first release) and what mdcap does about it.
 | Text actions: copy text, quick redact | Copy text; find sensitive text and redact it in one click; redaction is burned into what leaves the tool |
 | QR code detection | QR codes and barcodes |
 | Colour picker | A colour picker on the overlay and in the editor, with a loupe |
-| Edit window shows the last capture | The main window shows all of them: strip, grid, search by date, application and window title |
+| Edit window shows the last capture | The main window shows all of them: a strip, a library by day, search by date, program and window title |
 | Automatic save to `Pictures\Screenshots` | The library keeps everything; a flat copy goes to a folder of the owner's choice |
 | Screen recording to MP4, with pause | Region, window or screen with GPU H.264, AV1 or HEVC, up to the display's rate, pause, and crash-safe files. |
 | Microphone and system sound | System sound or one application's sound. Microphone is post-v1. |
@@ -288,7 +287,10 @@ capture. Rows can be added, changed and removed; these four are there from the s
 **After a screenshot** is one setting with three choices: *annotate in place* (the default, the
 toolbar on the overlay), *quiet* (copied and saved at once; a thumbnail of the saved picture sits
 at the lower right of the work area of the display under the pointer for three seconds: click it
-to edit, drag it into a program as the saved PNG, or ignore it; it never takes focus, and like
+to edit, drag it into a program as the saved PNG, or ignore it. Under the pointer it stays, unless
+the pointer rests there unmoved for 20 seconds, and
+offers Edit, Delete (with Undo for five seconds, before anything is deleted) and Close. One that
+comes up under a resting pointer lets presses through until the pointer has left it; it never takes focus, and like
 every mdcap window it is never offered as a window to pick in a later capture), and *open the editor* (the
 main window opens with the capture). It is what a row uses unless the row says otherwise. Window,
 screen, presets and the rest are also reached on the overlay by their keys (`W`, `F`, `1` to
@@ -380,8 +382,10 @@ key to open screen capture" (mdcap turns it off, and back on when uninstalled). 
    refrozen picture (`Tab` twice) and a display repainted from the rebuild offer whole windows
    only.
    Text recognition starts on a request. See [the capture library hook](crates/mdcap-capture/NOTES.md).
-7. When the capture is finished the child exits, which returns all the memory it used, and the
-   resident starts the next standby child.
+7. When the capture is finished or has failed the child says so, and the resident starts the next
+   standby child at once: from here on a key works again, whatever the old child still shows. The
+   old child fades its notice, or shows the card or what went wrong, and exits, which returns all
+   the memory it used (see [the standby child](#programs)).
 
 The user aims on the frozen picture. Because no window of ours is active, the application
 underneath notices nothing: it still believes it is the active window, and its menu, tooltip or
@@ -405,9 +409,20 @@ live mode is cut from the live frame by the window's outline at that moment.
 
 ### Aiming
 
-- **Crosshair** across the display, with the pointer's position in pixels.
+- **Mode bar** at the top middle of the display with the pointer: Region, Window, Whole screen,
+  Freeform and Scrolling, then Size (the presets, the last region, "Edit sizes…"), Delay (none, 3, 5 or 10
+  seconds) and the switch between picture and video. Each cell's tooltip names its key; nothing
+  else lists keys, so there is no line of hints. Window makes every hover a whole window; Delay
+  and Video end this capture and start the other through the resident, as its key would. The bar
+  goes while something is drawn, and under the pointer it takes the press: nothing is outlined
+  there. Where the pointer already rests on its place it does not come up until the pointer has
+  left it, because a click there is meant for the window under it. With Scrolling chosen, what is
+  selected is scrolled at once, also in a quiet capture.
+- **First paint:** the dimmed picture, the outline and the crosshair. The size plate and the
+  loupe follow after 12 ms and the bar after 120 ms, so no font or shadow is waited for.
+- **Crosshair** across the display.
 - **Loupe:** an enlarged view of the 11 by 11 pixels round the pointer, the colour under the
-  centre as hex and RGB, and the pointer's position in device pixels; `C` copies the hex value.
+  centre as hex, and the pointer's position in device pixels; `C` copies the hex value.
   It shows the rebuilt colours once the rebuild has repainted the frozen picture (before that,
   the copy from the key; after a `Tab` freeze, the live sample). It moves to a side with room,
   and is hidden while dragging, once there is a selection, and while the desktop is live.
@@ -440,7 +455,9 @@ live mode is cut from the live frame by the window's outline at that moment.
   `F` takes the whole display, `W` the window under the pointer, `L` the last region,
   `1` to `9` a size preset, `Tab` live or frozen, `P` shows or hides the pointer,
   right-click cancels the selection (a second one closes the overlay).
-- **Size label** beside the selection, in device pixels; typing a size (`1280x720` and `Enter`)
+- **Size label** on a dark plate: over the outline or the selection at its left, and at the pointer
+  while dragging. A window has its program's name first. In device pixels; a click on it or
+  typing a size (`1280x720` and `Enter`)
   sets it. A digit that has a preset picks that preset; when the next key is a digit or `x`, it
   was the beginning of a typed size after all and becomes one, with the selection as it was
   before. A digit without a preset begins a size as before.
@@ -456,7 +473,7 @@ live mode is cut from the live frame by the window's outline at that moment.
 | Freeform | `O` (outline), then draw. The result is the outline's bounding box with the outside transparent |
 | Last region, presets | `L` on the overlay, or `Ctrl+Shift+PrtSc` with no overlay (quiet), repeats the newest used screenshot selection from the journal. It is kept as one piece per display, each with the display's id, origin and DPI, and each piece is moved and scaled onto its display now and clipped to it; the picture is the box round the pieces, with the gaps between them transparent. When no earlier region falls on any display now, `Ctrl+Shift+PrtSc` opens the normal aiming overlay with a notice. A repeated freeform selection gives its rectangle, without the outline. `1` to `9` for sizes and aspect ratios kept in Settings; a preset is placed by moving it and clicking (see [Presets](#presets)) |
 | Delay | From the tray menu or a key: a countdown pill in a corner (click-through, never active), then the capture as above (see [Delay](#delay)) |
-| Scrolling | `S` on a selection: the user scrolls the content (wheel, keys, dragging the bar) while mdcap watches the region and joins the pictures where they overlap; a strip at the side shows the page growing. `Enter` ends it. Headers and footers that stay in place are kept once. `A` lets mdcap turn the wheel itself; the user's own scrolling is the default, because it works with every kind of content (see [Scrolling](#scrolling)) |
+| Scrolling | Scrolling in the mode bar, or `S` on a selection: the user scrolls the content (wheel, keys, dragging the bar) while mdcap watches the region and joins the pictures where they overlap; a strip at the side shows the page growing. `Enter` ends it. Headers and footers that stay in place are kept once. `A` lets mdcap turn the wheel itself; the user's own scrolling is the default, because it works with every kind of content (see [Scrolling](#scrolling)) |
 
 #### Delay
 
@@ -520,18 +537,20 @@ live mode is cut from the live frame by the window's outline at that moment.
 
 What happens:
 
-- `S` on a finished selection hides the overlay and gives its keys and its wheel hook back, so the
-  desktop is the user's again. Small windows show the state: the frame's four lines round the
+- `S` on a finished selection, "Scrolling capture" in its "…" menu, or a selection made while the
+  mode bar is on Scrolling hides the overlay and gives its keys and its wheel hook back, so the
+  desktop is the user's again. Small windows show the state: the frame round the
   region, a plate with the size so far, a strip beside it with the page growing and the place now
-  in view outlined, and a bar with what to do next, **Auto**, **Done** and Close. None of them ever
+  in view outlined, and in the dock's place a bar with what to do next, **Auto**, **Done** and
+  Close (`docs/ui-design-overlay.md`, section g; Auto is not in the design). None of them ever
   becomes active, only the bar takes the mouse, and all are left out of screen copies.
 - Three keys are taken while it lasts: `Enter` ends it, `Esc` cancels it, `A` turns the automatic
   mode on and off. Everything else reaches the program that is scrolled.
 - `Esc` brings back the frozen selection as it was, and what was joined is dropped.
 - `Enter` takes one last picture and stores the page: it is the capture's picture on disk and in
   the journal before it is shown or goes anywhere. Then it is shown whole over the dimmed desktop
-  with Edit, Copy the text, Pin, Save, **Copy** and Close. Closing keeps it in the library, `Shift+Esc`
-  discards the capture. Marking up is for the main window's editor, because a page several screens
+  with Edit, Copy text, Save, **Copy**, "…" (Copy as a file, Pin, Discard) and Close. Closing keeps
+  it in the library, `Shift+Esc` discards the capture. Marking up is for the main window's editor, because a page several screens
   high cannot be drawn on in one. When nothing was scrolled the page is the region as it is now.
 
 What is joined:
@@ -550,13 +569,13 @@ What is joined:
   button or an image that loads late is painted over by the page itself, while a header stays once
   at the top. Parts that change while the page rests (a caret, a video) are left out of the
   comparison.
-- When a picture fits nowhere, nothing is added: the frame turns to the warning colour and the bar
+- When a picture fits nowhere, nothing is added: the frame turns amber and the bar
   says to scroll back up a little, which joins again. The same when it fits in several places,
   as in a table of equal rows, and when much of it changed where it stands, which rows of the same
   table do after a jump. Wrong joins are worse than a missing end, and a missing stretch is worse
   when nothing says so: "already taken" and "nothing moved" need the same proof as a join. A
   picture that moves by itself is told from a jump by going on moving, which takes four changes.
-  A page that is ended while the place is lost says on the finished page's bar that its end is
+  A page that is ended while the place is lost says on the finished page's plate that its end is
   missing, as it does when the disk or the page is full.
 - The pointer has to be over the region to turn the wheel, and most lists shade the row under it.
   That shade stays where the pointer is while the page moves. It is measured on the paper of each
@@ -614,7 +633,7 @@ Decisions where the plan left it open:
 - **Where it is not offered.** On a selection that has marks or is in the text mode (the hint says
   to undo or leave them first), on the live desktop (freeze it with `Tab`), and for quiet keys.
 - **Corners.** The page is a rectangle, also when the selection was a window with round corners.
-- **Copy the text** reads the page with the engine of the text mode. A page larger than the engine
+- **Copy text** reads the page with the engine of the text mode. A page larger than the engine
   takes is read reduced, so small print on a very long page may be missed.
 
 In the library the page is `exact.png`, recorded as a confirmed picture with the page's size as its
@@ -626,32 +645,33 @@ ordinary original, and the sweep that removes such files takes the rows.
 
 ### After the selection
 
-The toolbar appears under the selection (above it, or inside it, when there is no room):
+The dock appears under the selection (above it, or inside it, when there is no room):
 
 ```
+   812 x 460
      +======================+
      |      selection       |
-     +======================+ 812 x 460
-     Arrow · A                                        <- the tip of the item under the pointer
-     [colours] | Width [2|4|8|14|24|38] ...       | [dup][back][front][del]   <- options row
-     [select] | [arrow][line][rect][ellipse][pen][marker][text] | [step][callout][redact][spot][loupe][measure] | [undo][redo] | [file][drag]   [copy][save][close]
+     +======================+
+     [select] | [arrow][rect][ellipse][pen][marker][text] | [step][callout][redact][spot][loupe] | [more] | [undo][redo] | [text][drag][save] [ Copy ] [...][close]
+     Arrow  [colours] | [width] | ...                                                             [dup][back][front][del]
+                                                        Copy · Enter       <- the tip of the item under the pointer
 ```
 
-The panel is two rows, 800 px wide at most (`mdcap_draw::toolbar`, the same code the editor's
-toolbar uses). The options row shows what the chosen tool (or the selected object) can change:
-colour swatches, then each option as a segmented group with a caption (Width, Size, Style,
-Block, Shape, Dim, Zoom, Shows). One press picks a value; nothing cycles. The selection's
-Duplicate, Send backward, Bring forward and Delete are at its right, greyed while nothing is
-selected. The tools row has the tools as icons in groups, Undo and Redo, Copy as a file and the
-drag grip; Copy, Save and Close sit at its right. Hovering an item shows its name and key on a
-small plate above the panel, no wider than its words, at the item's left edge; a reason that
-something cannot be done (a display whose picture is unknown) shows in the same place. When the
-panel is narrower than the screen allows, captions and button labels go first, then items
-and gaps get smaller, then the last
-groups of the left side (on the tools row the marking and drawing tools, before Undo and Redo),
-never the delivery buttons. A press anywhere on the panel that is not on an item, a greyed one
-included, does nothing: it never reaches the selection or the picture underneath. Save as is not built,
-so it is not on the bar. Pin (`Ctrl+P`) is an icon before Copy as a file. Select text (`Ctrl+T`) is an icon beside Select.
+It is one row until a tool is chosen or an object is selected (`mdcap_draw::dock`, the same code
+the editor's dock uses). The options then open on the side away from the selection, under the
+tools where the dock is under it and above them where it is above, so the tools never move. They
+show what the chosen tool (or the selected object) can change: colour swatches, then each option
+as a segmented group. One press picks a value; nothing cycles. The object's Duplicate, Send
+backward, Bring forward and Delete are at their right. The tools that are used less are behind
+"More tools". At the right are Copy text (`Ctrl+T`), Pin (`Ctrl+P`), the drag grip, Save, **Copy**
+as the one accent button, "…" with Copy as a file, Scrolling capture, Open in mdcap, the pointer and
+Discard, and Close. A tooltip with the item's name and key, or the reason that something cannot be done (a display whose picture is unknown), stands on the
+side away from the selection. When the
+display is too narrow, gaps and words go first, then tools go behind "More tools", never the
+delivery buttons. A press anywhere on the panel that is not on an item, a greyed one
+included, does nothing: it never reaches the selection or the picture underneath. A selection
+that is being annotated has no handles, because it can no longer be changed. In a contrast theme
+the frame, the panels and the menus have that theme's colours.
 
 - `Enter`, `Ctrl+C` or **Copy**: the finished picture goes to the clipboard and the overlay
   closes. A small pill near the pointer confirms ("Copied 812 x 460") and fades.
@@ -812,7 +832,7 @@ Rules:
   when the library recovers at start: a committed `objects.pending` is promoted.
 - **A save conflict keeps the user's edits.** When another window saved a different revision
   first, the edits stay on screen, the conflicting save is not tried again, and the editor
-  offers **Discard my changes and reload** (`Ctrl+R`). Sharing and opening another capture are
+  offers **Discard changes** (`Ctrl+R`). Sharing and opening another capture are
   refused until then. Closing says once what it will do and closes on the second request; a
   save that fails for another reason while the window is closing is treated the same way.
 - **Outgoing files live outside the captures.** "Copy as file" and every drag stage their PNG in
@@ -912,12 +932,26 @@ Built 2026-12-23. The two sections above are what it does; these are the choices
   must lie in the picture that was sent, every word's range must be whole characters of its line,
   and nothing may follow the end. Links are not in the reply: the parent inspects each code's
   text itself.
-- **The mode.** `Ctrl+T` or the **Select text** icon beside Select enters it and leaves it. Read
-  lines are tinted, selected words tinted more, sensitive items framed red, codes outlined green.
-  A press on a word selects it and a drag extends the range. The options row has Copy (the
-  selection, or all text without one), Redact all with the number of items, an item for each code
-  that could not be placed, the other installed languages, and Done. `Esc` closes a code's card,
-  then the mode. Any drawing tool, undo, delete or `P` ends the mode and does what it does.
+- **The mode.** `Ctrl+T` or the **Select text** icon beside Select enters it and leaves it. Nothing
+  is drawn on what was only read (the text pointer says that it can be selected); selected words
+  are tinted blue, sensitive items have an amber wash and edge, codes the selection's outline.
+  A press on a word selects it and a drag extends the range. On the overlay a text bar
+  takes the dock's place: Back, how many words were read and in which language, how many items
+  look sensitive with **Redact** and their number, **Copy text** (the selection, or all text
+  without one), a menu with the codes that could not be placed and the other installed
+  languages, and Close. `Esc` closes a code's card,
+  then the mode. Any drawing tool, undo, delete or `P` ends the mode and does what it does. This
+  is the overlay; the main window's editor has the same rules in the form of its own design
+  ([Text mode](docs/ui-design.md#text-mode-recognised-text-codes-sensitive-text)), below.
+- **The mode in the main window.** Words are not tinted, sensitive items are framed amber with a
+  row and a tick each in a panel, and **Redact** covers the ticked ones. The mode then stays on:
+  the rows say "Redacted" with an Undo each, and covered words are gone from the list and from
+  what is copied ("[redacted]"), because the reading is older than the redaction. Undo and Redo
+  keep the mode while only these redactions come and go; any other change ends it. With something
+  left over it ends as on the overlay. It also stays on when nothing was found or the reading
+  failed, so that another language can be picked. A code's row is its card: the whole link, its
+  host and warnings; **Open link** works only when all of that is in view and has stood still for
+  0.7 seconds, and a link too long for the panel can only be copied.
 - **The pointer and the outline.** What is read is what shows: with the pointer shown, a word
   under it is read as far as it can be seen, so hide the pointer first when Redact all must find
   everything. Outside a freeform outline there is nothing to read. Leaving the mode without a
@@ -925,8 +959,8 @@ Built 2026-12-23. The two sections above are what it does; these are the choices
 - **`Ctrl+C` with nothing selected** copies nothing and says how to select: the mode never
   guesses between the picture and the text. The Copy button in the toolbar and `Enter` still
   copy the picture.
-- **A code's card** shows the kind, the text, and for a link the whole canonical target, "Goes to"
-  with the host, and a sentence for each flag. **Open link** is offered only when all of the
+- **A code's card** stands beside its code and shows the kind, the text, and for a link the whole canonical target, "Goes to"
+  with the host, and a sentence for each flag. **Open** is offered only when all of the
   target fits on the card and is plain ASCII, works only 0.7 seconds after the card appeared (so
   the second half of a double-click does nothing), and passes the target through link inspection
   again on its way to the shell. A long host goes on as many rows as it needs, filled from its
@@ -975,9 +1009,9 @@ Built 2026-12-23. The two sections above are what it does; these are the choices
 - **No copy on the interface's thread.** The picture is shared with the worker, which makes the
   luminance from it. Drawing on it while the worker still holds it works on a copy.
 - **Language.** Windows' own order for the user's profile decides. Where several recognition
-  languages are installed, the options row offers up to four, and a pick reads again and lasts
-  for that window or overlay. A pick whose reading finds nothing is forgotten, since the mode ends
-  and takes the row to change it with it. There is no setting for it yet.
+  languages are installed, the mode offers them, and a pick reads again and lasts
+  for that window or overlay. On the overlay a pick whose reading finds nothing is forgotten,
+  since the mode ends and takes the row to change it with it. There is no setting for it yet.
 - **Not offered:** the user's own patterns for sensitive text. The detector takes them; there is
   no setting to write them in.
 - **Privacy.** What was read is only in the mode's memory and, when copied, on the clipboard. It is
@@ -1010,9 +1044,11 @@ keeping a reference in view.
 **As built (2026-12-23).** The look and the words follow
 the overlay design (`docs/ui-design-overlay.md`, section j), except where this says so.
 
-- **Ways in.** `Ctrl+P` or the pin icon on the overlay; the pin icon in the editor, for the saved
-  picture; `mdcap-app pin --add <capture id>` by hand. The editor has no key for it: the design
-  gives `P` to Pin, but `P` shows the pointer there today.
+- **Ways in.** `Ctrl+P` or the dock's Pin on the overlay; Pin on the quiet flow's card; in the main
+  window `P`, `Ctrl+P` or "Pin to the screen" in the menus, for the open screenshot or for those
+  selected in the Library (ten at once at most); `mdcap-app pin --add <capture id>` by hand. The
+  pointer gave its key to it there and is in the editor's More menu; on the overlay `P` is still
+  the pointer.
 - **The picture** is the one Copy gives: annotations and redactions are burned in, and what a
   freeform outline or a window's corners cut away is transparent and lets the mouse through. The
   capture is committed first (rule 3). The pin then holds its own copy in memory, so deleting the
@@ -1023,7 +1059,7 @@ the overlay design (`docs/ui-design-overlay.md`, section j), except where this s
   has Copy, Save as (PNG, the system's dialog, which takes focus as every Save as does), Open in
   mdcap, Let the mouse through, Opacity (100, 75, 50, 25), Actual size, Close, Close all pins. The
   design's soft shadow is not drawn: a shadow that is part of the window would catch the mouse.
-- **A scrolled page** can be pinned from its result (`Ctrl+P` or the pin icon). A picture with a side
+- **A scrolled page** can be pinned from its result (`Ctrl+P` or its "…" menu). A picture with a side
   longer than all displays together starts at the largest zoom step that shows it whole on the
   display it was scrolled on, or at 10 % when none does; "Actual size" is in the menu. No pin is
   longer than 16,384 pixels at any zoom, since Windows draws with 16-bit sizes: a page longer than
@@ -1066,7 +1102,7 @@ the overlay design (`docs/ui-design-overlay.md`, section j), except where this s
   change applies to the pins on the screen at once. If Windows refuses the exclusion, a line at the
   pointer says so. Settings that cannot be read count as on. A pin is never offered as a window to
   capture, and one that is left out hides no edge and no control under it from the overlay.
-- **Coming back.** With "Restore pins at startup" on (off by default) `<library>\pins` holds one PNG
+- **Coming back.** With "Bring pins back at start" on (off by default) `<library>\pins` holds one PNG
   for each pin and `pins.txt` with place, zoom, opacity and whether the mouse passes through; no
   titles. It is written when a pin is made, closed, or left by the pointer after a change. The
   resident starts `mdcap-app pin --restore` once, after its first reading of the settings, and only
@@ -1107,12 +1143,14 @@ pin shows the SDR picture), and the exclusion in a recording. The hand checks ar
 1. `Win+Shift+R`: the same frozen overlay, in recording colours. Select a region, click a window
    (the recording then follows that window, even when it moves or is covered) or press `F` for a
    display.
-2. A bar under the selection: sound (off, system or application), frame rate (30, 60, 120,
-   display), pointer on or off, codec (`V`: H.264, HEVC, AV1), Keep HDR (`H`) and **Record**.
+2. A bar under the selection: sound (off, system or application), pointer on or off, frame rate
+   (30, 60, 120, display), countdown, codec (`V`: H.264, HEVC, AV1), Keep HDR (`H`, only where
+   a display is in HDR mode) and **Record**, all of it in recording red where it was cyan.
    The last choices are kept. Keep HDR can be turned on only with HEVC or AV1 and for a
    region or display that is in HDR mode; pressing it otherwise says why, and choosing H.264
    turns it off. `Enter` starts.
-3. A countdown of three (can be turned off), then the overlay goes away. What stays: a thin frame
+3. A countdown of three (can be turned off), a large digit in a ring in the middle of the
+   region, then the overlay goes away. What stays: a thin frame
    just outside the recorded region and the bar hanging on it. Both are left out of the recording
    by the system (`WDA_EXCLUDEFROMCAPTURE`) and never take focus.
 
@@ -1120,8 +1158,16 @@ pin shows the SDR picture), and the exclusion in a recording. The hand checks ar
   +- - - - - - - - - - - - - - - - -+
   |        recorded region          |
   +- - - - - - - - - - - - - - - - -+
-  (*) 00:12   1280x720  60   12 MB    [pause] [stop] [discard]
+          (*) 0:12  ||||  [pause]  [Stop]  [discard]
 ```
+
+   The bar has the time, the level of the recorded sound, Pause, **Stop** with its word, and
+   Discard; the time's tooltip has the region's size, the megabytes and when the file was last
+   secured. A problem with the sound is said on the bar itself. Paused, the dot becomes the word
+   and the frame turns white and dashed. The Discard question takes the bar's place: "Discard
+   this recording?" with Keep and Discard. On a whole display the bar is at the top middle; two
+   seconds after the pointer left it, it rests as a pill with the dot and the time, and the
+   pointer opens it again.
 
 4. `Win+Shift+R` again, or **Stop**: the file is closed and the trim window opens (a setting can
    make stopping silent: saved, path copied, a notice shown). **Pause** stops frames and sound;
@@ -1129,7 +1175,7 @@ pin shows the SDR picture), and the exclusion in a recording. The hand checks ar
    R20 completion defers automatic editor opening while another capture is active; a newer
    completed take supersedes an older deferred editor, and the folder copy proceeds independently.
    The deferred editor is skipped after 30 minutes; its clip remains in the library.
-   The recording bar and display pill label the control Pause or Resume according to the
+   The recording bar names the control Pause or Resume according to the
    presented recording state. During discard confirmation or transitions it is unavailable.
    A resume requests Running even after an automatic pause; the recorder decides whether the
    target is available. A double-click cannot immediately reverse the request.
@@ -1426,7 +1472,7 @@ The original recording stays in the library; an export is a new file.
   the clipboard and folder copy and the HDR original when available; last,
   after the capture is finished, the compressed `original.png`, which replaces the fast one only
   when its pixels are verified equal.
-- **Limits:** age (default 90 days) and total size (default 20 GB), whichever is reached first;
+- **Limits:** age (default Never) and total size (default No limit), whichever is reached first;
   cleaned oldest first, when the tool is idle, **and only after the user has turned cleanup on**.
   The limits alone decide nothing: a file that holds them and no `library_cleanup` record is
   "not decided", and nothing is deleted, for low disk space either. Starred captures are never cleaned. The shorter
@@ -1435,15 +1481,18 @@ The original recording stays in the library; an export is a new file.
   user's own cancel writes `cancel=user` into the final `used` record and `meta.txt`. An overlay
   or input channel that was lost, a crash and a recovery write no such line and the capture
   lives as long as any other. The limits and "clean now" are in Settings, with the library's
-  present size. While cleanup is not on, the limits can be set there, and the page counts what
-  they would delete now (`retention::preview`, which writes nothing). Turning cleanup on counts,
-  shows "Counting" meanwhile, and asks: the question names each limit, the count, and, whenever a
-  size limit is set, that low disk space also deletes the oldest captures of a library under that
-  limit. The count includes those and says how many they are. Only a yes writes the decision, and it
-  writes exactly the limits the question named. A question still being counted is dropped when the
-  page is closed or the limits change. It is not asked while a limit in the file is damaged, because
-  the page then shows another value than the file holds; turning cleanup off, or "Keep off", writes
-  that alone and leaves a damaged limit as it is. "Clean now" works only while cleanup is on.
+  present size. While cleanup is off or not decided the page shows "Never" and "No limit",
+  whatever limits the file still holds, and choosing a limit is what turns cleanup on. The choice
+  is counted (`retention::preview`, which writes nothing) with "Counting" on its row, and asked
+  about: the question names each limit, the count, and, whenever a size limit is set, that low
+  disk space also deletes the oldest captures of a library under that limit. The count includes
+  those and says how many they are. Only a yes writes the decision, together with exactly the
+  limits the question named, so a limit that lay in the file, or lies there damaged, never comes
+  along unseen. While cleanup is on, a limit that deletes more is asked about the same way; one
+  that deletes less is saved at once, and "Never" with "No limit" turns cleanup off. A question
+  still being counted is dropped when the page is closed or the settings change. When the file
+  holds a decision to clean but its limits are missing or damaged, cleanup is paused, the page
+  says why and offers "Turn off cleaning". "Clean now" works only while cleanup is on.
   The minimum age is a day; a settings file can raise it, and a smaller value there counts as a day.
 - **Cleanup worker:** `mdcap-app clean [--library DIR] [--instance NAME]`, the only code that
   deletes captures the user did not ask to delete. However it is started, it acts only on
@@ -1560,7 +1609,7 @@ The original recording stays in the library; an export is a new file.
   beside it, the held captures listed as "Held: interrupted drawing save" with the file
   name, the status in one line ("Cleanup paused: <reason>" for `stopped`; `waiting` as plain
   information; the count of passes that made way), and "Clean now". The main window shows
-  "Cleanup paused: <reason>" beside the Repair notice. When the stop is the clock's, the
+  "Cleanup paused: <reason>" in an info bar. When the stop is the clock's, the
   page offers "The clock is right", a dialog that shows the current date and time and on
   yes calls `retention::confirm_clock`. Nothing in a library has to be deleted by hand.
   "Clean now" starts `mdcap-app clean` for this library; because the cleaner makes way for
@@ -1648,7 +1697,8 @@ values, do nothing outside the library, and change nothing in Windows.**
 - **Not decided means hands off:** no folder copy, no registry write, no `Run` entry created
   or removed, and the Windows capture keys are not registered unless the takeover is already
   verified in the registry. Settings shows "Not decided yet" with the reason beside the
-  control, and a "Keep off" button; either answer writes the record.
+  control, and a "Keep off" button; either answer writes the record. Cleanup not decided looks as
+  cleanup off does ("Never", "No limit"): nothing waits for an answer there.
 - **Cleanup is never decided for the user.** Neither an upgrade nor a new installation writes
   `library_cleanup`: only the user's own yes in Settings does. Versions up to 0.5.0 do not know
   the name; going back to one of them leaves the record in the file as an unknown name, which
@@ -1724,7 +1774,7 @@ values, do nothing outside the library, and change nothing in Windows.**
 | Copy as file | The saved file as a file list (`CF_HDROP`): pastes into Explorer, mail and chats as an attachment |
 | Copy path, copy Markdown link | Text: the path, or `![](path)` |
 | Save, Save as | PNG; or JPEG, WebP, AVIF, JPEG XL with their options (quality, lossless) and the size the file will have |
-| Drag out | A file drag from the overlay's grip, the strip or the grid into any program that takes files |
+| Drag out | A file drag from the overlay's grip, the command bar, the strip or the Library (several at once) into any program that takes files |
 
 PNG and JPEG are written by mdcap itself (the toolkit already writes PNG; a JPEG encoder is a
 bounded job). WebP, AVIF and JPEG XL are written by the helper program.
@@ -1861,16 +1911,19 @@ picture can be had as well.
 | Window | What it is | Drawn by |
 |---|---|---|
 | Tray icon and menu | Always there. Menu: capture region, window, screen, with delay; record; open mdcap; recent captures (five); pins; settings; pause hotkeys; quit. Red with the time while recording; a warning mark when something needs attention | The resident: raw Win32 icon and a native Windows popup menu (open question 21) |
-| Overlay (one per display) | The frozen picture, selection, toolbar, loupe | GDI for the picture and the dimming; the toolkit's painter for every control |
+| Overlay (one per display) | The frozen picture, selection, mode bar, dock, loupe | GDI for the picture and the dimming; the toolkit's painter for every control |
 | Recording frame and bar | Round the recorded region | toolkit painter |
 | Pins | Floating captures | toolkit painter |
 | Notice pill | "Copied 812 x 460", "Saved", "Clipboard busy" | toolkit painter |
-| Main window | Strip or grid of the library, editor, trim, settings as a page | toolkit `host` (one window) |
+| Main window | Library, editor, recording view and settings, with a strip of captures | toolkit `host` (one window) |
 
 ### Main window
 
-The first slice ships the recent strip, screenshot viewer and recording trim pane. The library
-starts on the newest capture or an empty state. Open preserves the active selection in a running
+The window's look, measures and words are [docs/ui-design.md](docs/ui-design.md)'s (approved and
+built 2026-12-23); `crates/mdcap-app/NOTES.md` maps its modules. This section says what it does.
+
+It has four views: **Library**, **Editor** (a screenshot), **Recording** and **Settings**. It
+starts on the newest capture, or in an empty Library. Open preserves the active selection in a running
 window. Explicit capture IDs select their row after a pending trim save succeeds. The screenshot
 viewer reads the committed SDR image or crops the durable original using the saved selection.
 Copy and Save As require a confirmed selection with current journal and geometry records.
@@ -1878,10 +1931,10 @@ A capture's `created` record carries the original's whole rectangle (`region=x,y
 included) under the journal checksum. The viewer crops by that rectangle, refuses a `meta.txt`
 that disagrees with it, and checks it again immediately before each output. Whether a picture
 may be output is a state the viewer shows: a view-only picture has Copy and Save As disabled
-and the reason in its status line. View-only are an unused original (the whole desktop of a
+and the reason in an info bar. View-only are an unused original (the whole desktop of a
 capture that was never confirmed, including a crash-recovered one), a crop taken by an earlier
 mdcap version whose desktop origin or corner geometry is not in the journal (decision of
-2026-12-11: these stay view-only; the status line says so and, when the journal's flat copy
+2026-12-11: these stay view-only; the info bar says so and, when the journal's flat copy
 still exists, that the copy in its folder is unaffected), and a capture whose own `used`,
 `deleted` or `annotated` record is damaged. A damaged annotation record stays unsettled
 independently of the selection even after Repair library. A later intact object revision settles
@@ -1890,7 +1943,7 @@ or not (see [Annotating](#annotating)). Damaged star, export, or recording-compl
 leave the screenshot pixels unchanged, and a line without a readable id locks no capture
 whose files its intact records explain completely. A selection record lost without a trace is caught because the
 capture's `meta.txt` must agree with the journal's selection. The partial-history warning stays
-for the whole library, with **Repair library** beside "Recent". Repair is an explicit action,
+for the whole library, as an info bar with **Repair library**. Repair is an explicit action,
 not a background compaction: it rewrites the user's journal, so it runs only when asked. Under
 the journal lock it removes unreadable lines, writes markers for unresolved annotation
 revisions (also for each capture whose staged annotation file only the dropped lines kept
@@ -1913,68 +1966,74 @@ times a second for the first two seconds, then once a second), and at most five 
 resident that does not answer. The endpoint name is a fixed FNV-1a hash, the same in every
 build. A killed window's `main-window-<pid>.txt` is removed by the next window that starts.
 Its image-space transform is shared by the raster, annotation objects and crop controls.
-The grid and settings below describe later work. A repair stages its
+A repair stages its
 temporary files in the library's `tmp` directory (dead ones there are removed by file identity
 once a minute old), reuses the backup of an earlier failed attempt on the same journal, and
-never brings a capture back: a damaged deletion record is written again and the title bar says
+never brings a capture back: a damaged deletion record is written again and the info bar says
 the capture stays deleted. Nor does it ever decide that a capture is not starred: a damaged
 `starred` record is read as a star (a star is what protects a capture from cleaning), the repair
-writes that star out, and the title bar says which captures are kept starred. Such a capture is still listed until then, so the repair first asks,
+writes that star out, and the info bar says which captures are kept starred. Such a capture is still listed until then, so the repair first asks,
 naming the captures, and writes nothing without a yes; until the user agrees their files stay,
 because the library's cleaning removes only what the journal says is gone. The recorder's identity
 block is readable by the same user only and writable by nobody else.
 
 ```
-+--------------------------------------------------------------+
-| mdcap                                           [gear][_][o][x] |
-| Recent   [sel crop pick] | [tools ...] | [marks ...] | [undo redo]   [file drag] | [Save As…][Copy] |
-|          Rectangle [colours] | Width [2|4|8|14|24|38]      [dup][back][front][del] |
-+----------+---------------------------------------------------+
-| [thumb]  |                                                   |
-| [thumb]* |                                                   |
-| [thumb]  |              the chosen capture                   |
-| [thumb]  |          (zoom, pan, annotate, crop)              |
-| [thumb]  |                                                   |
-| [grid]   |                                                   |
-+----------+---------------------------------------------------+
-| 812 x 460   PNG   Saved                          [-] 100% [+] |
-+--------------------------------------------------------------+
++-----------------------------------------------------------------------+
+| [m] mdcap          [ Search captures        Ctrl+F ]   Capture v  (*) _ o x |
++-----------+-----------------------------------------------------------+
+| Library 16| title                            star | [drag] Save as [Copy] ... |
+| Today     | program · day time · size · Saved                          |
+| [thumb]*  +-----------------------------------------------------------+
+| [thumb]   |                                                           |
+| [thumb]   |                    the chosen capture                     |
+| Yesterday |             (zoom, pan, annotate, crop)                   |
+| [thumb]   |        +---------------------------------+                |
+| [thumb]   |        | the chosen tool's options       |                |
+|           |        | tools                     undo  |      - 56 % +  |
++-----------+-----------------------------------------------------------+
 ```
 
-The editor's toolbar (built 2026-12-16, `mdcap_draw::toolbar`, shared with the overlay) is two
-rows under the title. The first has the tools as icons, in four groups split by thin dividers
-(Select, Crop and Pick a colour; the seven drawing tools; the six marking tools; Undo and
-Redo), and at its right Copy as a file, the drag grip, **Save As…** and the primary **Copy**.
-The second names what its options change (the tool, or under Select the selected object's
-kind) and shows the colours and the options as segmented groups, one press per value, with
-Duplicate, Send backward, Bring forward and Delete at its right. When Save failed, that place
-has "Discard my changes and reload" instead. Every item has a tooltip with its name and key
-after a short hover (the toolkit's `tooltip`, drawn as its tip bubble). Zoom out, the zoom
-percentage (a press fits the picture to the window) and zoom in are at the right of the status
-line; `Ctrl+-`, `Ctrl+=` and `Ctrl+0` do the same. A narrow window drops the labels of Save As
-and Copy to icons first, then draws the items and the gaps between groups smaller (so a window
-960 px wide, half of a 1920 px screen at 100 % scale, keeps every tool), then drops the marking tools and then the drawing tools, which have keys;
-Undo and Redo stay longest. On the options row the last option groups go, and those without a
-key (such as Shows or Dim) are then out of reach until the window is wider. A view-only picture shows the tools row
-with its delivery buttons disabled and no options row. The trim pane's Play and Export are the
-toolkit's buttons with icons, Export the primary one.
-
-- The strip lists captures newest first, screenshots and recordings together (a recording shows
-  its length). A star, a mark for "has annotations", a mark for HDR.
-- **Grid** turns the window into a page of thumbnails grouped by day, with a search field (date,
-  program, window title) and filters (screenshots, recordings, starred). `Enter` or a double-click
-  opens one in the editor.
-- A recording opens in the trim editor instead.
-- Settings is a page of the same window (the toolkit's inline settings form), reached from the
-  gear in the title row (the toolkit's gear icon button, lit on hover) or `Ctrl+,`: Keys,
-  Screenshots, Recording, Library, Appearance, About.
+- **Title row.** Search from any view, the Capture menu (region, screen, last region, record),
+  the gear. The window minimizes for a capture asked for here and comes back when the resident
+  says that none is in the way, nor one that counts down (it asks like a window that waits to
+  open, which may open during a countdown). It leaves the keyboard with the program in front. It never carries status: what went well is a toast, what went wrong or needs a
+  decision is an info bar over the content.
+- **Strip.** Every capture, newest first, screenshots and recordings together, by day; a
+  recording shows its length, a starred one its star. Its first row opens the Library.
+- **Editor.** The command bar says what the capture is and whether it is saved, and ends in
+  what is done with it. The tools are a dock under the picture (`mdcap_draw::dock`), the chosen
+  tool's or the selected object's options over them. Line, Measure and Colour picker are behind
+  More tools; in a narrow window the marking and then the drawing tools join them, and options
+  without room are behind "…", so nothing is out of reach. After a failed save an info bar offers
+  Try again and Discard changes (`Ctrl+R`); a view-only capture has no dock.
+- **Recording.** The picture over a timeline: the frames, the sound, the ends, marked and cut
+  pieces, and what the file will hold. Export is the primary button and Cancel while it runs.
+- **Library.** Every capture as a tile of its own shape, by day; at the left the kinds
+  (screenshots, recordings, starred, annotated), the programs and the library's size. Search
+  reads window titles, program names and dates, as they are typed. Several captures can be
+  selected and then copied, saved, starred, deleted or dragged out together. `Enter` or a double
+  click opens one.
+- **Deleting** asks nothing and can be undone. The captures leave every list at once and a toast
+  offers Undo for seven seconds; until then nothing is written. Then they are deleted for good
+  (`retention::delete_all`): the journal brings none back, and copies in the user's own folder
+  are never touched. Closing the window during that time deletes at once: the window hides and
+  its process ends when the deletion has. A process that is killed has deleted nothing. A
+  recording that is being exported, and a screenshot whose edits another window's revision
+  blocks, are not deleted before that is settled.
+- **Settings.** Pages in the left list: Keys, Screenshots, Recording, Library, Appearance,
+  Updates, About; Text recognition comes with its settings. Changes apply at once.
+- **Keys.** `Ctrl+F` search, `Ctrl+L` the Library and back, `Ctrl+,` Settings, `Esc` one step
+  back, `F6` from region to region and `Tab` inside one, `Alt+Up` and `Alt+Down` the next
+  capture, `S` star, `Del` delete, `Alt+Enter` details, `Ctrl+C`, `Ctrl+Shift+C` and `Ctrl+S`
+  copy, copy as a file and save, `Ctrl+0` and `Ctrl+1` fit and actual size, the menu key or
+  `Shift+F10` the menu of what the keyboard is on. `Ctrl+Z` takes back a deletion while
+  Undo is offered for it, and over an open capture an edit; what was done last goes first.
 - The window follows the toolkit's look: its own title row, acrylic behind the chrome (flat colours when unfocused, under high contrast or with transparency off), light, dark
   or the system's.
 
-**Status of the grid and its search (2026-12-23): the logic is built, the page is not.** Nothing
-of it is reachable yet. `mdcap_model::search` lists and searches the captures and
-`mdcap_library` feeds it (`search_items`, `bytes_on_disk`). The page is drawn separately. The rules,
-for the page and its tests:
+**Status of the grid and its search (2026-12-23): built.** `mdcap_model::search` lists and
+searches the captures, `mdcap_library` feeds it (`search_items`, `on_disk`), and the page is
+`ui/grid.rs` in `mdcap-app`. The rules:
 
 - **The list.** Kinds (all, screenshots, recordings, starred, annotated) and programs with their
   counts, programs with the most captures first. Two spellings of a program that differ only in
@@ -1997,9 +2056,10 @@ for the page and its tests:
   size is kept until the capture is finished, annotated or gone.
 - **Speed.** A keystroke over 10,000 captures takes about 1 ms at most in a release build on the Linux
   build machine (a budget of 5 ms). It has not been measured on Windows.
-- **A delete that can still be undone** is a hidden capture: `Index::hide` takes it out of every
-  list and count and writes nothing, and `Index::unhide` brings it back. `Index::set_starred` shows
-  a star before the library is read again. Writing the star and deleting are not part of this.
+- **A delete that can still be undone** is a hidden capture: it is in no list and no count, and
+  nothing is written. The window hides it in its own snapshot (`History::hide`), so the strip and
+  the open view leave it out too; `Index::hide`, `Index::unhide` and `Index::set_starred` do the
+  same for a caller that has only the index.
 
 ## Architecture
 
@@ -2044,6 +2104,16 @@ this is the only way it comes back: in one process, 56 to 67 MiB stayed committe
 capture, by GDI or by the GPU, and trimming the working set did not lower it. The cost: a second
 process alive all day, and a capture that cannot share memory with the next one.
 
+**After the capture.** No notice or card keeps a key from working. A child that has said `done` or
+`failed` has ten seconds to end. While the card is used (the pointer on it, a drag, the undo time
+of a deletion) it says `staying in-use` every 20 seconds, and is ended 60 seconds after the last
+one, so one that hangs still goes. A problem's notice stays until it is read: the child finishes
+the capture's maintenance first and then says `staying notice`. From then on nothing is lost with
+it: the next capture and a quit take the notice away, and the library's cleanup does not wait for
+it. A capture deleted from its card is deleted by that child when the undo time is over; if it
+cannot be, a notice says "Not deleted" and why. Only if the child is killed from outside or the
+computer goes down in those five seconds does the capture stay in the library after all.
+
 Pins outlive the capture that made them, so they are held by one more role, `mdcap-app pin`: a
 single process for all pins, started with the first pin and gone with the last (decision of
 2026-12-04; its memory at rest is not measured yet). With no pin on screen it does not exist. A
@@ -2062,7 +2132,7 @@ recorder starts with one version token (`mdcap_proto::VERSION`: the wire revisio
 version and, in a release build, the commit the release script passes as `MDCAP_BUILD_ID`), and
 the window requests the app executable sends the resident end with it. A role that meets another
 build refuses the line and the user is told "mdcap was updated; restart it": by a tray notice
-from the resident (once per run), as the picker's failure, or in the main window's title bar.
+from the resident (once per run), as the picker's failure, or in the main window's info bar.
 Nothing waits on a peer of another build: Record stays available (the capture helper is retried
 on the next key), a main window that cannot ask the resident is shown anyway, and a recorder of
 another build is left alone until it exits. The requests a second `mdcap.exe` sends (`--quit`,
@@ -2145,10 +2215,11 @@ and SHA-256 are checked before anything runs. A download that was stopped may ta
 notice when nothing comes any more; the next press waits for it, or says that it is still stopping.
 Then the window closes. Unsaved work is saved as on any close, but the updater's close never counts
 as one of the two that give up annotations that cannot be saved: the window stays open, leaves
-Settings so that the line under the picture shows why, and the user's own first close still says
-what the second one does. A trim that cannot be saved or a running export keeps it open too. A
-stroke or a handle in hand is finished first, and any close, the user's too, that comes during a
-Copy, a Save or a Pin goes on when that is done, or stays undone if that failed. The
+Settings or the Library so that the info bar over the picture shows why, and the user's own first
+close still says what the second one does. The user's own refused close leaves them too. A trim that cannot be saved or a running export keeps it open too. A
+stroke or a handle in hand is finished first, and a question the window asks is answered first. Any
+close, the user's too, that comes during a Copy, a Save, a drag or a Pin, from the editor or the
+Library, goes on when that is done, or stays undone if that failed. The
 page then says that the version installs when the window closes, and "Stop" takes that back. Setup
 waits for every `mdcap.exe` and `mdcap-app.exe` to end, so neither can wait for Setup: a copy of the
 program under another name does (`mdcap-update.exe`). Its command line holds the SHA-256 of the
@@ -2172,7 +2243,7 @@ quit, which closes them, or closes them itself when there is no tray program. No
 before nothing else is in the way, so a Setup that is refused as busy leaves them on the screen. What
 can still go wrong between that look and the end of the last process costs them: a window opened in
 that moment, or a resident that does not end in 12 seconds.
-With "Restore pins at startup" on they come back when the tray program starts again. With it off,
+With "Bring pins back at start" on they come back when the tray program starts again. With it off,
 or in doubt, they are lost, so the line beside "Restart to update" says how many pins close and
 stay closed, and goes on saying it during the download and until the window closes. A pin made
 after that line was drawn is said on the press, which then starts nothing; the next press does. The
@@ -2186,8 +2257,11 @@ page instead: Setup would put a second mdcap beside it. **Under Hub**, while
 through Hub". Hub does not write that marker yet. **A named instance** updates nothing.
 
 **Not built:** installing without a press. The interface design lists "Update automatically"; the
-owner's design asks for a press. The bar in the main window ("mdcap 0.5.1 is ready", with the
-button) comes with the main window's own design work, from `Updates::bar` in `ui/updates.rs`.
+owner's design asks for a press.
+
+**In the window** an info bar stands in every view while there is a newer release ("mdcap 0.5.1 is
+ready", with the button). It can be put away until its words change; what is under way stays, with
+"Stop". Its words and its button are `Updates::bar`'s.
 
 **What was tried.** On the CI runner the real Setup was run by the updater, busy, successful and
 tampered with, and the real window said the right thing each time: see
@@ -2338,6 +2412,9 @@ first frame with GDI (decision of 2026-12-04, which the owner can overturn).
 The recording frame, the bar, pins and notices are small windows; they are drawn by the painter
 and presented as layered windows with per-pixel alpha.
 
+The recording bar's shadow is a second, click-through window under it, so the bar takes only the
+presses that are on it.
+
 The recording bar does not take focus, so its controls cannot currently be reached by keyboard;
 the recording hotkey and tray remain the keyboard-accessible stop routes.
 
@@ -2385,15 +2462,16 @@ lists windows:
 
 | Window | Name |
 |---|---|
-| Overlay | `mdcap screenshot: select an area`, `: selected 780 × 352`, `: reading the text`, `: text shown`, then the hint or the reason that is on the screen |
-| Its rows | `mdcap capture tools: Select, Arrow (selected), …`, `mdcap capture options: …`, `mdcap text tools: …`, `mdcap capture actions: Copy, Save, Close` |
+| Overlay | `mdcap screenshot: select an area`, `: select what to scroll`, `: selected 780 × 352`, `: reading the text`, `: text shown`, then the hint or the reason that is on the screen |
+| Its panels | `mdcap capture modes: Region (selected), Window, …`, `mdcap capture tools: Select, Arrow (selected), …` with what is done with the capture and the tool's options, `mdcap text tools: …`, and an open menu's rows, `mdcap menu: …` |
 | A code's card | `mdcap code`, all the card says, then its buttons |
-| Recording picker | `mdcap recording: select what to record`, `: selected …`, `: starts in 3`; its bar `mdcap recording options: No sound, System sound (selected), …` |
+| Recording picker | `mdcap recording: select what to record`, `: selected …`, `: starts in 3`; the mode bar, then `mdcap recording options: Sound: System sound, …` |
 | Recording bar | `mdcap recording controls: Pause, Stop, Discard`, then `Paused` and what is wrong; `Discard recording? Discard, Keep recording` |
 | Delay pill | `mdcap: screenshot in 5 seconds. Esc cancels` |
-| Scrolling | `mdcap scrolling capture controls: Auto, Done, Cancel`, then what to do; the plate `mdcap: the page so far is 780 × 3400`; the result `mdcap scrolled page: ready …` and `mdcap scrolled page actions: …` |
+| Scrolling | `mdcap scrolling capture controls: Auto, Done, Cancel`, then what to do; the plate `mdcap: the page so far is 780 × 3,400`; the result `mdcap scrolled page: ready …` and `mdcap scrolled page actions: …` |
 | Pin | `mdcap pin: <title>, 780 × 352 at 50 %`, then how it is closed, or that the tray unlocks it |
 | Notice | its words, as a status |
+| Quiet flow's card | `mdcap: Copied. Edit, Pin to the screen, Delete, Close`, or `mdcap: Deleted. Undo` |
 
 Windows reports every change of a name. What has to be heard at once is also **announced**: the
 window is marked as a polite live region (`IAccPropServices`, the annotation Microsoft gives for
@@ -2455,12 +2533,12 @@ paths.
 | Piece | Would give |
 |---|---|
 | `colour_picker` | A custom colour behind the last swatch of the options row (planned) |
-| `segments` | The options row's segmented groups are drawn by `mdcap_draw::toolbar` today; `segments` could draw them once it takes icons and weights |
+| `segments` | The option groups of the dock are drawn by `mdcap_draw::dock` today; `segments` could draw them once it takes icons and weights |
 | `flyout`, `dropdown` | More options per tool (arrow heads, font) without widening the row |
 | `infobar` | The editor's status messages (save failed, view-only) as a dismissible bar instead of status text |
 | `viewport` | The editor's zoom and pan around the pointer, instead of mdcap's own `Viewport` |
 | `seek`, `waveform`, `timeline` | The trim pane's ruler, sound and thumbnail strip, instead of mdcap's own drawing |
-| `sections`, `grid`, `thumbs` | The library grid page (not built) |
+| `sections`, `scroll`, `infobar`, `menu`, `overlay` | The main window's lists, info bars, menus, tips and toasts |
 | `settings`, `toggle`, `textfield` | The settings page (the settings-ui branch, PR #29) |
 | `menu`, `submenu` | Right-click menus on the strip and on objects |
 | `dnd` | Dropping files onto the window |
@@ -2479,8 +2557,8 @@ paths.
 | Global hotkeys: register, conflicts, re-register after sleep and after Explorer restarts | none yet | Model (key table, conflict report) apart from the system edge |
 | Windows that never take focus (overlay, pins, notices) and their layered present | W1b in part | The host runs one window; these are not hosted windows |
 | JPEG encoding | none | Beside the PNG writer in `mdshared-text` |
-| Icons: select, crop, colour drop, arrow, line, rectangle, ellipse, marker, text, step, callout, redact, spotlight, magnifier, measure, duplicate, back, front, copy file, drag | - | In `mdcap_draw::icons`, drawn in the toolkit's 16 px stroke style; to be offered to `glyph` |
-| An icon toolbar with groups, segmented values and narrow-window fallbacks | - | `mdcap_draw::toolbar`; layout without a painter, so hit tests and pictures agree |
+| Icons: select, crop, colour drop, arrow, line, rectangle, ellipse, marker, text, step, callout, redact, spotlight, magnifier, measure, duplicate, back, front, copy file | - | In `mdcap_draw::icons`, drawn in the toolkit's 16 px stroke style; to be offered to `glyph` |
+| A dock of icon groups, an options row and narrow-window fallbacks | - | `mdcap_draw::dock`; layout without a painter, so hit tests and pictures agree |
 | A timeline (frames strip, range handles, playhead) | - | Near `seek` and `waveform` |
 | A canvas viewport with zoom and pan round the pointer | - | `viewport` may already cover it; to check |
 
@@ -2752,7 +2830,7 @@ private for resident and child together. This cost awaits the owner's acceptance
 | mdcap crashes while a page is joined | The capture is its original; the rows on disk are swept |
 | The clipboard is held by another program | Retries for a second, then a notice names the holder with "Try again"; the capture is in the library regardless |
 | The folder cannot be written (full, removed, no permission) | The library still has it; a notice gives the reason and "Choose another folder" |
-| The library's disk is low (under 1.5 GiB free) or full | With cleanup turned on and a size limit set, the next pass while mdcap is idle deletes the oldest captures it may, also in a library under the limit, until 1.5 GiB is free, and none if that cannot be reached. Nothing is cleaned before a capture. A recording does not start, and one in progress stops at about 1 GB (below). A screenshot is stored before anything else, so one that cannot be written fails: nothing goes to the clipboard, and the resident's log has the reason |
+| The library's disk is low (under 1.5 GiB free) or full | With cleanup turned on and a size limit set, the next pass while mdcap is idle deletes the oldest captures it may, also in a library under the limit, until 1.5 GiB is free, and none if that cannot be reached. Nothing is cleaned before a capture. A recording does not start, and one in progress stops at about 1 GB (below). A screenshot is stored before anything else, so one that cannot be written fails: nothing goes to the clipboard, a notice "Not saved" gives the reason and stays until it is read, and the resident's log has it too |
 | Cleanup is not decided, off, or its record is damaged | Nothing is deleted, by any entry point; Settings says which it is |
 | The helper crashes or stalls | Ended and restarted once; the export is offered again; PNG and JPEG never depend on it |
 | The encoder fails in mid-recording | The file is closed at the last whole piece; the notice says how much was kept |
@@ -2846,7 +2924,8 @@ Numbered so answers can refer to them. Each has the answer the design assumes un
    encoder, libjxl: best quality, a C build) or Rust ones where they exist (lossless WebP and
    lossless JPEG XL are small; lossy WebP, AVIF and animated WebP have fewer good choices).
    Assumed: Rust where it is as good, C otherwise, each behind a feature.
-7. **Library limits.** Assumed: 90 days, 20 GB, unused captures 1 day.
+7. **Library limits.** Decided 2026-12-23: Never and No limit until the user chooses an age or a
+   size in Settings; unused captures 1 day.
 8. **Name template and folders.** Assumed as written under "The folder copy".
 9. **Starting and staying up.** Assumed: starts at sign-in (a Run key, switchable), one instance,
    and a scheduled task that restarts it if it dies.
