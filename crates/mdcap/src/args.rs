@@ -103,6 +103,9 @@ pub mod reply {
     pub const BUSY: usize = 2;
     /// The sender is a different build from this resident.
     pub const VERSION_MISMATCH: usize = 3;
+    /// Permitted, during the countdown to a delayed capture: a window that comes up now is in
+    /// the picture. Only [`Request::EditorAdmission`](super::Request::EditorAdmission) has it.
+    pub const COUNTING: usize = 4;
 }
 
 /// What a request's text turned out to be.

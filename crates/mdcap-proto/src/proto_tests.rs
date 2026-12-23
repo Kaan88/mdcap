@@ -1,4 +1,4 @@
-use super::{FromChild, Outcome, ProtoError, ToChild, VERSION, args, exit};
+use super::{FromChild, Outcome, ProtoError, Stay, ToChild, VERSION, args, exit};
 use mdcap_model::keytable::{After, Mode};
 
 /// Every mode the hotkey table offers, in declaration order.
@@ -80,7 +80,7 @@ fn assert_round_trips_from_child(message: &FromChild) {
 
 #[test]
 fn the_wire_version_has_a_build_fingerprint() {
-    assert!(VERSION.starts_with(concat!("v2-", env!("CARGO_PKG_VERSION"))));
+    assert!(VERSION.starts_with(concat!("v3-", env!("CARGO_PKG_VERSION"))));
     assert!(!VERSION.contains(['\t', '\n', ' ']));
 }
 
@@ -157,6 +157,15 @@ fn every_mode_and_every_after_round_trips() {
 fn every_from_child_variant_round_trips() {
     assert_round_trips_from_child(&FromChild::Ready);
     assert_round_trips_from_child(&FromChild::Edit { id: "123-1".into() });
+    for stay in [Stay::InUse, Stay::Notice] {
+        assert_round_trips_from_child(&FromChild::Staying(stay));
+    }
+    for line in [frame!("\tstaying\n"), frame!("\tstaying\tfor-ever\n")] {
+        assert!(matches!(
+            FromChild::decode(line),
+            Err(ProtoError::BadField { field: "stay", .. })
+        ));
+    }
     assert_round_trips_from_child(&FromChild::Diagnostic {
         detail: "recorder\tfailed\nmore".into(),
     });

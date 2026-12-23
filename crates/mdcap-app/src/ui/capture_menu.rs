@@ -108,16 +108,10 @@ pub(super) fn open(button: Rect, keys: &[Row], look: &Look) -> Menu<Ask> {
 /// How long the resident may take to accept the request. It only queues it.
 const ANSWER_MS: u32 = 2_000;
 
-/// When the window that asked for a capture and stepped aside looks whether it is over, counted
-/// from the resident's yes. From then on the resident answers that a capture is in the way, except
-/// while it counts down to a delayed one: the window would come back into the picture.
-pub(super) fn first_look(ask: Ask) -> Duration {
-    let delay = match ask {
-        Ask::Delayed(seconds) => Duration::from_secs(seconds.into()) + Duration::from_millis(500),
-        _ => Duration::ZERO,
-    };
-    delay + Duration::from_millis(125)
-}
+/// When the window that asked for a capture and stepped aside first looks whether it is over,
+/// counted from the resident's yes. From then on the resident says that one is in the way, or
+/// that it counts down to one.
+pub(super) const FIRST_LOOK: Duration = Duration::from_millis(125);
 
 /// When it comes back if no answer arrives at all.
 pub(super) const NO_ANSWER: Duration = Duration::from_millis(ANSWER_MS as u64 + 2_000);
@@ -190,12 +184,8 @@ mod tests {
         assert_eq!(row.hint, keys[0].key.display().join("+"));
     }
 
-    /// A resident that counts down lets windows open, so the window waits until it is over.
     #[test]
-    fn the_window_looks_for_the_end_of_a_delayed_capture_only_after_its_delay() {
-        assert!(first_look(Ask::Region) < Duration::from_millis(200));
-        assert!(first_look(Ask::Record) < Duration::from_millis(200));
-        assert!(first_look(Ask::Delayed(10)) > Duration::from_millis(10_300));
+    fn the_window_comes_back_without_an_answer_only_after_the_resident_had_its_time() {
         assert!(NO_ANSWER > Duration::from_millis(ANSWER_MS.into()));
     }
 

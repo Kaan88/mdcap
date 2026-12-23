@@ -417,12 +417,12 @@ fn steps(run: &mut Run, menu: bool) -> Vec<Owned> {
         children.extend(open(pid));
     }
     let until = super::now_ms() + 12_000;
-    while super::now_ms() < until && !run.log_text().contains("after done; killed") {
+    while super::now_ms() < until && !run.log_text().contains("its time is up; killed") {
         std::thread::sleep(Duration::from_millis(200));
     }
     run.check(
         run.log_text()
-            .contains("still running 10 s after done; killed"),
+            .contains("its capture is over and its time is up; killed"),
         "a child still alive 10 s after done was killed",
     );
 

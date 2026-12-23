@@ -188,6 +188,17 @@ fn editor_reply(ready: Option<bool>, register: impl FnOnce() -> bool) -> usize {
     }
 }
 
+/// The answer to a window's own question, which also says when it is a countdown that lets it
+/// open: a window that stepped aside for that capture stays away.
+fn with_countdown(answer: usize, counts: impl FnOnce() -> bool) -> usize {
+    use crate::args::reply;
+    if answer == reply::YES && counts() {
+        reply::COUNTING
+    } else {
+        answer
+    }
+}
+
 /// What the resident is started with.
 pub struct Config {
     /// The key table file; it need not exist.
@@ -1019,9 +1030,10 @@ impl App {
     /// Whether nothing the resident started, and no recorder, is at work.
     fn library_idle(&mut self) -> bool {
         let current = self.standby.current();
+        let works = |id| Some(id) != current && !self.standby.only_a_notice(id);
         if QUITTING.get()
             || self.standby.capture_pending()
-            || self.children.iter().any(|(id, _)| Some(*id) != current)
+            || self.children.iter().any(|(id, _)| works(*id))
             || self.recording.outstanding()
             || self.recovery.running()
             || self.recovery_due
@@ -1272,6 +1284,7 @@ impl App {
             Ok(FromChild::Edit { id: capture }) => Event::Edit(id, capture),
             Ok(FromChild::Failed { reason }) => Event::Failed(id, reason),
             Ok(FromChild::Diagnostic { detail }) => Event::Diagnostic(id, detail),
+            Ok(FromChild::Staying(stay)) => Event::Staying(id, stay),
             Ok(FromChild::RecordingAttempt(attempt)) => Event::RecordingArmed(id, armed(attempt)),
             Ok(FromChild::RecordingAccepting(attempt)) => {
                 Event::RecordingAccepting(id, armed(attempt))
@@ -2074,12 +2087,13 @@ impl App {
             || self.former_child_runs()
     }
 
-    /// Whether a child that is no longer the current one is still running.
+    /// Whether a child that is no longer the current one is still at work. One that only shows
+    /// a notice is not.
     fn former_child_runs(&self) -> bool {
         let current = self.standby.current();
-        self.children
-            .iter()
-            .any(|(id, child)| Some(*id) != current && !child.has_exited())
+        self.children.iter().any(|(id, child)| {
+            Some(*id) != current && !self.standby.only_a_notice(*id) && !child.has_exited()
+        })
     }
 
     /// Cancels a countdown to a delayed capture and waits a moment for its child to end. A
@@ -2115,6 +2129,8 @@ impl App {
                 .line("quit refused: capture, recording or recovery is still in progress");
             return false;
         }
+        // Nor does a notice that waits to be read.
+        self.feed(Event::EndNotices);
         // A cleanup pass never holds up a quit: it may be ended at any point.
         for line in self.cleanup.stop() {
             self.log.line(&line);
@@ -2884,6 +2900,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(Request::EditorAdmission) => Some(Request::EditorReady(0)),
                 request => request,
             };
+            let asks = matches!(request, Some(Request::EditorReady(0)));
             // Accepted now, served from the queue when the resident is free: a request that
             // arrives during a nested wait is never refused for it.
             let ok = match request {
@@ -2925,7 +2942,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             let _ = PostMessageW(Some(hwnd), WM_SERVE, WPARAM(0), LPARAM(0));
                         }
                     }
-                    editor_reply(ready, || {
+                    let answer = editor_reply(ready, || {
                         // The admission query registers nothing: its sender asks again.
                         if pid == 0 {
                             return true;
@@ -2939,7 +2956,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             }
                             Err(_) => false,
                         }
-                    })
+                    });
+                    let counts = || with_app(|a| a.standby.counting(now_ms())).unwrap_or(false);
+                    if asks {
+                        with_countdown(answer, counts)
+                    } else {
+                        answer
+                    }
                 }
                 Some(Request::Quit) => usize::from(on_request(hwnd, Request::Quit, stamp)),
                 Some(r) if admits(&r) => {
@@ -3157,6 +3180,11 @@ mod tests {
         app.instance = Some(format!("editor-countdown-{}", std::process::id()));
         assert!(app.standby.capture_pending());
         assert!(app.editor_free());
+        let answer = |app: &App| {
+            let answer = editor_reply(Some(app.editor_free()), || true);
+            with_countdown(answer, || app.standby.counting(now_ms()))
+        };
+        assert_eq!(answer(&app), crate::args::reply::COUNTING);
         // Record still waits for the delayed capture.
         assert!(app.record_edge().standby_busy);
         app.standby.step(
@@ -3168,6 +3196,7 @@ mod tests {
             now_ms(),
         );
         assert!(!app.editor_free());
+        assert_eq!(answer(&app), crate::args::reply::BUSY);
     }
 
     fn ready_standby() -> App {
@@ -3299,6 +3328,39 @@ mod tests {
         app.poll_children();
         assert!(app.children.is_empty());
         assert_eq!(app.standby.word(), "quitting");
+        assert_eq!(app.standby.failures(), 0);
+    }
+
+    /// A child of an earlier capture that only shows what went wrong holds up neither a quit nor
+    /// the library's cleanup; one that is still used holds up both.
+    #[test]
+    fn a_notice_left_on_the_screen_does_not_hold_up_a_quit() {
+        use mdcap_proto::Stay;
+        let mut app = ready_standby();
+        app.instance = Some(format!("notice-quit-{}", std::process::id()));
+        for event in [
+            Event::Hotkey(Shot {
+                mode: Mode::Select,
+                after: After::AsSetting,
+                qpc: 0,
+            }),
+            Event::Failed(1, "the disk is full".into()),
+            Event::Ready(2),
+            Event::Staying(1, Stay::InUse),
+        ] {
+            app.standby.step(event, now_ms());
+        }
+        let next = sleeping_child(&app.job);
+        app.children.push((2, next));
+        assert!(app.editor_free(), "the main window may come back");
+        assert!(!app.library_idle());
+        assert!(!app.prepare_quit());
+        assert!(!app.child(1).unwrap().has_exited());
+
+        app.standby.step(Event::Staying(1, Stay::Notice), now_ms());
+        assert!(app.library_idle());
+        assert!(app.prepare_quit());
+        assert!(app.child(1).is_none());
         assert_eq!(app.standby.failures(), 0);
     }
 

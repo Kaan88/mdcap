@@ -100,19 +100,14 @@ impl Shell {
                 reuse::wait_off_screen();
             }
             let result = capture_menu::request(instance.as_deref(), ask.mode());
-            proxy.send(Msg::CaptureAsked(ask, result));
+            proxy.send(Msg::CaptureAsked(result));
         }));
     }
 
     /// The resident's answer to the capture that was asked for.
-    pub(super) fn capture_asked(
-        &mut self,
-        cx: &mut Cx<'_, Msg>,
-        ask: Ask,
-        result: Result<(), String>,
-    ) {
+    pub(super) fn capture_asked(&mut self, cx: &mut Cx<'_, Msg>, result: Result<(), String>) {
         match result {
-            Ok(()) => cx.timer_at(ASIDE, cx.now() + capture_menu::first_look(ask)),
+            Ok(()) => cx.timer_at(ASIDE, cx.now() + capture_menu::FIRST_LOOK),
             Err(why) => {
                 self.capture_error = Some(why);
                 cx.cancel_timer(ASIDE);
@@ -121,13 +116,13 @@ impl Shell {
         }
     }
 
-    /// Brings the window back once the resident says that no capture or recording is in the way.
-    /// It asks as a window that waits to open does, so one that ended, was cancelled or failed is
+    /// Brings the window back once the resident says that no capture or recording is in the way,
+    /// nor one that still counts down. It asks as a window that waits to open does, so one that ended, was cancelled or failed is
     /// over alike, and a resident that is gone or silent does not keep the window away. One the
     /// user brought back meanwhile stays as it is.
     pub(super) fn look_for_the_end(&mut self, cx: &mut Cx<'_, Msg>) {
         if reuse::minimized(cx.window()) {
-            let admission = reuse::admission(self.instance.as_deref());
+            let admission = reuse::aside(reuse::admission(self.instance.as_deref()));
             let show = self.admission_gate(admission, cx.now(), true, cx.background());
             if show == reuse::Show::Defer {
                 let next = self.next_admission_check(admission, cx.now());

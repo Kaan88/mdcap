@@ -11,6 +11,7 @@
 //! v1\tvisible\t29\t54
 //! v1\tdone\t0d6f8c1a\tcopied
 //! v1\tfailed\tclipboard busy
+//! v1\tstaying\tnotice
 //! ```
 //!
 //! Each `\t` in that block stands for one tab character; the real lines hold the tabs.
@@ -140,6 +141,30 @@ pub enum FromChild {
     /// The picker is about to send Accept. It may lose the reply or exit, and the recorder may
     /// own a take from here on. The picker sends Accept only after this line was written.
     RecordingAccepting(PickerAttempt),
+    /// After `done` or `failed`: the child still shows something and is not to be ended for it
+    /// yet.
+    Staying(Stay),
+}
+
+/// Why a child is still there after its capture is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stay {
+    /// The user is using what it shows: a pointer on the card, a drag, a deletion that can still
+    /// be taken back. Ending the child now would lose what they asked for. It is said again every
+    /// so often for as long as it is true.
+    InUse,
+    /// Only a notice is left, for somebody to read. All of the child's work is done, so it may
+    /// be ended at any moment.
+    Notice,
+}
+
+impl Stay {
+    const fn to_text(self) -> &'static str {
+        match self {
+            Stay::InUse => "in-use",
+            Stay::Notice => "notice",
+        }
+    }
 }
 
 /// The attempt a record picker holds in the recorder.
@@ -280,6 +305,7 @@ impl FromChild {
             }
             FromChild::RecordingAttempt(attempt) => attempt.encode("recording-attempt"),
             FromChild::RecordingAccepting(attempt) => attempt.encode("recording-accepting"),
+            FromChild::Staying(stay) => format!("{VERSION}\tstaying\t{}\n", stay.to_text()),
         }
     }
 
@@ -312,6 +338,14 @@ impl FromChild {
             "recording-accepting" => Ok(FromChild::RecordingAccepting(PickerAttempt::decode(
                 &fields,
             )?)),
+            "staying" => match fields.get(1).copied() {
+                Some("in-use") => Ok(FromChild::Staying(Stay::InUse)),
+                Some("notice") => Ok(FromChild::Staying(Stay::Notice)),
+                _ => Err(ProtoError::BadField {
+                    message: "is not a reason to stay",
+                    field: "stay",
+                }),
+            },
             other => Err(ProtoError::UnknownMessage(String::from(other))),
         }
     }

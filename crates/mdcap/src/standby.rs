@@ -15,10 +15,15 @@
 //! The rules, each tested in `standby_tests.rs`:
 //!
 //! - There is one *current* child: starting, ready, or busy with a capture. A capture is over for
-//!   the resident when the child says `done`: the next standby child is started at once and the
-//!   next hotkey is accepted, while the old child may *linger* (it fades its notice pill). A
-//!   lingering child still alive [`LINGER_MS`] after its `done` is killed. So several processes
+//!   the resident when the child says `done` or `failed`: the next standby child is started at
+//!   once and the next hotkey is accepted, while the old child may *linger* (it fades its notice
+//!   pill). A lingering child still alive [`LINGER_MS`] later is killed. So several processes
 //!   can exist briefly, but only the current one is ever sent a capture.
+//! - A lingering child can say that it stays ([`Event::Staying`]). *In use* moves its end to
+//!   [`IN_USE_MS`] from then: the child says it again for as long as the user is at it, and one
+//!   that hangs is still killed. *A notice* takes its end away, because a failure is to be read;
+//!   nothing is lost with such a child, so the next capture sent and a quit
+//!   ([`Event::EndNotices`]) end it. No notice ever keeps the resident busy.
 //! - A hotkey with a ready child sends the capture at once (and is logged after the send). A
 //!   hotkey while the current child is still starting keeps the capture as the one pending
 //!   capture, sent the moment the child says it is ready. With no current child (before the first
@@ -40,8 +45,8 @@
 //!   ready, a failed start, a failed write) is logged and the child replaced: at once after the
 //!   first failure in a row, after [`RETRY_DELAY_MS`] after the second, and after the third
 //!   ([`MAX_FAILURES`]) not at all: the tray warning goes up and the next hotkey tries again. A
-//!   child that said `failed` and exited with [`mdcap_proto::exit::FAILED`] did its job of
-//!   reporting a failed capture and is replaced without counting.
+//!   child that said `failed` of its capture did its job of reporting it and is replaced without
+//!   counting.
 //! - The count of failures in a row goes back to zero whenever a ready child is sent a capture,
 //!   so isolated deaths days apart never add up to giving up. The warning is lowered when a
 //!   capture becomes visible.
@@ -52,7 +57,7 @@
 //! the log file, and reading the time.
 
 use mdcap_model::keytable::{After, Mode};
-use mdcap_proto::{Outcome, exit};
+use mdcap_proto::{Outcome, Stay};
 
 /// How long a started child has to say `ready` (a cold start at sign-in can be slow).
 pub const READY_TIMEOUT_MS: u64 = 15_000;
@@ -62,6 +67,10 @@ pub const VISIBLE_TIMEOUT_MS: u64 = 5_000;
 
 /// How long a child may live on after `done` before it is killed.
 pub const LINGER_MS: u64 = 10_000;
+
+/// How long it may live on after it last said that the user is using what it shows. The child
+/// says so again well within this time.
+pub const IN_USE_MS: u64 = 60_000;
 
 /// The wait before the replacement after the second failure in a row.
 pub const RETRY_DELAY_MS: u64 = 1_000;
@@ -159,6 +168,8 @@ pub enum Event {
     Edit(ChildId, String),
     /// The child printed `failed` with a reason.
     Failed(ChildId, String),
+    /// A child whose capture is over says why it is still there.
+    Staying(ChildId, Stay),
     /// The child provided diagnostic detail for the log only.
     Diagnostic(ChildId, String),
     /// The recorder acknowledged this picker's Arm.
@@ -177,6 +188,8 @@ pub enum Event {
     Suspend,
     /// The user wants to quit: a countdown is ended for it, and nothing else is.
     EndCountdown,
+    /// Nothing but a notice stands in the way of a quit: it goes.
+    EndNotices,
     /// The resident is quitting.
     Quit,
 }
@@ -189,6 +202,7 @@ impl Event {
             | Event::Ready(c)
             | Event::Edit(c, _)
             | Event::Failed(c, _)
+            | Event::Staying(c, _)
             | Event::Diagnostic(c, _)
             | Event::RecordingArmed(c, ..)
             | Event::RecordingAccepting(c, ..)
@@ -202,6 +216,7 @@ impl Event {
             | Event::Tick
             | Event::Suspend
             | Event::EndCountdown
+            | Event::EndNotices
             | Event::Quit => None,
         }
     }
@@ -258,8 +273,6 @@ pub enum Phase {
         sent_at: u64,
         /// The child said `visible`.
         visible: bool,
-        /// The child said `failed`.
-        failed: bool,
     },
     /// No child, after a failure: the next one is started at `until`.
     Waiting {
@@ -274,11 +287,20 @@ pub enum Phase {
     Quitting,
 }
 
+/// A child whose capture is over and which may still be running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lingering {
+    /// The child.
+    pub child: ChildId,
+    /// When it is killed, in the caller's milliseconds. `None` for one that only shows a notice.
+    pub until: Option<u64>,
+}
+
 /// The children's state, changed only by [`Standby::step`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Standby {
     phase: Phase,
-    lingering: Vec<(ChildId, u64)>,
+    lingering: Vec<Lingering>,
     next_id: ChildId,
     failures: u32,
     captures: u64,
@@ -314,9 +336,16 @@ impl Standby {
         &self.phase
     }
 
-    /// The children that said `done` and may still be running, with the time of their `done`.
-    pub fn lingering(&self) -> &[(ChildId, u64)] {
+    /// The children whose capture is over and which may still be running.
+    pub fn lingering(&self) -> &[Lingering] {
         &self.lingering
+    }
+
+    /// Whether a child only shows a notice, so that nothing has to wait for it.
+    pub fn only_a_notice(&self, child: ChildId) -> bool {
+        self.lingering
+            .iter()
+            .any(|l| l.child == child && l.until.is_none())
     }
 
     /// How many failures in a row there have been.
@@ -378,7 +407,6 @@ impl Standby {
                 shot,
                 sent_at,
                 visible: false,
-                failed: false,
                 ..
             } => now < counting_until(shot, *sent_at),
             Phase::Starting {
@@ -426,7 +454,7 @@ impl Standby {
         };
         self.lingering
             .iter()
-            .map(|&(_, done)| done.saturating_add(LINGER_MS))
+            .filter_map(|l| l.until)
             .chain(current)
             .min()
     }
@@ -440,7 +468,7 @@ impl Standby {
         let mut out = Vec::new();
         if self.phase == Phase::Quitting {
             if let Event::Exited(c, _) = event {
-                self.lingering.retain(|&(id, _)| id != c);
+                self.lingering.retain(|l| l.child != c);
             }
             return out;
         }
@@ -467,14 +495,19 @@ impl Standby {
             Event::EndCountdown => {
                 self.end_countdown("mdcap is asked to quit", now, &mut out);
             }
+            Event::EndNotices => {
+                let notices = self.take_notices();
+                out.extend(notices.iter().map(|&notice| Action::Kill(notice)));
+                Self::log_notices(&notices, "mdcap is asked to quit", &mut out);
+            }
             Event::Hotkey(shot) => {
                 let phase = std::mem::replace(&mut self.phase, Phase::Idle);
                 self.phase = self.hotkey(phase, shot, now, &mut out);
             }
             event => {
                 let child = event.child().unwrap_or(0);
-                if self.lingering.iter().any(|&(id, _)| id == child) {
-                    self.lingering_event(child, event, &mut out);
+                if self.lingering.iter().any(|l| l.child == child) {
+                    self.lingering_event(child, event, now, &mut out);
                 } else if self.current() == Some(child) {
                     let phase = std::mem::replace(&mut self.phase, Phase::Idle);
                     self.phase = self.current_event(phase, event, now, &mut out);
@@ -488,12 +521,23 @@ impl Standby {
         out
     }
 
-    /// An event from a child that has said `done`.
-    fn lingering_event(&mut self, child: ChildId, event: Event, out: &mut Vec<Action>) {
+    /// An event from a child that has said `done` or `failed`.
+    fn lingering_event(&mut self, child: ChildId, event: Event, now: u64, out: &mut Vec<Action>) {
         match event {
+            Event::Staying(_, stay) => {
+                let until = match stay {
+                    Stay::InUse => Some(now.saturating_add(IN_USE_MS)),
+                    Stay::Notice => None,
+                };
+                for lingering in &mut self.lingering {
+                    if lingering.child == child {
+                        lingering.until = until;
+                    }
+                }
+            }
             Event::Edit(_, id) => out.push(Action::StartRole(Role::Editor(id))),
             Event::Exited(_, code) => {
-                self.lingering.retain(|&(id, _)| id != child);
+                self.lingering.retain(|l| l.child != child);
                 out.push(Action::Log(format!(
                     "child {child}: exited with code {code} after its capture"
                 )));
@@ -546,7 +590,6 @@ impl Standby {
                     child,
                     shot,
                     sent_at,
-                    failed,
                     ..
                 },
                 Event::Visible {
@@ -565,7 +608,6 @@ impl Standby {
                     shot,
                     sent_at,
                     visible: true,
-                    failed,
                 }
             }
             (Phase::Busy { child, .. }, Event::Done { id, outcome, .. }) => {
@@ -577,7 +619,7 @@ impl Standby {
                     outcome.to_text(),
                     self.captures
                 )));
-                self.lingering.push((child, now));
+                self.linger(child, now);
                 match outcome {
                     Outcome::OpenedInEditor => out.push(Action::StartRole(Role::Editor(id))),
                     Outcome::Pinned => out.push(Action::StartRole(Role::Pin(id))),
@@ -585,25 +627,13 @@ impl Standby {
                 }
                 self.start(now, None, out)
             }
-            (
-                Phase::Busy {
-                    child,
-                    shot,
-                    sent_at,
-                    visible,
-                    ..
-                },
-                Event::Failed(_, reason),
-            ) => {
+            // The capture is over with it, as with `done`: what the child still shows about it
+            // must not take a key from the user.
+            (Phase::Busy { child, .. }, Event::Failed(_, reason)) => {
                 out.push(Action::Log(format!("capture failed: {reason}")));
                 self.last_failure = Some(reason);
-                Phase::Busy {
-                    child,
-                    shot,
-                    sent_at,
-                    visible,
-                    failed: true,
-                }
+                self.linger(child, now);
+                self.start(now, None, out)
             }
             (Phase::Busy { child, shot, .. }, Event::WriteFailed(_, error)) => {
                 out.push(Action::Kill(child));
@@ -614,21 +644,12 @@ impl Standby {
                     out,
                 )
             }
-            (Phase::Busy { failed, .. }, Event::Exited(_, code)) => {
-                if failed && code == exit::FAILED as u32 {
-                    out.push(Action::Log(String::from(
-                        "child: exited after reporting a failed capture; replaced, not counted",
-                    )));
-                    self.start(now, None, out)
-                } else {
-                    self.fail(
-                        format!("the child exited with code {code} during a capture, before done"),
-                        None,
-                        now,
-                        out,
-                    )
-                }
-            }
+            (Phase::Busy { .. }, Event::Exited(_, code)) => self.fail(
+                format!("the child exited with code {code} during a capture, before done"),
+                None,
+                now,
+                out,
+            ),
             (phase, Event::BadLine(_, text)) => {
                 out.push(Action::Log(format!("child: unreadable line: {text}")));
                 phase
@@ -675,18 +696,41 @@ impl Standby {
         true
     }
 
+    /// The child's capture is over; it has a moment to end by itself.
+    fn linger(&mut self, child: ChildId, now: u64) {
+        self.lingering.push(Lingering {
+            child,
+            until: Some(now.saturating_add(LINGER_MS)),
+        });
+    }
+
+    /// Forgets the children that only show a notice, and names them. The caller has them killed.
+    fn take_notices(&mut self) -> Vec<ChildId> {
+        let (notices, keep): (Vec<_>, Vec<_>) =
+            self.lingering.iter().partition(|l| l.until.is_none());
+        self.lingering = keep;
+        notices.into_iter().map(|l| l.child).collect()
+    }
+
+    fn log_notices(notices: &[ChildId], why: &str, out: &mut Vec<Action>) {
+        for child in notices {
+            out.push(Action::Log(format!(
+                "child {child}: its notice is taken away ({why})"
+            )));
+        }
+    }
+
     /// Time has passed: kill lingering children past their time and act on a missed deadline.
     fn tick(&mut self, now: u64, out: &mut Vec<Action>) {
         let (late, keep): (Vec<_>, Vec<_>) = self
             .lingering
             .iter()
-            .partition(|&&(_, done)| now >= done.saturating_add(LINGER_MS));
+            .partition(|l| l.until.is_some_and(|until| now >= until));
         self.lingering = keep;
-        for (child, _) in late {
+        for Lingering { child, .. } in late {
             out.push(Action::Kill(child));
             out.push(Action::Log(format!(
-                "child {child}: still running {} s after done; killed",
-                LINGER_MS / 1000
+                "child {child}: its capture is over and its time is up; killed"
             )));
         }
         let phase = std::mem::replace(&mut self.phase, Phase::Idle);
@@ -696,7 +740,6 @@ impl Standby {
                 shot,
                 sent_at,
                 visible: false,
-                failed,
             } if now >= visible_by(&shot, sent_at) && self.slept == Some(child) => {
                 self.slept = None;
                 out.push(Action::Log(String::from(
@@ -707,7 +750,6 @@ impl Standby {
                     shot,
                     sent_at: now,
                     visible: false,
-                    failed,
                 }
             }
             Phase::Starting {
@@ -787,7 +829,6 @@ impl Standby {
                 shot: counting,
                 sent_at,
                 visible: false,
-                failed: false,
             } if now < counting_until(&counting, sent_at) => {
                 if counting.mode == shot.mode && counting.after == shot.after {
                     out.push(Action::Cancel(child));
@@ -805,7 +846,6 @@ impl Standby {
                         },
                         sent_at: now,
                         visible: false,
-                        failed: false,
                     }
                 } else {
                     self.send(
@@ -863,7 +903,7 @@ impl Standby {
     }
 
     /// Send a capture to the ready child. The send comes first and the log line after it, so
-    /// nothing stands between the key and the line on the pipe. A ready child serving a key also
+    /// nothing but the end of an old notice stands between the key and the line on the pipe. A ready child serving a key also
     /// ends any run of failures.
     fn send(
         &mut self,
@@ -873,7 +913,11 @@ impl Standby {
         why: &str,
         out: &mut Vec<Action>,
     ) -> Phase {
+        // One notice at a time, and the overlay needs the `Esc` one may hold.
+        let notices = self.take_notices();
+        out.extend(notices.iter().map(|&notice| Action::Kill(notice)));
         out.push(Action::Send(child, shot.clone()));
+        Self::log_notices(&notices, "another capture begins", out);
         if self.failures > 0 {
             out.push(Action::Log(format!(
                 "child: a ready child served the key; {} earlier failure(s) forgotten",
@@ -891,7 +935,6 @@ impl Standby {
             shot,
             sent_at: now,
             visible: false,
-            failed: false,
         }
     }
 

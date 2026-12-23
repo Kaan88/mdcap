@@ -211,7 +211,7 @@ enum Msg {
     /// Why something asked of the system for the open capture was not done.
     Refused(String),
     /// Whether the resident took a capture asked for from the Capture menu.
-    CaptureAsked(Ask, Result<(), String>),
+    CaptureAsked(Result<(), String>),
     /// The waveform of a recording's sound, and the file it is of.
     Outline((PathBuf, u64), Arc<Peaks>),
     ExportProgress(u8),
@@ -1139,8 +1139,8 @@ impl Shell {
                 cx.request_redraw_all();
                 return;
             }
-            Msg::CaptureAsked(ask, result) => {
-                self.capture_asked(cx, ask, result);
+            Msg::CaptureAsked(result) => {
+                self.capture_asked(cx, result);
                 return;
             }
             Msg::Outline(file, peaks) => {
