@@ -1,4 +1,6 @@
 //! The library window and recording editor. Media loads and preview decoding run off the window thread.
+#[path = "ui/cleanup.rs"]
+mod cleanup;
 #[path = "ui/export.rs"]
 mod export;
 #[path = "ui/library.rs"]
