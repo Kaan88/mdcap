@@ -35,15 +35,9 @@ pub struct TitleRects {
     pub search: Rect,
 }
 
-/// The application's mark: the accent square with a selection's corners.
-pub fn app_mark(p: &mut Painter, pal: &mdshared_ui::theme::Palette, cx: f32, cy: f32) {
-    let r = Rect::new(cx - 9.0, cy - 9.0, 18.0, 18.0);
-    p.rbox(r, 5.0, pal.accent);
-    let d = "M4.5 7.5V5.2a.7 .7 0 0 1 .7-.7h2.3M10.5 4.5h2.3a.7 .7 0 0 1 .7 .7v2.3M13.5 10.5v2.3a.7 .7 0 0 1-.7 .7h-2.3M7.5 13.5H5.2a.7 .7 0 0 1-.7-.7v-2.3";
-    let old = p.offset(r.x, r.y);
-    p.stroke_path(&Path::svg(d), 1.5, pal.on_accent, 1.0);
-    p.restore_offset(old);
-    dot(p, cx, cy, 1.6, pal.on_accent);
+/// The application's mark: its logo, 20 px.
+pub fn app_mark(p: &mut Painter, _pal: &mdshared_ui::theme::Palette, cx: f32, cy: f32) {
+    logo(p, cx, cy, 20.0);
 }
 
 /// The window's ground and the title row. The row is 40 high: the mark and the name, the search
@@ -278,7 +272,7 @@ pub fn library_side(p: &mut Painter, cx: &Cx, selected: usize) {
         row("", "Parley", "12"),
         row("", "Waymark", "9"),
     ];
-    let tints: [u32; 6] = [0x1AA39A, 0x4C8DFF, 0x5B6270, 0x1F7A4D, 0x7A5AF8, 0xD9822B];
+    let tints: [u32; 6] = [0x4B57C9, 0x3D8BEB, 0x5B6270, 0x1F7A4D, 0xA2468C, 0xD9822B];
     let top = y;
     let fits = (((cx.h - 84.0 - top) / 32.0).floor() as usize).min(apps.len());
     rows(p, cx, y, &apps[..fits], selected.checked_sub(5), None);

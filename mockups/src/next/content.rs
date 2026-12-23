@@ -152,7 +152,7 @@ const INK: Rgb = rgb(0x1F2328);
 const SOFT: Rgb = rgb(0x656D76);
 const RULE: Rgb = rgb(0xE3E6EA);
 const BLUE: Rgb = rgb(0x2F6FEB);
-const TEAL: Rgb = rgb(0x1AA39A);
+const TEAL: Rgb = rgb(0x4B57C9);
 
 /// A web dashboard: the editor's sample.
 fn web(p: &mut Painter, w: f32, h: f32) {
