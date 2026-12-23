@@ -2416,3 +2416,6 @@ fn an_intent_reads_back_only_as_exactly_what_was_written() {
     assert_eq!(unsealed(&sealed(&text).replacen("meta", "mate", 1)), None);
     assert_eq!(unsealed(&text), None);
 }
+
+#[path = "retention/user_tests.rs"]
+mod user;

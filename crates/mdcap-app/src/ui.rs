@@ -12,6 +12,8 @@ mod deliver;
 mod editor;
 #[path = "ui/export.rs"]
 mod export;
+#[path = "ui/grid.rs"]
+mod grid;
 #[path = "ui/library.rs"]
 mod library;
 #[path = "ui/library_view.rs"]

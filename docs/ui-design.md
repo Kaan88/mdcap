@@ -411,7 +411,7 @@ Tiles keep their shapes in **rows of one height**, by day.
 | Tile width | height × the capture's shape, the shape held between 4:5 and 11:5; cut to fill (top of a tall one, middle of a wide one) |
 | Filling a row | tiles are added until the next does not fit. One more is taken when narrowing the row for it is the smaller change. A row then within 6 % of the width is filled by widening or narrowing its tiles alike (a cut of the picture, never a stretch); any other row, and a day's last row, stays left-aligned at natural widths |
 | Gaps | 12 between tiles, 48 from one row's pictures to the next (40 for the two lines, 8 of air) |
-| Two lines | the window's title 13 (elided), then `program · time` 12 muted; a 12 px pencil at the first line's right when annotated |
+| Two lines | the window's title 13 (elided), then `program · time` 12 muted; a 12 px pencil at the first line's right when annotated. Under a heading of several days (last week, a month) the date takes the time's place, as in search results |
 
 Tried against the first version (rows fitted by changing their height by up to a quarter, 108
 to 132 in the sample): the fitted rows filled every day's width but each day had its own tile
@@ -430,11 +430,16 @@ Tile states:
 | Selected | the plate in the accent tint, a 2 px accent ring round the picture, the tick filled |
 | Keyboard focus | the toolkit's focus ring round the plate |
 | Loading | a flat block of the tile's shape and two bars for the lines; no shimmer |
+| Missing files | a flat block, the kind's icon and "Missing files" 12 muted; it can be starred and deleted, nothing else |
 | Search match | the matched word in either line on the find mark |
 
 Selection is the toolkit's `select` (click, `Ctrl`+click, `Shift`+click, a rubber band from
 empty space, `Ctrl+A`). A click selects; a double click or `Enter` opens. A drag of a selected
 tile drags all selected captures out as files.
+
+Delete takes captures off the screen at once and offers Undo for seven seconds. Only then are
+they deleted, for good: the journal brings no deleted capture back, so the Windows recycle bin
+would hold folders the library ignores. The copy in the user's own folder is never touched.
 
 ### Search
 

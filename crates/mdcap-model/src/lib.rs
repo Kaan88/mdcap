@@ -3,7 +3,7 @@
 //! This crate holds the plain state and arithmetic the rest of mdcap shares: points and
 //! rectangles in device pixels, the selection while the user aims, snapping edges to what is on
 //! screen, capture ids, the library's journal and cleaning rule, the folder copy's name
-//! templates, and the table of hotkeys with its text form for the settings file. Nothing here
+//! templates, the library's grid, and the table of hotkeys with its text form for the settings file. Nothing here
 //! opens a window, reads a clock or touches a file. The application owns the events, the time and
 //! the settings file; it passes values in and acts on what comes back.
 //!
@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod geom;
+pub mod grid;
 pub mod ids;
 pub mod image_export;
 pub mod journal;

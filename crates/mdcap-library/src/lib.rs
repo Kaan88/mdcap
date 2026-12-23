@@ -2720,6 +2720,9 @@ pub use repair::{JournalStamp, Repair, journal_stamp, repair_journal};
 #[cfg(windows)]
 pub use repair::{remove_stale_status, save_png_as_from, sweep_save_as};
 #[cfg(windows)]
+mod star;
+pub use star::{star, star_all};
+
 mod status;
 #[cfg(windows)]
 pub use status::{StatusFile, library_identity};
