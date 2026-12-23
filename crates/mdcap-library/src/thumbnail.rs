@@ -21,6 +21,10 @@ use crate::completion::THUMBNAIL;
 /// How long the frame may wait for the journal lock, which other writers hold briefly.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
+/// The most a recording's thumbnail holds: the library's highest tile is 156 px, so this is
+/// sharp there at 200 %. The provider keeps the clip's shape inside it.
+const FRAME: SIZE = SIZE { cx: 640, cy: 360 };
+
 /// Writes `thumb.png` next to the finished clip. Call from a COM worker, not the UI thread.
 ///
 /// The shell is asked for the frame with no lock held. The file is written only under the
@@ -77,7 +81,7 @@ fn frame(clip: &[u16]) -> io::Result<Vec<u8>> {
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(PCWSTR(clip.as_ptr()), None).map_err(io::Error::other)?;
         let bitmap = factory
-            .GetImage(SIZE { cx: 320, cy: 180 }, SIIGBF_THUMBNAILONLY)
+            .GetImage(FRAME, SIIGBF_THUMBNAILONLY)
             .map_err(io::Error::other)?;
         (factory, bitmap)
     };

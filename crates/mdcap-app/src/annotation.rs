@@ -39,15 +39,29 @@ pub(crate) fn advertised() -> std::io::Result<Vec<std::path::PathBuf>> {
 }
 
 pub(crate) fn copy_file(path: &std::path::Path) -> Result<(), String> {
-    mdcap_capture::publish_clipboard(&file_formats(path)?).map_err(|e| e.to_string())
+    copy_files(&[path])
+}
+
+pub(crate) fn copy_files(paths: &[&std::path::Path]) -> Result<(), String> {
+    mdcap_capture::publish_clipboard(&files_formats(paths)?).map_err(|e| e.to_string())
 }
 
 pub(crate) fn file_formats(path: &std::path::Path) -> Result<Vec<(FormatId, Vec<u8>)>, String> {
-    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    let path = path
-        .to_str()
-        .ok_or("The file path cannot be represented as text")?;
-    Formats::files(&[path]).map_err(|e| format!("Invalid clipboard file path: {e:?}"))
+    files_formats(&[path])
+}
+
+fn files_formats(paths: &[&std::path::Path]) -> Result<Vec<(FormatId, Vec<u8>)>, String> {
+    let texts = paths
+        .iter()
+        .map(|path| {
+            let path = mdcap_capture::plain_path(path).map_err(|e| e.to_string())?;
+            path.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "The file path cannot be represented as text".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    Formats::files(&texts).map_err(|e| format!("Invalid clipboard file path: {e:?}"))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

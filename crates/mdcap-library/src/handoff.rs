@@ -243,11 +243,18 @@ pub fn sweep(root: &Path, advertised: &Advertised<'_>) -> Sweep {
 
 fn same_text(a: &Path, b: &Path) -> bool {
     let text = |path: &Path| {
-        std::path::absolute(path)
+        let text = std::path::absolute(path)
             .unwrap_or_else(|_| path.to_owned())
             .to_string_lossy()
             .to_lowercase()
-            .replace('/', "\\")
+            .replace('/', "\\");
+        // The clipboard names files without the prefix a canonical library path has.
+        match text.strip_prefix(r"\\?\") {
+            Some(rest) => rest
+                .strip_prefix(r"unc\")
+                .map_or_else(|| rest.to_owned(), |rest| format!(r"\\{rest}")),
+            None => text,
+        }
     };
     text(a) == text(b)
 }

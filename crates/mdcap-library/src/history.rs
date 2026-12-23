@@ -244,6 +244,20 @@ impl HistoryEntry {
             && self.capture.height == other.capture.height
             && self.directory == other.directory
     }
+
+    /// Whether two snapshots of a capture give the same thumbnail and hold the same files. A star
+    /// and a folder copy change neither.
+    pub fn same_picture(&self, other: &Self) -> bool {
+        let (a, b) = (&self.capture, &other.capture);
+        if a.kind == CaptureKind::Screenshot {
+            self.same_screenshot(other) && a.annotation_state() == b.annotation_state()
+        } else {
+            a.id == b.id
+                && a.kind == b.kind
+                && a.finished == b.finished
+                && self.directory == other.directory
+        }
+    }
 }
 
 /// Whether a loaded screenshot may leave the viewer through Copy or Save As.
