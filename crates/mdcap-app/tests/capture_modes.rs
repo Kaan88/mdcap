@@ -102,10 +102,10 @@ fn a_delayed_capture_is_taken_when_the_delay_ends() {
     let run = Run::new("delay");
     let (entry, took) = run.shot(&["--headless", "--mode", "delay:2"], None);
     assert!(took >= Duration::from_secs(2), "{took:?}");
-    let (w, h) = (entry.capture.width, entry.capture.height);
-    assert!(w > 0 && h > 0);
-    let exported = run.exported();
-    assert_eq!((exported.width, exported.height), (w, h));
+    // A headless run keeps the whole desktop and copies nothing to the folder.
+    let picture = base(&entry);
+    assert!(picture.width > 0 && picture.height > 0);
+    assert!(!run.0.join("exports").exists());
 }
 
 #[test]
@@ -157,21 +157,13 @@ fn the_pointer_is_left_out_until_p_shows_it() {
     let (entry, _) = run.shot(&["--mode", "select"], Some(script));
     let source = mdcap_library::screenshot_source(&entry).unwrap();
     let objects = annotations::load(&entry).unwrap().objects;
-    match annotations::pointer::stored(&source) {
-        Ok(stored) => {
-            // The overlay put it where the library says it was, and nowhere in the original.
-            assert_eq!(objects, [stored]);
-            assert!(matches!(objects[0].shape, Geometry::Pointer { .. }));
-            assert_ne!(run.exported().rgba, base(&entry).rgba);
-        }
-        // This desktop shows no pointer, so the key had none to show and said so.
-        Err(error) => {
-            assert!(error.to_string().contains("No pointer"), "{error}");
-            assert!(objects.is_empty());
-            println!("the desktop has no pointer: only its absence was checked");
-        }
-    }
+    // The overlay put it where the library says it was, and nowhere in the original.
+    let stored = annotations::pointer::stored(&source).unwrap();
+    assert_eq!(objects, [stored]);
+    assert!(matches!(objects[0].shape, Geometry::Pointer { .. }));
+    assert_ne!(run.exported().rgba, base(&entry).rgba);
     let run = Run::new("no-pointer");
     let (entry, _) = run.shot(&["--mode", "select"], Some("0 key f\n60 key save\n"));
     assert!(!entry.capture.annotated);
+    assert_eq!(run.exported().rgba, base(&entry).rgba);
 }
