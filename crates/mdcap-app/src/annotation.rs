@@ -12,6 +12,8 @@ use mdshared_ui::glyph;
 #[path = "annotation/text.rs"]
 mod text;
 pub(crate) use text::prompt;
+#[path = "annotation/pointer.rs"]
+pub(crate) mod pointer;
 
 pub(crate) fn shift_held() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
@@ -274,6 +276,9 @@ pub(crate) enum Command {
     Backward,
     File,
     Drag,
+    /// Shows or hides the mouse pointer. Whoever has its picture does it, with
+    /// [`Session::toggle_pointer`].
+    Pointer,
 }
 
 const TOOLS: [(Tool, &str); 16] = [
@@ -332,6 +337,8 @@ pub(crate) struct Session {
     pub use_sample: bool,
     /// The whole picture's size, so a loupe or a callout is placed where it shows.
     pub picture: Option<[f32; 2]>,
+    /// The overlay shows the pointer over a selection that annotation has not frozen yet.
+    pub pointer_waits: bool,
     styles: [Style; TOOLS.len()],
     selected: Option<usize>,
     undo: Vec<Document>,
@@ -384,6 +391,7 @@ impl Session {
             colour: styles[0].colour,
             use_sample: false,
             picture: None,
+            pointer_waits: false,
             styles,
             selected: None,
             undo: Vec::new(),
@@ -448,7 +456,11 @@ impl Session {
             Command::Colour(colour) => {
                 self.colour = colour;
                 self.styles[self.tool as usize].colour = colour;
-                if let Some(object) = self.selected.and_then(|i| self.document.objects.get_mut(i)) {
+                if let Some(object) = self
+                    .selected
+                    .and_then(|i| self.document.objects.get_mut(i))
+                    .filter(|object| !matches!(object.shape, Geometry::Pointer { .. }))
+                {
                     object.colour = colour;
                 }
             }
@@ -530,7 +542,7 @@ impl Session {
                     self.selected = Some(next);
                 }
             }
-            Command::File | Command::Drag => {}
+            Command::File | Command::Drag | Command::Pointer => {}
         }
         self.record(old);
     }
@@ -744,7 +756,7 @@ impl Session {
                         points.push(point);
                     }
                 }
-                Geometry::Text { .. } | Geometry::Callout { .. } => {}
+                Geometry::Text { .. } | Geometry::Callout { .. } | Geometry::Pointer { .. } => {}
             },
             Some(Gesture::Move(i, origin)) => {
                 let mut shape = self.start.as_ref().unwrap().objects[i].shape.clone();
@@ -920,7 +932,14 @@ impl Session {
                     Tool::Measure,
                 ]
                 .map(item)
-                .into(),
+                .into_iter()
+                .chain([Item::icon(
+                    Command::Pointer,
+                    icons::POINTER,
+                    "Show or hide the pointer · P",
+                )
+                .on(self.pointer_shown())])
+                .collect(),
             ),
             Group::new(vec![
                 Item::icon(Command::Undo, glyph::UNDO, "Undo · Ctrl+Z")
@@ -944,7 +963,10 @@ impl Session {
             self.options_tool(),
             self.selected.and_then(|i| self.document.objects.get(i)),
         ) {
-            (Tool::Select, Some(object)) => Some(Tool::drew(&object.shape)),
+            // The pointer has no colour and no size of its own to change.
+            (Tool::Select, Some(object)) => {
+                Some(Tool::drew(&object.shape)).filter(|&tool| tool != Tool::Select)
+            }
             (Tool::Select, None) | (Tool::Crop | Tool::Eyedropper, _) => None,
             (tool, _) => Some(tool),
         }

@@ -4,7 +4,7 @@
 //! While something is armed there is no selection. The one that was up is kept, and `Esc`
 //! brings it back.
 
-use mdcap_capture::{Event, HINT_FREEFORM, Key};
+use mdcap_capture::{Event, HINT_FREEFORM, HINT_POINTER, Key};
 use mdcap_model::{
     geom::{Pt, Rect},
     outline::{Outline, Stroke},
@@ -139,6 +139,11 @@ impl Aim<'_> {
         Some(self.freeform.as_ref()?.fitted(self.selection.rect()?))
     }
 
+    /// Says something beside the pointer until the next press or key.
+    pub fn say(&mut self, note: Option<String>) {
+        self.note = note;
+    }
+
     /// What the overlay says beside the pointer about a key row or the armed tool.
     pub fn caption(&self) -> Option<String> {
         if self.note.is_some() {
@@ -214,7 +219,14 @@ impl Aim<'_> {
             }
             Event::Close
             | Event::Wake
-            | Event::Key(Key::Close | Key::Discard | Key::Live | Key::Colour | Key::Swallow) => {
+            | Event::Key(
+                Key::Close
+                | Key::Discard
+                | Key::Live
+                | Key::Colour
+                | Key::Swallow
+                | Key::Unavailable(HINT_POINTER),
+            ) => {
                 return None;
             }
             // There is nothing to confirm, move or annotate yet.

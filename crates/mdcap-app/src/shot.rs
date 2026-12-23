@@ -1632,6 +1632,8 @@ fn take(
                             live_workers,
                             live_enabled: !options.no_gpu,
                             key_elements,
+                            cursor: metadata.cursor.as_ref(),
+                            tip: metadata.pointer,
                         },
                     );
                     aim.close_elements();
@@ -1775,6 +1777,9 @@ struct Interaction<'a> {
     live_workers: &'a Mutex<Vec<thread::JoinHandle<()>>>,
     live_enabled: bool,
     key_elements: Option<ElementFreeze>,
+    /// The pointer read with the key-time picture, and where its tip was.
+    cursor: Option<&'a mdcap_capture::Cursor>,
+    tip: Pt,
 }
 
 fn interact(
@@ -1802,6 +1807,8 @@ fn interact(
         live_workers,
         live_enabled,
         key_elements,
+        cursor,
+        tip,
     }: Interaction<'_>,
 ) -> ResultBox<Pick> {
     let mut edit = annotate::Edit::new();
@@ -1824,6 +1831,7 @@ fn interact(
     aim.aim_at_frozen_picture(key_elements.as_ref().map(ElementFreeze::index));
     paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
     overlay.install_wheel()?;
+    edit.captured_pointer(cursor, tip);
     // The scan only affects controls. It starts here, after the first paint, and ends when
     // `aim` closes it: on leaving this function, on entering live mode, or on `Close`.
     // A replayed script picks from the frozen windows and edges.
@@ -2073,6 +2081,12 @@ fn interact(
                 }
                 continue;
             }
+            if action == Action::Pointer {
+                let note = edit.toggle_waiting_pointer(live.accepts_key_preview());
+                aim.say(note);
+                paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+                continue;
+            }
             if action == Action::Live {
                 if live_enabled {
                     last_tab = Some(Instant::now());
@@ -2112,6 +2126,12 @@ fn interact(
             } else {
                 action
             };
+            if action.uses_selection()
+                && live.accepts_key_preview()
+                && let Some(rect) = aim.selection.rect()
+            {
+                edit.lay_pointer(rect);
+            }
             let (snapshot, objects) = edit.finish();
             let action = if action == Action::Cancel && !objects.is_empty() {
                 Action::Keep
@@ -2150,6 +2170,12 @@ fn interact(
             let mut pick = picked(Action::Quiet, false, aim, &live, &outputs);
             if !live.transparent() {
                 pick.freeze(annotate::Snapshot::take(overlay, aim, &outputs)?);
+            }
+            if live.accepts_key_preview()
+                && let Some(rect) = pick.rect
+            {
+                edit.lay_pointer(rect);
+                pick.objects = edit.finish().1;
             }
             return Ok(pick);
         }
@@ -2380,6 +2406,10 @@ fn paint(
             )
         })
         .collect();
+    // The lowest tile, so the frame and the panel stay readable over it.
+    if annotation && let Some(pointer) = edit.pointer_sprite() {
+        sprites.insert(0, pointer);
+    }
     if selected.is_none()
         && !aim.dragging()
         && !aim.armed()
@@ -4144,18 +4174,25 @@ mod tests {
             if let Some(outline) = &outline {
                 outline.apply(rect, &mut base.rgba);
             }
+            // The pointer that P showed on the overlay, then a mark drawn over it.
+            let cursor = mdshared_text::image::Image::new(5, 7, [250, 250, 250, 255].repeat(35));
+            let pointer = annotations::pointer::object(&cursor.unwrap(), Pt::new(20, 4)).unwrap();
             let objects = Document {
                 crop: None,
-                objects: vec![Object {
-                    colour: [200, 38, 22],
-                    shape: Geometry::Arrow {
-                        from: [2., 2.],
-                        to: [36., 28.],
-                        width: 4.,
+                objects: vec![
+                    pointer,
+                    Object {
+                        colour: [200, 38, 22],
+                        shape: Geometry::Arrow {
+                            from: [2., 2.],
+                            to: [36., 28.],
+                            width: 4.,
+                        },
                     },
-                }],
+                ],
             };
             let flat = annotations::composite(base.clone(), &objects).unwrap();
+            assert_eq!(flat.pixel(22, 5), Some([250, 250, 250, 255]));
             // The arrow is drawn over the cut picture, whose lower left corner stays clear.
             let corner = (rect.h as usize - 1) * rect.w as usize * 4 + 3;
             assert_eq!(flat.rgba[corner], if freeform { 0 } else { 255 });

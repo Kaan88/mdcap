@@ -173,7 +173,7 @@ fn geometry(text: &str) -> io::Result<Rect> {
     Ok(Rect::new(x, y, w, h))
 }
 
-fn field<'a>(lines: impl Iterator<Item = &'a str>, key: &str) -> Option<&'a str> {
+pub(super) fn field<'a>(lines: impl Iterator<Item = &'a str>, key: &str) -> Option<&'a str> {
     lines
         .filter_map(|line| line.split_once('='))
         .filter_map(|(name, value)| (name == key).then_some(value))
@@ -546,6 +546,11 @@ impl ScreenshotSource {
             self.geometry.selection.w as u32,
             self.geometry.selection.h as u32,
         )
+    }
+
+    /// The place of these pixels on the desktop when they were captured.
+    pub(crate) fn selection(&self) -> Rect {
+        self.geometry.selection
     }
 
     /// Whether a refreshed entry can still describe this image.

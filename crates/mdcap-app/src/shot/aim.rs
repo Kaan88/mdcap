@@ -5,7 +5,7 @@ mod arm;
 use std::{borrow::Cow, sync::mpsc::TryRecvError};
 
 use mdcap_capture::{
-    Display, Event, HINT_FREEFORM, Key, Modifiers, Wake, Window,
+    Display, Event, HINT_FREEFORM, HINT_POINTER, Key, Modifiers, Wake, Window,
     elements::{ElementFreeze, ElementIndex, ElementScan, ScanEvent, ScanLimits, WindowGeometry},
 };
 use mdcap_model::{
@@ -33,6 +33,8 @@ pub(super) enum Action {
     Discard,
     Live,
     Colour,
+    /// Show or hide the captured pointer.
+    Pointer,
 }
 
 impl Action {
@@ -732,6 +734,9 @@ impl<'a> Aim<'a> {
             Event::Key(Key::LastRegion) => self.pick_last(),
             Event::Key(Key::Swallow) => {}
             Event::Key(Key::Unavailable(HINT_FREEFORM)) if self.frozen => self.arm_outline(),
+            Event::Key(Key::Unavailable(HINT_POINTER)) if self.frozen => {
+                return Some(Action::Pointer);
+            }
             // Keys reserved for features this version does not have do nothing in the
             // screenshot overlay (the recording picker reads S, R, P and T before this point).
             Event::Key(Key::Unavailable(_)) => {}

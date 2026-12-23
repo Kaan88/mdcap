@@ -73,6 +73,7 @@ pub(super) fn parse(text: &str) -> Result<Script, String> {
                 "s" => Key::Unavailable(mdcap_capture::HINT_SOUND),
                 "r" => Key::Unavailable(mdcap_capture::HINT_RATE),
                 "p" => Key::Unavailable(mdcap_capture::HINT_POINTER),
+                "o" => Key::Unavailable(mdcap_capture::HINT_FREEFORM),
                 "t" => Key::Unavailable(mdcap_capture::HINT_COUNTDOWN),
                 "backspace" => Key::Backspace,
                 single
