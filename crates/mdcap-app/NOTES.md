@@ -444,3 +444,21 @@ Checked on Windows CI: the app's unit tests, an export byte-compared with the mu
 ffmpeg decode of a two-piece cut of a real recording. Still to check on the owner's PC: the
 keys in the editor, playback over a cut (and how much cut sound is heard), and one export of a
 real recording played in the usual player.
+
+## Text mode
+
+`recognise.rs` holds the mode (`TextMode`): the running or finished reading, the open card and the
+document it was read from. `mdcap_recognize::Reader` is the pure model under it and is tested on
+any system. `recognise/helper.rs` is both sides of `mdcap-app codec --recognise`,
+`recognise/draw.rs` draws over the picture, `recognise/open.rs` is the only place that hands a link
+to the shell. The hosts are `ui/recognise.rs` (editor) and `shot/recognise.rs` (overlay, a child
+module of `shot/annotate.rs`, because it works on the frozen selection and its layer).
+
+- A result is taken only while the host's document equals the one the picture was made from. The
+  editor also drops it with the viewer, so another capture, a reload or a close cancels it. Drop
+  cancels the token, and the helper ends within its 10 ms poll.
+- The overlay draws the boxes into its annotation layer row by row, not as controls: each control
+  is a window. Only the rows of boxes that changed are repainted.
+- On the overlay the wake for a finished reading comes through `Event::Wake`, as every worker's
+  does. `Woken::Close` becomes the user's own close key.
+- `MDCAP_TEXT_MODE_OUT=<file.png>` makes the editor's toolbar test write what it drew.

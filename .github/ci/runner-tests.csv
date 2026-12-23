@@ -15,3 +15,4 @@
 "crates/mdcap-mux/src/cut_tests.rs","mdcap-mux","--lib","cut::tests::ffmpeg_decodes_a_middle_cut_of_the_recorded_fixture_with_sound_in_step","1","ffmpeg ffprobe","0","",""
 "crates/mdcap-library/src/retention_tests.rs","mdcap-library","--lib","retention::tests::a_symbolic_link_member_keeps_the_capture_and_its_target","1","","0","",""
 "crates/mdcap-app/tests/recognise.rs","mdcap-app","--test recognise","live_windows_reads_interface_text_and_finds_what_is_sensitive","1","","0","",""
+"crates/mdcap-recognize/src/winrt.rs","mdcap-recognize","--lib","winrt::tests::windows_ocr_installed_english_renders_and_reads_words","1","","0","",""

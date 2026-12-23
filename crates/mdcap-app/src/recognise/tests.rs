@@ -246,6 +246,36 @@ fn the_row_offers_what_the_result_allows() {
     assert!(!redact.enabled && redact.tip.contains("were found"));
 }
 
+/// With one language installed there is nothing to choose. A pick is for a different one.
+#[test]
+fn the_row_offers_the_other_installed_languages() {
+    let read_as = |mode: &TextMode| {
+        mode.groups()
+            .0
+            .into_iter()
+            .flat_map(|group| group.items)
+            .filter(|item| matches!(item.key, Some(Command::Text(TextCommand::Language(_)))))
+            .map(|item| item.on)
+            .collect::<Vec<_>>()
+    };
+    assert!(read_as(&mode()).is_empty());
+    let mut found = sample();
+    if let Ok(text) = &mut found.text {
+        text.language = Some("en-US".into());
+        text.available = ["tr-TR", "en-US", "de-DE", "fr-FR", "it-IT"]
+            .map(Into::into)
+            .into();
+    }
+    let mode = TextMode::shown(found, (300, 100), &Document::default());
+    assert_eq!(read_as(&mode), [false, true, false, false]);
+    assert!(!mode.pick_language(1) && !mode.pick_language(9));
+    assert!(mode.pick_language(0));
+    assert_eq!(
+        super::LANGUAGE.lock().unwrap().take().as_deref(),
+        Some("tr-TR")
+    );
+}
+
 const ROOM: Rect = Rect {
     x: 0.,
     y: 0.,

@@ -386,6 +386,16 @@ impl Edit {
                 let copied = text.mode.copy_item();
                 self.copy_text(copied);
             }
+            (Command::Text(TextCommand::Language(index)), Some(text)) => {
+                if text.mode.pick_language(index) {
+                    let froze = text.froze;
+                    self.leave_text(true);
+                    self.start_text(overlay, aim, coverage)?;
+                    if let Some(text) = &mut self.text {
+                        text.froze = froze;
+                    }
+                }
+            }
             (Command::Text(TextCommand::Code(code)), Some(text)) => {
                 text.mode.show_code(code, Instant::now());
             }

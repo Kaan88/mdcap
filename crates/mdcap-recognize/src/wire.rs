@@ -27,6 +27,7 @@ pub const MAX_LANGUAGE: usize = 64;
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(60);
 /// The largest reply: room for the engines' own limits on text, words and matches.
 pub const MAX_REPLY: usize = 8 * 1024 * 1024;
+const MAX_LANGUAGES: usize = 64;
 const MAX_WORDS: usize = 64 * 1024;
 const MAX_CODES: usize = 256;
 const MAX_CODE_TEXT: usize = 64 * 1024;
@@ -320,6 +321,16 @@ impl Body {
         self.byte(u8::from(text.direction == Direction::RightToLeft));
         self.real(text.angle.unwrap_or_default());
         self.real(text.scale);
+        let available = || {
+            text.available
+                .iter()
+                .filter(|tag| is_tag(tag))
+                .take(MAX_LANGUAGES)
+        };
+        self.number(available().count());
+        for tag in available() {
+            self.string(tag);
+        }
         self.number(text.lines().len());
         for line in text.lines() {
             self.string(line.text());
@@ -525,6 +536,12 @@ impl<'a> Parse<'a> {
         if angle.abs() > 360. || !(scale > 0. && scale <= 1.) {
             return Err(invalid());
         }
+        let available = (0..self.count(MAX_LANGUAGES, 5)?)
+            .map(|_| {
+                let tag = self.string(MAX_LANGUAGE)?;
+                is_tag(&tag).then_some(tag).ok_or_else(invalid)
+            })
+            .collect::<io::Result<_>>()?;
         let count = self.count(MAX_OCR_LINES, 9)?;
         let mut lines = Vec::with_capacity(count);
         let (mut bytes, mut words) = (0usize, 0usize);
@@ -557,6 +574,7 @@ impl<'a> Parse<'a> {
         let mut text = Text::in_order((!language.is_empty()).then_some(language), direction, lines);
         text.angle = (angle != 0.).then_some(angle);
         text.scale = scale;
+        text.available = available;
         Ok(text)
     }
 
@@ -678,6 +696,7 @@ mod tests {
         );
         text.angle = Some(-7.5);
         text.scale = 0.5;
+        text.available = vec!["tr-TR".into(), "en-US".into()];
         Recognition {
             sensitive: Ok(SensitiveReport {
                 regions: vec![SensitiveRegion {
@@ -731,8 +750,8 @@ mod tests {
         match (&a.text, &b.text) {
             (Ok(a), Ok(b)) => {
                 assert_eq!(
-                    (&a.language, a.direction, a.angle, a.scale),
-                    (&b.language, b.direction, b.angle, b.scale)
+                    (&a.language, a.direction, a.angle, a.scale, &a.available),
+                    (&b.language, b.direction, b.angle, b.scale, &b.available)
                 );
                 assert_eq!(a.copy_all(), b.copy_all());
                 assert_eq!(a.lines().len(), b.lines().len());

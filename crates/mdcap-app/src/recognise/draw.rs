@@ -2,6 +2,8 @@
 //! code outlines, and a code's card. The editor draws the boxes with its painter; the overlay
 //! blends them into its annotation layer, because each of its controls is a window.
 
+use std::collections::HashSet;
+
 use mdcap_model::geom::Rect as Pixels;
 use mdcap_recognize::{Mark, MarkKind, Point};
 use mdshared_ui::{
@@ -62,8 +64,9 @@ impl Overlaid {
     /// The part of the picture that differs between two sets of marks, or all of one set.
     pub(crate) fn changed(old: Option<&Self>, new: Option<&Self>) -> Option<Pixels> {
         let boxes = |set: Option<&Self>, other: Option<&Self>| {
-            let keeps =
-                |mark: &(Pixels, MarkKind)| other.is_some_and(|other| other.marks.contains(mark));
+            // A page can have thousands of lines, and this runs with every move of a drag.
+            let kept: HashSet<_> = other.iter().flat_map(|other| &other.marks).collect();
+            let keeps = |mark: &(Pixels, MarkKind)| kept.contains(mark);
             let mut area: Option<Pixels> = None;
             let mut add = |r: Pixels| area = Some(area.map_or(r, |a| a.union(r)));
             for mark in set.iter().flat_map(|set| &set.marks) {
@@ -220,9 +223,15 @@ pub(crate) fn draw_card(
     for row in &view.rows {
         // A row of a link is all there or the card would not say where it leads, so a wider
         // font gets smaller letters and never an ellipsis.
+        // Without a fixed-width font the row is measured as nothing and would not show.
         let wide = p.measure(Face::Mono, 12., row);
+        let (face, wide) = if wide > 0. || row.trim().is_empty() {
+            (Face::Mono, wide)
+        } else {
+            (Face::Ui, p.measure(Face::Ui, 12., row))
+        };
         let size = if wide > w { 12. * w / wide - 0.1 } else { 12. };
-        p.text(Face::Mono, size, x, y + ROW / 2., row, pal.text, w + 20.);
+        p.text(face, size, x, y + ROW / 2., row, pal.text, w + 20.);
         y += ROW;
     }
     if let Some(host) = &view.host {

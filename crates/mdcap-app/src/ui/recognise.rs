@@ -146,6 +146,11 @@ impl Shell {
                 let copied = text.copy_item();
                 self.copy_text(cx, copied);
             }
+            TextCommand::Language(index) => {
+                if text.pick_language(index) {
+                    self.start_text(cx);
+                }
+            }
             TextCommand::Code(code) => text.show_code(code, Instant::now()),
             TextCommand::RedactAll => {
                 let Some(covering) = text.redactions(&viewer.edit.document, origin) else {
@@ -355,5 +360,175 @@ fn is_edit_key(name: Option<&KeyName>, ctrl: bool) -> bool {
         Some(KeyName::Char(c)) if ctrl => matches!(c, 'z' | 'y' | 'd'),
         Some(KeyName::Char(c)) => matches!(c, '[' | ']') || Tool::key(*c, false).is_some(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mdcap_library::annotations::{Crop, Document, Geometry};
+    use mdcap_model::geom::Rect as Area;
+    use mdshared_text::{Bitmap, image::Image};
+    use mdshared_ui::{gfx::Gfx, theme::LIGHT};
+
+    use super::*;
+    use crate::recognise::{CardCommand, tests::sample};
+
+    /// A viewer on a stored white capture of this size.
+    fn viewer(directory: &crate::annotation::TestDirectory, w: i32, h: i32) -> library::Viewer {
+        let root = directory.path().join("library");
+        let bounds = Area::new(0, 0, w, h);
+        let stored = mdcap_library::store(
+            &root,
+            &mdcap_library::Shot {
+                time_ms: 10,
+                fields: mdcap_model::names::Fields {
+                    year: 2026,
+                    month: 12,
+                    day: 23,
+                    ..Default::default()
+                },
+                bounds,
+                pointer: None,
+                displays: "",
+                coverage: &[bounds],
+                cursor: None,
+            },
+            &vec![0x00ffffff; (w * h) as usize],
+        )
+        .unwrap();
+        mdcap_library::finish(
+            &root,
+            &stored,
+            Some(bounds),
+            "confirmed-key",
+            None,
+            "gdi",
+            &[
+                "selection_rounding=none".into(),
+                "picture_file=original.png".into(),
+            ],
+        )
+        .unwrap();
+        let (image, source): (Image, _) =
+            mdcap_library::load_stored_screenshot(&root, &stored).unwrap();
+        library::Viewer::new(image, source)
+    }
+
+    const W: f32 = 1200.;
+    const H: f32 = 700.;
+
+    fn draw(viewer: &library::Viewer) -> Bitmap {
+        let mut bitmap = Bitmap::new(W as u32, H as u32);
+        let mut gfx = Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.);
+        let canvas = library::Viewer::canvas(W, H);
+        viewer.draw(&mut painter, &LIGHT, W, H, None);
+        viewer.draw_text_card(&mut painter, &LIGHT, canvas, (0., 0.));
+        bitmap
+    }
+
+    /// Boxes, presses and redactions agree on where a word is, with a crop in the way.
+    #[test]
+    fn the_mode_is_placed_on_the_cropped_picture() {
+        let directory = crate::annotation::TestDirectory::new("text-mode");
+        let mut viewer = viewer(&directory, 500, 300);
+        viewer.edit.document.crop = Some(Crop {
+            x: 150,
+            y: 120,
+            width: 300,
+            height: 100,
+        });
+        viewer.render().unwrap();
+        let canvas = library::Viewer::canvas(W, H);
+        let plain = draw(&viewer);
+        viewer.text = Some(TextMode::shown(sample(), (300, 100), &viewer.edit.document));
+        let shown = draw(&viewer);
+        let placed = viewer.placed(canvas);
+        let pixel = |bitmap: &Bitmap, x: f32, y: f32| {
+            let at = ((placed.y + y) as usize * W as usize + (placed.x + x) as usize) * 4;
+            bitmap.pixels[at..at + 3].to_vec()
+        };
+        // At 100 % the picture's pixels are the window's. "Hello" is at (10, 10).
+        assert_eq!((placed.w, placed.h), (300., 100.));
+        assert_ne!(pixel(&shown, 15., 15.), pixel(&plain, 15., 15.));
+        assert_eq!(pixel(&shown, 150., 90.), pixel(&plain, 150., 90.));
+        // A press in the window at that word picks it.
+        let at = (placed.x + 15., placed.y + 15.);
+        let point = viewer.text_point(canvas, at, false).unwrap();
+        assert_eq!(point, [15., 15.]);
+        let text = viewer.text.as_mut().unwrap();
+        text.press(point, 2., Instant::now());
+        assert_eq!(text.selected().as_deref(), Ok("Hello"));
+        // The redaction lands on the word in the document, under the crop.
+        let origin = viewer.text_origin();
+        let covering = viewer
+            .text
+            .as_ref()
+            .unwrap()
+            .redactions(&viewer.edit.document, origin)
+            .unwrap();
+        assert!(viewer.edit.redact_all(&covering.boxes));
+        viewer.leave_text();
+        viewer.render().unwrap();
+        let redacted = draw(&viewer);
+        assert_eq!(pixel(&redacted, 20., 45.), [25, 25, 25]);
+        assert_eq!(pixel(&redacted, 20., 60.), pixel(&plain, 20., 60.));
+        assert!(matches!(
+            viewer.edit.document.objects[0].shape,
+            Geometry::Redact { from, .. } if from == [158., 158.]
+        ));
+    }
+
+    #[test]
+    fn the_options_row_and_the_card_are_reached_with_the_pointer() {
+        let directory = crate::annotation::TestDirectory::new("text-row");
+        let mut viewer = viewer(&directory, 300, 100);
+        let canvas = library::Viewer::canvas(W, H);
+        // Every item of a row, found by pressing across it.
+        let hits = |viewer: &library::Viewer, y: f32| {
+            let mut found: Vec<Command> = (library::WIDTH as i32..W as i32)
+                .filter_map(|x| match viewer.hit(W, H, x as f32, y) {
+                    Some(library::Hit::Edit(command)) => Some(command),
+                    _ => None,
+                })
+                .collect();
+            found.dedup();
+            found
+        };
+        let tools = mdshared_ui::chrome::TITLE_H + 22.;
+        let options = library::TOP + 20.;
+        assert!(hits(&viewer, tools).contains(&Command::Recognise));
+        assert!(!hits(&viewer, options).contains(&Command::Text(TextCommand::Leave)));
+        viewer.text = Some(TextMode::shown(sample(), (300, 100), &Document::default()));
+        assert_eq!(
+            hits(&viewer, options),
+            [
+                Command::Text(TextCommand::Copy),
+                Command::Text(TextCommand::RedactAll),
+                Command::Text(TextCommand::Code(1)),
+                Command::Text(TextCommand::Leave),
+            ]
+        );
+        assert!(viewer.text_card(canvas).is_none());
+        let point = [220., 40.];
+        viewer
+            .text
+            .as_mut()
+            .unwrap()
+            .press(point, 2., Instant::now());
+        let card = viewer.text_card(canvas).unwrap();
+        let (_, open) = card.strip.item(CardCommand::Open).unwrap();
+        assert!(card.rect.contains(open.cx(), open.cy()));
+        assert!(canvas.contains(card.rect.x, card.rect.y));
+        let shown = draw(&viewer);
+        if let Some(path) = std::env::var_os("MDCAP_TEXT_MODE_OUT") {
+            let mut rgba = shown.pixels.clone();
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+                pixel[3] = 255;
+            }
+            let image = Image::new(W as u32, H as u32, rgba).unwrap();
+            std::fs::write(path, mdcap_library::png(&image).unwrap()).unwrap();
+        }
     }
 }

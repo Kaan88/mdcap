@@ -17,7 +17,10 @@ pub(crate) use draw::{Overlaid, draw_card, draw_marks};
 pub(crate) use helper::{MODE, run_worker};
 pub(crate) use open::{finish as finish_opening, launch};
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use mdcap_draw::{
     icons,
@@ -36,6 +39,8 @@ pub(crate) enum TextCommand {
     /// Copy the selected words, or all of the text when none are selected.
     Copy,
     RedactAll,
+    /// Read again in the installed language at this index.
+    Language(usize),
     /// Show a code that the decoder found but could not place.
     Code(usize),
     Leave,
@@ -63,6 +68,12 @@ pub(crate) enum CardAsk {
 /// How long a card must have been up before its link can be opened: past a double-click, so
 /// the click that showed the card never opens what it shows.
 const OPEN_AFTER: Duration = Duration::from_millis(700);
+/// How many of the installed languages the options row offers.
+const LANGUAGES: usize = 4;
+
+/// The language the user last picked, for the rest of this process. Without a pick Windows
+/// uses its own order.
+static LANGUAGE: Mutex<Option<String>> = Mutex::new(None);
 
 enum State {
     Reading(helper::Pending),
@@ -101,9 +112,10 @@ impl TextMode {
         document: &Document,
         wake: impl Fn() + Send + 'static,
     ) -> Self {
+        let language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Self {
             size: (image.width, image.height),
-            state: State::Reading(helper::Pending::start(image, wake)),
+            state: State::Reading(helper::Pending::start(image, language, wake)),
             document: document.clone(),
             card: None,
         }
@@ -292,6 +304,25 @@ impl TextMode {
             if !unplaced.is_empty() {
                 left.push(Group::new(unplaced));
             }
+            let (installed, used) = reader.languages();
+            if installed.len() > 1 {
+                let mut items = vec![Item::caption("Read as")];
+                items.extend(
+                    installed
+                        .iter()
+                        .take(LANGUAGES)
+                        .enumerate()
+                        .map(|(i, tag)| {
+                            Item::text(
+                                text(TextCommand::Language(i)),
+                                tag.clone(),
+                                format!("Read the text again as {tag}"),
+                            )
+                            .on(used == Some(tag))
+                        }),
+                );
+                left.push(Group::joined(items));
+            }
         }
         let right = vec![Group::new(vec![Item::button(
             text(TextCommand::Leave),
@@ -337,6 +368,19 @@ impl TextMode {
         if self.reader().is_some_and(|r| r.card(code).is_some()) {
             self.card = Some(Shown { code, since: now });
         }
+    }
+
+    /// Remembers the installed language at `index` for the next readings. Answers whether it
+    /// is another one than was used, so the picture is to be read again.
+    pub(crate) fn pick_language(&self, index: usize) -> bool {
+        let Some((installed, used)) = self.reader().map(Reader::languages) else {
+            return false;
+        };
+        let Some(tag) = installed.get(index).filter(|tag| used != Some(tag)) else {
+            return false;
+        };
+        *LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tag.clone());
+        true
     }
 
     /// The boxes Redact all covers, as document corners from `origin` (the crop's), and what

@@ -364,6 +364,8 @@ pub struct Text {
     /// How far the engine says the text is turned, in degrees clockwise. Word boxes are then
     /// upright boxes round the turned words, larger than the words themselves.
     pub angle: Option<f32>,
+    /// Every language the engine could have read in, as BCP 47 tags, for a choice.
+    pub available: Vec<String>,
     /// How much smaller than the request's image the picture was when it was read: 1 when it
     /// was read at its own size.
     pub scale: f32,
@@ -386,6 +388,7 @@ impl Text {
             language,
             direction,
             angle: None,
+            available: Vec::new(),
             scale: 1.,
             lines,
         }
@@ -404,6 +407,7 @@ impl Text {
             language,
             direction,
             angle: None,
+            available: Vec::new(),
             scale: 1.,
             lines,
         }

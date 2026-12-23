@@ -37,6 +37,12 @@ The runner's desktop is interactive, so the strict list really captures the scre
   window test, the missing-encoder error on WARP, export and the six FFprobe tests in
   `mdcap-mux`, and the symbolic-link retention test (the runner is elevated).
 
+- Text recognition: the runner's Windows has the English (en-US) recognition language, measured
+  on 2026-12-23. `mdcap-app --test recognise` draws interface text, reads it through the real
+  helper process and checks the words, their places and the one e-mail address in it;
+  `mdcap-recognize` reads its own fixture in the process. Both are `#[ignore]` for PCs without
+  that language and fail here if it ever goes missing.
+
 Columns of `runner-tests.csv` are those of `scripts/live-batch-tests.csv`. Add a row
 only for a test that passes on the runner without printing `SKIP`.
 

@@ -35,10 +35,14 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    pub(super) fn start(image: Image, wake: impl Fn() + Send + 'static) -> Self {
+    pub(super) fn start(
+        image: Image,
+        language: Option<String>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
         let helper = std::env::current_exe().map(|exe| exe.with_file_name("mdcap-app.exe"));
         Self::with(wake, move |cancel| match helper {
-            Ok(helper) => read(&helper, &image, cancel),
+            Ok(helper) => read(&helper, &image, language, cancel),
             Err(_) => Err(STOPPED.into()),
         })
     }
@@ -87,15 +91,19 @@ impl Drop for Pending {
 }
 
 /// Reads a picture with a helper executable. The failures are in the user's words.
-fn read(helper: &Path, image: &Image, cancel: &Cancellation) -> Result<Recognition, String> {
+fn read(
+    helper: &Path,
+    image: &Image,
+    language: Option<String>,
+    cancel: &Cancellation,
+) -> Result<Recognition, String> {
     let (small, _) = gray(image.width, image.height, &image.rgba).map_err(|e| told(&e))?;
     let size = small.dimensions();
     let ask = wire::Ask {
         width: size.0,
         height: size.1,
         timeout: READING,
-        // The Windows profile's own order. See DESIGN.md, "Calling recognition".
-        language: None,
+        language,
         section: 0,
     };
     let reply = Errand {
@@ -198,7 +206,7 @@ pub(super) mod tests {
     fn a_helper_that_is_not_there_is_reported_in_plain_words() {
         let image = Image::new(2, 2, vec![255; 16]).unwrap();
         let missing = std::env::temp_dir().join("mdcap-no-such-helper.exe");
-        let error = read(&missing, &image, &Cancellation::default());
+        let error = read(&missing, &image, None, &Cancellation::default());
         assert_eq!(error.err().unwrap(), STOPPED);
     }
 }

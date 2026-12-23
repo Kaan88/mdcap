@@ -767,6 +767,27 @@ intended look are `mockups/out/main-editor-*.png` and `mockups/out/overlay-annot
 - [x] **Trim pane.** Play shows a play icon and turns into Pause while playing; Export is the
   accent button and Cancel while exporting; the recording's title does not run under Export.
 
+### Text recognition hand checks
+
+CI reads drawn text and a code through the helper process on Windows Server with an English
+recognition language, and tests the mode's logic, drawing and redactions without a screen. Nobody
+has used it by hand, and the overlay's side has not run on a real desktop.
+
+- [ ] **Overlay, copy.** Select a part of a web page, press `Ctrl+T`, drag over two lines and press
+  `Ctrl+C`; paste into Notepad. Then `Ctrl+A`, `Ctrl+C`. The program underneath stays the active
+  window all the time.
+- [ ] **Overlay, leave.** `Esc` leaves the text and the selection can be changed again; `Esc` again
+  works as before. `Ctrl+C` with no text shown copies the picture.
+- [ ] **Turkish text.** With a Turkish recognition language installed, ı, ş, ğ and İ are read. With
+  two languages installed the options row offers both.
+- [ ] **Code.** Outline and card of a QR code on a web page. The first click opens nothing; Open
+  link opens the browser and the overlay closes.
+- [ ] **Redact all.** On a page with an e-mail address and a card number: the boxes cover the whole
+  words, one undo takes them back, and the pasted picture shows nothing of them.
+- [ ] **Editor.** The same on a stored capture, cropped and zoomed. After a restart the redactions
+  are still there and can be moved.
+- [ ] **HDR display.** `Ctrl+T` on an HDR window reads the picture that is shown.
+
 ### Element detection hand checks
 
 Element detection (outlines for controls inside a window) was merged from

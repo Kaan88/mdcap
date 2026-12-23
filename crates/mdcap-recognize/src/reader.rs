@@ -29,7 +29,7 @@ pub enum Press {
     Text,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum MarkKind {
     /// A line that was read.
     Line,
@@ -193,6 +193,13 @@ impl Reader {
     /// [`summary`](Self::summary) as its note.
     pub fn is_empty(&self) -> bool {
         !self.has_text() && self.codes().is_empty()
+    }
+
+    /// The languages Windows could have read in, and which of them it did.
+    pub fn languages(&self) -> (&[String], Option<&str>) {
+        self.found.text.as_ref().map_or((&[], None), |text| {
+            (&text.available, text.language.as_deref())
+        })
     }
 
     /// The word at a point, or the nearest one with how far it is.

@@ -19,8 +19,10 @@ user can reach fails or says "Not built yet":
   in `--capture`.
 - Screenshot overlay: with a selection, the tool keys work (V, A, Shift+A, R, E, D, H, T,
   Shift+X, N, B, G, M, U), and so do Delete, Ctrl+D, Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z. The keys
-  of what is not built (O, I, K, Ctrl+Shift+S, Ctrl+P, Ctrl+T, Ctrl+A, Shift+F, Shift+I) are
-  still swallowed and do nothing. Before a selection, S, P, R and T are the recording picker's
+  of what is not built (O, I, K, Ctrl+Shift+S, Ctrl+P, Shift+F, Shift+I) are
+  still swallowed and do nothing. Ctrl+T reads the text of the selection; while text is shown,
+  Ctrl+A and Ctrl+C mean the text, and otherwise Ctrl+A does nothing and Ctrl+C copies the
+  picture. Before a selection, S, P, R and T are the recording picker's
   sound, pointer, rate and countdown keys. Typing a size still works; a first `x` is ignored, so
   Redact is Shift+X on the overlay (the editor takes X too).
 - Recording is H.264 without HDR. `record-choices.txt` entries for AV1, HEVC or Keep HDR load
@@ -46,7 +48,10 @@ the toolbar with icon buttons for copy, save and close, `Shift+Esc` discard, las
 `L` and `Ctrl+Shift+PrtSc`, the quiet thumbnail, live mode on `Tab`, the library and its
 journal, the clipboard, the folder copy, the notice), with the durability order, the GPU step
 and the picture rebuild described below. Later milestones cover size presets, freeform,
-scrolling, "window alone", the pointer layer, additional Save As formats, pins, and text recognition.
+scrolling, "window alone", the pointer layer, additional Save As formats and pins.
+Text recognition is built (2026-12-23): the text mode of the overlay and the editor reads with
+Windows' engine in the helper process, see
+[Text, codes and sensitive text](#text-codes-and-sensitive-text).
 Tray **Record** and the configured recording hotkeys open the standby recording picker for
 region, window and display targets. Stop from the controls, tray or recording key publishes to
 the per-user library. Completion copies the clip to Videos and opens it in the trim editor.
@@ -463,8 +468,8 @@ panel is narrower than the screen allows, captions and button labels go first, t
 and gaps get smaller, then the last
 groups of the left side (on the tools row the marking and drawing tools, before Undo and Redo),
 never the delivery buttons. A press anywhere on the panel that is not on an item, a greyed one
-included, does nothing: it never reaches the selection or the picture underneath. Today Pin, Recognise text and Save as are not built,
-so they are not on the bar.
+included, does nothing: it never reaches the selection or the picture underneath. Today Pin and Save as are not built,
+so they are not on the bar. Select text (`Ctrl+T`) is an icon beside Select.
 
 - `Enter`, `Ctrl+C` or **Copy**: the finished picture goes to the clipboard and the overlay
   closes. A small pill near the pointer confirms ("Copied 812 x 460") and fades.
@@ -520,8 +525,9 @@ the panel; selecting one shows its options so they can be changed afterwards. A 
 of the preview grows to cover any redaction or magnifier it touches, and every mask is drawn
 over the object's whole ink so a partial repaint matches the full render. Library and app tests
 pass on Windows CI, and the owner used the tools by hand on 2026-12-16: they work. The scripted
-annotation rows in `docs\live-batch.md` have not been run. Still planned: the other tool
-options in the table, step notes, curved arrows, sealed captures and Redact all.
+annotation rows in `docs\live-batch.md` have not been run. Redact all is part of the
+[text mode](#the-text-mode-as-built). Still planned: the other tool
+options in the table, step notes, curved arrows and sealed captures.
 
 | Tool | Key | Options |
 |---|---|---|
@@ -684,6 +690,66 @@ capture is read in the background.
   objects were applied. Show these reasons and offer manual redaction of the affected
   content. OCR text remains available for copying when the alignment work limit is reached.
   Report scan input or match limit errors alongside any successful OCR and code results.
+
+### The text mode as built
+
+Built 2026-12-23. The two sections above are what it does; these are the choices they left open.
+
+- **One reading, one process.** `mdcap-app codec --recognise` is a second worker mode beside the
+  encoders' `--worker`, whose protocol did not change. It has the same boundary (a hidden process
+  in a job, 1 GiB of commit, a processor-time limit, bounded pipes, the pixels in a section it
+  can only read), reads one picture and exits. A native call that never returns costs that
+  process, no text stays in memory after it, and nothing is resident. A process that crashes or
+  answers nonsense is replaced once within the same 25 seconds, then the user is told; one that
+  runs out of time is ended and the user is told. Leaving the mode ends it at once.
+- **The reply is not trusted.** Counts and lengths are bounded before memory is taken, every box
+  must lie in the picture that was sent, every word's range must be whole characters of its line,
+  and nothing may follow the end. Links are not in the reply: the parent inspects each code's
+  text itself.
+- **The mode.** `Ctrl+T` or the **Select text** icon beside Select enters it and leaves it. Read
+  lines are tinted, selected words tinted more, sensitive items framed red, codes outlined green.
+  A press on a word selects it and a drag extends the range. The options row has Copy (the
+  selection, or all text without one), Redact all with the number of items, an item for each code
+  that could not be placed, the other installed languages, and Done. `Esc` closes a code's card,
+  then the mode. Any drawing tool, undo or delete ends the mode and does what it does.
+- **`Ctrl+C` with nothing selected** copies nothing and says how to select: the mode never
+  guesses between the picture and the text. The Copy button in the toolbar and `Enter` still
+  copy the picture.
+- **A code's card** shows the kind, the text, and for a link the whole canonical target, "Goes to"
+  with the host, and a sentence for each flag. **Open link** is offered only when all of the
+  target fits on the card and is plain ASCII, works only 0.7 seconds after the card appeared (so
+  the second half of a double-click does nothing), and passes the target through link inspection
+  again on its way to the shell. A target too long for the card can only be copied. On the
+  overlay the shell gets the link while the overlay stays; it closes, as `Esc` would, once the
+  shell has taken it, and stays with the reason when it has not.
+- **Redact all** adds solid black redactions with 2 pixels of room round each word box, on top of
+  the other objects, in one undo step. With nothing left over, Select becomes the tool. With
+  something left over the note says what and Redact becomes the tool. The note never says that
+  everything is covered, only what was, and that reading can miss text.
+- **Editor.** The picture read is the editor's preview, so text under a redaction is not in it. A
+  view-only picture cannot be read: which redactions belong to it may not be known.
+- **Overlay.** `Ctrl+T` freezes the selection as a drawing tool does, from the overlay's record of
+  what each display shows, and a selection on a display whose picture is not known is refused
+  with the reason. Leaving the mode without having drawn anything gives the selection back.
+  Copied text goes through the shot's own worker, after the original is on disk. The mode is not
+  there while the live desktop or a frame frozen from it is shown, as the drawing tools are not.
+- **Large pictures.** Windows reads up to 10,000 pixels a side. A larger one is read from a
+  smaller copy and the boxes are put back; the mode says that small text may be missing, and
+  Redact all counts that as a reason it is not everything.
+- **Language.** Windows' own order for the user's profile decides. Where several recognition
+  languages are installed, the options row offers up to four, and a pick reads again and lasts
+  for that window or overlay. There is no setting for it yet.
+- **Not offered:** the user's own patterns for sensitive text. The detector takes them; there is
+  no setting to write them in.
+- **Privacy.** What was read is only in the mode's memory and, when copied, on the clipboard. It is
+  in no log, journal, `meta.txt` or crash report, and no message quotes it. A redaction object
+  says where, not what.
+
+New in the shipped graph, all through `mdcap-recognize`: `rxing` 0.9.4 without its default
+features (all symbologies, the multi-code readers and `encoding_rs` for codes that name an
+encoding; no image formats, no encoders, no client parsers), `url`, `idna`, `percent-encoding` and
+`unicode-security` for links, and `regex`, `base64` and `serde_json` for sensitive text. Writing a
+decoder for twenty symbologies or a URL parser by hand is not a bounded job.
 
 ## Pins
 
@@ -1567,7 +1633,7 @@ about 2.5 MiB private with the icon registered, and 0 ms of processor time over 
 | `mdcap-app shot` | For one capture, then exits | The screen copy, the overlay, annotating in place, copy and save, the GPU step and the rebuild |
 | `mdcap-app ui` | Only while the main window is open | The main window: library, editor, trim, settings |
 | `mdcap-app record` | For one recording | Capture session, encoder, sound, muxer. Separate so that the interface dying cannot end a recording, and a driver fault in the encoder cannot take the resident program with it |
-| `mdcap-app codec` | On demand, exits after each job | WebP, lossy AVIF and JPEG XL encoders, animated WebP, later a recognition model |
+| `mdcap-app codec` | On demand, exits after each job | WebP, lossy AVIF and JPEG XL encoders, animated WebP (`--worker`); text, codes and sensitive text of one picture (`--recognise`), later a recognition model |
 
 Codec jobs process the user's captures. The helper boundary provides crash and resource isolation.
 The helper runs with the calling user's access to files, environment and network. PNG and JPEG
