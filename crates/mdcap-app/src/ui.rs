@@ -57,6 +57,8 @@ mod strip;
 #[cfg(test)]
 #[path = "ui/tests.rs"]
 pub(crate) mod tests;
+#[path = "ui/timeline.rs"]
+mod timeline;
 #[path = "ui/title.rs"]
 mod title;
 #[path = "ui/transport.rs"]
