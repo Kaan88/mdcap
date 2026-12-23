@@ -2723,6 +2723,7 @@ fn everything_the_title_row_used_to_say_has_an_info_bar_and_none_hides_another()
 
 #[test]
 fn every_view_draws_at_every_size_and_keeps_to_the_card() {
+    let directory = crate::annotation::TestDirectory::new("every-view");
     let mut library = Vec::new();
     for n in 0..30 {
         let id = CaptureId::new(n, 0);
@@ -2733,6 +2734,28 @@ fn every_view_draws_at_every_size_and_keeps_to_the_card() {
     for look in [Look::new(false), Look::new(true)] {
         let mut shell = Shell::new(CaptureId::new(3, 0), Ok(PathBuf::new()), look);
         shell.history.replace(library.clone());
+        for state in [
+            State::Screenshot(Box::new(viewer::tests::stored_viewer(&directory))),
+            State::Error("It is damaged.".into()),
+            State::Loading { slow: false },
+        ] {
+            shell.state = state;
+            for (w, h) in [(560., 360.), (1120., 740.)] {
+                let s = shell::shell(w, h, shell.view(), Words::default());
+                let mut bitmap = Bitmap::new(w as u32, h as u32);
+                bitmap.clear(look.chrome());
+                let mut gfx = Gfx::new();
+                let mut p = Painter::new(&mut bitmap, &mut gfx, 1.);
+                shell.lay_editor(&s, 1., &mut |face, size, text| p.measure(face, size, text));
+                shell::draw_card(&mut p, &look, &s);
+                shell.draw_editor(&mut p, (None, 1.));
+                shell.draw_over_editor(&mut p);
+                let laid = shell.desk.laid.as_ref().unwrap();
+                assert_eq!(laid.dock.is_some(), shell.docked());
+                assert_eq!(laid.zoom.is_some(), shell.docked() && w > 1000.);
+            }
+        }
+        shell.state = State::Loading { slow: false };
         for (w, h) in [(560., 360.), (720., 520.), (1120., 740.), (1720., 960.)] {
             for in_library in [false, true] {
                 shell.in_library = in_library;

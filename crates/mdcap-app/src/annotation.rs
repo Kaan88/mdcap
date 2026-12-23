@@ -971,14 +971,18 @@ impl Session {
                 });
             }
         }
-        // A click with a frame tool draws nothing rather than an invisible object: a frame
-        // needs both sides, a measure some length.
+        // A click draws nothing rather than an invisible object: a frame needs both sides,
+        // the others some length.
         let empty = |shape: &Geometry| {
             let (w, h, frame) = match *shape {
                 Geometry::Redact { from, to, .. }
                 | Geometry::Spotlight { from, to, .. }
                 | Geometry::Magnifier { from, to, .. } => (to[0] - from[0], to[1] - from[1], true),
-                Geometry::Measure { from, to, .. } => (to[0] - from[0], to[1] - from[1], false),
+                Geometry::Measure { from, to, .. }
+                | Geometry::Arrow { from, to, .. }
+                | Geometry::Line { from, to, .. }
+                | Geometry::Rectangle { from, to, .. }
+                | Geometry::Ellipse { from, to, .. } => (to[0] - from[0], to[1] - from[1], false),
                 _ => return false,
             };
             let (w, h) = (w.abs() < 2., h.abs() < 2.);
@@ -1910,6 +1914,74 @@ mod tests {
         edit.moved([80., 10.], false);
         edit.release();
         assert_eq!(edit.document.objects.len(), 1);
+    }
+
+    #[test]
+    fn a_click_with_a_tool_that_is_dragged_draws_nothing_and_is_no_step_to_undo() {
+        for tool in [
+            Tool::Arrow,
+            Tool::Line,
+            Tool::Rectangle,
+            Tool::Ellipse,
+            Tool::Redact,
+            Tool::Spotlight,
+            Tool::Magnifier,
+            Tool::Measure,
+        ] {
+            let mut edit = Session::new(Document::default());
+            edit.command(Command::Tool(tool));
+            edit.press([10., 10.], 6.);
+            edit.moved([10., 11.], false);
+            edit.release();
+            assert!(edit.document.objects.is_empty(), "{tool:?}");
+            assert!(edit.undo.is_empty() && !edit.has_selection(), "{tool:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_has_a_handle_at_each_end_and_a_frame_at_each_corner() {
+        let mut edit = Session::new(Document::default());
+        edit.command(Command::Tool(Tool::Arrow));
+        edit.press([10., 40.], 6.);
+        edit.moved([80., 20.], false);
+        edit.release();
+        assert_eq!(edit.handles().len(), 2);
+        // The start is pulled away; the head stays.
+        edit.press([10., 40.], 6.);
+        edit.moved([15., 60.], false);
+        edit.release();
+        assert_eq!(edit.document.objects.len(), 1);
+        assert!(matches!(
+            edit.document.objects[0].shape,
+            Geometry::Arrow {
+                from: [15., 60.],
+                to: [80., 20.],
+                ..
+            }
+        ));
+        edit.command(Command::Tool(Tool::Rectangle));
+        edit.press([100., 100.], 6.);
+        edit.moved([160., 150.], false);
+        edit.release();
+        assert_eq!(edit.handles().len(), 4);
+        // Its top left corner is pulled in; the bottom right one stays.
+        edit.press([100., 100.], 6.);
+        edit.moved([120., 110.], false);
+        edit.release();
+        let bounds = edit.document.objects[1].shape.bounds();
+        assert_eq!(bounds, ([120., 110.], [160., 150.]));
+    }
+
+    #[test]
+    fn the_frame_of_a_stroke_goes_round_its_ink() {
+        let mut edit = Session::new(Document::default());
+        edit.command(Command::Tool(Tool::Highlighter));
+        edit.press([20., 30.], 6.);
+        edit.moved([80., 30.], false);
+        edit.release();
+        let (low, high) = edit.outline().unwrap();
+        assert!(high[1] - low[1] > 4., "{low:?} {high:?}");
+        assert!(low[0] < 20. && high[0] > 80.);
     }
 
     #[test]

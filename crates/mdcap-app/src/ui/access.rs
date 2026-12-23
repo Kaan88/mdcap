@@ -181,3 +181,37 @@ impl Shell {
         hit.is_some()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::annotation::{TestDirectory, Tool};
+
+    #[test]
+    fn everything_that_can_be_pressed_has_a_named_node_where_it_is_drawn() {
+        let directory = TestDirectory::new("editor-names");
+        let mut viewer = viewer::tests::stored_viewer(&directory);
+        viewer.edit.command(Edit::Tool(Tool::Arrow));
+        let id = CaptureId::new(3, 0);
+        let mut shell = Shell::new(id, Ok(PathBuf::new()), Look::new(false));
+        shell.state = State::Screenshot(Box::new(viewer));
+        for (w, h) in [(560., 360.), (1120., 740.)] {
+            let s = shell::shell(w, h, shell.view(), Words::default());
+            shell.lay_editor(&s, 1., &mut |_, size, text| size * 0.5 * text.len() as f32);
+            let root = a11y::id("window");
+            let mut tree = Tree::new(root);
+            tree.begin();
+            let children = shell.capture_nodes(&s, &mut tree);
+            tree.add(root, a11y::window("mdcap", 1., children));
+            let update = tree.end(root);
+            let items = shell.desk.laid.as_ref().unwrap().items();
+            assert!(items.len() >= 12, "{items:?}");
+            for (hit, name, r) in items {
+                let found = update.nodes.iter().find(|(id, _)| *id == node(hit));
+                let (_, found) = found.unwrap_or_else(|| panic!("{hit:?}"));
+                assert!(!name.is_empty() && found.label().is_some_and(|l| !l.is_empty()));
+                assert_eq!(found.bounds(), Some(a11y::bounds(r)), "{hit:?}");
+            }
+        }
+    }
+}

@@ -140,15 +140,13 @@ impl Laid {
         notices: f32,
         content: bar::Content<Command>,
         dock: Option<Spec<DockKey>>,
-        zooms: bool,
+        docked: bool,
         measure: &mut dyn FnMut(Face, f32, &str) -> f32,
     ) -> Self {
-        let at = layout(s, notices, dock.is_some());
+        let at = layout(s, notices, docked);
         let bar = Bar::layout(s.card, s.bar_x(), content, &mut *measure);
         let dock = dock.map(|spec| Dock::layout(spec, Place::Stage(at.stage), &mut *measure));
-        let zoom = zooms
-            .then(|| zoom_rects(at.stage, dock.as_ref().map(Dock::rect)))
-            .flatten();
+        let zoom = zoom_rects(at.stage, dock.as_ref().map(Dock::rect));
         Self {
             at,
             bar,
@@ -756,7 +754,7 @@ fn draw_zoom(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::deliver::{output_pixels, save};
     use super::super::library::{DECODE_GATE, thumbnail};
     use super::super::{
@@ -765,6 +763,33 @@ mod tests {
     };
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    /// A screenshot of 40 x 30 pixels, stored and opened.
+    pub fn stored_viewer(directory: &crate::annotation::TestDirectory) -> Viewer {
+        let library = directory.path().join("library");
+        let bounds = mdcap_model::geom::Rect::new(0, 0, 40, 30);
+        let shot = mdcap_library::Shot {
+            time_ms: 10,
+            fields: Default::default(),
+            bounds,
+            pointer: None,
+            displays: "",
+            coverage: &[bounds],
+            cursor: None,
+        };
+        let stored = mdcap_library::store(&library, &shot, &vec![0x00405060; 40 * 30]).unwrap();
+        let details = [
+            "selection_rounding=none".into(),
+            "picture_file=original.png".into(),
+        ];
+        let used = Some(bounds);
+        mdcap_library::finish(&library, &stored, used, "key", None, "gdi", &details).unwrap();
+        let entry = mdcap_library::history(&library).unwrap().entries.remove(0);
+        let (image, source) = mdcap_library::load_screenshot(&entry, &|| Ok(())).unwrap();
+        let viewer = Viewer::new(image, source);
+        assert!(viewer.can_edit());
+        viewer
+    }
 
     #[test]
     fn a_save_conflict_keeps_the_edits_and_never_loops_on_close() {

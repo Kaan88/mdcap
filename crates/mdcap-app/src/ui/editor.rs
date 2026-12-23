@@ -211,7 +211,7 @@ impl Shell {
     }
 
     /// Whether the open screenshot can be drawn on.
-    fn docked(&self) -> bool {
+    pub(super) fn docked(&self) -> bool {
         matches!(&self.state, State::Screenshot(viewer) if viewer.can_edit())
     }
 
@@ -248,7 +248,7 @@ impl Shell {
         };
         // An opening capture keeps the room of the dock it is about to get.
         let docked = spec.is_some() || matches!(self.state, State::Loading { .. });
-        let laid = Laid::new(
+        let mut laid = Laid::new(
             s,
             self.notices.room(),
             self.bar_content(s),
@@ -256,6 +256,9 @@ impl Shell {
             docked,
             measure,
         );
+        if !matches!(self.state, State::Screenshot(_)) {
+            laid.zoom = None;
+        }
         // Everything fits again: there is nothing behind the "…" cell to show.
         self.desk.flyout &= laid.dock.as_ref().is_some_and(|d| d.flyout().is_some());
         if laid.dock.is_none() {
@@ -1393,5 +1396,44 @@ pub(super) fn log_annotation_save(
     });
     if let Err(error) = written {
         eprintln!("Cannot log the annotation save: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_view_only_capture_says_why_and_offers_what_helps() {
+        let words = |reason, copy| view_only_words(Output::ViewOnly(reason), false, copy).unwrap();
+        for reason in [
+            ViewOnly::Unused,
+            ViewOnly::JournalDamaged,
+            ViewOnly::AnnotationDamaged,
+            ViewOnly::UnverifiedOrigin,
+            ViewOnly::UnverifiedCorners,
+        ] {
+            assert!(!words(reason, false).0.is_empty(), "{reason:?}");
+        }
+        assert_eq!(words(ViewOnly::Unused, true).1, None);
+        assert_eq!(words(ViewOnly::JournalDamaged, false).1, Some(Act::Repair));
+        // The copy is offered only when there is one.
+        assert_eq!(words(ViewOnly::UnverifiedOrigin, false).1, None);
+        let (text, act) = words(ViewOnly::UnverifiedOrigin, true);
+        assert!(text.contains("copy in your folder"));
+        assert_eq!(act, Some(Act::ShowCopy));
+        assert_eq!(view_only_words(Output::Allowed, false, true), None);
+        assert!(view_only_words(Output::Allowed, true, false).is_some());
+    }
+
+    #[test]
+    fn a_failed_delivery_keeps_its_reason_under_a_title() {
+        let (title, text) = delivery_words("Copy failed: the clipboard is busy");
+        assert_eq!((title, text), ("Not copied", "the clipboard is busy"));
+        assert_eq!(
+            delivery_words("Save failed for a.png: file exists").0,
+            "Not saved"
+        );
+        assert_eq!(delivery_words("Something else"), ("", "Something else"));
     }
 }
