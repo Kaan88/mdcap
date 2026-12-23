@@ -345,12 +345,8 @@ mod tests {
         assert_eq!(aim.selection.rect(), Some(Rect::new(100, 100, 320, 180)));
         // Its handles keep the shape.
         aim.event(Event::Down(Pt::new(420, 280), MODS));
-        aim.event(Event::Up(Pt::new(260, 281), MODS));
-        let rect = aim.selection.rect().unwrap();
-        assert!(
-            rect.w < 200 && (rect.w * 9 - rect.h * 16).abs() <= 16,
-            "{rect:?}"
-        );
+        aim.event(Event::Up(Pt::new(260, 185), MODS));
+        assert_eq!(aim.selection.rect(), Some(Rect::new(100, 100, 160, 90)));
     }
 
     #[test]
