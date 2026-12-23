@@ -130,6 +130,11 @@ impl Look {
         }
     }
 
+    /// The fill of a picture that is not there yet.
+    pub fn blank(&self, ground: Rgb) -> Rgb {
+        self.step(ground, self.pal.text, 0.06, 0.07)
+    }
+
     /// The fill of the left list's chosen row.
     pub fn chosen(&self) -> Rgb {
         if self.high_contrast {

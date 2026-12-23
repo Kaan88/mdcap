@@ -64,15 +64,19 @@ impl Shell {
         match self.view() {
             View::Settings => 0..0,
             View::Library => library_view::layout(&s, self.notices.room()).shown(&self.history),
-            _ => s.left.map_or(0..0, |left| self.history.strip_range(left)),
+            _ => s.left.map_or(0..0, |left| self.strip.range(left)),
         }
     }
 
     /// Scrolls the strip to a capture.
     pub(super) fn reveal(&mut self, cx: &Cx<'_, Msg>, id: CaptureId) {
         let (w, h) = cx.size();
-        if let Some(left) = shell::shell(w, h, View::Editor, self.words).left {
-            self.history.reveal(left, id);
+        let entries = &self.history.entries;
+        if let Some(left) = shell::shell(w, h, View::Editor, self.words).left
+            && let Some(index) = entries.iter().position(|e| e.capture.id == id)
+        {
+            self.strip.follow(&self.history, bar::today());
+            self.strip.reveal(left, index);
         }
     }
 
@@ -97,9 +101,7 @@ impl Shell {
             && viewer.conflicted()
             && self.id != Some(id)
         {
-            viewer.note = "Your changes conflict with another window. Discard them and reload \
-                           before opening another capture."
-                .into();
+            viewer.held_up = Some("Discard them before you open another capture.");
             cx.request_redraw_all();
             return;
         }
@@ -148,6 +150,9 @@ impl Shell {
         self.note = None;
         self.clear_export_result();
         self.id = Some(id);
+        // What was said of the last one's picture is not this one's.
+        self.output_error = None;
+        self.queued = None;
         cx.set_title("mdcap");
         self.reveal(cx, id);
         self.visible_thumbnails(cx);
@@ -289,7 +294,14 @@ impl Shell {
             (State::Screenshot(_), None) => {
                 self.publish_selection(None);
                 self.shown_from = None;
-                self.state = State::Error("The screenshot was removed from the library.".into());
+                self.state = State::Error("It was removed from the library.".into());
+                // The next older one takes its place, as when it is deleted here.
+                let entries = &self.history.entries;
+                let next = entries.iter().find(|entry| entry.capture.id < id);
+                if let Some(next) = next.or(entries.last()).map(|entry| entry.capture.id) {
+                    self.say(cx, "This capture was deleted");
+                    self.select(cx, next);
+                }
                 false
             }
             (State::Screenshot(viewer), Some(entry)) => !viewer.source.matches(entry),

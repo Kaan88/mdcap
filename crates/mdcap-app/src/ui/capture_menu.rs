@@ -10,10 +10,7 @@ use mdcap::{
 use mdcap_model::keytable::{Mode, Row};
 use mdshared_ui::{
     gfx::Rect,
-    host::KeyPress,
-    keys::KeyName,
     menu::{Item, Menu},
-    submenu::Outcome,
 };
 
 /// A row of the menu.
@@ -77,25 +74,6 @@ pub(super) fn open(button: Rect, keys: &[Row], look: &Look) -> Menu<Ask> {
     let mut menu = Menu::new(items(keys), below.x, below.bottom(), false).around(below);
     menu.set_high_contrast(look.high_contrast);
     menu
-}
-
-/// What a key does to the open menu. Every key is the menu's while it is open.
-pub(super) fn key(menu: &mut Menu<Ask>, key: &KeyPress) -> Outcome<Ask> {
-    match key.name {
-        Some(KeyName::Escape | KeyName::Tab) => Outcome::Close,
-        Some(KeyName::Down) => {
-            menu.step(true);
-            Outcome::Changed
-        }
-        Some(KeyName::Up) => {
-            menu.step(false);
-            Outcome::Changed
-        }
-        Some(KeyName::Enter | KeyName::Space) if !key.repeat => {
-            menu.chosen().map_or(Outcome::Nothing, Outcome::Chosen)
-        }
-        _ => Outcome::Nothing,
-    }
 }
 
 /// How long the resident may take to accept the request. It only queues it.

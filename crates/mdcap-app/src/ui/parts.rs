@@ -218,6 +218,25 @@ pub(super) fn cover(p: &mut Painter, image: &Image, r: Rect) {
     p.restore(clip);
 }
 
+/// `text` cut at its start to fit `room`, for a path, whose end says most.
+pub(super) fn end_of(p: &mut Painter, size: f32, text: &str, room: f32) -> String {
+    if p.measure(Face::Ui, size, text) <= room {
+        return text.into();
+    }
+    let starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let cut = |i: usize| format!("\u{2026}{}", &text[starts[i]..]);
+    // The longest end that fits.
+    let from = starts.partition_point(|&at| {
+        let end = format!("\u{2026}{}", &text[at..]);
+        p.measure(Face::Ui, size, &end) > room
+    });
+    if from < starts.len() {
+        cut(from)
+    } else {
+        String::new()
+    }
+}
+
 /// The width of [`drag_chip`].
 pub(super) const DRAG_W: f32 = 54.;
 

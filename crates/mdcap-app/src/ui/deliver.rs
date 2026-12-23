@@ -35,7 +35,45 @@ pub(super) fn output_pixels(
     mdcap_library::annotations::output_checked(root, source, expected, &|| Ok(()))
 }
 
-pub(super) fn copy_colour(value: &str) -> Result<(), String> {
+/// The file a capture has outside the library, or for a recording its clip in the library: what
+/// "Copy as a file" copies of a recording and "Show in the folder" selects. It asks the disk
+/// nothing, so the file may be gone.
+pub(super) fn file_of(entry: Option<&mdcap_library::HistoryEntry>) -> Option<PathBuf> {
+    let entry = entry?;
+    let copy = entry.capture.copied_to.as_ref().map(PathBuf::from);
+    copy.filter(|path| path.is_absolute()).or_else(|| {
+        let recording = entry.capture.kind == mdcap_model::journal::CaptureKind::Recording;
+        let finished = entry.capture.finished.is_some();
+        let directory = entry.directory.as_ref().filter(|_| recording && finished)?;
+        Some(directory.join(mdcap_library::CLIP_FILE))
+    })
+}
+
+/// What a finished Save As says: the folder is what the user will look for.
+pub(super) fn saved_words(path: &Path) -> String {
+    let folder = path.parent().and_then(Path::file_name);
+    folder.map_or_else(
+        || "Saved".into(),
+        |folder| format!("Saved to {}", folder.to_string_lossy()),
+    )
+}
+
+/// Opens the folder of a file with the file selected, or the folder itself.
+pub(super) fn show_in_folder(path: &Path) -> Result<(), String> {
+    let mut explorer = std::process::Command::new("explorer.exe");
+    if path.is_dir() {
+        explorer.arg(path);
+    } else if path.is_file() {
+        // Explorer reads its own command line: the quotes go round the path alone.
+        use std::os::windows::process::CommandExt;
+        explorer.raw_arg(format!("/select,\"{}\"", path.display()));
+    } else {
+        return Err(format!("{} is not there any more.", path.display()));
+    }
+    explorer.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+pub(super) fn copy_text(value: &str) -> Result<(), String> {
     mdcap_capture::publish_clipboard(&mdcap_clip::Formats::text(value)).map_err(|e| e.to_string())
 }
 
@@ -51,10 +89,11 @@ pub(super) fn handoff(
         .map_err(|e| e.to_string())?;
     if drag {
         mdcap_capture::drag_file(staged.path()).map_err(|e| e.to_string())?;
-        Ok("File offered to the drop target".into())
+        // The program it was dropped on shows it.
+        Ok(String::new())
     } else {
         crate::annotation::copy_file(staged.path())?;
-        Ok("Copied as file".into())
+        Ok("Copied as a file".into())
     }
 }
 

@@ -1095,7 +1095,7 @@ pub(super) fn cut_thumbnail(whole: &Image, want: Want) -> Option<Image> {
 }
 
 /// The part of a picture a tile of this shape shows.
-fn cut(image: &Image, aspect: f32) -> Option<Image> {
+pub(super) fn cut(image: &Image, aspect: f32) -> Option<Image> {
     let (x, y, w, h) = rows::cut(image.width, image.height, aspect);
     let line = image.width as usize * 4;
     let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);

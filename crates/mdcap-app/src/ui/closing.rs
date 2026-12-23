@@ -141,6 +141,7 @@ impl Shell {
         }
         self.endpoint.take();
         cx.hide_window();
+        self.delete_at_close();
         cx.exit();
     }
 

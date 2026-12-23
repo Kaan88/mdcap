@@ -1,124 +1,260 @@
-//! The open screenshot: its picture and annotations, where it is shown, and the bars round it.
+//! The open screenshot: its picture and annotations, where it lies on the stage, and what stands
+//! over it: the command bar, the dock and the zoom control.
+//!
+//! [`layout`] says where the stage is and which part of it the picture is fitted in; [`Laid`] is
+//! that with the bar and the dock laid out for what they hold now. The window keeps one [`Laid`]
+//! and draws, hit-tests and names things from it, so a press and the picture cannot disagree.
 
 use super::{
+    bar::{self, Bar},
+    captures,
+    commands::Command,
     library::paint_image,
     look::*,
     parts,
-    shell::{self, ShellRects},
+    shell::{self, ShellRects, TALL},
 };
-use mdcap_draw::toolbar::{self, Group, Item, Row, Strip};
+use crate::annotation::DockKey;
+use mdcap_draw::{
+    dock::{self, Dock, Place, Spec},
+    marks,
+};
 use mdcap_library::Output;
 use mdshared_text::image::Image;
 use mdshared_ui::{
     gfx::{Face, Painter, Rect},
-    glyph,
     tooltip::Over,
 };
 use std::io;
 
-/// The status line's height.
-const FOOT: f32 = 29.;
-
-/// Where the editor's parts are on the card.
+/// Where the stage is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct EditorRects {
-    /// The tools and the deliveries, in the command bar's place.
-    pub tools: Rect,
-    /// The options of the tool in use.
-    pub options: Rect,
-    /// Everything under the bars down to the status line: the info bars and the canvas.
-    pub content: Rect,
-    /// The stage the picture is fitted and moved in.
-    pub canvas: Rect,
-    pub status: Rect,
+    /// Everything under the command bar: the stage. The info bars, the dock and the zoom
+    /// control float on it, and a picture zoomed in fills it.
+    pub stage: Rect,
+    /// The part a fitted picture lies in: clear of the stage's edges, the info bars and the
+    /// dock with its options, whether or not there are options now, so that choosing a tool
+    /// never moves the picture.
+    pub room: Rect,
 }
 
-/// Lays the editor out on the card, with `notices` of the content's top taken by info bars.
-pub(super) fn layout(s: &ShellRects, notices: f32) -> EditorRects {
-    let bar = shell::bar(s.card);
-    let x = s.back.map_or(s.card.x + 1., |back| back.right() + S1);
-    let w = (s.card.right() - S1 - x).max(0.);
-    let row = |y: f32| Rect::new(x, y, w, toolbar::ROW);
-    let under = shell::under(s.card, bar);
-    let top = under.y + toolbar::ROW + 1.;
-    let bottom = (s.card.bottom() - FOOT).max(top);
-    let content = Rect::new(under.x, top, under.w, bottom - top);
-    let room = notices.min(content.h);
-    EditorRects {
-        tools: row(bar.cy() - toolbar::ROW / 2.),
-        options: Rect::new(under.x, under.y, (under.w - S1).max(0.), toolbar::ROW),
-        content,
-        canvas: Rect::new(content.x, top + room, content.w, content.h - room),
-        status: Rect::new(under.x, bottom, under.w, FOOT),
+/// How much of the stage's bottom is kept free of a fitted picture: for the dock and its
+/// options, for the dock alone in a low window, or for the zoom control alone.
+fn foot(tall: bool, docked: bool) -> f32 {
+    match (docked, tall) {
+        (false, _) => 56.,
+        (true, true) => 116.,
+        (true, false) => 72.,
     }
 }
 
-#[derive(Default)]
-struct Viewport {
-    zoom: Option<f32>,
-    pan: (f32, f32),
-    pub drag: Option<(f32, f32)>,
+/// Lays the stage out on the card, with `notices` of its top taken by info bars. `docked` says
+/// whether the dock is there.
+pub(super) fn layout(s: &ShellRects, notices: f32, docked: bool) -> EditorRects {
+    let stage = shell::under(s.card, shell::bar(s.card));
+    // An info bar has its own air above it, so the picture comes a little closer to it.
+    let top = if notices > 0. { notices + S4 } else { S6 };
+    let y = stage.y + top.min(stage.h);
+    let bottom = stage.bottom() - foot(s.card.bottom() >= TALL, docked);
+    EditorRects {
+        stage,
+        room: Rect::new(
+            stage.x + S6,
+            y,
+            (stage.w - 2. * S6).max(0.),
+            (bottom - y).max(0.),
+        ),
+    }
 }
 
-impl Viewport {
-    fn scale(&self, canvas: Rect, image: &Image) -> f32 {
-        self.zoom.unwrap_or_else(|| {
-            ((canvas.w - 32.).max(1.) / image.width as f32)
-                .min((canvas.h - 32.).max(1.) / image.height as f32)
-                .min(1.)
+/// A picture of `size` fitted in `room` and centred there, never over 100 %. `px` is the size of
+/// a device pixel: at 100 % a pixel of the picture is one of the screen's.
+pub(super) fn fit(room: Rect, size: (u32, u32), px: f32) -> Rect {
+    let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
+    placed(room, size, fit_scale(room, w, h, px), (0., 0.), px)
+}
+
+fn fit_scale(room: Rect, w: f32, h: f32, px: f32) -> f32 {
+    (room.w.max(1.) / w).min(room.h.max(1.) / h).min(px)
+}
+
+/// The picture at `scale` logical px a pixel, moved by `pan` from the room's middle. It starts
+/// on a whole device pixel, so that it is sharp at 100 %.
+fn placed(room: Rect, size: (u32, u32), scale: f32, pan: (f32, f32), px: f32) -> Rect {
+    let whole = |v: f32| (v / px).round() * px;
+    let (w, h) = (
+        whole(size.0 as f32 * scale).max(px),
+        whole(size.1 as f32 * scale).max(px),
+    );
+    Rect::new(
+        whole(room.cx() + pan.0 - w / 2.),
+        whole(room.cy() + pan.1 - h / 2.),
+        w,
+        h,
+    )
+}
+
+/// The zoom control at the stage's bottom right, on the dock's line: zoom out, the percentage,
+/// zoom in. It is left out where it would come near the dock; the keys and More still zoom.
+pub(super) fn zoom_rects(stage: Rect, dock: Option<Rect>) -> Option<[(Command, Rect); 3]> {
+    const W: f32 = 100.;
+    let near = dock.is_some_and(|dock| stage.w < dock.w + 2. * (W + S4 + S2));
+    if near || stage.h < S4 + dock::TOOLS_H {
+        return None;
+    }
+    let cy = stage.bottom() - dock::MARGIN - dock::TOOLS_H / 2.;
+    let right = stage.right() - S4;
+    let cell = |x: f32, w: f32| Rect::new(x, cy - 14., w, 28.);
+    Some([
+        (Command::ZoomOut, cell(right - W, 28.)),
+        (Command::Fit, cell(right - 72., 44.)),
+        (Command::ZoomIn, cell(right - 28., 28.)),
+    ])
+}
+
+/// Something in a view of one capture that the pointer or the keyboard can be on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Hit {
+    /// A button of the command bar or of the zoom control.
+    Do(Command),
+    /// An item of the dock.
+    Dock(DockKey),
+    /// The strip at the left.
+    Strip(captures::Hit),
+}
+
+/// The editor laid out for what it shows now.
+#[derive(Clone, Debug)]
+pub(super) struct Laid {
+    pub at: EditorRects,
+    pub bar: Bar<Command>,
+    /// None while there is nothing to draw on.
+    pub dock: Option<Dock<DockKey>>,
+    pub zoom: Option<[(Command, Rect); 3]>,
+}
+
+impl Laid {
+    pub fn new(
+        s: &ShellRects,
+        notices: f32,
+        content: bar::Content<Command>,
+        dock: Option<Spec<DockKey>>,
+        zooms: bool,
+        measure: &mut dyn FnMut(Face, f32, &str) -> f32,
+    ) -> Self {
+        let at = layout(s, notices, dock.is_some());
+        let bar = Bar::layout(s.card, s.bar_x(), content, &mut *measure);
+        let dock = dock.map(|spec| Dock::layout(spec, Place::Stage(at.stage), &mut *measure));
+        let zoom = zooms
+            .then(|| zoom_rects(at.stage, dock.as_ref().map(Dock::rect)))
+            .flatten();
+        Self {
+            at,
+            bar,
+            dock,
+            zoom,
+        }
+    }
+
+    /// The usable thing at a point.
+    pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        if let Some(dock) = self.dock.as_ref().filter(|dock| dock.contains(x, y)) {
+            return dock.hit(x, y).map(Hit::Dock);
+        }
+        let zoom = self.zoom.iter().flatten();
+        zoom.copied()
+            .find(|(_, r)| r.contains(x, y))
+            .map(|(command, _)| command)
+            .or_else(|| self.bar.hit(x, y))
+            .map(Hit::Do)
+    }
+
+    /// Whether a press at a point is the picture's: on the stage and on nothing that floats.
+    pub fn on_stage(&self, x: f32, y: f32) -> bool {
+        self.at.stage.contains(x, y)
+            && !self.dock.as_ref().is_some_and(|dock| dock.contains(x, y))
+            && self.hit(x, y).is_none()
+    }
+
+    /// The thing at a point that has a tooltip.
+    pub fn over(&self, x: f32, y: f32) -> Option<Over<Hit>> {
+        if let Some(Hit::Dock(key)) = self.hit(x, y) {
+            let tip = self.dock.as_ref()?.tip(key)?;
+            return Some(Over {
+                key: Hit::Dock(key),
+                text: tip.text.into(),
+                anchor: tip.anchor,
+            });
+        }
+        let zoom = self.zoom.iter().flatten();
+        if let Some((command, r)) = zoom.copied().find(|(_, r)| r.contains(x, y)) {
+            return Some(Over {
+                key: Hit::Do(command),
+                text: command.tip(),
+                anchor: r,
+            });
+        }
+        let over = self.bar.over(x, y)?;
+        Some(Over {
+            key: Hit::Do(over.key),
+            text: over.text,
+            anchor: over.anchor,
         })
     }
 
-    // The capture and future objects share this image-space to canvas transform.
-    fn image_rect(&self, canvas: Rect, image: &Image) -> Rect {
-        let scale = self.scale(canvas, image);
-        let w = image.width as f32 * scale;
-        let h = image.height as f32 * scale;
-        Rect::new(
-            canvas.cx() + self.pan.0 - w / 2.,
-            canvas.cy() + self.pan.1 - h / 2.,
-            w,
-            h,
-        )
+    /// Everything that can be used, in tab order, with its name and its place.
+    pub fn items(&self) -> Vec<(Hit, String, Rect)> {
+        let bar = self.bar.parts().iter();
+        let mut all: Vec<_> = bar
+            .filter(|(part, _)| part.enabled)
+            .map(|(part, r)| (Hit::Do(part.key), part.name.clone(), *r))
+            .collect();
+        for placed in self.dock.iter().flat_map(Dock::items) {
+            if let Some(key) = placed.item.key.filter(|_| placed.item.enabled) {
+                let name = placed.item.tip.split(bar::DOT).next().unwrap_or_default();
+                all.push((Hit::Dock(key), name.into(), placed.rect));
+            }
+        }
+        for (command, r) in self.zoom.iter().flatten() {
+            let name = command.face().label;
+            all.push((Hit::Do(*command), name.into(), *r));
+        }
+        all
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Tool {
-    ZoomOut,
-    Fit,
-    ZoomIn,
-    Save,
-    Copy,
-    CopyFile,
-    Drag,
-    /// Give up the edits that could not be saved and load the capture as it is now.
-    Reload,
+struct Viewport {
+    zoom: Option<f32>,
+    pan: (f32, f32),
+    drag: Option<(f32, f32)>,
+    /// A device pixel in logical px.
+    px: f32,
 }
 
-/// What a toolbar item of the screenshot editor does: an annotation command, or one of the
-/// viewer's own (zoom, Save As, Copy).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Hit {
-    Edit(crate::annotation::Command),
-    View(Tool),
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            zoom: None,
+            pan: (0., 0.),
+            drag: None,
+            px: 1.,
+        }
+    }
 }
 
-fn edits(group: Group<crate::annotation::Command>, enabled: bool) -> Group<Hit> {
-    Group {
-        joined: group.joined,
-        kept: group.kept,
-        items: group
-            .items
-            .into_iter()
-            .map(|item| Item {
-                key: item.key.map(Hit::Edit),
-                art: item.art,
-                tip: item.tip,
-                on: item.on,
-                enabled: item.enabled && enabled,
-            })
-            .collect(),
+impl Viewport {
+    /// Logical px a pixel of the picture.
+    fn scale(&self, at: &EditorRects, image: &Image) -> f32 {
+        let (w, h) = (image.width as f32, image.height as f32);
+        self.zoom
+            .unwrap_or_else(|| fit_scale(at.room, w.max(1.), h.max(1.), self.px))
+    }
+
+    // The capture and its objects share this image-space to stage transform.
+    fn image_rect(&self, at: &EditorRects, image: &Image) -> Rect {
+        let size = (image.width, image.height);
+        placed(at.room, size, self.scale(at, image), self.pan, self.px)
     }
 }
 
@@ -136,15 +272,24 @@ pub(super) struct Viewer {
     pub source: mdcap_library::ScreenshotSource,
     pub image: std::sync::Arc<Image>,
     viewport: Viewport,
+    /// An edit that was refused, in words.
     pub note: String,
     pub edit: crate::annotation::Session,
     pub saved: mdcap_library::annotations::Document,
     pub saving: bool,
     /// The last save failed and the edits on screen are still the user's own.
     pub save_failure: Option<SaveFailure>,
+    /// Why it failed.
+    save_error: String,
+    /// What was asked for and cannot be done before the user decides about those edits.
+    pub held_up: Option<&'static str>,
     /// The user was told that closing now discards those edits; the next close does.
     pub discard_on_close: bool,
     annotation_error: Option<String>,
+    /// The capture's copy in the user's own folder, while it is there.
+    pub copy: Option<std::path::PathBuf>,
+    /// An HDR original is kept beside the picture.
+    pub hdr: bool,
     preview: mdcap_library::annotations::PreviewCache,
 }
 
@@ -154,7 +299,20 @@ impl Viewer {
             Ok(document) => (document, None),
             Err(error) => (Default::default(), Some(error.to_string())),
         };
+        let entry = source.entry();
+        let copy = entry
+            .capture
+            .copied_to
+            .as_ref()
+            .map(std::path::PathBuf::from);
+        let copy = copy.filter(|path| path.is_absolute() && path.is_file());
+        let hdr = entry
+            .directory
+            .as_ref()
+            .is_some_and(|directory| directory.join(mdcap_library::owned::ORIGINAL_HDR).is_file());
         let mut viewer = Self {
+            copy,
+            hdr,
             image: std::sync::Arc::new(image),
             source,
             viewport: Viewport::default(),
@@ -163,6 +321,8 @@ impl Viewer {
             saved,
             saving: false,
             save_failure: None,
+            save_error: String::new(),
+            held_up: None,
             discard_on_close: false,
             annotation_error,
             preview: Default::default(),
@@ -203,7 +363,7 @@ impl Viewer {
     }
 
     /// Records a failed save. The edits stay on screen. `closing` says the window was
-    /// waiting for this save in order to close; that close is not repeated, and the note
+    /// waiting for this save in order to close; that close is not repeated, and the info bar
     /// says what the next one will do.
     pub fn save_failed(&mut self, conflict: bool, error: &str, closing: bool) {
         self.save_failure = Some(if conflict {
@@ -211,27 +371,31 @@ impl Viewer {
         } else {
             SaveFailure::Other
         });
+        self.save_error = error.into();
         self.discard_on_close = closing;
-        self.note = if conflict {
-            format!(
-                "Another window changed these annotations. Your changes are kept here but \
-                 cannot be saved. Use \"Discard my changes and reload\"{}.",
-                if closing {
-                    ", or close again to discard them"
-                } else {
-                    ""
-                }
-            )
-        } else {
-            format!(
-                "Annotation save failed: {error}{}",
-                if closing {
-                    ". Close again to discard your changes"
-                } else {
-                    ""
-                }
-            )
+        self.held_up = None;
+    }
+
+    /// What the info bar says of the failed save: why, that nothing is lost, and what pressing
+    /// on would do. `None` while there is none.
+    pub fn save_words(&self) -> Option<String> {
+        let mut words = match self.save_failure? {
+            SaveFailure::Conflict => String::from(
+                "Another window changed these annotations. Yours are still here, but they \
+                 can\u{2019}t be saved over the other ones.",
+            ),
+            SaveFailure::Other => format!(
+                "{}. Your annotations are still here; nothing was lost.",
+                self.save_error.trim_end_matches('.')
+            ),
         };
+        if self.discard_on_close {
+            words.push_str(" Close again to discard them.");
+        } else if let Some(held_up) = self.held_up {
+            words.push(' ');
+            words.push_str(held_up);
+        }
+        Some(words)
     }
 
     /// Answers a request to close the window: whether closing may go on. Edits that could
@@ -247,9 +411,6 @@ impl Viewer {
         }
         if self.conflicted() {
             self.discard_on_close = true;
-            self.note = "Your changes conflict with another window and are not saved. Close \
-                         again to discard them."
-                .into();
             return false;
         }
         // Any other failure is tried once more by the close itself.
@@ -259,137 +420,40 @@ impl Viewer {
     /// Gives up the unsaved edits: the viewer shows the last revision it saved or loaded.
     pub fn abandon_edits(&mut self) {
         self.edit = crate::annotation::Session::new(self.saved.clone());
-        self.save_failure = None;
-        self.discard_on_close = false;
+        self.saved_well();
         let _ = self.render();
+    }
+
+    /// No save is outstanding any more, by success or because its edits were given up.
+    pub fn saved_well(&mut self) {
+        self.save_failure = None;
+        self.save_error.clear();
+        self.discard_on_close = false;
+        self.held_up = None;
     }
 
     pub fn rendered(&self) -> &Image {
         self.preview.image().unwrap_or(&self.image)
     }
 
-    /// The row under the title: the tools, Undo and Redo on the left; the file handoff,
-    /// Save As and Copy on the right. A view-only picture shows the right side disabled.
-    fn tool_row(&self, rect: Rect) -> Strip<Hit> {
-        let edit = self.can_edit();
-        let left = if edit {
-            self.edit
-                .tool_groups(true)
-                .into_iter()
-                .map(|group| edits(group, true))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        // Save As and Copy go through the same edit gate as the tools: a picture whose
-        // annotations failed to load is view-only, though its file itself may be written.
-        let output = edit;
-        let right = vec![
-            edits(crate::annotation::Session::file_group(), edit),
-            Group::new(vec![
-                Item::button(
-                    Hit::View(Tool::Save),
-                    Some(glyph::SAVE_AS),
-                    "Save As…",
-                    false,
-                    "Save As a PNG · Ctrl+S",
-                )
-                .enabled(output),
-                Item::button(
-                    Hit::View(Tool::Copy),
-                    Some(glyph::COPY),
-                    "Copy",
-                    true,
-                    "Copy · Ctrl+C",
-                )
-                .enabled(output),
-            ]),
-        ];
-        Strip::layout(rect, Row { left, right })
+    /// A device pixel in logical px, from the display's scale.
+    pub fn set_px(&mut self, px: f32) {
+        self.viewport.px = px;
     }
 
-    /// The row above the picture: the colours and options of the tool in use or the selected
-    /// object, and on the right what the selection allows. After a failed save its right side
-    /// offers to discard the edits instead.
-    fn options_row(&self, rect: Rect) -> Strip<Hit> {
-        if !self.can_edit() {
-            return Strip::layout(rect, Row::default());
-        }
-        let mut left: Vec<Group<Hit>> =
-            vec![Group::new(vec![Item::caption(self.edit.options_caption())])];
-        left.extend(
-            self.edit
-                .option_groups()
-                .into_iter()
-                .map(|g| edits(g, true)),
-        );
-        let right = if self.save_failure.is_some() {
-            vec![Group::new(vec![Item::button(
-                Hit::View(Tool::Reload),
-                Some(glyph::RELOAD),
-                "Discard my changes and reload",
-                false,
-                "Discard my changes and reload · Ctrl+R",
-            )])]
-        } else {
-            vec![edits(self.edit.selection_group(true), true)]
-        };
-        Strip::layout(rect, Row { left, right })
+    /// The zoom in per cent: 100 is a pixel of the picture on a pixel of the screen.
+    pub fn percent(&self, at: &EditorRects) -> f32 {
+        self.viewport.scale(at, self.rendered()) / self.viewport.px * 100.
     }
 
-    /// The zoom controls at the right of the status line.
-    fn zoom_row(&self, at: &EditorRects) -> Strip<Hit> {
-        let scale = self.viewport.scale(at.canvas, self.rendered());
-        let percent = format!("{:.0}%", scale * 100.);
-        let w = 196_f32.min(at.status.w);
-        let x = at.status.right() - S1 - w;
-        let rect = Rect::new(x, at.status.y, w, FOOT);
-        Strip::layout(
-            rect,
-            Row {
-                left: Vec::new(),
-                right: vec![Group::new(vec![
-                    Item::icon(
-                        Hit::View(Tool::ZoomOut),
-                        glyph::ZOOM_OUT,
-                        "Zoom out · Ctrl+−",
-                    ),
-                    Item::text(Hit::View(Tool::Fit), percent, "Fit to the window · Ctrl+0"),
-                    Item::icon(Hit::View(Tool::ZoomIn), glyph::ZOOM, "Zoom in · Ctrl++"),
-                ])],
-            },
-        )
+    /// Where the picture lies.
+    pub fn picture(&self, at: &EditorRects) -> Rect {
+        self.viewport.image_rect(at, self.rendered())
     }
 
-    fn strips(&self, at: &EditorRects) -> [Strip<Hit>; 3] {
-        [
-            self.tool_row(at.tools),
-            self.options_row(at.options),
-            self.zoom_row(at),
-        ]
-    }
-
-    /// The toolbar item at a point, if it can be used.
-    pub fn hit(&self, at: &EditorRects, x: f32, y: f32) -> Option<Hit> {
-        self.strips(at).iter().find_map(|strip| strip.hit(x, y))
-    }
-
-    /// The item under the pointer that has a tip, for the tooltip.
-    pub fn over(&self, at: &EditorRects, x: f32, y: f32) -> Option<Over<Hit>> {
-        self.strips(at).iter().find_map(|strip| {
-            let key = strip.hit(x, y)?;
-            let (item, anchor) = strip.item(key)?;
-            (!item.tip.is_empty()).then(|| Over {
-                key,
-                text: item.tip.clone(),
-                anchor,
-            })
-        })
-    }
-
-    pub fn point(&self, canvas: Rect, (x, y): (f32, f32), clamp: bool) -> Option<[f32; 2]> {
+    pub fn point(&self, at: &EditorRects, (x, y): (f32, f32), clamp: bool) -> Option<[f32; 2]> {
         let image = self.rendered();
-        let r = self.viewport.image_rect(canvas, image);
+        let r = self.picture(at);
         if !clamp && !r.contains(x, y) {
             return None;
         }
@@ -402,8 +466,27 @@ impl Viewer {
         ])
     }
 
-    pub fn tolerance(&self, canvas: Rect) -> f32 {
-        7. / self.viewport.scale(canvas, self.rendered())
+    /// Where a point of the document is on the stage.
+    fn on_stage(&self, at: &EditorRects, [x, y]: [f32; 2]) -> (f32, f32) {
+        let (r, image) = (self.picture(at), self.rendered());
+        let crop = self.edit.document.crop;
+        (
+            r.x + (x - crop.map_or(0., |c| c.x as f32)) * r.w / image.width as f32,
+            r.y + (y - crop.map_or(0., |c| c.y as f32)) * r.h / image.height as f32,
+        )
+    }
+
+    /// The selected object's frame on the stage.
+    pub fn selection(&self, at: &EditorRects) -> Option<Rect> {
+        let (low, high) = self.edit.handle()?;
+        let (x, y) = self.on_stage(at, low);
+        let (right, bottom) = self.on_stage(at, high);
+        Some(Rect::new(x, y, right - x, bottom - y))
+    }
+
+    /// How far beside an object a press still takes it, in the picture's pixels.
+    pub fn tolerance(&self, at: &EditorRects) -> f32 {
+        7. / self.viewport.scale(at, self.rendered())
     }
 
     pub fn pixel(&self, point: [f32; 2]) -> Option<[u8; 3]> {
@@ -424,124 +507,251 @@ impl Viewer {
         self.source.output()
     }
 
-    /// The status line's last part: the reason the picture is view-only, else the last note.
-    fn status(&self) -> String {
-        match self.output() {
-            Output::ViewOnly(reason) => format!(
-                "View only: {}.",
-                self.source
-                    .view_only_reason()
-                    .unwrap_or_else(|| reason.to_string())
-            ),
-            Output::Allowed => self
-                .annotation_error
-                .as_ref()
-                .map_or_else(|| self.note.clone(), |error| format!("View only: {error}")),
-        }
+    /// Whether the annotation file itself could not be verified.
+    pub fn annotations_unreadable(&self) -> bool {
+        self.annotation_error.is_some()
     }
 
     pub fn fit(&mut self) {
-        self.viewport = Viewport::default();
+        self.viewport = Viewport {
+            px: self.viewport.px,
+            ..Viewport::default()
+        };
     }
 
-    pub fn zoom(&mut self, canvas: Rect, at: (f32, f32), factor: f32) {
-        let scale = self.viewport.scale(canvas, self.rendered());
+    /// A pixel of the picture on a pixel of the screen, about the stage's middle.
+    pub fn actual_size(&mut self, at: &EditorRects) {
+        let factor = 100. / self.percent(at);
+        self.zoom(at, (at.room.cx(), at.room.cy()), factor);
+        self.viewport.zoom = Some(self.viewport.px);
+    }
+
+    pub fn zoom(&mut self, at: &EditorRects, about: (f32, f32), factor: f32) {
+        let scale = self.viewport.scale(at, self.rendered());
         let zoom = (scale * factor).clamp(scale.min(0.02), 8.);
         let ratio = zoom / scale;
-        let (dx, dy) = (at.0 - canvas.cx(), at.1 - canvas.cy());
+        let (dx, dy) = (about.0 - at.room.cx(), about.1 - at.room.cy());
         self.viewport.pan = (
             dx + (self.viewport.pan.0 - dx) * ratio,
             dy + (self.viewport.pan.1 - dy) * ratio,
         );
         self.viewport.zoom = Some(zoom);
-        self.clamp_pan(canvas);
+        self.clamp_pan(at);
     }
 
     pub fn drag(&mut self, at: Option<(f32, f32)>) {
         self.viewport.drag = at;
     }
 
-    /// Whether the picture is being dragged, or an annotation on it.
-    pub fn held(&self) -> bool {
-        self.viewport.drag.is_some() || self.edit.active()
+    /// Whether the picture is being dragged.
+    pub fn panning(&self) -> bool {
+        self.viewport.drag.is_some()
     }
 
-    pub fn pan(&mut self, canvas: Rect, at: (f32, f32)) -> bool {
+    /// Whether the picture is being dragged, or an annotation on it.
+    pub fn held(&self) -> bool {
+        self.panning() || self.edit.active()
+    }
+
+    pub fn pan(&mut self, at: &EditorRects, to: (f32, f32)) -> bool {
         let Some(last) = self.viewport.drag else {
             return false;
         };
-        self.viewport.pan.0 += at.0 - last.0;
-        self.viewport.pan.1 += at.1 - last.1;
-        self.viewport.drag = Some(at);
-        self.clamp_pan(canvas);
-        true
+        self.viewport.drag = Some(to);
+        self.pan_by(at, (to.0 - last.0, to.1 - last.1))
     }
 
-    fn clamp_pan(&mut self, canvas: Rect) {
-        let placed = self.viewport.image_rect(canvas, self.rendered());
-        let x = (canvas.w + placed.w) / 2. - 32.;
-        let y = (canvas.h + placed.h) / 2. - 32.;
-        self.viewport.pan.0 = self.viewport.pan.0.clamp(-x.max(0.), x.max(0.));
-        self.viewport.pan.1 = self.viewport.pan.1.clamp(-y.max(0.), y.max(0.));
+    /// Moves the picture. A fitted one stays where it is. Whether it moved.
+    pub fn pan_by(&mut self, at: &EditorRects, (dx, dy): (f32, f32)) -> bool {
+        if self.viewport.zoom.is_none() {
+            return false;
+        }
+        let from = self.viewport.pan;
+        self.viewport.pan = (from.0 + dx, from.1 + dy);
+        self.clamp_pan(at);
+        self.viewport.pan != from
     }
 
-    /// Draws the picture, the toolbars and the status line. `hover` is the toolbar item under
-    /// the pointer.
-    pub fn draw(&self, p: &mut Painter, look: &Look, at: &EditorRects, hover: Option<Hit>) {
-        let pal = &look.pal;
-        let canvas = at.canvas;
-        p.fill(at.content, look.stage());
+    /// Keeps a part of the picture on the stage.
+    fn clamp_pan(&mut self, at: &EditorRects) {
         let image = self.rendered();
-        let placed = self.viewport.image_rect(canvas, image);
-        let clip = p.clip(canvas);
+        let scale = self.viewport.scale(at, image);
+        let (w, h) = (image.width as f32 * scale, image.height as f32 * scale);
+        let keep = |pan: f32, middle: f32, half: f32, from: f32, to: f32| {
+            let (low, high) = (from + 32. - half - middle, to - 32. + half - middle);
+            pan.clamp(low.min(high), high.max(low))
+        };
+        let (room, stage) = (at.room, at.stage);
+        let (x, y) = self.viewport.pan;
+        self.viewport.pan = (
+            keep(x, room.cx(), w / 2., stage.x, stage.right()),
+            keep(y, room.cy(), h / 2., stage.y, stage.bottom()),
+        );
+    }
+
+    /// Draws the picture on the stage with the selected object's handles.
+    fn draw(&self, p: &mut Painter, look: &Look, at: &EditorRects) {
+        let placed = self.picture(at);
         parts::lift(p, look, placed);
-        paint_image(p, canvas, placed, image, look.stage());
-        if let Some((low, high)) = self.edit.handle() {
-            let scale = self.viewport.scale(canvas, image);
-            let crop = self.edit.document.crop;
-            let point = |[x, y]: [f32; 2]| {
-                (
-                    placed.x + (x - crop.map_or(0., |c| c.x as f32)) * scale,
-                    placed.y + (y - crop.map_or(0., |c| c.y as f32)) * scale,
-                )
+        paint_image(p, at.stage, placed, self.rendered(), look.stage());
+        if let Some((low, high)) = self.edit.outline() {
+            let (x, y) = self.on_stage(at, low);
+            let (right, bottom) = self.on_stage(at, high);
+            let r = Rect::new(x, y, (right - x).max(1.), (bottom - y).max(1.));
+            marks::frame_dashed(p, r, 1.5, look.pal.accent);
+        }
+        for point in self.edit.handles() {
+            let (x, y) = self.on_stage(at, point);
+            marks::object_handle(p, x, y, ACCENT_LIGHT);
+        }
+    }
+}
+
+/// What lies on the stage.
+pub(super) enum Shown<'a> {
+    Capture(&'a Viewer),
+    /// The capture is still opening: its thumbnail, when there is one, at the place and size
+    /// the picture will have.
+    Opening(Option<&'a Image>, (u32, u32)),
+    /// It could not be opened, and why.
+    Trouble {
+        title: &'a str,
+        text: &'a str,
+    },
+}
+
+/// How the pointer, the keyboard and the clock stand on the editor.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Pose<'a> {
+    pub hover: Option<Hit>,
+    pub pressed: Option<Hit>,
+    /// What the keyboard is visibly on.
+    pub focus: Option<Hit>,
+    pub thumbnail: Option<&'a Image>,
+    pub progress: Option<bar::Progress>,
+    /// How far the dock's options have grown out, 0 to 1.
+    pub grown: f32,
+}
+
+impl Default for Pose<'_> {
+    fn default() -> Self {
+        Self {
+            hover: None,
+            pressed: None,
+            focus: None,
+            thumbnail: None,
+            progress: None,
+            grown: 1.,
+        }
+    }
+}
+
+/// Draws the editor on the card: the stage and what lies on it, the command bar, the zoom
+/// control and the dock.
+pub(super) fn draw(p: &mut Painter, look: &Look, laid: &Laid, shown: &Shown<'_>, pose: &Pose<'_>) {
+    let pal = &look.pal;
+    let at = &laid.at;
+    p.fill(at.stage, look.stage());
+    let clip = p.clip(at.stage);
+    match shown {
+        Shown::Capture(viewer) => viewer.draw(p, look, at),
+        Shown::Opening(thumbnail, size) => {
+            let r = fit(at.room, *size, p.px());
+            parts::lift(p, look, r);
+            match thumbnail {
+                Some(image) => parts::cover(p, image, r),
+                None => p.fill(r, pal.field),
+            }
+        }
+        Shown::Trouble { title, text } => {
+            let room = at.room;
+            let title_at = Rect::new(room.x, room.cy() - 26., room.w, 24.);
+            p.text_center(Face::Semibold, T_STRONG, title_at, title, pal.text);
+            let h = (room.bottom() - room.cy()).max(0.);
+            let w = room.w.min(520.);
+            let text_at = Rect::new(room.cx() - w / 2., room.cy() + 2., w, h);
+            for line in p.paragraph_lines(Face::Ui, T_BODY, text_at.w, text, pal.muted) {
+                let words = text.get(line.range.clone()).unwrap_or_default().trim();
+                let r = Rect::new(text_at.x, text_at.y + line.y, text_at.w, line.height);
+                p.text_center(Face::Ui, T_BODY, r, words, pal.muted);
+            }
+        }
+    }
+    p.restore(clip);
+    let command = |hit: Option<Hit>| match hit {
+        Some(Hit::Do(command)) => Some(command),
+        _ => None,
+    };
+    let state = bar::State {
+        hover: command(pose.hover),
+        pressed: command(pose.pressed),
+        focus: command(pose.focus),
+        picture: pose.thumbnail,
+        progress: pose.progress,
+    };
+    laid.bar.draw(p, look, &state);
+    let percent = match shown {
+        Shown::Capture(viewer) => Some(viewer.percent(at)),
+        _ => None,
+    };
+    if let (Some(cells), Some(percent)) = (&laid.zoom, percent) {
+        draw_zoom(p, look, cells, percent, &state);
+    }
+    if let Some(dock) = &laid.dock {
+        let key = |hit: Option<Hit>| match hit {
+            Some(Hit::Dock(key)) => Some(key),
+            _ => None,
+        };
+        let state = dock::State {
+            hover: key(pose.hover),
+            pressed: key(pose.pressed),
+            focus: key(pose.focus),
+            grown: pose.grown,
+            high_contrast: look.high_contrast,
+        };
+        dock.draw(p, pal, &state);
+    }
+}
+
+/// The zoom control. On a picture that fills the stage it has a ground of its own, so that it
+/// reads on any capture.
+fn draw_zoom(
+    p: &mut Painter,
+    look: &Look,
+    cells: &[(Command, Rect); 3],
+    percent: f32,
+    state: &bar::State<'_, Command>,
+) {
+    let pal = &look.pal;
+    if percent > 100.5
+        || state
+            .hover
+            .is_some_and(|c| cells.iter().any(|(o, _)| *o == c))
+    {
+        let [(_, a), _, (_, b)] = *cells;
+        let r = Rect::new(a.x - 2., a.y - 2., b.right() - a.x + 4., a.h + 4.);
+        p.frame(r, R_CONTROL + 1., pal.popup, pal.popup_line);
+    }
+    for (command, r) in cells {
+        let on = |key: Option<Command>| key == Some(*command);
+        if on(state.hover) {
+            let fill = if on(state.pressed) {
+                pal.press
+            } else {
+                pal.hover
             };
-            let (x, y) = point(low);
-            let (right, bottom) = point(high);
-            p.frame_dashed(
-                Rect::new(x, y, (right - x).max(1.), (bottom - y).max(1.)),
-                0.,
-                1.,
-                3.,
-                2.,
-                pal.accent,
-            );
-            p.rbox(Rect::new(right - 4., bottom - 4., 8., 8.), 1., pal.accent);
+            p.rbox(*r, R_CONTROL, fill);
         }
-        p.restore(clip);
-        // A line closes the options off the stage, another the stage off the status line.
-        let (x, w) = (at.content.x, at.content.w);
-        parts::hline(p, pal.line, x, at.content.y - 1., w);
-        parts::hline(p, pal.line, x, at.status.y, w);
-        for strip in self.strips(at) {
-            strip.draw(p, pal, hover, None);
+        if *command == Command::Fit {
+            let words = format!("{percent:.0}%");
+            p.text_center(Face::Ui, T_META, *r, &words, pal.text);
+        } else {
+            let icon = command.face().icon;
+            p.icon(icon, 16., r.cx(), r.cy(), pal.muted);
         }
-        let detail = format!(
-            "{} × {}   PNG   {}",
-            image.width,
-            image.height,
-            self.status()
-        );
-        let x = at.status.x + S4 - 1.;
-        let room = self.zoom_row(at).rect().x - S4 - x;
-        p.text(
-            Face::Ui,
-            T_META,
-            x,
-            at.status.cy(),
-            &detail,
-            pal.muted,
-            room.max(0.),
-        );
+        if on(state.focus) {
+            mdshared_ui::focus::draw_ring(p, pal, *r, R_CONTROL);
+        }
     }
 }
 
