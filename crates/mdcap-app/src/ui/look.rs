@@ -1,20 +1,14 @@
-//! What the window is drawn with: the palette with mdcap's accent, the surfaces, the type
-//! sizes, the spacing grid and the logo. `docs/ui-design.md`, "Foundations", says why each value
-//! is what it is. The annotation document keeps its own colours; nothing here reaches it.
+//! What the window is drawn with: the palette with mdcap's accent (`mdcap_draw::look`, which the
+//! overlay shares), the surfaces, the type sizes, the spacing grid and the logo.
+//! `docs/ui-design.md`, "Foundations", says why each value is what it is. The annotation document keeps its own colours; nothing here reaches it.
 
+use mdcap_draw::look;
 use mdshared_ui::{
     controls::button,
     gfx::{Painter, Rect, Rgb, mix, rgb},
-    platform,
-    theme::{DARK, LIGHT, Palette},
-    tokens::{self, Tokens},
+    theme::Palette,
 };
 use std::sync::OnceLock;
-
-/// The accent is the logo's teal, a step deeper on light so that it reads as text there, and the
-/// same hue lifted on dark. Both pass [`tokens::accented`] unchanged.
-pub(super) const ACCENT_LIGHT: Rgb = rgb(0x136F84);
-pub(super) const ACCENT_DARK: Rgb = rgb(0x56C2D6);
 
 pub(super) const WHITE: Rgb = [255, 255, 255];
 pub(super) const BLACK: Rgb = [0, 0, 0];
@@ -61,13 +55,8 @@ pub(super) struct Look {
 impl Look {
     /// The light or the dark look with mdcap's accent.
     pub fn new(dark: bool) -> Self {
-        let pal = if dark {
-            tokens::accented(&DARK, ACCENT_DARK)
-        } else {
-            tokens::accented(&LIGHT, ACCENT_LIGHT)
-        };
         Self {
-            pal,
+            pal: look::palette(dark),
             high_contrast: false,
         }
     }
@@ -75,13 +64,9 @@ impl Look {
     /// The look for the system's state: under high contrast the contrast theme's own colours,
     /// accent included.
     pub fn system(dark: bool, high_contrast: bool) -> Self {
-        if !high_contrast {
-            return Self::new(dark);
-        }
-        let colors = platform::system_contrast_colors();
         Self {
-            pal: Tokens::high_contrast_with(colors.as_ref(), dark).palette,
-            high_contrast: true,
+            pal: look::system_palette(dark, high_contrast),
+            high_contrast,
         }
     }
 
@@ -166,7 +151,8 @@ pub(super) fn logo(p: &mut Painter, cx: f32, cy: f32, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdshared_ui::tokens::{HIGH_CONTRAST_DARK, HIGH_CONTRAST_LIGHT};
+    use mdcap_draw::look::{ACCENT_DARK, ACCENT_LIGHT};
+    use mdshared_ui::tokens::{self, HIGH_CONTRAST_DARK, HIGH_CONTRAST_LIGHT};
 
     /// WCAG's contrast ratio, worked out here so the toolkit's own rule is not its own witness.
     fn contrast(a: Rgb, b: Rgb) -> f32 {

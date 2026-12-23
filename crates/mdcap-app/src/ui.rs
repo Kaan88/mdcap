@@ -4,7 +4,7 @@ mod access;
 #[path = "ui/bar.rs"]
 mod bar;
 #[path = "ui/capture_menu.rs"]
-mod capture_menu;
+pub(crate) mod capture_menu;
 #[path = "ui/captures.rs"]
 mod captures;
 #[path = "ui/cleanup.rs"]

@@ -6,7 +6,7 @@ use mdshared_ui::theme::{DARK, LIGHT};
 use mdshared_ui::tokens::{HIGH_CONTRAST_DARK, HIGH_CONTRAST_LIGHT, accented};
 
 /// A tool or a command by its name.
-type Key = &'static str;
+pub(crate) type Key = &'static str;
 
 fn words(_: Face, size: f32, s: &str) -> f32 {
     s.chars().count() as f32 * size * 0.54
@@ -53,7 +53,7 @@ const COLOURS: [(Key, u32); 6] = [
     ("White", 0xFFFFFF),
 ];
 
-fn options(name: &str, colour: Key, object: bool) -> Options<Key> {
+pub(crate) fn options(name: &str, colour: Key, object: bool) -> Options<Key> {
     Options {
         name: name.into(),
         colours: COLOURS
@@ -109,7 +109,7 @@ fn editor(tool: Key, options: Option<Options<Key>>) -> Spec<Key> {
     }
 }
 
-fn overlay(tool: Key, options: Option<Options<Key>>) -> Spec<Key> {
+pub(crate) fn overlay(tool: Key, options: Option<Options<Key>>) -> Spec<Key> {
     Spec {
         tools: vec![
             group(&SELECT[..1], tool),

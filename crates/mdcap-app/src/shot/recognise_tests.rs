@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     annotation::{Command, Tool},
-    recognise::{TextCommand, TextMode, tests::sample},
+    recognise::{TextMode, tests::sample},
 };
 
 const SELECTION: Rect = Rect {
@@ -241,26 +241,18 @@ fn the_overlay_closes_for_an_opened_link_and_stays_for_a_failed_one() {
 }
 
 #[test]
-fn the_options_row_is_the_modes_while_it_is_on() {
+fn the_bar_is_the_modes_while_it_is_on() {
     let mut edit = reading();
-    let keys: Vec<_> = edit
-        .text_row()
-        .unwrap()
-        .left
-        .into_iter()
-        .flat_map(|group| group.items)
-        .filter_map(|item| item.key)
-        .collect();
+    let view = edit.text_view().unwrap();
+    assert!(view.has_text && !view.reading);
+    assert_eq!(view.sensitive, 1);
     assert_eq!(
-        keys,
-        [
-            Command::Text(TextCommand::Copy),
-            Command::Text(TextCommand::RedactAll),
-            Command::Text(TextCommand::Code(1)),
-        ]
+        view.codes.iter().map(|code| code.0).collect::<Vec<_>>(),
+        [1]
     );
+    assert!(view.about.starts_with("3 words"), "{}", view.about);
     edit.leave_text(false);
-    assert!(edit.text_row().is_none());
+    assert!(edit.text_view().is_none());
 }
 
 /// The real overlay over one display with a page of ours on it, the real helper process and
@@ -316,6 +308,7 @@ fn live_overlay_reads_copies_and_redacts_without_taking_focus() {
     aim.selection.set_rect(Some(selection));
     let mut edit = Edit::new();
     let mut draw = Draw::new(true);
+    let mut chrome = super::super::super::Chrome::default();
     let view = live::LiveAim::default();
     let activations = activation_count();
     let mut send = |edit: &mut Edit, overlay: &mut Overlay<'_>, event: Event| {
@@ -324,7 +317,15 @@ fn live_overlay_reads_copies_and_redacts_without_taking_focus() {
             .unwrap()
             .expect("the text mode has the event");
         assert_eq!(action, None);
-        paint(overlay, &mut aim, &mut draw, false, None, (&view, edit)).unwrap();
+        paint(
+            overlay,
+            &mut aim,
+            &mut draw,
+            false,
+            &mut chrome,
+            (&view, edit),
+        )
+        .unwrap();
     };
     let key = |label| Event::Key(Key::Unavailable(label));
     send(&mut edit, &mut overlay, key("Recognise text"));

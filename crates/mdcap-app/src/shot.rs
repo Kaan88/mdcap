@@ -2,23 +2,26 @@
 
 mod aim;
 mod annotate;
+mod chrome;
 mod delay;
 mod hdr;
 mod live;
+mod notice;
 mod pick;
 pub(crate) mod recorder_client;
+mod scene;
 mod script;
 mod warm_start;
 
 use mdcap_capture::{
     BackgroundThread, Capture, ClipboardError, Clock, Display, EarlyKeys, Event, FrozenPixels,
-    HiddenSurfaces, KeyFrameError, LiveFrame, Notice, Overlay, Snapshot, Tile, Wake, Warm,
-    activation_count, display_bounds,
+    HiddenSurfaces, KeyFrameError, LiveFrame, Overlay, Snapshot, Wake, Warm, activation_count,
+    display_bounds,
     elements::{ElementFreeze, GEOMETRY_BUDGET, ScanLimits, window_geometry},
     foreground, input_tick, next_event, publish_clipboard, tick_now,
 };
 use mdcap_clip::formats::Formats;
-use mdcap_draw::{Bar, Button, Draw, Look, Sprite};
+use mdcap_draw::{Draw, modes::Mode as Aiming};
 use mdcap_model::{
     geom::{Pt, Rect},
     keytable::{After, Mode},
@@ -38,7 +41,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use aim::{Action, Aim, Shown};
+use aim::{Action, Aim, Follow, Shown};
+use chrome::{Answer, Asked, Chrome, Control, Host, Row};
+use mdshared_ui::platform::motion_reduced;
+use notice::{CardEnd, Ended, LiveNotice};
 
 #[derive(Default)]
 struct Options {
@@ -55,11 +61,32 @@ struct Options {
     no_gpu: bool,
     hdr_copy_test: bool,
     light: bool,
+    theme: Option<mdcap_model::settings::Theme>,
     standby: bool,
     low_memory: bool,
     precreate_overlay: bool,
     standby_recording_override: bool,
     inject: Option<Injection>,
+}
+
+impl Options {
+    /// The renderer of everything this capture shows, in the theme the settings ask for. The
+    /// first frame needs neither, so the file is read when the settings are.
+    fn draw(&self) -> Draw {
+        renderer(self.light, self.theme)
+    }
+}
+
+/// A renderer in a theme of the settings, with the system's contrast theme where one is on.
+fn renderer(light: bool, theme: Option<mdcap_model::settings::Theme>) -> Draw {
+    use mdcap_model::settings::Theme;
+    let dark = match theme {
+        _ if light => false,
+        Some(Theme::Light) => false,
+        Some(Theme::Dark) => true,
+        Some(Theme::System) | None => mdshared_ui::platform::system_is_dark(),
+    };
+    Draw::system(dark, mdshared_ui::platform::system_high_contrast())
 }
 
 #[derive(Clone, Copy)]
@@ -1023,6 +1050,7 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
         thread::spawn(move || cancel_requests(io::stdin().lock(), &asked));
         requests
     });
+    let mut follow = None;
     let outcome = pick::run(
         pick::RunOptions {
             mode: options.mode.clone().unwrap_or(Mode::Record),
@@ -1034,6 +1062,7 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
             instance: options.recorder_instance.clone(),
         },
         &mut recorder,
+        &mut follow,
     );
     let result: ResultBox<()> = match outcome {
         Ok(pick::Outcome::Cancelled) => output
@@ -1052,6 +1081,11 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
     };
     drop(recorder);
     drop(output);
+    if let Some(follow) = follow
+        && let Err(error) = follow_up(follow, options)
+    {
+        eprintln!("record picker: {error}");
+    }
     match written.recv_timeout(OUTPUT_DRAIN) {
         Ok(Err(error)) => return Err(error.into()),
         Ok(Ok(())) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
@@ -1078,6 +1112,7 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
 
 /// What this capture takes from the settings.
 struct CaptureSettings {
+    theme: mdcap_model::settings::Theme,
     after: After,
     copy: Result<crate::folder_copy::Plan, String>,
     presets: Vec<mdcap_model::settings::Preset>,
@@ -1090,6 +1125,7 @@ struct CaptureSettings {
 /// ([`crate::folder_copy::plan`]); the error is why the capture stays in the library only.
 fn capture_settings(options: &Options) -> CaptureSettings {
     let only = |copy| CaptureSettings {
+        theme: mdcap_model::settings::Theme::System,
         after: After::Annotate,
         copy,
         presets: Vec::new(),
@@ -1111,12 +1147,17 @@ fn capture_settings(options: &Options) -> CaptureSettings {
         Ok(store) => store,
         Err(error) => return only(Err(error.to_string())),
     };
-    let (after, presets) = store
-        .load()
-        .map(|loaded| loaded.effective(None))
-        .map_or((After::Annotate, Vec::new()), |settings| {
-            (settings.resolve_after(After::AsSetting), settings.presets)
-        });
+    let (theme, after, presets) = store.load().map(|loaded| loaded.effective(None)).map_or(
+        (
+            mdcap_model::settings::Theme::System,
+            After::Annotate,
+            Vec::new(),
+        ),
+        |settings| {
+            let after = settings.resolve_after(After::AsSetting);
+            (settings.theme, after, settings.presets)
+        },
+    );
     let copy = crate::folder_copy::plan(&store, false, options.folder.as_deref(), || {
         // A named run keeps its copies inside its own library.
         match (&options.library, store.contained()) {
@@ -1125,6 +1166,7 @@ fn capture_settings(options: &Options) -> CaptureSettings {
         }
     });
     CaptureSettings {
+        theme,
         after,
         copy,
         presets,
@@ -1143,7 +1185,9 @@ fn take(
     if matches!(options.mode, Some(Mode::Record | Mode::RecordLastRegion)) {
         return record(&options, stamp);
     }
+    let mut delayed = None;
     if let Some(Mode::SelectAfterDelay(seconds)) = options.mode {
+        delayed = Some(seconds);
         let clock = Clock::new()?;
         let order = delay::run(
             seconds,
@@ -1168,6 +1212,7 @@ fn take(
     }
     if matches!(options.after, None | Some(After::AsSetting)) {
         let settings = capture_settings(&options);
+        options.theme = Some(settings.theme);
         options.after = Some(settings.after);
         options.folder_copy = Some(settings.copy);
         options.presets.get_or_insert(settings.presets);
@@ -1209,6 +1254,7 @@ fn take(
     // output settings only after freezing the key-time desktop.
     if options.folder_copy.is_none() {
         let settings = capture_settings(&options);
+        options.theme = Some(settings.theme);
         options.folder_copy = Some(settings.copy);
         options.presets.get_or_insert(settings.presets);
     }
@@ -1629,7 +1675,7 @@ fn take(
                         let _ = out.send(send(message));
                         wake.post();
                     });
-                    let draw = draw.insert(Draw::new(!options.light));
+                    let draw = draw.insert(options.draw());
                     for warning in overlay.take_key_warnings() {
                         request.log(warning);
                     }
@@ -1677,6 +1723,7 @@ fn take(
                             key_elements,
                             cursor: metadata.cursor.as_ref(),
                             tip: metadata.pointer,
+                            delayed,
                         },
                     );
                     aim.close_elements();
@@ -1696,11 +1743,16 @@ fn take(
             let mut live_notice = None;
             let mut report = loop {
                 if let Ok((message, confirmed)) = deliveries.try_recv() {
-                    let draw = draw.get_or_insert_with(|| Draw::new(!options.light));
-                    live_notice =
-                        show_notice(draw, &aim, &message, options.script.is_some(), confirmed)
-                            .ok()
-                            .flatten();
+                    let draw = draw.get_or_insert_with(|| options.draw());
+                    live_notice = show_notice(
+                        draw,
+                        &aim,
+                        notice::words(&message, None),
+                        options.script.is_some(),
+                        confirmed,
+                    )
+                    .ok()
+                    .flatten();
                 }
                 match completed.try_recv() {
                     Ok(result) => break result?,
@@ -1724,19 +1776,26 @@ fn take(
                         || report.failure.is_some()
                         || report.notice == crate::folder_copy::UNCERTAIN)
                 {
-                    let draw = draw.get_or_insert_with(|| Draw::new(!options.light));
+                    let draw = draw.get_or_insert_with(|| options.draw());
                     live = show_notice(
                         draw,
                         &aim,
-                        &report.notice,
+                        notice::words(&report.notice, report.failure.as_deref()),
                         options.script.is_some(),
                         report.confirmed,
                     )
                     .ok()
                     .flatten();
                 }
-                if let Some(live) = live {
-                    let _ = live.fade(clock, options.script.is_some());
+                match live {
+                    // What was not done is said until somebody has seen it, after the work
+                    // that is left.
+                    Some(live) if live.stays() => Some(live),
+                    Some(live) => {
+                        let _ = live.fade(clock, options.script.is_some());
+                        None
+                    }
+                    None => None,
                 }
             };
             if let Some(prepared) = drag {
@@ -1767,36 +1826,57 @@ fn take(
             })();
             let _ = released.send(());
             let _background = background();
+            let mut problem = None;
+            let mut deleted = false;
             if delivered.is_ok()
                 && let Some(thumbnail) = report.thumbnail
             {
                 if report.notice == crate::folder_copy::UNCERTAIN {
-                    fade(&mut draw, live_notice.take());
+                    problem = fade(&mut draw, live_notice.take());
                 }
                 drop(live_notice);
-                let draw = draw.get_or_insert_with(|| Draw::new(!options.light));
-                let result = quiet_thumbnail(
-                    draw,
-                    &aim,
-                    &root,
-                    thumbnail,
-                    options.script.is_some(),
-                    clock,
-                )
-                .and_then(|edit| {
-                    if edit {
-                        open_screenshot(&root, &options, &report.id)
-                    } else {
+                let draw = draw.get_or_insert_with(|| options.draw());
+                let said = match report.outcome {
+                    Outcome::Copied | Outcome::CopiedAndSaved => "Copied",
+                    _ => "Saved",
+                };
+                let scripted = options.script.is_some();
+                let result = quiet_card(draw, &aim, &root, thumbnail, said, scripted, clock)
+                    .and_then(|end| {
+                        if matches!(end, CardEnd::Edit) {
+                            open_screenshot(&root, &options, &report.id)?;
+                        }
+                        deleted = matches!(end, CardEnd::Delete);
                         Ok(())
-                    }
-                });
+                    });
                 if let Err(error) = result {
                     eprintln!("Quiet thumbnail: {error}");
                 }
             } else {
-                fade(&mut draw, live_notice);
+                problem = fade(&mut draw, live_notice);
             }
             recovery.run();
+            if deleted && let Err(error) = notice::delete(&root, &report.id) {
+                let draw = draw.get_or_insert_with(|| options.draw());
+                let words = notice::words("Not deleted", Some(&error.to_string()));
+                problem = show_notice(draw, &aim, words, false, report.confirmed)
+                    .ok()
+                    .flatten();
+            }
+            if let Some(follow) = aim.follow.take()
+                && let Err(error) = follow_up(follow, &options)
+            {
+                let draw = draw.get_or_insert_with(|| options.draw());
+                let words = notice::words("Not started", Some(&error));
+                problem = show_notice(draw, &aim, words, false, report.confirmed)
+                    .ok()
+                    .flatten();
+            }
+            if let Some(problem) = problem
+                && problem.hold()? == Ended::Open
+            {
+                open_screenshot(&root, &options, &report.id)?;
+            }
             delivered
         })
     });
@@ -1823,6 +1903,8 @@ struct Interaction<'a> {
     /// The pointer read with the key-time picture, and where its tip was.
     cursor: Option<&'a mdcap_capture::Cursor>,
     tip: Pt,
+    /// The delay the picture was taken after, in seconds.
+    delayed: Option<u32>,
 }
 
 fn interact(
@@ -1852,11 +1934,13 @@ fn interact(
         key_elements,
         cursor,
         tip,
+        delayed,
     }: Interaction<'_>,
 ) -> ResultBox<Pick> {
     let mut edit = annotate::Edit::new();
     let mut events = None;
-    let mut pressed = None;
+    let mut chrome = Chrome::after(delayed);
+    let still = motion_reduced();
     let mut hint_until = None;
     let mut live = live::LiveAim::default();
     let mut last_tab = None::<Instant>;
@@ -1872,8 +1956,9 @@ fn interact(
     // Which window shows where was worked out with the freeze. Whole windows, `W` and
     // snapping are in force from this first paint and owe nothing to the scan below.
     aim.aim_at_frozen_picture(key_elements.as_ref().map(ElementFreeze::index));
-    paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+    paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
     overlay.install_wheel()?;
+    aim.find_works();
     edit.captured_pointer(cursor, tip);
     // The scan only affects controls. It starts here, after the first paint, and ends when
     // `aim` closes it: on leaving this function, on entering live mode, or on `Close`.
@@ -1906,7 +1991,7 @@ fn interact(
                     }
                     let result = present(overlay, pictures);
                     request.log(repaint_log(result, clock.ms(key, clock.now())));
-                    paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+                    paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
                 }
                 Err(reason) => request.log(format!("preview skipped: {reason}")),
             }
@@ -1919,11 +2004,11 @@ fn interact(
             if !edit.locked() && aim.wants_last && aim.last.is_some() {
                 aim.pick_last();
                 aim.hint = None;
-                paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+                paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
             } else if aim.wants_last {
                 aim.wants_last = false;
                 aim.hint = Some("No previous region");
-                paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+                paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
             }
         }
         match completed.try_recv() {
@@ -1958,7 +2043,7 @@ fn interact(
                 });
                 hint_until = Some(elapsed.saturating_add(850));
             }
-            paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+            paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
         }
         if live_enabled && !edit.locked() {
             let durable = stored_id
@@ -1985,7 +2070,7 @@ fn interact(
                         }
                     }
                     aim.hint = None;
-                    paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+                    paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
                 }
                 Err(error) => {
                     request.log(format!("Live capture: {error}"));
@@ -1999,7 +2084,7 @@ fn interact(
                     }
                     aim.hint = Some("Live capture unavailable");
                     hint_until = Some(elapsed.saturating_add(850));
-                    paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+                    paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
                 }
                 Ok(false) => {}
             }
@@ -2015,7 +2100,13 @@ fn interact(
         if hint_until.is_some_and(|until| elapsed >= until) {
             hint_until = None;
             aim.hint = None;
-            paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+            paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
+        }
+        // The first frame was only what needs no fonts. The words and the mode bar follow it.
+        let since = clock.ms(visible, clock.now());
+        let (more, next_part) = chrome.advance(since, still);
+        if more {
+            paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
         }
         let (event, from_script) = if let Some((_, event)) = events.as_mut().and_then(|events| {
             if events.front().is_some_and(|(ms, _)| *ms <= elapsed) {
@@ -2042,6 +2133,7 @@ fn interact(
                 deadline,
                 hint_until.map(|until| until - elapsed),
                 interest.wait_ms(elapsed),
+                next_part,
             ]
             .into_iter()
             .flatten()
@@ -2065,7 +2157,7 @@ fn interact(
             match edit.wake() {
                 annotate::Woken::Nothing => continue,
                 annotate::Woken::Paint => {
-                    paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+                    paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
                     continue;
                 }
                 annotate::Woken::Close => {}
@@ -2098,36 +2190,47 @@ fn interact(
         } else {
             event
         };
+        if from_script
+            && let Event::Down(at, mods) = event
+            && at != aim.pointer
+        {
+            // A scripted press moves the pointer there first, and that is painted, as it
+            // would be for a hand.
+            aim.event(Event::Move(at, mods, false));
+            paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
+        }
         let armed = aim.armed();
-        let editing = if !quiet && live.accepts_key_preview() && pressed.is_none() {
-            edit.event(event, overlay, aim, &outputs)?
+        let on_card = matches!(event, Event::Down(at, _) if edit.on_card(aim, at));
+        let answer = if edit.drawing() || on_card {
+            Answer::Pass
         } else {
-            None
+            chrome.event(event, aim, &Host::Shot(&edit))
+        };
+        let action = match answer {
+            Answer::Taken => {
+                paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
+                continue;
+            }
+            Answer::Asked(asked) => ask(asked, overlay, aim, &mut edit, &mut chrome, &outputs)?,
+            Answer::Pass if types_size(event, aim, &edit) => {
+                aim.type_size();
+                None
+            }
+            Answer::Pass => {
+                let editing = if !quiet && live.accepts_key_preview() {
+                    edit.event(event, overlay, aim, &outputs)?
+                } else {
+                    None
+                };
+                match editing {
+                    Some(action) => action,
+                    None => aim.event(event),
+                }
+            }
         };
         if let Some(text) = edit.take_clip() {
             let _ = request.sender.send(Request::Text(text));
         }
-        let action = if let Some(action) = editing {
-            action
-        } else if from_script {
-            if let Event::Down(at, mods) = event
-                && at != aim.pointer
-            {
-                // A scripted press moves the pointer there first, and that is painted,
-                // as it would be for a hand.
-                aim.event(Event::Move(at, mods, false));
-                paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
-            }
-            aim.event(event)
-        } else {
-            toolbar_event(
-                aim,
-                event,
-                quiet || live.transparent(),
-                live.accepts_key_preview(),
-                &mut pressed,
-            )
-        };
         if matches!(event, Event::Key(_)) && aim.hint.is_some() {
             hint_until = Some(elapsed.saturating_add(850));
         }
@@ -2146,7 +2249,7 @@ fn interact(
             if action == Action::Pointer {
                 let note = edit.toggle_waiting_pointer(live.accepts_key_preview());
                 aim.say(note);
-                paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+                paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
                 continue;
             }
             if action == Action::Live {
@@ -2158,13 +2261,13 @@ fn interact(
                     aim.hint = Some("Live capture unavailable");
                 }
                 hint_until = Some(elapsed.saturating_add(850));
-                paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+                paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
                 continue;
             }
             if action.uses_selection() && live.freeze_for_output(&outputs) {
                 aim.hint = Some("Confirm again when the live frame is frozen");
                 hint_until = Some(elapsed.saturating_add(850));
-                paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+                paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
                 continue;
             }
             if action.uses_selection() && !live.transparent() && !picture_known(overlay) {
@@ -2176,7 +2279,7 @@ fn interact(
                     "Sharing is blocked: the display could not be repainted"
                 });
                 hint_until = Some(elapsed.saturating_add(1700));
-                paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+                paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
                 continue;
             }
             request.log(format!(
@@ -2220,7 +2323,7 @@ fn interact(
             if !live.transparent() && !picture_known(overlay) && !overlay.restore_unknown() {
                 aim.hint = Some("Sharing is blocked: the display could not be repainted");
                 hint_until = Some(elapsed.saturating_add(1700));
-                paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+                paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
                 continue;
             }
             let mut pick = picked(Action::Quiet, false, aim, &live, &outputs);
@@ -2235,7 +2338,7 @@ fn interact(
             }
             return Ok(pick);
         }
-        paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+        paint(overlay, aim, draw, quiet, &mut chrome, (&live, &edit))?;
     }
 }
 
@@ -2346,47 +2449,83 @@ fn picked(
     }
 }
 
-fn toolbar(aim: &Aim<'_>, quiet: bool, annotation: bool) -> Option<Bar> {
-    if quiet || aim.dragging() {
-        return None;
-    }
-    let rect = aim.selection.rect()?;
-    let display = aim.control_display(rect)?;
-    annotation
-        .then(|| annotate::Edit::panel(aim))
-        .flatten()
-        .map(|(bar, _, _)| bar)
-        .or_else(|| Bar::place(display.rect, rect, display.dpi))
+/// Whether a press goes to the size tag, whose size is typed then. The size is fixed once the
+/// selection has been marked.
+fn types_size(event: Event, aim: &Aim<'_>, edit: &annotate::Edit) -> bool {
+    matches!(event, Event::Down(at, _) if !edit.locked() && aim.on_size(at))
 }
 
-fn toolbar_event(
+/// Does what a control or a row of its menu says. `Some` ends the overlay, or is the loop's to
+/// carry out.
+fn ask(
+    asked: Asked,
+    overlay: &mut Overlay<'_>,
     aim: &mut Aim<'_>,
-    event: Event,
-    quiet: bool,
-    annotation: bool,
-    pressed: &mut Option<Button>,
-) -> Option<Action> {
-    let bar = toolbar(aim, quiet, annotation);
-    match event {
-        Event::Down(at, _) if bar.and_then(|bar| bar.hit(at)).is_some() => {
-            aim.pointer = at;
-            *pressed = bar.and_then(|bar| bar.hit(at));
-        }
-        Event::Move(at, _, _) if pressed.is_some() => aim.pointer = at,
-        Event::Up(at, _) if pressed.is_some() => {
-            aim.pointer = at;
-            let button = pressed.take();
-            if bar.and_then(|bar| bar.hit(at)) == button {
-                return button.map(|button| match button {
-                    Button::Copy => Action::Copy,
-                    Button::Save => Action::Save,
-                    Button::Close => Action::Cancel,
-                });
+    edit: &mut annotate::Edit,
+    chrome: &mut Chrome,
+    outputs: &[Rect],
+) -> ResultBox<Option<Action>> {
+    use crate::annotation::{Command, DockKey};
+    let command = match asked {
+        Asked::Control(Control::Mode(mode)) => {
+            match mode {
+                Aiming::Region | Aiming::Window => aim.outline_windows(mode == Aiming::Window),
+                Aiming::Video => {
+                    aim.follow = Some(Follow::Capture(Mode::Record));
+                    return Ok(Some(Action::Cancel));
+                }
+                mode => {
+                    if let Some(key) = chrome::mode_key(mode) {
+                        return Ok(aim.event(Event::Key(key)));
+                    }
+                }
             }
+            return Ok(None);
         }
-        _ => return aim.event(event),
-    }
-    None
+        Asked::Control(Control::Copy) => return Ok(Some(Action::Copy)),
+        Asked::Control(Control::Save) => return Ok(Some(Action::Save)),
+        Asked::Control(Control::Close) => return Ok(Some(Action::Cancel)),
+        Asked::Control(Control::Dock(DockKey::Do(Command::Drag))) => {
+            return Ok(Some(Action::Drag));
+        }
+        Asked::Control(Control::Dock(DockKey::Do(command))) => command,
+        Asked::Control(Control::Text(command)) => Command::Text(command),
+        // These only open something, which was done.
+        Asked::Control(
+            Control::Dock(_) | Control::More | Control::TextMore | Control::Record(_),
+        ) => return Ok(None),
+        Asked::Row(row) => match row {
+            Row::AnySize => {
+                aim.put_away();
+                return Ok(None);
+            }
+            Row::Preset(place) => {
+                aim.arm_preset(place);
+                return Ok(None);
+            }
+            Row::LastRegion => {
+                return Ok(aim.event(Event::Key(mdcap_capture::Key::LastRegion)));
+            }
+            Row::EditSizes => {
+                aim.follow = Some(Follow::Settings);
+                return Ok(Some(Action::Cancel));
+            }
+            Row::Delay(0) => {
+                chrome.delay = None;
+                return Ok(None);
+            }
+            Row::Delay(seconds) => {
+                aim.follow = Some(Follow::Capture(Mode::SelectAfterDelay(seconds)));
+                return Ok(Some(Action::Cancel));
+            }
+            Row::CopyFile => return Ok(Some(Action::CopyFile)),
+            Row::Edit => return Ok(Some(Action::Edit)),
+            Row::Discard => return Ok(Some(Action::Discard)),
+            Row::Command(command) => command,
+            Row::Record(_) => return Ok(None),
+        },
+    };
+    edit.command(command, overlay, aim, outputs)
 }
 
 fn paint(
@@ -2394,98 +2533,19 @@ fn paint(
     aim: &mut Aim<'_>,
     draw: &mut Draw,
     quiet: bool,
-    pressed: Option<Button>,
+    chrome: &mut Chrome,
     (live, edit): (&live::LiveAim, &annotate::Edit),
 ) -> ResultBox<()> {
-    let selected = aim.selection.rect();
-    let outline = (selected.is_none() && !aim.dragging() && !aim.armed() && !live.transparent())
-        .then(|| aim.outline())
-        .flatten();
-    let proposed = outline
-        .map(|target| target.rect)
-        .or_else(|| aim.armed_frame());
-    let rounded = if selected.is_some() {
-        aim.rounded
-    } else {
-        outline.and_then(|target| target.rounded)
+    let view = scene::View {
+        live: live.transparent(),
+        quiet,
+        annotation: live.accepts_key_preview(),
     };
-    let pieces = aim.repeat.as_ref().map(|region| region.pieces.as_slice());
-    if !live.transparent() {
-        if let Some(stroke) = aim.stroke() {
-            overlay.selection_outline(stroke, true)?;
-        } else if let Some(cut) = aim.cut() {
-            overlay.selection_outline(cut.points(), false)?;
-        } else {
-            overlay
-                .selection_pieces(pieces.unwrap_or(selected.or(proposed).as_slice()), rounded)?;
-        }
-    }
-    let annotation = live.accepts_key_preview();
-    let bar = toolbar(aim, quiet || live.transparent(), annotation);
-    let label_display = selected.or(proposed).and_then(|r| aim.control_display(r));
-    // Any other hint shows nothing: the overlay never says "Not built yet".
-    let hint = aim.hint.filter(|hint| {
-        matches!(
-            *hint,
-            "No previous region"
-                | "Live capture unavailable"
-                | "Confirm again when the live frame is frozen"
-                | "The display was repainted. Confirm again"
-                | "Sharing is blocked: the display could not be repainted"
-                | "Colour copy failed"
-                | "Colour copied"
-        )
+    let about = (view, None, aim.said());
+    let scene = scene::scene(draw, aim, &Host::Shot(edit), chrome, about, |at| {
+        visible_pixel(overlay, aim, at)
     });
-    let caption = aim.caption();
-    let hint = caption.as_deref().or(hint);
-    let mut sprites: Vec<_> = aim
-        .displays
-        .iter()
-        .flat_map(|d| {
-            let owns_controls = label_display == Some(*d);
-            draw.aim_pieces(
-                &Look {
-                    bounds: d.rect,
-                    dpi: d.dpi,
-                    pointer: aim.pointer,
-                    selected,
-                    proposed,
-                    rounded,
-                    bar: if owns_controls { bar } else { None },
-                    size_label: owns_controls && !live.transparent(),
-                    frame_only: live.transparent(),
-                    hint,
-                    pressed,
-                    size: &aim.size,
-                },
-                pieces,
-            )
-        })
-        .collect();
-    // The lowest tile, so the frame and the panel stay readable over it.
-    if annotation && let Some(pointer) = edit.pointer_sprite() {
-        sprites.insert(0, pointer);
-    }
-    if selected.is_none()
-        && !aim.dragging()
-        && !aim.armed()
-        && !live.transparent()
-        && let Some(display) = aim.displays.iter().find(|d| d.rect.contains(aim.pointer))
-    {
-        let samples =
-            mdcap_model::overlay::loupe_pixels(aim.pointer, |pt| visible_pixel(overlay, aim, pt));
-        sprites.extend(draw.loupe(display.rect, aim.pointer, display.dpi, &samples));
-    }
-    if annotation && bar.is_some() {
-        sprites.extend(edit.furniture(draw, aim));
-    }
-    let tiles: Vec<_> = sprites
-        .iter()
-        .map(|sprite| Tile {
-            rect: sprite.rect,
-            bgra: &sprite.bgra,
-        })
-        .collect();
+    brighten(overlay, &scene)?;
     // The annotation layer is a bitmap the overlay keeps; only its changed rows are written.
     let layer = edit.layer();
     let mut rows = |y: i32, x: i32, out: &mut [u8]| {
@@ -2498,18 +2558,33 @@ fn paint(
         dirty: layer.dirty,
         rows: &mut rows,
     });
-    overlay.controls_with_preview(&tiles, 255, preview)?;
+    overlay.controls_with_preview(&scene.tiles(), 255, preview)?;
+    mdcap_capture::set_pointer_shape(scene.cursor);
     // Only now is the outline on its way to the screen. A click refers to this.
+    let aiming = aim.selection.rect().is_none() && !aim.dragging() && !aim.armed();
     aim.presented(
         if live.transparent() {
             Shown::Live
-        } else if selected.is_none() && !aim.dragging() && !aim.armed() {
-            Shown::Outline(outline)
+        } else if aiming {
+            Shown::Outline(scene.outline)
         } else {
             Shown::Hidden
         },
         tick_now(),
     );
+    Ok(())
+}
+
+/// Cuts what stays bright out of the dimming.
+fn brighten(overlay: &Overlay<'_>, scene: &scene::Scene) -> ResultBox<()> {
+    match &scene.bright {
+        Some(scene::Bright::Line(line)) => overlay.selection_outline(line, true)?,
+        Some(scene::Bright::Outline(cut)) => overlay.selection_outline(cut.points(), false)?,
+        Some(scene::Bright::Pieces(pieces, rounded)) => {
+            overlay.selection_pieces(pieces, *rounded)?;
+        }
+        None => {}
+    }
     Ok(())
 }
 
@@ -2543,55 +2618,43 @@ fn present(overlay: &mut Overlay<'_>, pictures: hdr::Pictures) -> ResultBox<()> 
     Ok(())
 }
 
-struct LiveNotice {
-    window: Notice,
-    sprite: Sprite,
-}
-
-impl LiveNotice {
-    fn fade(self, clock: Clock, scripted: bool) -> ResultBox<()> {
-        let tile = Tile {
-            rect: self.sprite.rect,
-            bgra: &self.sprite.bgra,
-        };
-        let start = clock.now();
-        let (hold, fade) = if scripted { (25, 55) } else { (650, 220) };
-        loop {
-            let elapsed = clock.ms(start, clock.now());
-            if elapsed >= hold + fade {
-                break;
-            }
-            if elapsed >= hold {
-                self.window
-                    .opacity(&tile, (255 * (hold + fade - elapsed) / fade) as u8)?;
-            }
-            next_event(Some(if elapsed < hold { hold - elapsed } else { 16 }))?;
-        }
-        Ok(())
-    }
-}
-
+/// Shows a notice beside the pointer. A problem stays until it is pressed, unless this is a
+/// scripted run.
 fn show_notice(
     draw: &mut Draw,
     aim: &Aim<'_>,
-    message: &str,
+    words: (notice::Kind, Vec<mdcap_draw::marks::Bit>),
     scripted: bool,
     confirmed: Instant,
 ) -> ResultBox<Option<LiveNotice>> {
-    let Some(display) = aim.displays.iter().find(|d| d.rect.contains(aim.pointer)) else {
+    let Some(screen) = aim.screen_at(aim.pointer) else {
         return Ok(None);
     };
-    let Some(sprite) = draw.notice(display.rect, aim.pointer, display.dpi, message) else {
-        return Ok(None);
-    };
-    let window = Notice::new(&Tile {
-        rect: sprite.rect,
-        bgra: &sprite.bgra,
-    })?;
-    if scripted {
+    let live = LiveNotice::show(draw, &screen, aim.pointer, words, !scripted)?;
+    if scripted && live.is_some() {
         eprintln!("notice_ready_ms={}", confirmed.elapsed().as_millis());
     }
-    Ok(Some(LiveNotice { window, sprite }))
+    Ok(live)
+}
+
+/// Starts what the mode bar was pressed for once this capture is over: another capture is the
+/// resident's to start, as a key's is.
+fn follow_up(follow: Follow, options: &Options) -> Result<(), String> {
+    match follow {
+        Follow::Capture(mode) => {
+            crate::ui::capture_menu::request(options.recorder_instance.as_deref(), mode)
+        }
+        Follow::Settings => {
+            let mut args = mdcap::standby::Role::Settings.args();
+            if let Some(instance) = &options.recorder_instance {
+                args.extend(["--instance".into(), instance.clone()]);
+            }
+            let program = std::env::current_exe().map_err(|error| error.to_string())?;
+            mdcap::sys::child::start_role(&program, &args)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+    }
 }
 
 fn open_screenshot(root: &Path, options: &Options, id: &str) -> ResultBox<()> {
@@ -2608,98 +2671,35 @@ fn open_screenshot(root: &Path, options: &Options, id: &str) -> ResultBox<()> {
     Ok(())
 }
 
-fn quiet_thumbnail(
+/// Shows the quiet flow's card, and does what is pressed on it.
+fn quiet_card(
     draw: &mut Draw,
     aim: &Aim<'_>,
     root: &Path,
     thumbnail: ShotThumbnail,
+    said: &str,
     scripted: bool,
     clock: Clock,
-) -> ResultBox<bool> {
-    use mdcap_model::overlay::{ThumbnailAction, ThumbnailGesture};
-    let Some(display) = aim
-        .displays
-        .iter()
-        .find(|d| d.rect.contains(aim.pointer))
-        .or_else(|| aim.displays.first())
-    else {
-        return Ok(false);
+) -> ResultBox<CardEnd> {
+    let Some(screen) = aim.screen_at(aim.pointer).or_else(|| aim.screens().next()) else {
+        return Ok(CardEnd::Gone);
     };
-    let bounds = mdcap_capture::work_area(display.rect);
-    let Some(sprite) = draw.thumbnail(bounds, display.dpi, &thumbnail.image) else {
-        return Ok(false);
-    };
-    let tile = Tile {
-        rect: sprite.rect,
-        bgra: &sprite.bgra,
-    };
-    let window = if scripted {
-        Notice::new(&tile)?
-    } else {
-        Notice::interactive(&tile)?
-    };
-    if scripted {
-        eprintln!("thumbnail_ready=true");
+    let end = notice::card(draw, &screen, &thumbnail.image, said, scripted, clock)?;
+    if matches!(end, CardEnd::Drag) {
+        let root = root.to_owned();
+        let wake = Wake::current();
+        let worker = thread::spawn(move || {
+            let result = drag_out(&root, &thumbnail.prepared);
+            wake.post();
+            result
+        });
+        // The shell's drag loop runs on the worker for as long as the user holds the button; a
+        // release or Esc ends it there. This process, its foreground presence and the pin on
+        // the outgoing file stay until it has returned, exactly as for a drag from the overlay.
+        wait_for_drag(&worker, || next_event(Some(30)).map(|_| ()))?;
+        worker.join().map_err(|_| "File drag worker stopped")??;
     }
-    let start = clock.now();
-    let timeout: u32 = if scripted && std::env::var_os("MDCAP_STANDBY_SPACING_MS").is_none() {
-        80
-    } else {
-        3000
-    };
-    let mut gesture = ThumbnailGesture::default();
-    loop {
-        let remaining = timeout.saturating_sub(clock.ms(start, clock.now()));
-        if remaining == 0 {
-            break;
-        }
-        let event = next_event(Some(remaining.min(32)))?;
-        if event_closed(event) {
-            break;
-        }
-        if scripted {
-            continue;
-        }
-        let action = match event {
-            Event::Down(at, _) => {
-                gesture.down(sprite.rect, at);
-                if sprite.rect.contains(at) {
-                    window.capture_pointer(true);
-                }
-                None
-            }
-            Event::Move(at, _, held) => gesture.moved(at, held),
-            Event::Up(at, _) => {
-                window.capture_pointer(false);
-                gesture.up(sprite.rect, at)
-            }
-            _ => None,
-        };
-        if let Some(action) = action {
-            window.capture_pointer(false);
-            match action {
-                ThumbnailAction::Edit => return Ok(true),
-                ThumbnailAction::Drag => {
-                    let root = root.to_owned();
-                    let wake = Wake::current();
-                    drop(window);
-                    let worker = thread::spawn(move || {
-                        let result = drag_out(&root, &thumbnail.prepared);
-                        wake.post();
-                        result
-                    });
-                    // The shell's drag loop runs on the worker for as long as the user holds
-                    // the button; a release or Esc ends it there. This process, its
-                    // foreground presence and the pin on the outgoing file stay until it
-                    // has returned, exactly as for a drag from the overlay.
-                    wait_for_drag(&worker, || next_event(Some(30)).map(|_| ()))?;
-                    worker.join().map_err(|_| "File drag worker stopped")??;
-                    return Ok(false);
-                }
-            }
-        }
-    }
-    Ok(false)
+    Ok(end)
 }
 
 /// Stages the outgoing file and offers it to the shell's drag loop. The file stays pinned
@@ -4039,7 +4039,8 @@ mod tests {
             let edit = annotate::Edit::new();
             let mut draw = Draw::new(true);
             let mut show = |aim: &mut Aim<'_>, overlay: &mut Overlay<'_>| {
-                paint(overlay, aim, &mut draw, false, None, (&live, &edit)).unwrap();
+                let mut chrome = Chrome::default();
+                paint(overlay, aim, &mut draw, false, &mut chrome, (&live, &edit)).unwrap();
             };
             show(&mut aim, &mut overlay);
             // The window is outlined at the first paint, before any scan exists.
@@ -5422,44 +5423,6 @@ mod tests {
         let picked = quiet_pick(Some(Rect::new(-4, 1, 10, 2)));
         assert_eq!(picked.action, Action::Quiet);
         assert!(picked.rect.is_some());
-    }
-
-    #[test]
-    fn pressing_and_releasing_a_toolbar_button_requires_the_same_button() {
-        use mdcap_capture::{Display, Modifiers};
-        use mdcap_model::geom::Pt;
-        let bounds = Rect::new(0, 0, 800, 600);
-        let displays = [Display {
-            id: 0,
-            rect: bounds,
-            dpi: 96,
-        }];
-        let mut aim = Aim::new(bounds, Pt::new(100, 100), &[], &displays, &Mode::Select);
-        aim.selection.set_rect(Some(Rect::new(100, 100, 240, 150)));
-        let (bar, _, _) = annotate::Edit::panel(&aim).unwrap();
-        let bar = bar.rect();
-        let y = bar.y + bar.h / 2;
-        let save = Pt::new(bar.x + 57, y);
-        let copy = Pt::new(bar.x + 19, y);
-        let mut pressed = None;
-        let mods = Modifiers::default();
-        assert_eq!(
-            toolbar_event(&mut aim, Event::Down(save, mods), false, true, &mut pressed),
-            None
-        );
-        assert_eq!(pressed, Some(Button::Save));
-        assert_eq!(
-            toolbar_event(&mut aim, Event::Up(copy, mods), false, true, &mut pressed),
-            None
-        );
-        assert_eq!(pressed, None);
-        toolbar_event(&mut aim, Event::Down(save, mods), false, true, &mut pressed);
-        assert_eq!(
-            toolbar_event(&mut aim, Event::Up(save, mods), false, true, &mut pressed),
-            Some(Action::Save)
-        );
-        assert_eq!(pressed, None);
-        assert!(toolbar(&aim, true, true).is_none());
     }
 
     #[test]

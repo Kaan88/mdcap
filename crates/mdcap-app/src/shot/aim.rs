@@ -2,12 +2,17 @@
 
 mod arm;
 
-use std::{borrow::Cow, sync::mpsc::TryRecvError};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    sync::mpsc::TryRecvError,
+};
 
 use mdcap_capture::{
     Display, Event, HINT_FREEFORM, HINT_POINTER, Key, Modifiers, Wake, Window,
     elements::{ElementFreeze, ElementIndex, ElementScan, ScanEvent, ScanLimits, WindowGeometry},
 };
+use mdcap_draw::scene::Screen;
 use mdcap_model::{
     geom::{Pt, Rect},
     keytable::Mode,
@@ -111,6 +116,35 @@ pub(super) struct Aim<'a> {
     armed: Option<arm::Armed>,
     /// Something to say beside the pointer until the next press or key.
     note: Option<String>,
+    /// Each display's part outside the taskbar, in the displays' order: where panels go.
+    works: Vec<Rect>,
+    /// The mode bar's Window: only whole windows are outlined.
+    pub whole_windows: bool,
+    /// The size tag was pressed: every digit goes to a size, also one that has a preset.
+    pub sizing: bool,
+    /// What the mode bar was pressed for that needs another capture.
+    pub follow: Option<Follow>,
+    /// The edges the last drag snapped to.
+    snapped: (Option<i32>, Option<i32>),
+    /// Where the size tag was painted, in device pixels.
+    size_tag: Cell<Option<Rect>>,
+    /// The last window that was named, and its program's name.
+    program: RefCell<Option<((usize, u32), String)>>,
+}
+
+/// What comes after this overlay, for which it closes without a capture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Follow {
+    Capture(Mode),
+    /// The Settings page with the sizes.
+    Settings,
+}
+
+/// An edge of something on the screen that a dragged corner took over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Snapped {
+    X(i32),
+    Y(i32),
 }
 
 /// A press this soon after the outline became a different one was not aimed at it, and
@@ -200,6 +234,13 @@ impl<'a> Aim<'a> {
             presets: Vec::new(),
             armed: None,
             note: None,
+            works: displays.iter().map(|display| display.rect).collect(),
+            whole_windows: false,
+            sizing: false,
+            follow: None,
+            snapped: (None, None),
+            size_tag: Cell::new(None),
+            program: RefCell::new(None),
         };
         match mode {
             Mode::Display => aim.pick_display(),
@@ -212,6 +253,91 @@ impl<'a> Aim<'a> {
         aim
     }
 
+    /// Takes in where the taskbars are.
+    pub fn find_works(&mut self) {
+        let works = self
+            .displays
+            .iter()
+            .map(|d| mdcap_capture::work_area(d.rect));
+        self.works = works.collect();
+    }
+
+    /// A display as the painter needs it.
+    pub fn screen(&self, display: &Display) -> Screen {
+        let at = self.displays.iter().position(|d| d.rect == display.rect);
+        Screen {
+            rect: display.rect,
+            work: at.map_or(display.rect, |i| self.works[i]),
+            dpi: display.dpi,
+        }
+    }
+
+    pub fn screens(&self) -> impl Iterator<Item = Screen> {
+        self.displays.iter().map(|display| self.screen(display))
+    }
+
+    pub fn screen_at(&self, at: Pt) -> Option<Screen> {
+        self.screens().find(|screen| screen.rect.contains(at))
+    }
+
+    /// Outlines whole windows alone, or their parts again. Another tool is put away.
+    pub fn outline_windows(&mut self, whole: bool) {
+        self.put_away();
+        self.whole_windows = whole;
+        if self.frozen {
+            self.hover = self.target_at(self.pointer);
+        }
+    }
+
+    /// Whether the held button draws a new rectangle, rather than moving a handle.
+    pub fn drawing_region(&self) -> bool {
+        self.down.is_some() && !self.handle
+    }
+
+    /// The edges the held drag lies on now.
+    pub fn snapped(&self) -> impl Iterator<Item = Snapped> {
+        let (x, y) = self.snapped;
+        let held = self.down.is_some();
+        let edges = [x.map(Snapped::X), y.map(Snapped::Y)];
+        edges.into_iter().flatten().filter(move |_| held)
+    }
+
+    /// The program whose window a target is, as the library names it. None for a part of one:
+    /// nothing here knows what a control is called.
+    pub fn program(&self, target: &HoverTarget) -> Option<String> {
+        let id = target.window.filter(|_| !target.element)?;
+        let mut known = self.program.borrow_mut();
+        if known.as_ref().is_none_or(|(of, _)| *of != id) {
+            *known = Some((id, mdcap_capture::foreground_source(id.0).app));
+        }
+        let name = known.as_ref().map(|(_, name)| name.clone());
+        name.filter(|name| !name.is_empty())
+    }
+
+    /// The shape a selection keeps, as "16 : 9".
+    pub fn ratio(&self) -> Option<String> {
+        let (w, h) = self.selection.aspect()?;
+        Some(format!("{w} : {h}"))
+    }
+
+    /// Remembers where the size tag is; a press on it types a size.
+    pub fn show_size_at(&self, tag: Option<Rect>) {
+        self.size_tag.set(tag);
+    }
+
+    /// Starts typing the size of the selection.
+    pub fn type_size(&mut self) {
+        self.size.clear();
+        self.sizing = true;
+    }
+
+    pub fn on_size(&self, at: Pt) -> bool {
+        self.selection.rect().is_some()
+            && !self.dragging()
+            && self.size_tag.get().is_some_and(|tag| tag.contains(at))
+    }
+
+    #[cfg(test)]
     pub fn hover(&self) -> Option<&Window> {
         self.window_at(self.pointer).map(|(_, window)| window)
     }
@@ -261,6 +387,9 @@ impl<'a> Aim<'a> {
     /// The smallest verified control under the point, or else its window.
     fn target_at(&self, at: Pt) -> Option<HoverTarget> {
         let window = self.window_target_at(at)?;
+        if self.whole_windows {
+            return Some(window);
+        }
         let element = self
             .controls
             .as_ref()
@@ -637,6 +766,18 @@ impl<'a> Aim<'a> {
         if matches!(event, Event::Down(..) | Event::Right | Event::Key(_)) {
             self.note = None;
         }
+        if self.sizing
+            && self.size.is_empty()
+            && matches!(event, Event::Right | Event::Key(Key::Enter | Key::Escape))
+        {
+            self.sizing = false;
+            return None;
+        }
+        // A size is typed until it is set or anything else is done.
+        self.sizing &= matches!(
+            event,
+            Event::Move(..) | Event::Wake | Event::Key(Key::Size(_) | Key::Backspace)
+        );
         if let Some(handled) = self.armed_event(event) {
             return handled;
         }
@@ -756,7 +897,8 @@ impl<'a> Aim<'a> {
             // would start a redaction, which this version does not have.
             Event::Key(Key::Size('x')) if self.size.is_empty() => {}
             // A preset's digit may still begin a size: the next digit or "x" decides.
-            Event::Key(Key::Size(c)) if self.size.is_empty() && self.arm_digit(c) => {}
+            Event::Key(Key::Size(c))
+                if self.size.is_empty() && !self.sizing && self.arm_digit(c) => {}
             Event::Key(Key::Size(c)) if self.size.len() < 24 => {
                 self.size.push(c);
             }
@@ -849,14 +991,27 @@ impl<'a> Aim<'a> {
         }
         self.moved = true;
         self.full = false;
+        self.snapped = (None, None);
         if !mods.ctrl && !mods.space {
-            if !self.frozen {
-                at.x = snap_edge(at.x, &self.edges.0, 8);
-                at.y = snap_edge(at.y, &self.edges.1, 8);
-            } else if let Some(geometry) = &self.geometry {
-                // Without the frozen picture's geometry nothing snaps.
-                at = geometry.snap(at, 8, self.controls.as_ref());
-            }
+            let snap = |at: Pt| {
+                if !self.frozen {
+                    Pt::new(
+                        snap_edge(at.x, &self.edges.0, 8),
+                        snap_edge(at.y, &self.edges.1, 8),
+                    )
+                } else if let Some(geometry) = &self.geometry {
+                    geometry.snap(at, 8, self.controls.as_ref())
+                } else {
+                    // Without the frozen picture's geometry nothing snaps.
+                    at
+                }
+            };
+            let raw = at;
+            at = snap(raw);
+            // A pointer exactly on an edge is not moved, but a pixel beside it would be.
+            let near = snap(Pt::new(raw.x + 1, raw.y + 1));
+            let on = |at: i32, raw: i32, near: i32| (at != raw || near == raw).then_some(at);
+            self.snapped = (on(at.x, raw.x, near.x), on(at.y, raw.y, near.y));
         }
         if self.handle {
             self.selection.drag_handle(at);

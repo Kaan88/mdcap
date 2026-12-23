@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use mdcap_draw::{Draw, RecordingControls};
+use mdcap_draw::{Draw, running::Running, scene::Screen};
 use mdcap_model::geom::Rect;
 use mdcap_mux::fragment::{Codec, Cutting, FragmentWriter, VideoFormat, VideoSample};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -59,22 +59,25 @@ fn paint_status(draw: &mut Draw, second: usize, bytes: usize) {
     let elapsed = clock(second);
     let safe = clock(second.saturating_sub(1));
     let megabytes = bytes as f64 / 1048576.0;
-    let text = format!("{elapsed}  {megabytes:.1} MB  Drops 1  Safe up to {safe}  Sound off");
-    let short = format!("{elapsed} Sound off");
-    let view = RecordingControls {
-        sound_level: None,
-        text: &text,
-        short_text: &short,
-        minimal_text: &short,
-        confirm: false,
-        pause_label: Some("Pause"),
-        hover: None,
-        pressed: None,
+    let screen = Screen {
+        rect: Rect::new(0, 0, 1920, 1080),
+        work: Rect::new(0, 0, 1920, 1040),
+        dpi: 96,
     };
-    assert!(
-        draw.recording_controls(Rect::new(0, 0, 650, 44), 96, &view)
-            .is_some()
-    );
+    let view = Running {
+        time: elapsed,
+        facts: format!("1280 × 720 · {megabytes:.1} MB · Safe up to {safe}"),
+        pause: true,
+        ..Default::default()
+    };
+    let bar = view
+        .layout(900., |face, size, words| {
+            draw.measure(96, face, size, words)
+        })
+        .at(100., 100., false);
+    let rect = screen.device(bar.rect().inset(-1.));
+    let state = Default::default();
+    assert!(draw.running(&screen, &bar, &state, rect).is_some());
 }
 
 // This binary runs only this test, so the allocator samples exclude other test workloads.

@@ -181,7 +181,7 @@ impl TextMode {
         self.document == *document
     }
 
-    fn reader(&self) -> Option<&Reader> {
+    pub(crate) fn reader(&self) -> Option<&Reader> {
         match &self.state {
             State::Shown(reader) => Some(reader),
             State::Reading(_) => None,
@@ -349,7 +349,7 @@ impl TextMode {
         (left, right)
     }
 
-    fn redact_tip(&self, reader: &Reader) -> (usize, String) {
+    pub(crate) fn redact_tip(&self, reader: &Reader) -> (usize, String) {
         match reader.redactions(self.size) {
             None => (
                 0,
@@ -463,6 +463,28 @@ impl TextMode {
                 None => CardAsk::Nothing,
             },
         }
+    }
+}
+
+/// A language's name in the user's own language, "English" for `en-US`, or the tag where
+/// Windows has none.
+pub(crate) fn language_name(tag: &str) -> String {
+    use windows::{
+        Win32::Globalization::{GetLocaleInfoEx, LOCALE_SLOCALIZEDLANGUAGENAME},
+        core::HSTRING,
+    };
+    let mut name = [0u16; 128];
+    // SAFETY: The tag is a live, terminated string, and Windows writes at most the buffer.
+    let len = unsafe {
+        GetLocaleInfoEx(
+            &HSTRING::from(tag),
+            LOCALE_SLOCALIZEDLANGUAGENAME,
+            Some(&mut name),
+        )
+    };
+    match usize::try_from(len) {
+        Ok(len) if len > 1 => String::from_utf16_lossy(&name[..len - 1]),
+        _ => tag.into(),
     }
 }
 

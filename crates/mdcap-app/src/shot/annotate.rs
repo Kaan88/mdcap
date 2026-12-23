@@ -1,11 +1,8 @@
 use std::sync::Arc;
 
-use crate::annotation::{Command, Session, Tool};
+use crate::annotation::{Command, DockKey, Session, Tool};
 use mdcap_capture::{Event, Key, Overlay, Shown};
-use mdcap_draw::{
-    Bar, Draw, Sprite,
-    toolbar::{Row, Strip},
-};
+use mdcap_draw::dock::Spec;
 use mdcap_library::annotations::{Document, PreviewCache};
 use mdcap_model::{
     geom::{Pt, Rect},
@@ -13,19 +10,15 @@ use mdcap_model::{
     overlay::{RepeatRegion, Rounded},
 };
 use mdshared_text::image::Image;
-use mdshared_ui::gfx::Rect as BoxRect;
 
 use super::{Action, Aim, ResultBox};
 use crate::recognise::Overlaid;
 
 #[path = "recognise.rs"]
 mod recognise;
-pub(super) use recognise::Woken;
+pub(super) use recognise::{TextView, Woken};
 
 mod pointer;
-
-/// The panel's two rows, each with its device rectangle.
-type Rows = [(Rect, Strip<Command>); 2];
 
 pub(super) struct Edit {
     session: Session,
@@ -33,9 +26,6 @@ pub(super) struct Edit {
     cache: PreviewCache,
     dirty: std::cell::Cell<Option<Rect>>,
     note: Option<String>,
-    pending: Option<Command>,
-    /// A press on the panel's own surface that is not an item: it and its drag stay here.
-    idle_press: bool,
     last_text: Option<(Pt, std::time::Instant)>,
     /// The pointer that was read with the key-time picture.
     pointer: Option<pointer::Captured>,
@@ -177,8 +167,6 @@ impl Edit {
             cache: PreviewCache::default(),
             dirty: std::cell::Cell::default(),
             note: None,
-            pending: None,
-            idle_press: false,
             last_text: None,
             pointer: None,
             text: None,
@@ -258,110 +246,95 @@ impl Edit {
         })
     }
 
-    /// The delivery buttons, the options row and the tools row, in device pixels, and the
-    /// display's dpi.
-    pub fn panel(aim: &Aim<'_>) -> Option<(Bar, [Rect; 2], u32)> {
-        if aim.dragging() {
-            return None;
-        }
-        let selected = aim.selection.rect()?;
-        let display = aim.control_display(selected)?;
-        let (bar, options, tools) = Bar::with_rows(display.rect, selected, display.dpi)?;
-        Some((bar, [options, tools], display.dpi))
+    /// The dock's tools and options over the desktop. `open` is the cell whose flyout or menu is
+    /// open.
+    pub fn dock(&self, open: Option<DockKey>) -> Spec<DockKey> {
+        self.session.overlay_dock(open)
     }
 
-    /// The two rows laid out in their own logical px, each with its device rectangle.
-    fn strips(&self, aim: &Aim<'_>) -> Option<(Rows, u32)> {
-        let (_, [options, tools], dpi) = Self::panel(aim)?;
-        let scale = dpi as f32 / 96.;
-        let local = |r: Rect| BoxRect::new(0., 0., r.w as f32 / scale, r.h as f32 / scale);
-        let options_row = self.text_row().unwrap_or_else(|| Row {
-            left: self.session.option_groups(),
-            right: vec![self.session.selection_group(false)],
+    /// Why something could not be done, or what came of it, until the next step.
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
+    pub fn tool(&self) -> Tool {
+        self.session.tool
+    }
+
+    /// Whether a stroke is being drawn: until it ends the controls do not answer.
+    pub fn drawing(&self) -> bool {
+        self.session.active()
+    }
+
+    pub fn pointer_shown(&self) -> bool {
+        self.session.pointer_shown()
+    }
+
+    /// The handles of the selected mark, and the box round one whose shape does not show it, on
+    /// the desktop. `rect` is the selection.
+    pub fn object_marks(&self, rect: Rect) -> Option<(Vec<Pt>, Option<Rect>)> {
+        let at = |[x, y]: [f32; 2]| Pt::new(rect.x + x.round() as i32, rect.y + y.round() as i32);
+        let points: Vec<_> = self.session.handles().into_iter().map(at).collect();
+        let frame = self.session.outline().map(|(low, high)| {
+            let (a, b) = (at(low), at(high));
+            Rect::new(a.x, a.y, b.x - a.x, b.y - a.y)
         });
-        let tools_row = Row {
-            left: self.session.tool_groups(false),
-            right: vec![Session::file_group()],
+        (!points.is_empty() || frame.is_some()).then_some((points, frame))
+    }
+
+    /// Does what a control or a key of the annotation asks for. `Some` is the capture's own part
+    /// of it.
+    pub fn command(
+        &mut self,
+        command: Command,
+        overlay: &mut Overlay<'_>,
+        aim: &mut Aim<'_>,
+        coverage: &[Rect],
+    ) -> ResultBox<Option<Action>> {
+        let Some(rect) = aim.selection.rect() else {
+            return Ok(None);
         };
-        Some((
-            [
-                (options, Strip::layout(local(options), options_row)),
-                (tools, Strip::layout(local(tools), tools_row)),
-            ],
-            dpi,
-        ))
-    }
-
-    /// The whole panel, both rows and the gap between them, delivery buttons included.
-    fn panel_area(aim: &Aim<'_>) -> Option<Rect> {
-        let (bar, [options, tools], _) = Self::panel(aim)?;
-        Some(options.union(tools).union(bar.rect()))
-    }
-
-    /// The toolbar item at a device-pixel point.
-    fn panel_hit(&self, aim: &Aim<'_>, at: Pt) -> Option<Command> {
-        let (strips, dpi) = self.strips(aim)?;
-        let scale = dpi as f32 / 96.;
-        strips.iter().find_map(|(rect, strip)| {
-            rect.contains(at).then(|| {
-                strip.hit(
-                    (at.x - rect.x) as f32 / scale,
-                    (at.y - rect.y) as f32 / scale,
-                )
-            })?
-        })
-    }
-
-    pub fn furniture(&self, draw: &mut Draw, aim: &Aim<'_>) -> Vec<Sprite> {
-        let mut sprites = Vec::new();
-        if let Some((strips, dpi)) = self.strips(aim) {
-            let hover = self.panel_hit(aim, aim.pointer);
-            let bounds = aim
-                .control_display(strips[0].0)
-                .map_or(strips[0].0, |display| display.rect);
-            for (rect, strip) in &strips {
-                sprites.extend(draw.panel_row(bounds, *rect, dpi, |p, pal, _| {
-                    strip.draw(p, pal, hover, self.pending);
-                }));
-            }
-            // A reason something could not be done, else the tip of the item under the
-            // pointer, on a plate just above the panel (below it where the screen ends), at
-            // the item's left edge: no wider than its words.
-            let scale = dpi as f32 / 96.;
-            let tip = hover.and_then(|key| {
-                strips.iter().find_map(|(rect, strip)| {
-                    strip.item(key).map(|(item, at)| {
-                        (item.tip.clone(), rect.x + (at.x * scale).round() as i32)
-                    })
-                })
-            });
-            let panel = strips[0].0;
-            let note = self.note.clone().map(|note| (note, panel.x));
-            if let Some((text, x)) = note.or(tip).filter(|(text, _)| !text.is_empty()) {
-                let height = (mdcap_draw::TIP_H * scale).round() as i32;
-                let y = if panel.y - height - 4 >= bounds.y {
-                    panel.y - height - 4
-                } else {
-                    strips[1].0.bottom() + 4
-                };
-                sprites.extend(draw.tip(bounds, x, y, &text, dpi));
-            }
+        if self.text_command(command, overlay, aim, coverage)? {
+            return Ok(None);
         }
-        if let Some(rect) = aim.selection.rect()
-            && let Some((_, [x, y])) = self.session.handle()
+        if command == Command::File {
+            return Ok(Some(Action::CopyFile));
+        }
+        if command == Command::Pointer && !self.locked() {
+            return Ok(Some(Action::Pointer));
+        }
+        if !self.locked()
+            && matches!(
+                command,
+                Command::Undo
+                    | Command::Redo
+                    | Command::Delete
+                    | Command::Duplicate
+                    | Command::Forward
+                    | Command::Backward
+            )
         {
-            let at = Rect::new(rect.x + x as i32 - 4, rect.y + y as i32 - 4, 9, 9);
-            if let Some(handle) = rect.intersect(at) {
-                sprites.push(
-                    draw.annotation_sprite(handle, 96, |p, pal, rect| p.fill(rect, pal.accent)),
-                );
-            }
+            return Ok(None);
         }
-        sprites.extend(self.text_card_sprite(draw, aim));
-        sprites
+        // A display whose picture is not known cannot be frozen. The tool is not taken
+        // up, and the reason is shown at the dock.
+        if let Err(error) = self.capture(overlay, aim, coverage) {
+            self.note = Some(error.to_string());
+            return Ok(None);
+        }
+        if command == Command::Pointer {
+            self.note = None;
+            self.toggle_pointer(rect);
+        } else {
+            self.session.command(command);
+        }
+        aim.size.clear();
+        aim.hint = None;
+        self.render()?;
+        Ok(None)
     }
 
-    // Outer Some means this event belongs to the annotation toolbar or canvas.
+    /// Outer `Some` means this event belongs to the annotation. The controls had it before.
     pub fn event(
         &mut self,
         event: Event,
@@ -370,62 +343,15 @@ impl Edit {
         coverage: &[Rect],
     ) -> ResultBox<Option<Option<Action>>> {
         let Some(rect) = aim.selection.rect().filter(|_| !aim.dragging()) else {
-            // A press held while the selection went (Esc) or a drag began ends here, so its
-            // release never leaves a stale press behind.
-            if matches!(event, Event::Up(..)) {
-                self.pending = None;
-                self.idle_press = false;
-            }
             return Ok(None);
         };
         if self.blocks_output(event) {
             return Ok(Some(None));
         }
-        if matches!(event, Event::Down(..)) {
-            self.pending = None;
-            self.idle_press = false;
-        }
         if let Some(handled) = self.text_event(event, overlay, aim, coverage, rect)? {
             return Ok(Some(handled));
         }
-        let panel_hit = |at: Pt| self.panel_hit(aim, at);
         let command = match event {
-            Event::Down(at, _) if panel_hit(at).is_some() => {
-                self.pending = panel_hit(at);
-                if self.pending == Some(Command::Drag) {
-                    self.session.cancel();
-                    return Ok(Some(Some(Action::Drag)));
-                }
-                return Ok(Some(None));
-            }
-            Event::Move(at, ..) if self.pending.is_some() => {
-                aim.pointer = at;
-                return Ok(Some(None));
-            }
-            Event::Up(at, _) if self.pending.is_some() => {
-                let hit = panel_hit(at);
-                aim.pointer = at;
-                self.pending.take().filter(|&command| Some(command) == hit)
-            }
-            // The panel's padding, gaps, captions and greyed items answer nothing, but a press
-            // there must not reach the selection or the picture underneath. The delivery
-            // buttons keep their own handling.
-            Event::Down(at, _)
-                if Self::panel_area(aim).is_some_and(|area| area.contains(at))
-                    && Self::panel(aim).is_some_and(|(bar, _, _)| bar.hit(at).is_none()) =>
-            {
-                self.idle_press = true;
-                return Ok(Some(None));
-            }
-            Event::Move(at, ..) if self.idle_press => {
-                aim.pointer = at;
-                return Ok(Some(None));
-            }
-            Event::Up(at, _) if self.idle_press => {
-                aim.pointer = at;
-                self.idle_press = false;
-                return Ok(Some(None));
-            }
             Event::Key(Key::Unavailable(feature)) => match feature {
                 "Select annotation" => Some(Command::Tool(Tool::Select)),
                 "Window alone and arrow" => Some(Command::Tool(Tool::Arrow)),
@@ -457,44 +383,7 @@ impl Edit {
             _ => None,
         };
         if let Some(command) = command {
-            if self.text_command(command, overlay, aim, coverage)? {
-                return Ok(Some(None));
-            }
-            if command == Command::File {
-                return Ok(Some(Some(Action::CopyFile)));
-            }
-            if command == Command::Pointer && !self.locked() {
-                return Ok(Some(Some(Action::Pointer)));
-            }
-            if !self.locked()
-                && matches!(
-                    command,
-                    Command::Undo
-                        | Command::Redo
-                        | Command::Delete
-                        | Command::Duplicate
-                        | Command::Forward
-                        | Command::Backward
-                )
-            {
-                return Ok(Some(None));
-            }
-            // A display whose picture is not known cannot be frozen. The tool is not taken
-            // up, and the reason is shown above the panel.
-            if let Err(error) = self.capture(overlay, aim, coverage) {
-                self.note = Some(error.to_string());
-                return Ok(Some(None));
-            }
-            if command == Command::Pointer {
-                self.note = None;
-                self.toggle_pointer(rect);
-            } else {
-                self.session.command(command);
-            }
-            aim.size.clear();
-            aim.hint = None;
-            self.render()?;
-            return Ok(Some(None));
+            return self.command(command, overlay, aim, coverage).map(Some);
         }
         if !self.locked() {
             return Ok(None);
@@ -506,11 +395,6 @@ impl Edit {
             ]
         };
         match event {
-            Event::Down(at, _)
-                if Self::panel(aim).is_some_and(|(bar, _, _)| bar.hit(at).is_some()) =>
-            {
-                return Ok(None);
-            }
             Event::Down(at, _) if rect.contains(at) => {
                 self.note = None;
                 self.session.picture = Some([rect.w as f32, rect.h as f32]);

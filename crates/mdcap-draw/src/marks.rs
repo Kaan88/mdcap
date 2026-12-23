@@ -26,7 +26,7 @@ fn around(r: Rect, t: f32) -> [Rect; 4] {
     ]
 }
 
-fn border(p: &mut Painter, r: Rect, t: f32, c: Rgb, a: f32) {
+pub(crate) fn border(p: &mut Painter, r: Rect, t: f32, c: Rgb, a: f32) {
     for bar in around(r, t) {
         p.fill_a(bar, c, a);
     }
@@ -56,6 +56,22 @@ pub fn frame_dashed(p: &mut Painter, r: Rect, t: f32, c: Rgb) {
         (o.x, o.bottom()),
     ]);
     p.stroke_path_dashed(&path, t, 6., 5., c, 1.);
+}
+
+/// A thin dashed box, white over a dark line so that it shows on any ground: what a freeform
+/// capture is saved as, and what a selected annotation fills.
+pub fn dashed_box(p: &mut Painter, r: Rect, t: f32, on: f32, off: f32) {
+    let r = snapped(p, r);
+    let t = whole(p, t);
+    border(p, r, t, BLACK, 0.35);
+    let o = r.inset(-t / 2.);
+    let path = Path::polygon(&[
+        (o.x, o.y),
+        (o.right(), o.y),
+        (o.right(), o.bottom()),
+        (o.x, o.bottom()),
+    ]);
+    p.stroke_path_dashed(&path, t, on, off, WHITE, 0.9);
 }
 
 /// Everything a frame `t` thick round `r` touches, with its handles.
@@ -109,13 +125,17 @@ pub fn handles(r: Rect) -> Vec<Spot> {
 
 /// Draws the handles round `r`: white dots with a dark rim and the frame's colour inside.
 pub fn draw_handles(p: &mut Painter, r: Rect, c: Rgb) {
-    let (rim, white) = (whole(p, 1.), whole(p, 1.75));
-    for Spot { x, y, radius, .. } in handles(r) {
-        let r = disc(p, x, y, radius + 1.);
-        p.rbox(r, radius + 1., mix(BLACK, c, 0.25));
-        p.rbox(r.inset(rim), radius, WHITE);
-        p.rbox(r.inset(rim + white), radius, c);
+    for spot in handles(r) {
+        draw_handle(p, spot, c);
     }
+}
+
+pub fn draw_handle(p: &mut Painter, Spot { x, y, radius, .. }: Spot, c: Rgb) {
+    let (rim, white) = (whole(p, 1.), whole(p, 1.75));
+    let r = disc(p, x, y, radius + 1.);
+    p.rbox(r, radius + 1., mix(BLACK, c, 0.25));
+    p.rbox(r.inset(rim), radius, WHITE);
+    p.rbox(r.inset(rim + white), radius, c);
 }
 
 /// A handle of a selected annotation: a white disc with the accent in it.
@@ -169,6 +189,17 @@ pub fn draw_crosshair(p: &mut Painter, area: Rect, x: f32, y: f32) {
     p.restore(old);
 }
 
+/// A cross at the pointer alone, light on dark.
+pub fn draw_small_cross(p: &mut Painter, x: f32, y: f32) {
+    let t = whole(p, 1.);
+    let at = snapped(p, Rect::new(x, y, 0., 0.));
+    for (w, c, a) in [(3. * t, BLACK, 0.5), (t, WHITE, 1.)] {
+        let o = (w - t) / 2.;
+        p.fill_a(Rect::new(at.x - 9., at.y - o, 18. + t, w), c, a);
+        p.fill_a(Rect::new(at.x - o, at.y - 9., w, 18. + t), c, a);
+    }
+}
+
 // ---- Plates ------------------------------------------------------------------------------------
 
 /// A piece of what a plate says.
@@ -214,7 +245,9 @@ const BESIDE: f32 = 14.;
 const BIT_GAP: f32 = 7.;
 const TEXT: f32 = 12.;
 const MARGIN: f32 = 4.;
-const NOTICE_SHADE: [Shade; 1] = [Shade::new(0., 6., 18., 0.40)];
+/// The shadow of the countdown's disc.
+pub(crate) const DISC_SHADE: [Shade; 1] = [Shade::new(0., 8., 24., 0.45)];
+pub(crate) const NOTICE_SHADE: [Shade; 1] = [Shade::new(0., 6., 18., 0.40)];
 
 /// A plate laid out: a dark box with white words, over any desktop and in both themes.
 #[derive(Clone, Debug, PartialEq)]
@@ -386,6 +419,9 @@ const LOUPE_FOOT: f32 = 30.;
 const LOUPE_AWAY: f32 = 22.;
 const LOUPE_SHADE: [Shade; 2] = [Shade::new(0., 8., 22., 0.45), Shade::new(0., 1., 3., 0.35)];
 
+/// More than its shadow reaches past its plate on any side.
+pub(crate) const LOUPE_ROOM: f32 = 46.;
+
 /// The loupe laid out: the plate and the square of enlarged pixels on it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Loupe {
@@ -433,9 +469,24 @@ impl Loupe {
     /// Draws it: `pixel(column, row)` is the picture round the pointer, the middle one the pixel
     /// aimed at, whose colour and `position` stand under it.
     pub fn draw(&self, p: &mut Painter, pixel: impl Fn(usize, usize) -> Rgb, position: (i32, i32)) {
-        let (plate, r) = (self.plate, self.pixels);
-        p.soft_shadow(plate, 9., &LOUPE_SHADE, 1.);
-        plate_ground(p, plate, 9.);
+        self.draw_ground(p);
+        self.draw_pixels(p, pixel, position);
+    }
+
+    /// The plate and its shadow, which are the same wherever it goes.
+    pub fn draw_ground(&self, p: &mut Painter) {
+        p.soft_shadow(self.plate, 9., &LOUPE_SHADE, 1.);
+        plate_ground(p, self.plate, 9.);
+    }
+
+    /// Everything on the plate.
+    pub fn draw_pixels(
+        &self,
+        p: &mut Painter,
+        pixel: impl Fn(usize, usize) -> Rgb,
+        position: (i32, i32),
+    ) {
+        let r = self.pixels;
         let old = p.clip(r);
         for row in 0..LOUPE_N {
             for column in 0..LOUPE_N {

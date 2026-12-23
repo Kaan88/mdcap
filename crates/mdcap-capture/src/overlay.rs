@@ -253,6 +253,67 @@ pub struct Tile<'a> {
     pub rect: Rect,
     /// Four bytes per pixel, top-down, with premultiplied alpha.
     pub bgra: &'a [u8],
+    /// Names these pixels: a window that shows them already is left alone. 0 names nothing.
+    pub serial: u64,
+}
+
+/// How much of black the dimming plane has, of 255: 45 %.
+pub const SHADE_ALPHA: u8 = 115;
+
+/// The pointer's shape over the overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PointerShape {
+    /// The system's thin cross, until the overlay's own lines are there.
+    #[default]
+    Cross,
+    /// None: a crosshair is drawn in its place.
+    Hidden,
+    Arrow,
+    Move,
+    /// Along an edge or a corner that is dragged.
+    Vertical,
+    Horizontal,
+    /// From the upper left to the lower right, and the other way.
+    Falling,
+    Rising,
+    Text,
+}
+
+thread_local! {
+    static CURSOR: Cell<PointerShape> = const { Cell::new(PointerShape::Cross) };
+}
+
+/// Shows a cursor over the overlay's windows from now on. USER asks again at each move.
+pub fn set_pointer_shape(cursor: PointerShape) {
+    if CURSOR.replace(cursor) != cursor {
+        // SAFETY: Only sets this thread's cursor, which shows while the pointer is over its
+        // windows.
+        unsafe { show_cursor(cursor) };
+    }
+}
+
+unsafe fn show_cursor(cursor: PointerShape) {
+    let name = match cursor {
+        PointerShape::Cross => IDC_CROSS,
+        PointerShape::Arrow => IDC_ARROW,
+        PointerShape::Move => IDC_SIZEALL,
+        PointerShape::Vertical => IDC_SIZENS,
+        PointerShape::Horizontal => IDC_SIZEWE,
+        PointerShape::Falling => IDC_SIZENWSE,
+        PointerShape::Rising => IDC_SIZENESW,
+        PointerShape::Text => IDC_IBEAM,
+        PointerShape::Hidden => {
+            // SAFETY: No handle hides the cursor over this thread's windows.
+            unsafe { SetCursor(None) };
+            return;
+        }
+    };
+    // SAFETY: The system's own cursors are shared and never freed.
+    unsafe {
+        if let Ok(handle) = LoadCursorW(None, name) {
+            SetCursor(Some(handle));
+        }
+    }
 }
 
 struct Hwnd(HWND);
@@ -565,6 +626,7 @@ impl Witness {
                 &Tile {
                     rect: self.rect,
                     bgra: &self.pixels,
+                    serial: 0,
                 },
                 255,
             )
@@ -696,6 +758,8 @@ pub struct Overlay<'a> {
     /// The annotation layer's bitmap, kept between frames.
     preview: Option<Canvas>,
     controls: Vec<Hwnd>,
+    /// What each of them shows: the tile's serial, its place and the opacity.
+    showing: Vec<Option<(u64, Rect, u8)>>,
     early: EarlyKeys,
     keys: Option<Keys>,
     wheel_enabled: bool,
@@ -742,6 +806,7 @@ impl<'a> Overlay<'a> {
             };
             lap(0);
             CLOSE_REQUESTED.set(false);
+            CURSOR.set(PointerShape::Cross);
             let mut surfaces = Vec::new();
             for &rect in displays {
                 let pair = hidden
@@ -786,7 +851,7 @@ impl<'a> Overlay<'a> {
                     None => make(SHADE, rect, WS_EX_LAYERED | WS_EX_TRANSPARENT)?,
                 };
                 lap(3);
-                SetLayeredWindowAttributes(shade.0, COLORREF(0), 82, LWA_ALPHA)?;
+                SetLayeredWindowAttributes(shade.0, COLORREF(0), SHADE_ALPHA, LWA_ALPHA)?;
                 lap(4);
                 surfaces.push(Surface {
                     rect,
@@ -822,6 +887,7 @@ impl<'a> Overlay<'a> {
                 preview: None,
                 surfaces,
                 controls: Vec::new(),
+                showing: Vec::new(),
                 early,
                 keys: None,
                 wheel_enabled: false,
@@ -889,7 +955,14 @@ impl<'a> Overlay<'a> {
         };
         match bytes {
             // SAFETY: The bitmap is validated and borrowed synchronously.
-            Some(bgra) => unsafe { with_bitmap(&Tile { rect: r, bgra }, |dc| show(dc, r)) },
+            Some(bgra) => unsafe {
+                let tile = Tile {
+                    rect: r,
+                    bgra,
+                    serial: 0,
+                };
+                with_bitmap(&tile, |dc| show(dc, r))
+            },
             // The upload submits the update. Do not wait for a refresh in the hook owner's pump.
             None => show(self._capture.dc, self._capture.rect),
         }
@@ -1121,7 +1194,9 @@ impl<'a> Overlay<'a> {
                 self.controls
                     .push(make(TILE, rect, WS_EX_LAYERED | WS_EX_TRANSPARENT)?);
             }
+            self.showing.resize(self.controls.len(), None);
             if let Some(layer) = preview {
+                self.showing[0] = Some((0, layer.rect, alpha));
                 let fresh = self
                     .preview
                     .as_ref()
@@ -1146,11 +1221,21 @@ impl<'a> Overlay<'a> {
             } else {
                 self.preview = None;
             }
-            for (image, control) in images.iter().zip(&self.controls[layers..]) {
+            let windows = self.controls.iter().zip(&mut self.showing);
+            let mut windows = windows.skip(layers);
+            for (image, (control, showing)) in images.iter().zip(windows.by_ref()) {
+                let wanted = Some((image.serial, image.rect, alpha));
+                if image.serial != 0 && *showing == wanted {
+                    continue;
+                }
+                *showing = None;
                 present(control.0, image, alpha)?;
+                *showing = wanted;
             }
-            for unused in &self.controls[images.len() + layers..] {
-                let _ = ShowWindow(unused.0, SW_HIDE);
+            for (unused, showing) in windows {
+                if showing.take().is_some() {
+                    let _ = ShowWindow(unused.0, SW_HIDE);
+                }
             }
         }
         Ok(())
@@ -1261,6 +1346,7 @@ unsafe fn classes() -> Result<()> {
     unsafe {
         let module = GetModuleHandleW(None)?.into();
         let cross = LoadCursorW(None, IDC_CROSS)?;
+        let arrow = LoadCursorW(None, IDC_ARROW)?;
         for (name, cursor, brush) in [
             (IMAGE, cross, HBRUSH::default()),
             (
@@ -1268,7 +1354,7 @@ unsafe fn classes() -> Result<()> {
                 HCURSOR::default(),
                 HBRUSH(GetStockObject(BLACK_BRUSH).0),
             ),
-            (TILE, HCURSOR::default(), HBRUSH::default()),
+            (TILE, arrow, HBRUSH::default()),
         ] {
             let class = WNDCLASSW {
                 lpfnWndProc: Some(window_proc),
@@ -1325,9 +1411,25 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             LRESULT(0)
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => LRESULT(0),
+        // Only the windows over the whole display say what the pointer looks like; a thumbnail
+        // keeps the arrow of its class.
+        WM_SETCURSOR if l.0 as u32 & 0xffff == HTCLIENT && covers(hwnd) => {
+            // SAFETY: Sets a shared system cursor on the owning thread.
+            unsafe { show_cursor(CURSOR.get()) };
+            LRESULT(1)
+        }
         // SAFETY: USER supplied these arguments on the owning thread.
         _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
     }
+}
+
+/// Whether a window is of the class that covers a display.
+fn covers(hwnd: HWND) -> bool {
+    let mut name = [0u16; 64];
+    // SAFETY: The buffer's length goes with it.
+    let len = unsafe { GetClassNameW(hwnd, &mut name) };
+    // SAFETY: The class's name is a constant with an end.
+    len > 0 && name[..len as usize] == *unsafe { IMAGE.as_wide() }
 }
 
 unsafe fn shade_region(
