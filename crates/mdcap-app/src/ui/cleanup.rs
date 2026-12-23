@@ -2,7 +2,7 @@
 //! state in one line, what it would delete now, and the question asked before it is turned on.
 //!
 //! Turning it on is three steps, whatever the page looks like: [`prepare`] counts and words the
-//! question for the limits chosen, on a worker; the user answers [`Question::text`]; a yes is
+//! question for the limits chosen, on a worker; the user answers [`Question::asked`]; a yes is
 //! saved with [`decide`] and [`DECISION`], which write exactly [`Question::limits`]. Limits that
 //! delete more than the ones in force ([`deletes_more`]) are asked about the same way. The page
 //! owns the rows, and `mdcap_library::retention` the rule.
@@ -45,6 +45,20 @@ pub(super) struct Question {
     /// The limits it names: a yes is a yes to these and to no others.
     pub limits: Limits,
     pub text: String,
+}
+
+impl Question {
+    /// As the window asks it: the first line is the question, the rest what a yes means.
+    pub fn asked(&self) -> super::dialog::Question {
+        let (title, text) = self.text.split_once("\n\n").unwrap_or((&self.text, ""));
+        super::dialog::Question {
+            title: title.into(),
+            text: text.into(),
+            yes: "Use these limits",
+            no: "Cancel",
+            deletes: true,
+        }
+    }
 }
 
 /// Count what these limits would delete now. Reads the library, so not on the window's thread.
@@ -207,6 +221,14 @@ mod tests {
     #[test]
     fn the_question_names_every_limit_the_count_and_that_it_is_final() {
         let text = question(LIMITS, &Ok(SOME));
+        // The window asks all of it.
+        let made = Question {
+            limits: LIMITS,
+            text: text.clone(),
+        };
+        let asked = made.asked();
+        assert_eq!(format!("{}\n\n{}", asked.title, asked.text), text);
+        assert!(asked.title.ends_with('?'));
         for part in [
             "older than 90 days",
             "larger than 20 GB",

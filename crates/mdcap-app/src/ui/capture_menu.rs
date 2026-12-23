@@ -10,6 +10,7 @@ use mdcap::{
 use mdcap_model::keytable::{Mode, Row};
 use mdshared_ui::{
     gfx::Rect,
+    glyph,
     menu::{Item, Menu},
 };
 
@@ -19,30 +20,39 @@ pub(super) enum Ask {
     Region,
     Screen,
     LastRegion,
-    /// A region, after time to arrange the screen.
-    Delayed,
     Record,
+    /// A region, after this many seconds to arrange the screen.
+    Delayed(u32),
 }
 
-/// The delay of the menu's own row, in seconds. Any other is a key's.
+/// The delay of the menu's row where no key has one, in seconds.
 const DELAY: u32 = 3;
 
 impl Ask {
-    const ALL: [Self; 5] = [
-        Self::Region,
-        Self::Screen,
-        Self::LastRegion,
-        Self::Delayed,
-        Self::Record,
-    ];
+    /// The menu's rows. The delay is the one the user has on a key, so that the menu and the
+    /// key do the same.
+    fn all(keys: &[Row]) -> [Self; 5] {
+        let set = keys.iter().find_map(|row| match row.mode {
+            Mode::SelectAfterDelay(seconds) => Some(seconds),
+            _ => None,
+        });
+        [
+            Self::Region,
+            Self::Screen,
+            Self::LastRegion,
+            Self::Record,
+            Self::Delayed(set.unwrap_or(DELAY)),
+        ]
+    }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Region => "Region or window",
-            Self::Screen => "Whole screen",
-            Self::LastRegion => "Last region again",
-            Self::Delayed => "Region after 3 seconds",
-            Self::Record => "Record a region",
+            Self::Region => "Region or window".into(),
+            Self::Screen => "Whole screen".into(),
+            Self::LastRegion => "Last region again".into(),
+            Self::Record => "Record a region".into(),
+            Self::Delayed(1) => "Region after 1 second".into(),
+            Self::Delayed(seconds) => format!("Region after {seconds} seconds"),
         }
     }
 
@@ -52,7 +62,7 @@ impl Ask {
             Self::Region => Mode::Select,
             Self::Screen => Mode::Display,
             Self::LastRegion => Mode::LastRegion,
-            Self::Delayed => Mode::SelectAfterDelay(DELAY),
+            Self::Delayed(seconds) => Mode::SelectAfterDelay(seconds),
             Self::Record => Mode::Record,
         }
     }
@@ -61,6 +71,7 @@ impl Ask {
         match self {
             Self::Region => icons::CAMERA,
             Self::Record => icons::VIDEO,
+            Self::Delayed(_) => glyph::CLOCK,
             _ => "",
         }
     }
@@ -68,7 +79,7 @@ impl Ask {
 
 /// The menu's rows, each with the first key that takes that capture in the key table.
 fn items(keys: &[Row]) -> Vec<Item<Ask>> {
-    Ask::ALL
+    Ask::all(keys)
         .into_iter()
         .filter(|ask| ask.mode().available())
         .map(|ask| {
@@ -76,7 +87,10 @@ fn items(keys: &[Row]) -> Vec<Item<Ask>> {
             let key = keys.iter().find(|row| row.mode == mode);
             let hint = key.map_or_else(String::new, |row| row.key.display().join("+"));
             let item = Item::new(ask, ask.label()).hint(hint).icon(ask.icon());
-            if ask == Ask::Record { item.sep() } else { item }
+            match ask {
+                Ask::Record | Ask::Delayed(_) => item.sep(),
+                _ => item,
+            }
         })
         .collect()
 }
@@ -115,7 +129,7 @@ mod tests {
     #[test]
     fn every_row_asks_for_a_capture_the_resident_of_this_build_accepts() {
         let rows = items(KeyTable::defaults().rows());
-        assert_eq!(rows.len(), Ask::ALL.len());
+        assert_eq!(rows.len(), 5);
         for row in rows {
             let request = Request::Capture(row.id.mode());
             assert_eq!(Request::decode(&request.encode()), Some(request));
@@ -132,7 +146,24 @@ mod tests {
         }
         assert!(items(&[]).iter().all(|row| row.hint.is_empty()));
         assert_eq!(items(table.rows())[0].hint, "PrtSc");
-        assert!(Ask::Delayed.label().contains(&DELAY.to_string()));
+    }
+
+    #[test]
+    fn the_delay_is_the_one_a_key_has() {
+        let last = |keys: &[Row]| items(keys).pop().unwrap();
+        let row = last(&[]);
+        assert_eq!(
+            (row.id, row.label.as_ref()),
+            (Ask::Delayed(3), "Region after 3 seconds")
+        );
+        let mut keys = KeyTable::defaults().rows().to_vec();
+        keys[0].mode = Mode::SelectAfterDelay(10);
+        let row = last(&keys);
+        assert_eq!(
+            (row.id, row.label.as_ref()),
+            (Ask::Delayed(10), "Region after 10 seconds")
+        );
+        assert_eq!(row.hint, keys[0].key.display().join("+"));
     }
 
     #[test]

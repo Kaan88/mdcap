@@ -899,11 +899,12 @@ impl PageState {
 
     /// The question is counted: show it, unless the page was closed or the limits changed.
     fn put_question(&mut self, question: super::cleanup::Question) {
-        if let Some((asked, text)) = self.take_question(question)
+        let words = question.asked();
+        if let Some((asked, _)) = self.take_question(question)
             && let Some(proxy) = self.proxy.clone()
         {
             std::thread::spawn(move || {
-                let yes = super::reuse::ask_yes_no(&text);
+                let yes = super::dialog::ask(|msg| proxy.send(msg), words);
                 proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::Answered(
                     yes.then_some(asked),
                 ))));
@@ -980,7 +981,7 @@ impl PageState {
         }
         self.refresh_form();
         std::thread::spawn(move || {
-            let said = if super::reuse::ask_yes_no(&clock_question()) {
+            let said = if super::dialog::ask(|msg| proxy.send(msg), clock_question()) {
                 match retention::confirm_clock(&root) {
                     Ok(said) => format!("Cleanup: {said}"),
                     Err(error) => format!("The clock was not confirmed: {error}"),
@@ -1716,7 +1717,7 @@ fn run_cleaner(root: &Path, instance: Option<&str>) -> String {
         .unwrap_or_else(|error| format!("Cleanup could not be started: {error}"))
 }
 
-fn clock_question() -> String {
+fn clock_question() -> super::dialog::Question {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -1731,12 +1732,19 @@ fn clock_question() -> String {
             )
         },
     );
-    format!(
+    let text = format!(
         "This computer's date and time are:\n\n    {shown}\n\nCleanup stopped because the \
          clock looked wrong. If this is the right date and time, choose Yes: cleanup then \
          waits ten minutes and goes on. Captures dated later are kept until their own time \
          has passed.\n\nIf it is wrong, choose No and correct the clock in Windows first."
-    )
+    );
+    super::dialog::Question {
+        title: "Is this computer's clock right?".into(),
+        text,
+        yes: "Yes",
+        no: "No",
+        deletes: false,
+    }
 }
 
 /// The one thread that reads the settings file for the page.

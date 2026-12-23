@@ -16,30 +16,39 @@ pub(super) fn capture_line(capture: &mdcap_model::journal::Capture) -> String {
 }
 
 /// The question a repair asks before it keeps captures deleted.
-pub(super) fn keep_deleted_question(deleted: &[mdcap_model::journal::Capture]) -> String {
+pub(super) fn keep_deleted_question(deleted: &[mdcap_model::journal::Capture]) -> dialog::Question {
     const SHOWN: usize = 8;
     let mut text = String::from(
         "The damaged part of the library's journal includes the deletion of these captures, \
          which the library still lists:\n\n",
     );
     for capture in deleted.iter().take(SHOWN) {
-        text.push_str("  ");
+        text.push_str("    ");
         text.push_str(&capture_line(capture));
         text.push('\n');
     }
     if deleted.len() > SHOWN {
-        text.push_str(&format!("  and {} more\n", deleted.len() - SHOWN));
+        text.push_str(&format!("    and {} more\n", deleted.len() - SHOWN));
     }
     text.push_str(
         "\nRepairing completes their deletion: they leave the library. Without the repair \
-         nothing changes and they stay listed.\n\nRepair the library and delete them?",
+         nothing changes and they stay listed.",
     );
-    text
+    dialog::Question {
+        title: "Repair the library and delete these captures?".into(),
+        text,
+        yes: "Repair and delete",
+        no: "Cancel",
+        deletes: true,
+    }
 }
 
 /// Ask the user whether the repair may keep these captures deleted. Declined without asking
 /// when the window runs in the background (tests, scripted runs): nobody is there to agree.
-pub(super) fn ask_keep_deleted(deleted: &[mdcap_model::journal::Capture]) -> bool {
+fn ask_keep_deleted(
+    send: impl FnOnce(Msg) -> bool,
+    deleted: &[mdcap_model::journal::Capture],
+) -> bool {
     let background = std::env::var(mdshared_ui::host::BACKGROUND_ENV).is_ok_and(|value| {
         matches!(
             value.trim().to_ascii_lowercase().as_str(),
@@ -49,7 +58,7 @@ pub(super) fn ask_keep_deleted(deleted: &[mdcap_model::journal::Capture]) -> boo
     if background {
         return false;
     }
-    reuse::ask_yes_no(&keep_deleted_question(deleted))
+    dialog::ask(send, keep_deleted_question(deleted))
 }
 
 /// The Repair library action. One click repairs when nothing the user can see would change.
@@ -88,7 +97,9 @@ impl Shell {
         self.history.error = Some("Repairing the library\u{2026}".into());
         let proxy = cx.proxy();
         track_worker(std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(|| repair_with_consent(&root, ask_keep_deleted))
+            let ask = |deleted: &[_]| ask_keep_deleted(|msg| proxy.send(msg), deleted);
+            let ask = std::panic::AssertUnwindSafe(ask);
+            let result = std::panic::catch_unwind(|| repair_with_consent(&root, ask.0))
                 .unwrap_or_else(|_| Err(io::Error::other("the repair failed unexpectedly")))
                 .map_err(|error| error.to_string());
             proxy.send(Msg::Repaired(result));

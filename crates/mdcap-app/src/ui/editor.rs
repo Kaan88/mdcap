@@ -735,11 +735,7 @@ impl Shell {
             Edit::Text(_) => return,
             Edit::Undo | Edit::Redo if viewer.text.is_some() => {
                 viewer.edit.command(command);
-                if !self.text_follows()
-                    && let State::Screenshot(viewer) = &mut self.state
-                {
-                    viewer.leave_text();
-                }
+                self.text_follows(cx);
                 self.persist_annotations(cx);
                 cx.accessibility_changed();
                 return;

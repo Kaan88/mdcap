@@ -2562,7 +2562,7 @@ fn a_repair_that_would_delete_a_listed_capture_asks_first_and_one_that_would_not
     );
     // The question lists what it is about and says what No means.
     let many: Vec<_> = (1..=11).map(|n| capture(n, "")).collect();
-    let question = keep_deleted_question(&many);
+    let question = keep_deleted_question(&many).text;
     assert!(question.contains("and 3 more"));
     assert!(question.contains(&CaptureId::new(1, 0).to_text()));
     assert!(question.contains("Without the repair nothing changes"));

@@ -16,6 +16,8 @@ mod commands;
 #[path = "ui/deliver.rs"]
 #[allow(unsafe_code)]
 mod deliver;
+#[path = "ui/dialog.rs"]
+mod dialog;
 #[path = "ui/editor.rs"]
 mod editor;
 #[path = "ui/export.rs"]
@@ -172,6 +174,8 @@ pub fn exit(status: i32) -> ! {
 }
 
 enum Msg {
+    /// A worker needs an answer from the user before it goes on.
+    Ask(dialog::Asked),
     /// The inbox has accepted requests to serve.
     Open,
     /// A report from one of the Settings page's workers.
@@ -260,6 +264,8 @@ struct Shell {
     /// Why the last capture asked for here could not be started.
     capture_error: Option<String>,
     notices: Notices,
+    /// What the user is asked over the window.
+    dialogs: dialog::Dialogs,
     library: library_view::Library,
     /// What the pointer is on in the strip.
     strip_hot: Option<captures::Hit>,
@@ -363,6 +369,7 @@ impl Shell {
             capture_menu: None,
             capture_error: None,
             notices: Notices::default(),
+            dialogs: dialog::Dialogs::default(),
             strip_hot: None,
             library: library_view::Library::new(),
             strip: captures::Strip::default(),
@@ -592,6 +599,9 @@ impl Shell {
     fn route(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         if let Event::PointerMove { x, y } = &event {
             self.pointer = (*x, *y);
+        }
+        if self.dialog_event(cx, &event) {
+            return;
         }
         match &event {
             Event::Theme { dark } => return self.apply_appearance(cx, *dark),
@@ -919,6 +929,7 @@ impl Shell {
                 cx.accessibility_changed();
                 return;
             }
+            Msg::Ask(asked) => return self.asked(cx, asked),
             Msg::Library(note) => return self.library_note(cx, note),
             Msg::Open => {
                 let requests = self.inbox.take();
@@ -1347,6 +1358,10 @@ impl App for Shell {
     ) -> mdshared_ui::a11y::accesskit::NodeId {
         use mdshared_ui::a11y;
         let root = tree.root();
+        if let Some((card, focus)) = self.dialog_nodes(cx, tree) {
+            tree.add(root, a11y::window(cx.title(), cx.scale(), vec![card]));
+            return focus;
+        }
         let mut children = self.shell_nodes(cx, tree);
         let mut focus = if self.search_focused {
             title::node(Part::Search)
@@ -1435,6 +1450,7 @@ impl App for Shell {
         if let Some(menu) = &mut self.capture_menu {
             menu.draw_in(p, &look.pal, window);
         }
+        self.draw_dialog(cx, p);
     }
 }
 

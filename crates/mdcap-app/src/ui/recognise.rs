@@ -68,7 +68,7 @@ impl Reading {
             .objects
             .iter()
             .filter(|object| self.made.contains(object))
-            .filter_map(|object| covers(object))
+            .filter_map(covers)
             .map(|b| Area {
                 left: b.left - x,
                 top: b.top - y,
@@ -439,23 +439,34 @@ impl Shell {
             viewer.discard_on_close = false;
             text.refresh(&viewer.edit.document);
             self.persist_annotations(cx);
+            self.say(cx, "Redaction removed");
         }
     }
 
     /// The document went a step back or forth. The mode goes on while only its own redactions
-    /// came or went. Whether it does.
-    pub(super) fn text_follows(&mut self) -> bool {
+    /// came or went.
+    pub(super) fn text_follows(&mut self, cx: &mut Cx<'_, Msg>) {
         let State::Screenshot(viewer) = &mut self.state else {
-            return false;
+            return;
         };
         let document = &viewer.edit.document;
-        match &mut viewer.text {
-            Some(text) if text.follows(document) => {
-                text.refresh(document);
-                viewer.edit.reading = true;
-                true
-            }
-            _ => false,
+        let Some(text) = viewer.text.as_mut().filter(|text| text.follows(document)) else {
+            return viewer.leave_text();
+        };
+        let covered = |text: &Reading| text.panel.found.redacted.iter().filter(|c| **c).count();
+        let before = covered(text);
+        text.refresh(document);
+        let now = covered(text);
+        // What was said of the redactions before is not so any more.
+        if now != before {
+            self.say(
+                cx,
+                match (before.abs_diff(now), now < before) {
+                    (1, true) => "Redaction removed",
+                    (_, true) => "Redactions removed",
+                    _ => "Redacted again",
+                },
+            );
         }
     }
 
@@ -610,7 +621,7 @@ impl Shell {
                     // Past an edge the list comes along.
                     let (top, end) = (review.view.y, review.view.bottom());
                     let past = (*y - end).max(0.) - (top - *y).max(0.);
-                    text.panel.scroll_by(-past);
+                    text.panel.scroll_by(-3. * past);
                     let y = y.clamp(top, (end - 1.).max(top));
                     let word = review.word_at(&text.panel.found, *x, y);
                     if let (Some(word), Some(reader)) = (word, text.mode.reader_mut()) {

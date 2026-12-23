@@ -59,6 +59,8 @@ pub(super) const PREVIEW_CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 impl Shell {
     pub(super) fn request_close(&mut self, cx: &mut Cx<'_, Msg>) {
+        // Closing is a no to whatever is being asked.
+        self.dialogs.close();
         // Edits that could not be saved never keep the window open for good, and are never
         // dropped without the user having been told: the first close says what closing
         // will do, the second one does it.

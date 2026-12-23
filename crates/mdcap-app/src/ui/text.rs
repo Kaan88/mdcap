@@ -790,11 +790,11 @@ impl Flow<'_> {
         }
         let wide = self.w;
         self.w = wide.min(420.);
-        for i in 0..found.pieces.len() {
+        for (i, redacted) in found.redacted.iter().enumerate() {
             let r = self.take(PIECE_H);
             let row = Rect::new(r.x - S2, r.y, r.w + 2. * S2, r.h);
             self.blocks.push(Block::Piece(i, row));
-            if found.redacted[i] {
+            if *redacted {
                 let w = button_w(false, UNDO, Kind::Subtle, self.measure);
                 let y = r.cy() - button::HEIGHT / 2.;
                 self.button(Spot::Undo(i), row.right() - S1 - w, y, Some(w), UNDO.into());
@@ -1526,12 +1526,12 @@ fn draw_block(
             p.text(Face::Ui, T_BODY, x, r.y + 14., &code.title(), pal.text, w);
             let mut cy = r.y + 31.;
             for row in &words.rows {
-                whole(p, Face::Mono, T_MICRO, x, cy, row, pal.muted, w);
+                whole(p, (Face::Mono, T_MICRO), (x, cy), row, pal.muted, w);
                 cy += CODE_LINE;
             }
             // The end of the host is what says where the link leads, so it is never cut.
             for row in &words.host {
-                whole(p, Face::Ui, T_META, x, cy, row, pal.text, w);
+                whole(p, (Face::Ui, T_META), (x, cy), row, pal.text, w);
                 cy += CODE_LINE;
             }
             for warning in &words.warnings {
@@ -1594,7 +1594,14 @@ fn mono(p: &mut Painter, x: f32, cy: f32, text: &str, ink: Rgb, w: f32) {
 
 /// A row of a link or a host: smaller letters where a font is wider, never an ellipsis, because
 /// what is cut could be what says where it leads.
-fn whole(p: &mut Painter, face: Face, size: f32, x: f32, cy: f32, row: &str, ink: Rgb, w: f32) {
+fn whole(
+    p: &mut Painter,
+    (face, size): (Face, f32),
+    (x, cy): (f32, f32),
+    row: &str,
+    ink: Rgb,
+    w: f32,
+) {
     let mut face = face;
     let mut wide = p.measure(face, size, row);
     if wide <= 0. && !row.trim().is_empty() {
