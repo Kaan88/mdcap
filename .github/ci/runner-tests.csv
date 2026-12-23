@@ -3,6 +3,7 @@
 "crates/mdcap-app/tests/recorder_video.rs","mdcap-app","--test recorder_video","held_journal_fails_reservation_with_a_deadline","1","","0","",""
 "crates/mdcap-app/tests/recorder_video.rs","mdcap-app","--test recorder_video","stop_while_starting_discards_the_reservation","1","","0","",""
 "crates/mdcap-capture/src/desktop.rs","mdcap-capture","--lib","desktop::region_owner_tests::live_surfaces_of_real_windows_follow_the_centre_rule","1","","0","",""
+"crates/mdcap-capture/src/desktop.rs","mdcap-capture","--lib","desktop::tests::a_snapshot_is_of_the_place_it_was_given","1","","0","",""
 "crates/mdcap-capture/tests/screenshot.rs","mdcap-capture","--test screenshot","gdi_copy_of_the_desktop_shows_witness_windows_in_place","1","","0","",""
 "crates/mdcap-app/tests/recorder_video/window.rs","mdcap-app","--test recorder_video","window::live_window_closed_before_retarget_reports_closed","1","","0","",""
 "crates/mdcap-media/src/encoder.rs","mdcap-media","--lib","encoder::hardware_tests::a_missing_encoder_is_a_visible_error","1","","0","",""
