@@ -68,6 +68,8 @@ pub(super) struct Library {
     /// Captures are being taken out, and the window was asked to close meanwhile.
     pub taking: bool,
     pub close_after: bool,
+    /// What was asked for meanwhile; the last one counts.
+    pub take_next: Option<(grid::Command, Vec<CaptureId>)>,
 }
 
 impl Library {
@@ -86,6 +88,7 @@ impl Library {
             toasts: removal::Toasts::new(),
             taking: false,
             close_after: false,
+            take_next: None,
         }
     }
 }

@@ -46,6 +46,10 @@ impl Shell {
         if command == Command::Delete {
             return self.delete_captures(cx, ids);
         }
+        if self.library.taking {
+            self.library.take_next = Some((command, ids));
+            return;
+        }
         let Some(entries) = self.leaving_entries(cx, &ids) else {
             return;
         };
@@ -197,6 +201,8 @@ impl Shell {
         }
         if std::mem::take(&mut self.library.close_after) {
             self.request_close(cx);
+        } else if let Some((command, ids)) = self.library.take_next.take() {
+            self.take_out(cx, command, ids);
         }
     }
 }

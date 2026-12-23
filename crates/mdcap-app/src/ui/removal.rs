@@ -98,8 +98,9 @@ pub(super) struct Toasts {
     stack: Stack<Toast>,
     placed: Vec<(u64, RichToast)>,
     hover: Option<(u64, ToastHit)>,
-    /// The one that offers Undo.
+    /// The one that offers Undo, and the last one that says what was done.
     undo: Option<u64>,
+    said: Option<u64>,
 }
 
 impl Toasts {
@@ -109,6 +110,7 @@ impl Toasts {
             placed: Vec::new(),
             hover: None,
             undo: None,
+            said: None,
         }
     }
 
@@ -165,13 +167,14 @@ fn count(n: usize) -> String {
 impl Shell {
     // ---- Toasts ------------------------------------------------------------------------------
 
-    /// Says in a toast what was done.
+    /// Says in a toast what was done, in place of what was said before it.
     pub(super) fn say(&mut self, cx: &mut Cx<'_, Msg>, text: impl Into<String>) {
         let until = Instant::now() + TOAST_TIME;
-        self.library
-            .toasts
-            .stack
-            .push(Toast::new(text), Some(until));
+        let toasts = &mut self.library.toasts;
+        if let Some(before) = toasts.said.take() {
+            toasts.stack.remove(before);
+        }
+        toasts.said = Some(toasts.stack.push(Toast::new(text), Some(until)));
         self.time_toasts(cx);
     }
 

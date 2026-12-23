@@ -377,7 +377,7 @@ impl Page {
                 Part::Star => icon_btn(p, pal, r, I_STAR, look),
                 Part::Delete => icon_btn(p, pal, r, glyph::DELETE, look),
                 Part::More => {
-                    let open = self.open == Some(Menu::Capture);
+                    let open = self.open.is_some() && self.opener == Some(Part::More);
                     icon_btn(p, pal, r, glyph::MORE, Look { open, ..look });
                 }
                 Part::Drag => {

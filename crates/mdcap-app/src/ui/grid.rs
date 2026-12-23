@@ -348,6 +348,8 @@ pub(super) struct Page {
     /// The keyboard was used last, so its place shows.
     ring: bool,
     open: Option<Menu>,
+    /// The button the open menu hangs from; a menu at the pointer has none.
+    opener: Option<Part>,
 
     shown: HashMap<CaptureId, Shown>,
     /// A tile in view waits for its thumbnail.
@@ -400,6 +402,7 @@ impl Page {
             focus: None,
             ring: false,
             open: None,
+            opener: None,
             shown: HashMap::new(),
             waiting: false,
         }
@@ -764,6 +767,9 @@ impl Page {
     /// Which of the page's menus is open now, so that its button stays lit.
     pub fn set_open(&mut self, menu: Option<Menu>) {
         self.open = menu;
+        if menu.is_none() {
+            self.opener = None;
+        }
     }
 
     // ---- Layout ------------------------------------------------------------------------------

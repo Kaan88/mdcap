@@ -225,6 +225,7 @@ impl Page {
         };
         self.focus = None;
         self.choice.context(&self.listed, at);
+        self.opener = None;
         Reply::with(Some(Action::Menu(Menu::Capture, Anchor::Point(x, y))))
     }
 
@@ -287,6 +288,7 @@ impl Page {
             Some(Action::Menu(menu, Anchor::Under(r, right)))
         };
         let one = |page: &Page, at: usize| page.listed.get(at).copied().map(|id| vec![id]);
+        self.opener = Some(part);
         match part {
             Part::Kind(kind) => {
                 self.set_filter(Filter {
@@ -547,6 +549,7 @@ impl Page {
             return Reply::default();
         };
         self.choice.context(&self.listed, at);
+        self.opener = None;
         self.reveal(at);
         let r = self.tile_rect(at).unwrap_or(self.body);
         // The tile may still be scrolling into view: the menu keeps to the page.
