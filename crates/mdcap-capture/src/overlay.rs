@@ -557,6 +557,36 @@ impl EscapeKey {
     }
 }
 
+/// The keys of a scrolling capture: Enter ends it, Esc cancels it, and `A` turns the
+/// automatic mode on and off. Every other key still reaches the program that is scrolled.
+pub struct ScrollKeys(Keys);
+
+impl ScrollKeys {
+    /// Takes the keys for the calling thread until this value is dropped. They arrive as they
+    /// do on the overlay.
+    pub fn register() -> Self {
+        // SAFETY: The caller owns the hotkey queue, and Keys removes the registrations.
+        Self(unsafe {
+            register_where(|key| {
+                matches!(key, Key::Enter | Key::Escape | Key::Unavailable(HINT_ARROW))
+            })
+        })
+    }
+
+    /// Which keys another program holds.
+    pub fn warnings(&self) -> &[String] {
+        &self.0.warnings
+    }
+}
+
+/// What a hidden overlay took back from the system, for [`Overlay::resume`].
+#[derive(Clone, Copy, Debug)]
+pub struct Suspended {
+    early: bool,
+    keys: bool,
+    wheel: bool,
+}
+
 struct Keys {
     ids: Vec<i32>,
     warnings: Vec<String>,
@@ -1113,6 +1143,38 @@ impl<'a> Overlay<'a> {
     }
 }
 
+impl Overlay<'_> {
+    /// Hides the overlay and gives its keys back, so that the desktop under it can be used.
+    pub fn suspend(&mut self) -> Suspended {
+        let suspended = Suspended {
+            early: self.early.0.is_some(),
+            keys: self.keys.is_some(),
+            wheel: self.wheel.is_some(),
+        };
+        self.hide();
+        suspended
+    }
+
+    /// Shows the frozen pictures and their dimming again, without activating anything, and
+    /// takes the keys back. The next paint brings the controls.
+    pub fn resume(&mut self, suspended: Suspended) -> Result<()> {
+        // SAFETY: These windows belong to this thread, and showing them activates nothing.
+        // Hotkeys belong to the thread that registers them, which is this one again.
+        unsafe {
+            for surface in &self.surfaces {
+                let _ = ShowWindow(surface.image.0, SW_SHOWNOACTIVATE);
+                let _ = ShowWindow(surface.shade.0, SW_SHOWNOACTIVATE);
+            }
+            self.early = EarlyKeys::register(suspended.early);
+            self.keys = suspended.keys.then(|| register(false));
+        }
+        if suspended.wheel {
+            self.install_wheel()?;
+        }
+        Ok(())
+    }
+}
+
 /// The tick count Windows stamped on the pointer message [`next_event`] returned last. It
 /// says when the input happened, which can be well before the message was read.
 pub fn input_tick() -> u32 {
@@ -1475,6 +1537,8 @@ pub const HINT_RATE: &str = "Rectangle annotation";
 pub const HINT_COUNTDOWN: &str = "Text annotation";
 pub const HINT_CODEC: &str = "Select annotation";
 pub const HINT_HDR: &str = "Highlighter";
+/// `A`, which picks the arrow on the overlay and the automatic mode of a scrolling capture.
+pub const HINT_ARROW: &str = "Window alone and arrow";
 /// `O`, which the screenshot overlay reads and the recording picker leaves alone.
 pub const HINT_FREEFORM: &str = "Freeform";
 
@@ -1530,7 +1594,7 @@ const BINDINGS: &[(u16, u32, Key)] = &[
     (VK_O.0, 0, Key::Unavailable(HINT_FREEFORM)),
     (VK_S.0, 0, Key::Unavailable(HINT_SOUND)),
     (VK_P.0, 0, Key::Unavailable(HINT_POINTER)),
-    (VK_A.0, 0, Key::Unavailable("Window alone and arrow")),
+    (VK_A.0, 0, Key::Unavailable(HINT_ARROW)),
     (VK_C.0, 0, Key::Colour),
     (VK_R.0, 0, Key::Unavailable(HINT_RATE)),
     (VK_E.0, 0, Key::Unavailable("Ellipse")),
@@ -1661,6 +1725,18 @@ mod tests {
             4
         );
         assert!(!is_early(Key::Copy));
+    }
+
+    #[test]
+    fn a_scrolling_capture_takes_three_plain_keys() {
+        for (vk, key) in [
+            (VK_RETURN.0, Key::Enter),
+            (VK_ESCAPE.0, Key::Escape),
+            (VK_A.0, Key::Unavailable(HINT_ARROW)),
+        ] {
+            let bound: Vec<_> = BINDINGS.iter().filter(|(.., k)| *k == key).collect();
+            assert_eq!(bound, [&(vk, 0, key)]);
+        }
     }
 
     #[test]

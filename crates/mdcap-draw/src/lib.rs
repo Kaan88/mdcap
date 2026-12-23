@@ -5,6 +5,7 @@
 
 pub mod icons;
 mod pill;
+pub mod scroll;
 pub mod toolbar;
 
 use mdcap_model::{

@@ -8,6 +8,7 @@ mod live;
 mod pick;
 pub(crate) mod recorder_client;
 mod script;
+mod scroll;
 mod warm_start;
 
 use mdcap_capture::{
@@ -734,6 +735,8 @@ enum Request {
     Colour(String),
     /// Recognised text the user copied. It goes to the clipboard and nowhere else.
     Text(String),
+    /// A scrolling capture's file for its rows, or its finished page.
+    Scroll(scroll::Ask),
     GpuReady,
     Pick(Pick, Instant),
 }
@@ -818,6 +821,15 @@ fn lost_pick() -> Pick {
         picture: live::PickedPicture::Key,
         objects: Default::default(),
         snapshot: None,
+    }
+}
+
+/// What ends the overlay after a scrolling capture: the page is the capture's picture already,
+/// and only the action is left to be done.
+fn page_pick(action: Action) -> Pick {
+    Pick {
+        action,
+        ..lost_pick()
     }
 }
 
@@ -2098,6 +2110,47 @@ fn interact(
         } else {
             event
         };
+        if scroll::asked(event) && !quiet && pressed.is_none() && !aim.dragging() {
+            let note = if edit.locked() {
+                Some("Undo the marks or end the text mode first".into())
+            } else if !live.accepts_key_preview() {
+                Some("Freeze the desktop with Tab first".into())
+            } else {
+                let host = scroll::Host {
+                    request,
+                    deliveries,
+                    open_editor,
+                    keys: !scripted,
+                };
+                let mut input = |ms: Option<u32>| -> ResultBox<Event> {
+                    let Some(events) = events.as_mut() else {
+                        return Ok(next_event(ms)?);
+                    };
+                    let next = events.front().map(|(due, _)| *due);
+                    let next = next.ok_or("Script ended without completing the capture")?;
+                    let left = next.saturating_sub(clock.ms(epoch, clock.now()));
+                    if left > 0 {
+                        let event = next_event(Some(ms.map_or(left, |ms| ms.min(left))))?;
+                        return Ok(match event {
+                            Event::Close => event,
+                            _ => Event::Wake,
+                        });
+                    }
+                    Ok(events.pop_front().map_or(Event::Wake, |(_, event)| event))
+                };
+                match scroll::run(overlay, aim, draw, &host, &mut input)? {
+                    scroll::Left::Back(note) => note,
+                    scroll::Left::Page(action) => return Ok(page_pick(action)),
+                    scroll::Left::DisplaysChanged => {
+                        return Ok(page_pick(Action::DisplaysChanged));
+                    }
+                }
+            };
+            aim.say(note);
+            paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+            last_pump = clock.now();
+            continue;
+        }
         let armed = aim.armed();
         let editing = if !quiet && live.accepts_key_preview() && pressed.is_none() {
             edit.event(event, overlay, aim, &outputs)?
@@ -3417,6 +3470,8 @@ fn write_shot(
     let [reserve, encode, files, journal] = stored.commit_us;
     logs.push(format!("durability durable_ms={durable_ms} commit_us reserve={reserve} encode={encode} files={files} journal={journal}"));
     let mut next = worker.requests.try_recv().ok();
+    // The joined page, once a scrolling capture has made it this capture's picture.
+    let mut page = None;
     let (pick, confirmed) = 'input: loop {
         while let Some(request) = next {
             match request {
@@ -3426,6 +3481,20 @@ fn write_shot(
                     interest = target;
                 }
                 Request::GpuReady => {}
+                Request::Scroll(scroll::Ask::Rows(width, reply)) => {
+                    let rows = mdcap_library::scroll::Rows::create(stored, width);
+                    let _ = reply.send(rows.map_err(|error| error.to_string()));
+                    wake.post();
+                }
+                Request::Scroll(scroll::Ask::Commit(finished, reply)) => {
+                    let result = scroll::commit(root, stored, &frozen.region_displays, *finished)
+                        .map(|(committed, ready)| {
+                            page = Some(committed);
+                            ready
+                        });
+                    let _ = reply.send(result);
+                    wake.post();
+                }
                 Request::Colour(colour) => {
                     if !options.no_clipboard {
                         match publish_clipboard(&Formats::text(&colour)) {
@@ -3550,6 +3619,23 @@ fn write_shot(
     let mut hdr_original = None;
     let mut final_rect = pick.rect;
     let mut selection_committed = false;
+    if let Some(page) = page.filter(|_| outcome != Outcome::Discarded) {
+        let done = scroll::deliver(
+            root,
+            stored,
+            &page,
+            pick.action,
+            copy.filter(|_| !options.headless),
+            !options.no_clipboard,
+            &fields,
+            &send_clipboard,
+        )?;
+        (outcome, notice, failure, export) = (done.outcome, done.notice, done.failure, done.export);
+        logs.extend(done.log);
+        picture_source = "scrolling".into();
+        final_rect = Some(page.selection);
+        selection_committed = true;
+    }
     if let Some(mut rect) = pick.rect {
         outcome = Outcome::Saved;
         if pick.action != Action::Keep {

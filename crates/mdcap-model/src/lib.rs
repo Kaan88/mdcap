@@ -29,6 +29,7 @@ pub mod presets;
 pub mod recording;
 pub mod retention;
 pub mod revision;
+pub mod scroll;
 pub mod search;
 pub mod select;
 pub mod settings;

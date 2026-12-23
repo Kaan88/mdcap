@@ -15,6 +15,7 @@ mod jxr;
 mod live;
 mod overlay;
 mod rebuild;
+mod scroll;
 mod warm;
 
 pub use clipboard::{ClipboardError, clipboard_files, publish_clipboard};
@@ -46,5 +47,9 @@ pub use overlay::{
     Shown, Tile, Wake, Witness, activation_count, close_requested, drag_file, input_tick,
     next_event, tick_now, wait_for_composition, work_area,
 };
+pub use overlay::{HINT_ARROW, ScrollKeys, Suspended};
 pub use rebuild::{Counts, Distortion, Rebuilt, TileHashes, rebuild, tile_hashes};
+#[cfg(feature = "test-hooks")]
+pub use scroll::ScrollingWindow;
+pub use scroll::{RegionCopy, WheelError, WheelTarget};
 pub use warm::{KeyFrame, KeyFrameError, Unproven, Warm, fp16_fixture};
