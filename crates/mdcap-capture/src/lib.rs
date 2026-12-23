@@ -41,9 +41,10 @@ pub use mdcap_recorder_ipc::{
     recorder_exists, recorder_names, recorder_signal_name, start_recorder_process,
 };
 pub use overlay::{
-    EarlyKeys, Event, HINT_COUNTDOWN, HINT_POINTER, HINT_RATE, HINT_SOUND, HiddenSurfaces, Key,
-    Modifiers, Notice, Overlay, PreviewLayer, Raster, Shown, Tile, Wake, Witness, activation_count,
-    close_requested, drag_file, input_tick, next_event, tick_now, work_area,
+    EarlyKeys, EscapeKey, Event, HINT_COUNTDOWN, HINT_POINTER, HINT_RATE, HINT_SOUND,
+    HiddenSurfaces, Key, Modifiers, Notice, Overlay, PreviewLayer, Raster, Shown, Tile, Wake,
+    Witness, activation_count, close_requested, drag_file, input_tick, next_event, tick_now,
+    wait_for_composition, work_area,
 };
 pub use rebuild::{Counts, Distortion, Rebuilt, TileHashes, rebuild, tile_hashes};
 pub use warm::{KeyFrame, KeyFrameError, Unproven, Warm, fp16_fixture};

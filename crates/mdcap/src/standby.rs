@@ -25,6 +25,10 @@
 //!   start, during a back-off wait, or after giving up), one is started at once for it.
 //! - Never more than one pending capture. A press while one is pending, or while the current child
 //!   is between the `shot` line and `done`, is ignored with a line in the log.
+//! - The exception is a delayed capture whose countdown is still running in the child: no picture
+//!   exists yet, so the press is not wasted. The same capture asked for again cancels the
+//!   countdown ([`Action::Cancel`]); any other capture is sent to the same child, which takes it
+//!   at once in place of the delayed one.
 //! - Deadlines: a starting child has [`READY_TIMEOUT_MS`] to say `ready`; a busy child has
 //!   [`VISIBLE_TIMEOUT_MS`] from the `shot` line to say `visible` (missing it also raises the tray
 //!   warning); between `visible` and `done` there is none, because the user may aim for minutes.
@@ -197,6 +201,8 @@ pub enum Action {
     Start(ChildId),
     /// Write this capture's `shot` line to the child.
     Send(ChildId, Shot),
+    /// Write the `cancel` line to the child, which is counting down to a delayed capture.
+    Cancel(ChildId),
     /// End the child at once and forget it; no event will follow for it.
     Kill(ChildId),
     /// Write the `quit` line to the child.
@@ -373,8 +379,9 @@ impl Standby {
             Phase::Busy {
                 sent_at,
                 visible: false,
+                ref shot,
                 ..
-            } => Some(sent_at.saturating_add(VISIBLE_TIMEOUT_MS)),
+            } => Some(visible_by(shot, sent_at)),
             Phase::Waiting { until, .. } => Some(until),
             _ => None,
         };
@@ -625,10 +632,11 @@ impl Standby {
             }
             Phase::Busy {
                 child,
+                ref shot,
                 sent_at,
                 visible: false,
                 ..
-            } if now >= sent_at.saturating_add(VISIBLE_TIMEOUT_MS) => {
+            } if now >= visible_by(shot, sent_at) => {
                 out.push(Action::Kill(child));
                 if !self.warned {
                     self.warned = true;
@@ -677,6 +685,41 @@ impl Standby {
             } => {
                 ignored(out, "a capture is already waiting for the child");
                 p
+            }
+            Phase::Busy {
+                child,
+                shot: counting,
+                sent_at,
+                visible: false,
+                failed: false,
+            } if now < counting_until(&counting, sent_at) => {
+                if counting.mode == shot.mode && counting.after == shot.after {
+                    out.push(Action::Cancel(child));
+                    out.push(Action::Log(format!(
+                        "hotkey: the same delayed capture again; its countdown is cancelled ({})",
+                        counting.mode.to_text()
+                    )));
+                    // Cancelled or, had it just ended, on its way to the screen: either way this
+                    // is from now on a capture in progress with the ordinary deadline.
+                    Phase::Busy {
+                        child,
+                        shot: Shot {
+                            mode: Mode::Select,
+                            ..counting
+                        },
+                        sent_at: now,
+                        visible: false,
+                        failed: false,
+                    }
+                } else {
+                    self.send(
+                        child,
+                        shot,
+                        now,
+                        "in place of the delayed capture that was counting down",
+                        out,
+                    )
+                }
             }
             p @ Phase::Busy { .. } => {
                 ignored(out, "a capture is in progress");
@@ -804,6 +847,22 @@ impl Standby {
             }
         }
     }
+}
+
+/// Until when a capture sent at `sent_at` counts down before it takes its picture: `sent_at`
+/// itself for one without a delay.
+fn counting_until(shot: &Shot, sent_at: u64) -> u64 {
+    match shot.mode {
+        Mode::SelectAfterDelay(seconds) => {
+            sent_at.saturating_add(u64::from(seconds).saturating_mul(1000))
+        }
+        _ => sent_at,
+    }
+}
+
+/// When a capture sent at `sent_at` must have said `visible`.
+fn visible_by(shot: &Shot, sent_at: u64) -> u64 {
+    counting_until(shot, sent_at).saturating_add(VISIBLE_TIMEOUT_MS)
 }
 
 /// The wait in milliseconds before the replacement after `failures` failures in a row.

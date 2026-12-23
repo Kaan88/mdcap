@@ -658,3 +658,92 @@ fn random_runs_against_a_simulated_edge_keep_every_rule() {
         }
     }
 }
+
+fn delayed(seconds: u32, qpc: u64) -> Shot {
+    Shot {
+        mode: Mode::SelectAfterDelay(seconds),
+        after: After::Annotate,
+        qpc,
+    }
+}
+
+/// A machine whose child was sent a five second delay at 1000 and is counting down.
+fn counting_machine() -> Standby {
+    let mut m = ready_machine();
+    m.step(Event::Hotkey(delayed(5, 1)), 1_000);
+    assert_eq!(m.word(), "busy");
+    m
+}
+
+#[test]
+fn a_countdown_moves_the_visible_deadline_by_its_length() {
+    let mut m = counting_machine();
+    assert_eq!(m.deadline(), Some(1_000 + 5_000 + VISIBLE_TIMEOUT_MS));
+    assert!(kills(&m.step(Event::Tick, 10_999)).is_empty());
+    visible(&mut m, 6_060);
+    assert_eq!(m.deadline(), None);
+
+    let mut m = counting_machine();
+    let child = cur(&m);
+    assert_eq!(kills(&m.step(Event::Tick, 11_000)), vec![child]);
+    assert!(m.warned());
+}
+
+#[test]
+fn the_same_delayed_capture_again_cancels_its_countdown_once() {
+    let mut m = counting_machine();
+    let child = cur(&m);
+    let out = m.step(Event::Hotkey(delayed(5, 2)), 3_000);
+    assert_eq!(out[0], Action::Cancel(child));
+    assert!(sends(&out).is_empty() && kills(&out).is_empty());
+    // A third press while the child is ending asks for nothing more.
+    let out = m.step(Event::Hotkey(delayed(5, 3)), 3_010);
+    assert!(!out.contains(&Action::Cancel(child)) && sends(&out).is_empty());
+    // A child that does not react is not waited for as long as the countdown.
+    assert_eq!(m.deadline(), Some(3_000 + VISIBLE_TIMEOUT_MS));
+    let out = done(&mut m, Outcome::Cancelled, 3_020);
+    assert_eq!(starts(&out), vec![child + 1]);
+    assert_eq!(m.failures(), 0);
+    ready(&mut m, 3_050);
+    assert_eq!(
+        sends(&m.step(Event::Hotkey(delayed(5, 4)), 4_000)),
+        vec![delayed(5, 4)]
+    );
+}
+
+#[test]
+fn another_capture_during_a_countdown_goes_to_the_same_child_at_once() {
+    for other in [
+        shot(9),
+        delayed(3, 9),
+        Shot {
+            after: After::Quiet,
+            ..delayed(5, 9)
+        },
+    ] {
+        let mut m = counting_machine();
+        let child = cur(&m);
+        let out = m.step(Event::Hotkey(other.clone()), 2_000);
+        assert_eq!(out[0], Action::Send(child, other.clone()));
+        assert!(starts(&out).is_empty() && kills(&out).is_empty());
+        let wait = match other.mode {
+            Mode::SelectAfterDelay(seconds) => u64::from(seconds) * 1_000,
+            _ => 0,
+        };
+        assert_eq!(m.deadline(), Some(2_000 + wait + VISIBLE_TIMEOUT_MS));
+    }
+}
+
+#[test]
+fn a_press_after_the_countdown_ended_is_a_press_during_a_capture() {
+    let mut m = counting_machine();
+    for (at, seen) in [(6_000, false), (6_100, true)] {
+        if seen {
+            visible(&mut m, at);
+        }
+        for press in [delayed(5, 2), shot(2)] {
+            let out = m.step(Event::Hotkey(press), at);
+            assert!(matches!(out.as_slice(), [Action::Log(text)] if text.contains("ignored")));
+        }
+    }
+}

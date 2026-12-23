@@ -539,6 +539,24 @@ impl EarlyKeys {
     }
 }
 
+/// Esc alone, held while a delayed capture counts down. Everything else still reaches the
+/// program the user is preparing for the picture.
+pub struct EscapeKey(Keys);
+
+impl EscapeKey {
+    /// Takes Esc for the calling thread until this value is dropped. It arrives as
+    /// [`Key::Escape`], as on the overlay.
+    pub fn register() -> Self {
+        // SAFETY: The caller owns the hotkey queue, and Keys removes the registration.
+        Self(unsafe { register_where(|key| key == Key::Escape) })
+    }
+
+    /// Why Esc could not be taken, when another program holds it.
+    pub fn warning(&self) -> Option<&str> {
+        self.0.warnings.first().map(String::as_str)
+    }
+}
+
 struct Keys {
     ids: Vec<i32>,
     warnings: Vec<String>,
@@ -1084,6 +1102,14 @@ pub fn tick_now() -> u32 {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount() }
 }
 
+/// Waits until the compositor has shown what was last asked of it, such as a window going away.
+pub fn wait_for_composition() {
+    // SAFETY: The call has no arguments. Without composition there is nothing to wait for.
+    unsafe {
+        let _ = DwmFlush();
+    }
+}
+
 /// Waits for a native message or the supplied deadline in milliseconds. `None` waits indefinitely.
 pub fn next_event(timeout: Option<u32>) -> Result<Event> {
     // SAFETY: Messages are dispatched on the owner thread. Coordinates are copied out by value.
@@ -1499,12 +1525,17 @@ fn is_early(key: Key) -> bool {
 }
 
 unsafe fn register(early: bool) -> Keys {
+    // SAFETY: The caller's guarantee is passed on.
+    unsafe { register_where(|key| is_early(key) == early) }
+}
+
+unsafe fn register_where(wanted: impl Fn(Key) -> bool) -> Keys {
     let mut result = Keys {
         ids: Vec::new(),
         warnings: Vec::new(),
     };
     for (i, &(vk, mods, key)) in BINDINGS.iter().enumerate() {
-        if is_early(key) != early {
+        if !wanted(key) {
             continue;
         }
         let no_repeat = if matches!(key, Key::Nudge(..)) {
@@ -1560,6 +1591,18 @@ mod tests {
             4
         );
         assert!(!is_early(Key::Copy));
+    }
+
+    #[test]
+    fn one_plain_escape_is_all_a_countdown_holds() {
+        let held: Vec<_> = BINDINGS
+            .iter()
+            .filter(|(_, _, key)| *key == Key::Escape)
+            .collect();
+        assert_eq!(held.len(), 1);
+        assert_eq!((held[0].0, held[0].1), (VK_ESCAPE.0, 0));
+        let key = EscapeKey::register();
+        assert!(key.0.ids.len() == 1 || key.warning().is_some());
     }
 
     #[test]

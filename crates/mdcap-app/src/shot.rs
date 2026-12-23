@@ -2,6 +2,7 @@
 
 mod aim;
 mod annotate;
+mod delay;
 mod hdr;
 mod live;
 mod pick;
@@ -1067,7 +1068,7 @@ fn capture_settings(options: &Options) -> (After, Result<crate::folder_copy::Pla
 
 fn take(
     mut options: Options,
-    stamp: Option<u64>,
+    mut stamp: Option<u64>,
     (received, parsed): (Option<u64>, Option<u64>),
     stored_id: &Mutex<Option<String>>,
     mut hidden: Option<HiddenSurfaces>,
@@ -1076,6 +1077,29 @@ fn take(
 ) -> ResultBox<()> {
     if matches!(options.mode, Some(Mode::Record | Mode::RecordLastRegion)) {
         return record(&options, stamp);
+    }
+    if let Some(Mode::SelectAfterDelay(seconds)) = options.mode {
+        let clock = Clock::new()?;
+        let order = delay::run(
+            seconds,
+            stamp.unwrap_or_else(|| clock.now()),
+            clock,
+            delay::Setup {
+                light: options.light,
+                visible: !options.headless,
+                keys: !options.headless && options.script.is_none() && options.inject.is_none(),
+                standby: options.standby,
+            },
+        )?;
+        let Some(order) = order else {
+            // No picture was taken, so there is no capture to name or to keep.
+            return Ok(send(FromChild::record_cancelled())?);
+        };
+        options.mode = Some(order.mode);
+        if order.after.is_some() {
+            options.after = order.after;
+        }
+        stamp = Some(order.stamp);
     }
     if matches!(options.after, None | Some(After::AsSetting)) {
         let (after, plan) = capture_settings(&options);
@@ -4479,17 +4503,22 @@ mod tests {
     }
 
     #[test]
-    fn the_child_refuses_delay_and_preset_modes_and_reads_the_others() {
+    fn the_child_refuses_preset_modes_and_bad_delays_and_reads_the_others() {
         let args = |mode: &str| vec![OsString::from("--mode"), OsString::from(mode)];
-        for refused in ["delay:5", "preset:x"] {
+        for (refused, why) in [
+            ("delay:0", "from 1 to 600 seconds"),
+            ("preset:x", "not available in this version"),
+        ] {
             assert!(
-                parse(args(refused))
-                    .err()
-                    .is_some_and(|e| e.contains("not available in this version")),
+                parse(args(refused)).err().is_some_and(|e| e.contains(why)),
                 "{refused}"
             );
         }
         assert_eq!(parse(args("select")).unwrap().mode, Some(Mode::Select));
+        assert_eq!(
+            parse(args("delay:5")).unwrap().mode,
+            Some(Mode::SelectAfterDelay(5))
+        );
     }
 
     #[test]

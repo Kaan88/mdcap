@@ -772,8 +772,24 @@ fn every_unreadable_line_is_reported_in_line_order() {
 }
 
 #[test]
-fn preset_and_delay_rows_are_refused_in_this_version() {
-    for text in ["preset:Wide", "PRESET: 720p", "delay:5", "Delay:0"] {
+fn delay_rows_work_within_their_bounds_and_say_the_bounds_outside_them() {
+    let table = KeyTable::parse("F5=select\nF6=delay:5, quiet\nF7=Delay:600\nF8=delay:0\n");
+    assert_eq!(table.table.rows().len(), 3);
+    assert_eq!(table.table.rows()[1].mode, Mode::SelectAfterDelay(5));
+    assert_eq!(table.table.rows()[1].after, After::Quiet);
+    assert!(table.table.rows().iter().all(|row| row.mode.available()));
+    assert_eq!(table.errors.len(), 1);
+    assert_eq!(table.errors[0].line, 4);
+    assert!(table.errors[0].reason.contains("from 1 to 600 seconds"));
+    assert!(Mode::parse_available("delay:601").is_err());
+    assert!(!Mode::SelectAfterDelay(601).available());
+    // The wire form still reads what the table refuses.
+    assert_eq!(Mode::parse("delay:0"), Ok(Mode::SelectAfterDelay(0)));
+}
+
+#[test]
+fn preset_rows_are_refused_in_this_version() {
+    for text in ["preset:Wide", "PRESET: 720p"] {
         let err = Mode::parse_available(text).unwrap_err();
         assert!(
             err.contains("not available in this version"),
@@ -785,11 +801,4 @@ fn preset_and_delay_rows_are_refused_in_this_version() {
             "{text}"
         );
     }
-    // The wire form still reads them, and the real modes still parse.
-    assert_eq!(Mode::parse("delay:5"), Ok(Mode::SelectAfterDelay(5)));
-    assert_eq!(Mode::parse_available("select"), Ok(Mode::Select));
-    // A table with such a row reports it like any bad row and keeps the others.
-    let table = KeyTable::parse("F5=select\nF6=delay:5\nF7=window\n");
-    assert_eq!(table.errors.len(), 1);
-    assert_eq!(table.table.rows().len(), 2);
 }

@@ -1077,6 +1077,16 @@ impl App {
                             queue.push_back(Event::WriteFailed(id, e));
                         }
                     }
+                    Action::Cancel(id) => {
+                        let result = match self.child(id) {
+                            Some(c) => c.write(&ToChild::Cancel.encode()),
+                            None => Err(String::from("no such child")),
+                        };
+                        if let Err(e) = result {
+                            self.log
+                                .line(&format!("child {id}: the cancel was not written: {e}"));
+                        }
+                    }
                     Action::Start(id) => match Child::start_with_isolation(
                         &self.app,
                         &self.job,
