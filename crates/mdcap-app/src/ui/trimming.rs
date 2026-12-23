@@ -109,7 +109,9 @@ impl Shell {
         let State::Ready(clip) = &self.state else {
             return;
         };
-        if self.outline_begun || self.transport.displayed.is_none() || !clip.facts.sound {
+        // One whose picture cannot be shown is still cut by its sound.
+        let waiting = self.transport.displayed.is_none() && self.transport.error.is_none();
+        if self.outline_begun || waiting || !clip.facts.sound {
             return;
         }
         self.outline_begun = true;
@@ -527,7 +529,7 @@ impl Shell {
             say(
                 Topic::Playback,
                 Error,
-                "This recording can\u{2019}t be played on",
+                "This recording can\u{2019}t be played",
                 error,
             );
         }
