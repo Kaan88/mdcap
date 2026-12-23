@@ -1,6 +1,8 @@
 //! A small picture of the page, for the strip that shows it growing.
 
 use super::Joiner;
+use crate::scroll::strip_from;
+use std::ops::Range;
 
 /// The page at a fixed small width. It grows with the page and never holds its pixels.
 pub struct Mini {
@@ -9,6 +11,17 @@ pub struct Mini {
     page: usize,
     /// XRGB rows. The last may stand for fewer of the page's rows than the others.
     pixels: Vec<u32>,
+}
+
+/// The part of the small picture a strip shows, copied from it, so that it can be drawn while
+/// the page goes on growing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub width: usize,
+    /// XRGB rows from the first one shown.
+    pub pixels: Vec<u32>,
+    /// Where the region is in them, first row and height. It may begin above them.
+    pub place: (i64, i64),
 }
 
 impl Mini {
@@ -39,6 +52,23 @@ impl Mini {
     /// Where a row of the page is in this picture.
     pub fn at(&self, row: i64) -> i64 {
         row * self.width as i64 / self.page as i64
+    }
+
+    /// What a strip of `room` rows shows while the region shows these rows of the page. The
+    /// place is followed, and with `end`, while it is not known, the page's end.
+    pub fn part(&self, room: usize, region: Range<i64>, end: bool) -> Part {
+        let first = self.at(region.start);
+        let high = self.at(region.end) - first;
+        let rows = self.rows() as i64;
+        let focus = if end { rows } else { first + high / 2 };
+        let from = strip_from(rows, room as i64, focus);
+        let start = from as usize * self.width;
+        let stop = (start + room * self.width).min(self.pixels.len());
+        Part {
+            width: self.width,
+            pixels: self.pixels[start..stop].to_vec(),
+            place: (first - from, high),
+        }
     }
 
     /// Takes over what the last picture changed in the page.

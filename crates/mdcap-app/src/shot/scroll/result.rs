@@ -19,7 +19,7 @@ use mdcap_model::{
 };
 use mdshared_ui::{gfx::Rect as BoxRect, glyph};
 
-use super::{Action, Host, Input, Ready, Request, ResultBox};
+use super::{Action, Host, Input, Ready, Request, ResultBox, finish::Cut};
 use crate::recognise::{Finished, TextMode};
 
 /// Room round the page at 96 dots per inch: at the sides, over it for the plate, and under it
@@ -194,14 +194,17 @@ pub(super) fn choose(
     )
     .clamp_into(area);
 
-    let mut note = match &ready.cut {
-        Some(error) => {
-            request.log(format!("Scrolling capture: {error}"));
-            "The end is missing: disk full"
+    // It stays there when a longer note is on the plate over it.
+    let stored = match &ready.cut {
+        Some(cut) => {
+            if let Cut::NotStored(error) = cut {
+                request.log(format!("Scrolling capture: {error}"));
+            }
+            cut.words()
         }
         None => STORED,
-    }
-    .to_owned();
+    };
+    let mut note = stored.to_owned();
     let mut pointer = Pt::new(i32::MIN, i32::MIN);
     let mut pressed = None;
     let mut reading: Option<TextMode> = None;
@@ -211,7 +214,7 @@ pub(super) fn choose(
         let strip = items(
             bar,
             dpi,
-            if long { STORED } else { &note },
+            if long { stored } else { &note },
             reading.is_some(),
         );
         let hover = hit(bar, dpi, &strip, pointer);
@@ -349,6 +352,14 @@ mod tests {
         let (short, long) = (items(bar, 96, "", false), items(bar, 96, long, false));
         for key in [Choice::Edit, Choice::Copy, Choice::Close] {
             assert_eq!(short.item(key).unwrap().1.w, long.item(key).unwrap().1.w);
+        }
+        for cut in [
+            Cut::NotStored(String::new()),
+            Cut::Full,
+            Cut::Lost,
+            Cut::Unsure,
+        ] {
+            assert!(cut.words().len() <= NOTE, "{cut:?}");
         }
     }
 

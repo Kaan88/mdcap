@@ -637,6 +637,16 @@ fn the_small_picture_follows_the_page() {
     assert_eq!(mini.pixels(), again.pixels());
     assert_eq!((mini.width(), mini.at(500)), (80, 100));
     assert_eq!(Mini::new(900, 400).width(), 400);
+    // A strip gets a copy of the rows it shows, and the place in those.
+    let part = mini.part(60, 500..500 + H as i64, false);
+    assert_eq!((part.width, part.place), (80, (6, 48)));
+    assert_eq!(part.pixels, mini.pixels()[94 * 80..154 * 80]);
+    let part = mini.part(60, 500..500 + H as i64, true);
+    assert_eq!(part.pixels, mini.pixels()[(228 - 60) * 80..]);
+    assert_eq!(part.place, (100 - 168, 48));
+    assert_eq!(mini.part(1000, -50..190, false).place, (-10, 48));
+    assert_eq!(mini.part(1000, 0..240, false).pixels, mini.pixels());
+    assert_eq!(Mini::new(80, W).part(60, 0..240, false).pixels, []);
 }
 
 /// Pages of the kinds that are easy to put together wrongly.
@@ -734,6 +744,16 @@ fn wander(seed: u64) -> (usize, usize) {
             deepest = top;
             joined += 1;
         }
+        // Neither may be said of a part that is not in the page.
+        let known = match outcome {
+            Step::Still => top == deepest,
+            Step::Back => top <= deepest,
+            _ => true,
+        };
+        assert!(
+            known,
+            "seed {seed}: {outcome:?} at {top}, joined to {deepest}"
+        );
     }
     same(
         &run.finish(),
@@ -775,6 +795,410 @@ fn many_pages() {
     println!("joined of those near the end: {counts:?}; wrong: {wrong:?}");
     // A card that looks like another down to its last line cannot be told from it.
     assert!(wrong.iter().map(Vec::len).sum::<usize>() as u64 * 100 <= seeds);
+}
+
+/// A page as programs show it: under a header, and beside a list of links, that stay.
+struct Site {
+    page: Page,
+    high: usize,
+    header: usize,
+    links: usize,
+    what: String,
+}
+
+/// The kinds of rows a [`Site`] may have.
+const KINDS: usize = 6;
+
+impl Site {
+    fn new(kind: usize, seed: u64) -> Self {
+        let mut dice = Dice(seed * 7919 + kind as u64);
+        let (width, high) = [(1200, 500), (1500, 700), (1800, 600), (800, 600)][dice.below(4)];
+        let header = [0, 56, 56][dice.below(3)];
+        let links = if header > 0 && dice.below(2) == 0 {
+            235
+        } else {
+            0
+        };
+        let left = links + 24;
+        let mut page = Page::blank(width, 5 * high);
+        let words = |page: &mut Page, seed: u64, letters: usize, x: usize, y: usize| {
+            page.word(&mut Dice(seed), x, y, letters);
+        };
+        let number = |page: &mut Page, n: usize, digits: u32, x: usize, y: usize| {
+            for i in 0..digits {
+                let digit = n / 10usize.pow(digits - 1 - i) % 10;
+                page.letter(Dice(900 + digit as u64).next(), x + i as usize * 9, y);
+            }
+        };
+        let rows = page.rows();
+        let columns = (width - left) / 150;
+        match kind {
+            0 => {
+                // Files: the same icon, a name, a date and one of three types.
+                for y in (0..rows).step_by(24) {
+                    page.fill(left, y + 4, 16, 14, 0x00f0_c040);
+                    let letters = 5 + dice.below(20);
+                    page.word(&mut dice, left + 26, y + 6, letters);
+                    number(&mut page, 20_261_200 + dice.below(28), 8, left + 320, y + 6);
+                    words(&mut page, 7 + dice.below(3) as u64, 8, left + 430, y + 6);
+                }
+            }
+            1 => {
+                // Large icons, each with the same lines under it but for its number.
+                let start = dice.below(500);
+                for (n, y) in (0..rows).step_by(150).enumerate() {
+                    for column in 0..columns {
+                        let x = left + column * 150;
+                        page.fill(x + 20, y + 8, 80, 70, 0x0040_80c0);
+                        page.fill(x + 36, y + 24, 48, 38, 0x00f0_f0f0);
+                        for line in 0..2 {
+                            words(&mut page, 40 + line as u64, 11, x + 8, y + 86 + line * 16);
+                        }
+                        number(&mut page, start + n * columns + column, 4, x + 30, y + 120);
+                    }
+                }
+            }
+            2 => {
+                // A table: a number, and cells of which every other is one of three.
+                let step = 32 + dice.below(16);
+                let start = dice.below(900);
+                for (n, y) in (0..rows).step_by(step).enumerate() {
+                    page.fill(left, y, width - left - 20, 1, 0x00dd_dddd);
+                    number(&mut page, start + n, 4, left, y + 10);
+                    for column in 1..columns {
+                        let cell = if column % 2 == 0 { dice.below(3) } else { 0 };
+                        words(
+                            &mut page,
+                            (100 + column * 7 + cell) as u64,
+                            9,
+                            left + column * 140,
+                            y + 10,
+                        );
+                    }
+                }
+            }
+            3 => {
+                // A log as wide as the region, of one message and a running number.
+                let start = dice.below(5000);
+                let step = 16 + dice.below(10);
+                for (n, y) in (3..rows - 12).step_by(step).enumerate() {
+                    number(&mut page, start + n, 5, left, y);
+                    words(&mut page, 5, (width - left - 100) / 9, left + 60, y);
+                }
+            }
+            4 => {
+                // Cards: a picture and a title of their own over the same lines and button.
+                let step = 220 + dice.below(80);
+                for y in (0..rows).step_by(step) {
+                    for column in 0..(width - left) / 250 {
+                        let x = left + column * 250;
+                        page.fill(x, y + 4, 234, 1, 0x00c8_c8c8);
+                        page.fill(x, y + 4, 1, step - 10, 0x00c8_c8c8);
+                        for spot in 0..240 {
+                            let v = dice.below(200) as u32;
+                            page.fill(
+                                x + 7 + spot % 24 * 9,
+                                y + 12 + spot / 24 * 9,
+                                9,
+                                9,
+                                v << 16 | 0x4000 | v,
+                            );
+                        }
+                        page.word(&mut dice, x + 10, y + 112, 14);
+                        for line in 0..3 {
+                            words(
+                                &mut page,
+                                300 + line as u64,
+                                18,
+                                x + 10,
+                                y + 134 + line * 18,
+                            );
+                        }
+                        page.fill(x + 10, y + step - 34, 80, 20, 0x0020_60c0);
+                    }
+                }
+            }
+            _ => {
+                // Settings: a name, and a switch at the far side that is on or off.
+                let step = 48 + dice.below(16);
+                for y in (0..rows).step_by(step) {
+                    let letters = 6 + dice.below(14);
+                    page.word(&mut dice, left, y + 14, letters);
+                    page.fill(width - 90, y + 12, 40, 20, 0x0020_60c0);
+                    page.fill(width - 88 + 20 * dice.below(2), y + 14, 16, 16, 0x00ff_ffff);
+                    page.fill(left, y, width - left - 20, 1, 0x00e0_e0e0);
+                }
+            }
+        }
+        Self {
+            what: format!(
+                "kind {kind} seed {seed}, {width} x {high}, header {header}, links {links}"
+            ),
+            page,
+            high,
+            header,
+            links,
+        }
+    }
+
+    fn view(&self, top: usize) -> Vec<u32> {
+        let mut picture = Page::blank(self.page.width, self.header);
+        picture.fill(0, 0, self.page.width, self.header, 0x0024_303c);
+        for i in 0..5 * usize::from(self.header > 0) {
+            picture.fill(20 + i * 120, 20 + i, 60 + i * 5, 12, 0x00ff_ffff);
+        }
+        picture
+            .pixels
+            .extend(self.page.view(top, self.high - self.header));
+        picture.fill(0, self.header, self.links, self.high, 0x00f0_f0f0);
+        for (i, y) in (self.header + 16..self.high - 12).step_by(32).enumerate() {
+            let mut dice = Dice(4000 + i as u64);
+            let letters = 6 + dice.below(14);
+            if self.links > 0 {
+                picture.word(&mut dice, 20, y, letters);
+            }
+        }
+        picture.pixels
+    }
+
+    /// Scrolls by the wheel, by Page Down and by more than the region, and back up a little
+    /// where the bar says to. Every outcome must be true: a stretch that is not in the page is
+    /// never said to be, or passed over. Answers how many rows are in the page of those that
+    /// were passed.
+    fn scroll(&self, seed: u64, jumps: bool) -> (usize, usize) {
+        let mut dice = Dice(seed);
+        let sight = self.high - self.header;
+        let mut run = Run::new(self.page.width, self.high);
+        run.push(&self.view(0));
+        let (mut top, mut deepest, mut far, mut trouble) = (0usize, 0, 0, false);
+        for turn in 0..24 {
+            let step = match dice.below(if jumps { 5 } else { 3 }) {
+                3 => sight * 7 / 8,
+                4 => sight + dice.below(2 * sight),
+                _ => 100 * (1 + dice.below(2)),
+            };
+            top = if trouble && dice.below(3) > 0 {
+                top.saturating_sub(100 * (1 + dice.below(3)))
+            } else {
+                (top + step).min(self.page.rows() - sight)
+            };
+            far = far.max(top);
+            // It rests there, as it does between two turns of a wheel.
+            for _ in 0..2 {
+                let step = run.push(&self.view(top));
+                let at = || format!("{}: turn {turn} from {deepest} to {top}", self.what);
+                match step {
+                    Step::Joined(rows) => {
+                        assert_eq!(deepest + rows, top, "{}", at());
+                        deepest = top;
+                    }
+                    Step::Still => assert_eq!(top, deepest, "still? {}", at()),
+                    Step::Back => assert!(top <= deepest, "back? {}", at()),
+                    _ => {}
+                }
+                trouble = matches!(step, Step::Lost | Step::Unsure);
+            }
+        }
+        let joined = run.finish();
+        assert_eq!(joined.rows(), deepest + self.high, "{}", self.what);
+        let left = self.links + 16;
+        for y in self.header..joined.rows() {
+            let own = &joined.pixels[y * joined.width..][left..joined.width];
+            let page = &self.page.pixels[(y - self.header) * joined.width..][left..joined.width];
+            assert!(own == page, "{}: row {y} differs", self.what);
+        }
+        (deepest, far)
+    }
+}
+
+#[test]
+fn no_stretch_goes_missing_without_a_word() {
+    for kind in 0..KINDS {
+        for seed in 0..3 {
+            Site::new(kind, seed).scroll(seed, true);
+        }
+    }
+}
+
+#[test]
+fn a_wide_page_under_a_header_is_joined_whole_by_the_wheel() {
+    // The large icons and the log are not among them: rows that differ in a number and nothing
+    // else are said to look alike now and then, and that is as it should be.
+    for kind in [0, 2, 5] {
+        for seed in 0..3 {
+            let site = Site::new(kind, seed);
+            let (joined, passed) = site.scroll(seed, false);
+            assert_eq!(joined, passed, "{}", site.what);
+        }
+    }
+}
+
+#[test]
+fn other_rows_under_the_same_icons_are_not_the_same_place() {
+    // A jump by whole rows leaves the icons, the lines between the rows and the header where
+    // they were, which is more than a third of what is shown. Only the names are others.
+    let (width, high, header, row) = (1200, 500, 60, 40);
+    let mut dice = Dice(61);
+    let mut page = Page::blank(width, 4000);
+    for y in (0..4000).step_by(row) {
+        page.fill(20, y, width - 40, 1, 0x00d8_d8d8);
+        page.fill(24, y + 8, 24, 32, 0x0040_80c0);
+        page.fill(30, y + 14, 12, 12, 0x00f0_f0f0);
+        page.word(&mut dice, 70, y + 8, 12);
+    }
+    let view = |top: usize| {
+        let mut picture = page.view(top, high);
+        picture[..header * width].fill(0x0024_303c);
+        for x in (20..700).step_by(9) {
+            picture[20 * width + x..20 * width + x + 5].fill(0x00ff_ffff);
+        }
+        picture
+    };
+    let mut run = Run::new(width, high);
+    run.push(&view(0));
+    // Again and again, as a key that is held down does.
+    for top in [440, 880, 1320, 1760, 2200, 2640] {
+        let step = run.push(&view(top));
+        assert!(matches!(step, Step::Unsure | Step::Lost), "{top}: {step:?}");
+        assert_eq!(run.push(&view(top)), step);
+    }
+    // Nothing was learned from them that makes one row look like another.
+    assert_eq!(run.push(&view(100)), Step::Joined(100));
+    assert_eq!(run.push(&view(250)), Step::Joined(150));
+    let step = run.push(&view(250 + 11 * row));
+    assert!(matches!(step, Step::Unsure | Step::Lost), "{step:?}");
+}
+
+#[test]
+fn a_number_in_a_wide_row_is_as_much_as_in_a_narrow_one() {
+    // The wider the region, the less of it a number is. It tells the rows apart all the same.
+    for width in [600, 1200, 1800] {
+        let row = 20;
+        let mut page = Page::blank(width, 3000);
+        for (n, y) in (4..2980).step_by(row).enumerate() {
+            for i in 0..4 {
+                let digit = (3000 + n) / 10usize.pow(3 - i) % 10;
+                page.letter(Dice(900 + digit as u64).next(), 10 + i as usize * 9, y);
+            }
+            page.word(&mut Dice(5), 60, y, (width - 120) / 9);
+        }
+        let high = 400;
+        let mut run = Run::new(width, high);
+        run.push(&page.view(0, high));
+        let mut deepest = 0;
+        for top in [107, 214, 214 + 31 * row, 214 + 47 * row, 1900, 160, 330] {
+            let step = run.push(&page.view(top, high));
+            if let Step::Joined(rows) = step {
+                assert_eq!(deepest + rows, top, "{width} wide");
+                deepest = top;
+            }
+            assert!(
+                step != Step::Still && (step != Step::Back || top < deepest),
+                "{top}: {step:?}"
+            );
+        }
+        assert_eq!(deepest, 330, "{width} wide");
+        same(&run.finish(), &page.view(0, 330 + high), "numbers");
+    }
+}
+
+#[test]
+fn a_digit_that_looks_like_another_is_another() {
+    // The two digits differ in ten pixels, which part of a pixel's move would explain. The rows
+    // did not move by part of a pixel, as everything else in them shows.
+    let (width, high, row) = (1200, 400, 20);
+    let digit = |n: usize| Dice(900 + n as u64).next();
+    let mut page = Page::blank(width, 4000);
+    for (n, y) in (4..3980).step_by(row).enumerate() {
+        // Rows 0 to 99 are numbered from 600, the next hundred from 0.
+        for (i, n) in [if n < 100 { 6 } else { 0 }, n / 10 % 10, n % 10]
+            .into_iter()
+            .enumerate()
+        {
+            page.letter(digit(n), 10 + i * 9, y);
+        }
+        page.word(&mut Dice(5), 60, y, (width - 120) / 9);
+    }
+    let mut run = Run::new(width, high);
+    run.push(&page.view(0, high));
+    assert_eq!(run.push(&page.view(130, high)), Step::Joined(130));
+    // Each of them shows the rows a hundred further down than those that are in the page.
+    for top in [2000, 2130, 2060, 2200] {
+        let step = run.push(&page.view(top, high));
+        assert!(matches!(step, Step::Unsure | Step::Lost), "{top}: {step:?}");
+    }
+    assert_eq!(run.push(&page.view(100, high)), Step::Back);
+    assert_eq!(run.push(&page.view(230, high)), Step::Joined(100));
+}
+
+#[test]
+fn a_moving_picture_is_learned_and_a_new_title_is_not() {
+    let page = Page::article(&mut Dice(101), 800, 2000);
+    let high = 480;
+    // A banner as wide as the region moves by itself, and goes along with the page.
+    let view = |top: usize, tick: u64| {
+        let mut picture = Page {
+            width: 800,
+            pixels: page.view(top, high),
+        };
+        let mut dice = Dice(tick);
+        for y in (200usize.saturating_sub(top)..290usize.saturating_sub(top)).step_by(10) {
+            for x in (40..740).step_by(10) {
+                let v = dice.next() as u32 & 0x00ff_ffff;
+                picture.fill(x, y, 10, 10usize.min(290 - top.min(290) - y), v);
+            }
+        }
+        picture.pixels
+    };
+    let mut run = Run::new(800, high);
+    let steps: Vec<Step> = (0..8).map(|tick| run.push(&view(0, tick))).collect();
+    assert_eq!(steps[1..4], [Step::Unsure; 3]);
+    assert_eq!(steps[4..], [Step::Still; 4]);
+    assert_eq!(run.push(&view(60, 9)), Step::Joined(60));
+    assert_eq!(run.push(&view(150, 10)), Step::Joined(90));
+    assert_eq!(run.push(&view(400, 11)), Step::Joined(250));
+
+    // A row of cards after another: the title changes once each time, however often.
+    let mut dice = Dice(102);
+    let mut page = Page::blank(800, 6000);
+    for y in (0..6000).step_by(240) {
+        for x in [20, 420] {
+            page.fill(x, y + 4, 360, 1, 0x00c0_c0c0);
+            page.word(&mut dice, x + 10, y + 12, 24);
+            for line in 0..11 {
+                page.word(&mut Dice(5 + line), x + 10, y + 34 + line as usize * 18, 30);
+            }
+        }
+    }
+    let mut run = Run::new(800, high);
+    run.push(&page.view(0, high));
+    for top in (480..5000).step_by(480) {
+        let step = run.push(&page.view(top, high));
+        assert!(matches!(step, Step::Unsure | Step::Lost), "{top}: {step:?}");
+    }
+}
+
+/// `cargo test --release -p mdcap-model join::tests::many_sites -- --ignored --nocapture`
+#[test]
+#[ignore = "takes minutes: the same check over thousands of pages"]
+fn many_sites() {
+    let seeds = std::env::var("SEEDS").map_or(500, |n| n.parse().unwrap());
+    let mut wrong = 0;
+    for kind in 0..KINDS {
+        for jumps in [false, true] {
+            let (mut joined, mut passed, mut failed) = (0, 0, Vec::new());
+            for seed in 0..seeds {
+                let run = || Site::new(kind, seed).scroll(seed, jumps);
+                match std::panic::catch_unwind(run) {
+                    Ok((a, b)) => (joined, passed) = (joined + a, passed + b),
+                    Err(_) => failed.push(seed),
+                }
+            }
+            wrong += failed.len();
+            println!("kind {kind}, jumps {jumps}: {joined} of {passed} rows; wrong: {failed:?}");
+        }
+    }
+    assert_eq!(wrong, 0);
 }
 
 /// `cargo test --release -p mdcap-model join::tests::speed -- --ignored --nocapture`

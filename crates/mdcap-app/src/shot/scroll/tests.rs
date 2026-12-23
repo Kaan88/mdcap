@@ -435,6 +435,35 @@ fn a_page_that_cannot_be_stored_leaves_the_original() {
     assert!(stored.directory.join("original.png").is_file());
 }
 
+#[test]
+fn a_page_ended_while_the_place_is_lost_says_that_its_end_is_missing() {
+    let page = page(120, 300);
+    let other = self::page(120, 900);
+    let lost: Vec<u32> = other[700 * 120..800 * 120].iter().map(|p| !p).collect();
+    for (last, cut) in [
+        (&page[100 * 120..200 * 120], None),
+        (&lost[..], Some(finish::Cut::Lost)),
+        (&vec![0x00fa_fafa; 100 * 120][..], Some(finish::Cut::Unsure)),
+    ] {
+        let shot = Shot::new(Rect::new(0, 0, 200, 200), 96);
+        let stored = &shot.commit.stored;
+        let rows = Rows::create(stored, 120).unwrap();
+        let mut joined = joined(rows, &page, 120, 100);
+        joined.joiner.push(last);
+        let finished = Finished {
+            region: Rect::new(10, 10, 120, 100),
+            page: joined,
+            automatic: false,
+            room: (500, 500),
+        };
+        let displays = &shot.frozen.region_displays;
+        let (_, ready) = commit(&shot.root(), stored, displays, finished).unwrap();
+        assert_eq!(ready.cut, cut);
+        // What was joined is kept as it was.
+        assert_eq!(shot.shown().rgba, picture(120, &page).rgba);
+    }
+}
+
 /// What a hand would do during the test of the real path. Answers events in place of the
 /// system's queue, whose wakes are served meanwhile.
 struct Hand<'a> {
