@@ -41,7 +41,8 @@ Pictures/Screenshots and Videos/Screen Recordings folders. Folder copy is on for
 Retention is 90 days, 20 decimal GB, and one day for unused captures; starred captures are always
 protected by the existing retention rule. These limits delete nothing by themselves: cleanup needs
 an explicit `library_cleanup=true`, which nothing but the user's yes in Settings writes, and the
-limits stated beside it (`Loaded::cleanup`). Silent recording stop is off (the trim editor opens).
+limits stated beside it (`Loaded::cleanup`). A minimum age under a day reads as a day there, and
+`Loaded::cleanup_limits` gives the question its limits, or none while one is damaged. Silent recording stop is off (the trim editor opens).
 
 Settings integration: call `Store::subscribe` before the first snapshot, then join its reload worker
 handle to the resident wait set; log its warnings and register keys after the worker completes.
