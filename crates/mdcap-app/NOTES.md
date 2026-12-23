@@ -503,10 +503,15 @@ module of `shot/annotate.rs`, because it works on the frozen selection and its l
 - `interact` and `write_shot` know it by one branch each. After the page is committed the pick has
   no rectangle (`page_pick`), so `write_shot` skips the ordinary selection and only the page's
   delivery runs. When the overlay's side dies after the commit, the page stays.
-- The interface reads `Seen` under a lock the watcher holds only to update it. The joiner is the
-  watcher's alone.
+- The interface copies what it shows out of `Seen` (`View::take`) under a lock the watcher holds
+  only to update it, and draws after the lock is gone. The joiner is the watcher's alone.
+- `finish::Cut` is why a page may end too early. It is read from the joiner's last step, not from
+  the bar's phase, which waits 300 ms before it speaks of trouble.
 - The state's words are in `mdcap_model::scroll`, with the rules of the automatic mode and the
   layout. All of it takes the time as an argument.
-- `join.rs` in the model has the method and its limits in its module comment. `many_pages` and
-  `speed` are ignored tests for changes to it: run them with `--release`, and `SEEDS=1500` for the
-  first. On a loaded 2.1 GHz virtual machine a 3440 x 1440 picture took 45 ms (median).
+- `join.rs` in the model has the method and its limits in its module comment. `many_pages`,
+  `many_sites` and `speed` are ignored tests for changes to it: run them with `--release`, and
+  `SEEDS=1500` for the first, `SEEDS=100` for the second. On a loaded 2.1 GHz virtual machine a
+  3440 x 1440 picture took 16 to 20 ms (45 to 66 before the fixes of 2026-12-23), up to 80 ms on a
+  page of rows that differ only in a number, and at most 24 ms when the place was lost at the end
+  of a page of 14,500 rows.

@@ -546,10 +546,23 @@ What is joined:
   comparison.
 - When a picture fits nowhere, nothing is added: the frame turns to the warning colour and the bar
   says to scroll back up a little, which joins again. The same when it fits in several places,
-  as in a table of equal rows. Wrong joins are worse than a missing end. What remains: cards that
-  all look alike and fill the region after a jump cannot be told apart, and may be joined at the
-  wrong one (8 of 1,500 generated runs of the most hostile kind, none for text, code, logs or
-  tables).
+  as in a table of equal rows, and when much of it changed where it stands, which rows of the same
+  table do after a jump. Wrong joins are worse than a missing end, and a missing stretch is worse
+  when nothing says so: "already taken" and "nothing moved" need the same proof as a join. A
+  picture that moves by itself is told from a jump by going on moving, which takes four changes.
+  A page that is ended while the place is lost says on the finished page's bar that its end is
+  missing, as it does when the disk or the page is full.
+- **What was measured** (2026-12-23, generated pages in regions of 400 to 1,800 by 200 to 900
+  pixels, with and without a header, a footer or a side column, by the wheel, Page Down and larger
+  jumps). In 1,350 runs over lists of files, tables, logs, code, cards and settings nothing was
+  joined in a wrong place, and no picture that was not in the page was called "already taken" or
+  "not moved" (before the same day's review: 18 runs and 8,678 pictures). In 1,800 runs made to
+  mislead it 13 pages went wrong (105 before). They are what remains, and the pixels hardly tell
+  more: a jump in a region that shows less than one card, of cards alike but for their titles;
+  rows whose numbers lie under a side column; a log that repeats the same lines at the same
+  second; a nearly empty ruled page. In the same places "already taken" can be said of a part that
+  only looks like one that was. Of 40 such runs over cards under a fixed header none went wrong
+  (12 before).
 - A page holds at most 32,000 rows and 50 million pixels, which every reader of the library opens.
   At the limit the bar says so and the page is kept as it is.
 
@@ -2470,7 +2483,7 @@ private for resident and child together. This cost awaits the owner's acceptance
 | No standby child is ready when the key is pressed | A child is started at once (66 ms median to visible, measured) |
 | The AV1 or HEVC Video Extensions are missing | Recording in that codec still works. The trim editor says which extension playback needs; trimming and exporting without re-encoding still work. |
 | The `shot` child crashes | The resident starts the next standby child; whatever the child had written to the library stays |
-| A scrolling capture loses its place, or the region looks alike everywhere | Nothing is added; the bar says to scroll back up a little, and the page goes on from there |
+| A scrolling capture loses its place, or the region looks alike everywhere | Nothing is added; the bar says to scroll back up a little, and the page goes on from there. When it is ended there, the finished page's bar says that the end is missing |
 | The disk is full while a page is joined | Joining stops, and the bar says so. `Enter` keeps the page up to there if it can be stored; otherwise the capture is its original, and the overlay says so |
 | mdcap crashes while a page is joined | The capture is its original; the rows on disk are swept |
 | The clipboard is held by another program | Retries for a second, then a notice names the holder with "Try again"; the capture is in the library regardless |
