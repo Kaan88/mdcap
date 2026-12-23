@@ -477,17 +477,23 @@ fn ctrl_p_on_the_overlay_pins_the_selection_where_it_was() {
         .stdin(Stdio::null());
     assert!(ended(&mut shot.spawn().unwrap()));
     let entries = mdcap_library::history(&run.root).unwrap().entries;
-    assert_eq!(entries.len(), 1);
+    assert_eq!(entries.len(), 1, "captures in the library");
     assert!(entries[0].capture.used);
     let pinned = mdcap_library::pinned_picture(&run.root, entries[0].capture.id).unwrap();
     let list = wait("the pin", || {
         Some(run.list()).filter(|list| !list.is_empty())
     });
-    assert_eq!(list[0].title, pinned.title);
+    // The window's title can be longer than the tray shows.
+    let title = &list[0].title;
+    assert!(
+        !title.is_empty() && pinned.title.starts_with(title.as_str()),
+        "{title:?} for {:?}",
+        pinned.title
+    );
     let hwnd = edge::window(Some(&run.name)).unwrap();
     let mut pid = 0;
     // SAFETY: reads the owner of a window.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    assert_eq!(pins(pid, 1)[0].1, framed(pinned.rect));
+    assert_eq!(pins(pid, 1)[0].1, framed(pinned.rect), "the pin's place");
     run.order(Order::CloseAll);
 }
