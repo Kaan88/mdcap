@@ -469,9 +469,11 @@ mod tests {
             let at = ((placed.y + y) as usize * W as usize + (placed.x + x) as usize) * 4;
             bitmap.pixels[at..at + 3].to_vec()
         };
-        // At 100 % the picture's pixels are the window's. "Hello" is at (10, 10).
+        // At 100 % the picture's pixels are the window's. The address is at (10, 40), and
+        // "Hello", which has nothing on it, at (10, 10).
         assert_eq!((placed.w, placed.h), (300., 100.));
-        assert_ne!(pixel(&shown, 15., 15.), pixel(&plain, 15., 15.));
+        assert_ne!(pixel(&shown, 15., 45.), pixel(&plain, 15., 45.));
+        assert_eq!(pixel(&shown, 15., 15.), pixel(&plain, 15., 15.));
         assert_eq!(pixel(&shown, 150., 90.), pixel(&plain, 150., 90.));
         // A press in the window at that word picks it.
         let press = (placed.x + 15., placed.y + 15.);

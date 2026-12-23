@@ -59,7 +59,9 @@ fn the_words_are_drawn_over_the_frozen_selection_and_go_with_the_mode() {
     assert_eq!(edit.layer().unwrap().rect, SELECTION);
     let (paper, plain) = (pixel(&edit, 150, 90), pixel(&edit, 65, 15));
     assert_eq!(paper, [250, 250, 250, 255]);
-    assert_ne!(plain, paper);
+    // What was only read has nothing on it; what looks sensitive has.
+    assert_eq!(plain, paper);
+    assert_ne!(pixel(&edit, 65, 45), paper);
     edit.text
         .as_mut()
         .unwrap()

@@ -148,6 +148,9 @@ impl Edit {
             self.note = Some(error.to_string());
             return Ok(());
         }
+        self.scale = (aim.selection.rect())
+            .and_then(|rect| aim.control_display(rect))
+            .map_or(1., |display| display.dpi as f32 / 96.);
         self.session.rest();
         self.session.reading = true;
         aim.size.clear();
@@ -209,7 +212,7 @@ impl Edit {
     /// Brings the layer's boxes in line with the selection.
     fn refresh_text(&mut self) {
         if let Some(text) = &mut self.text {
-            let next = Overlaid::new(&text.mode.marks(), &text.mode.outlines());
+            let next = Overlaid::scaled(&text.mode.marks(), &text.mode.outlines(), self.scale);
             let changed = Overlaid::changed(text.overlaid.as_ref(), Some(&next));
             text.overlaid = Some(next);
             self.touch(changed);
@@ -227,7 +230,7 @@ impl Edit {
     /// Takes the box off each line that a redaction holds now.
     pub(super) fn refresh_leftover(&mut self) {
         if let Some(left) = &mut self.leftover {
-            let next = Overlaid::new(&left.lines.marks(&self.session.document), &[]);
+            let next = Overlaid::scaled(&left.lines.marks(&self.session.document), &[], self.scale);
             let changed = Overlaid::changed(Some(&left.overlaid), Some(&next));
             left.overlaid = next;
             self.touch(changed);
@@ -517,6 +520,35 @@ impl Edit {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+impl Edit {
+    /// The mode on what was found, with the first code's card open and a drag made.
+    pub(super) fn read_as(
+        &mut self,
+        found: mdcap_recognize::Recognition,
+        drag: Option<([f32; 2], [f32; 2])>,
+    ) {
+        let base = &self.snapshot.as_ref().unwrap().base;
+        let mut mode = TextMode::shown(found, (base.width, base.height), &self.session.document);
+        let now = Instant::now();
+        if let Some((from, to)) = drag {
+            mode.press(from, 4., now);
+            mode.drag(to, 1.);
+            mode.release();
+            mode.show_code(0, now);
+        }
+        self.session.reading = true;
+        self.text = Some(Text {
+            mode,
+            overlaid: None,
+            froze: true,
+            pressed: None,
+            opening: None,
+        });
+        self.refresh_text();
     }
 }
 

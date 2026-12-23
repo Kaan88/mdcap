@@ -555,7 +555,12 @@ fn point([x, y]: DocumentPoint) -> Point {
     Point { x, y }
 }
 
-const CARD_W: f32 = 440.;
+const CARD_W: f32 = 292.;
+/// What a link gets that would need more than [`NARROW_ROWS`] rows.
+const WIDE_W: f32 = 440.;
+const NARROW_ROWS: usize = 4;
+/// Between the outline of a code and its card.
+const CARD_GAP: f32 = 15.;
 const CARD_PAD: f32 = 12.;
 const TITLE_ROW: f32 = 22.;
 const ROW: f32 = 17.;
@@ -581,7 +586,9 @@ pub(crate) struct CardView {
 
 impl CardView {
     fn layout(card: Card, room: Rect, anchor: Option<Rect>) -> Option<Self> {
-        let w = CARD_W.min(room.w - 16.);
+        let fits = |w: f32| ((w - 2. * CARD_PAD) / COLUMN).floor() as usize * NARROW_ROWS;
+        let long = card.text.chars().count() > fits(CARD_W);
+        let w = if long { WIDE_W } else { CARD_W }.min(room.w - 16.);
         let columns = ((w - 2. * CARD_PAD) / COLUMN).floor();
         if columns < 12. || room.h < 140. {
             return None;
@@ -620,7 +627,12 @@ impl CardView {
             }
         };
         let h = height(rows.len(), host.len() + warnings.len());
+        // Beside the code, where it covers neither the text nor the bar under the selection.
         let (x, y) = match anchor {
+            Some(a) if a.right() + CARD_GAP + w <= room.right() - 8. => {
+                (a.right() + CARD_GAP, a.y - 9.)
+            }
+            Some(a) if a.x - CARD_GAP - w >= room.x + 8. => (a.x - CARD_GAP - w, a.y - 9.),
             Some(a) if a.bottom() + 8. + h <= room.bottom() - 8. => (a.x, a.bottom() + 8.),
             Some(a) if a.y - 8. - h >= room.y + 8. => (a.x, a.y - 8. - h),
             Some(a) => (a.right() + 8., a.y),
@@ -633,23 +645,17 @@ impl CardView {
             w,
             h,
         );
-        let mut items = Vec::new();
-        if target.is_some() {
-            items.push(Item::button(
-                CardCommand::Open,
-                None,
-                "Open link",
-                false,
-                "",
-            ));
-        }
-        items.push(Item::button(
+        // Neither is the accent's: that is the bar's Copy text.
+        let mut items = vec![Item::button(
             CardCommand::Copy,
             Some(glyph::COPY),
             "Copy",
-            true,
+            false,
             "",
-        ));
+        )];
+        if target.is_some() {
+            items.push(Item::button(CardCommand::Open, None, "Open", false, ""));
+        }
         items.push(Item::icon(CardCommand::Close, glyph::CLOSE, "Close"));
         let strip = Strip::layout(
             Rect::new(

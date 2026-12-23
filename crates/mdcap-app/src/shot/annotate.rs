@@ -33,6 +33,8 @@ pub(super) struct Edit {
     text: Option<recognise::Text>,
     /// The lines Redact all did not cover for certain, marked until the user has covered them.
     leftover: Option<recognise::Uncovered>,
+    /// Device pixels in a logical one where the selection is, for the text mode's edges.
+    scale: f32,
     /// Text the user copied, for the worker that owns the clipboard.
     clip: Option<String>,
 }
@@ -171,6 +173,7 @@ impl Edit {
             pointer: None,
             text: None,
             leftover: None,
+            scale: 1.,
             clip: None,
         }
     }
@@ -458,6 +461,40 @@ fn preview_bytes(rgba: &[u8], bgra: &mut [u8]) {
         let [r, g, b, a] = *rgba;
         let premultiply = |channel| ((u16::from(channel) * u16::from(a) + 127) / 255) as u8;
         *pixel = [premultiply(b), premultiply(g), premultiply(r), a];
+    }
+}
+
+#[cfg(test)]
+impl Edit {
+    /// A selection with strokes drawn on it, each with its tool, for pictures of the overlay.
+    pub(super) fn drawn(rect: Rect, base: Image, strokes: &[(Tool, [f32; 2], [f32; 2])]) -> Self {
+        let mut edit = Self::new();
+        edit.snapshot = Some(tests::frozen(rect, base));
+        for &(tool, from, to) in strokes {
+            edit.session.command(Command::Tool(tool));
+            if from != to {
+                edit.session.press(from, 7.);
+                edit.session.moved(to, false);
+                edit.session.release();
+            }
+        }
+        edit.render().unwrap();
+        edit
+    }
+
+    /// The text mode on a selection, for the same.
+    pub(super) fn read(
+        rect: Rect,
+        base: Image,
+        found: mdcap_recognize::Recognition,
+        scale: f32,
+        drag: Option<([f32; 2], [f32; 2])>,
+    ) -> Self {
+        let mut edit = Self::new();
+        edit.scale = scale;
+        edit.snapshot = Some(tests::frozen(rect, base));
+        edit.read_as(found, drag);
+        edit
     }
 }
 

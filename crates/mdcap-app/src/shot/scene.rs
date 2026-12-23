@@ -320,8 +320,11 @@ fn tags(
             put(draw, screen, "size", bits, &|tag| tag.beside(x, y, area));
         }
     } else if let (Some(bits), Some(r), Some(screen)) = (bits, shown, home) {
-        let (r, area) = (screen.logical(r), screen.area());
-        let place = put(draw, screen, "size", bits, &|tag| tag.over(r, area));
+        let (mut on, area) = (screen.logical(r), screen.area());
+        if covers(screen, r) {
+            on = on.inset(8.);
+        }
+        let place = put(draw, screen, "size", bits, &|tag| tag.over(on, area));
         aim.show_size_at(aim.selection.rect().map(|_| place));
     }
     if let Some(words) = said

@@ -400,8 +400,9 @@ fn a_link_opens_only_from_its_card_and_never_with_the_click_that_showed_it() {
     assert_eq!(view.title, "QR code");
     assert_eq!(view.rows.concat(), "https://example.test/a?b=1");
     assert_eq!(view.host, ["Goes to example.test"]);
-    // The card is below its code, not under the pointer.
-    assert!(view.rect.y >= 60. && view.rect.bottom() <= ROOM.h);
+    // The card is beside its code, not under the pointer.
+    assert!(view.rect.x >= 240. && view.rect.right() <= ROOM.w);
+    assert!(view.rect.bottom() <= ROOM.h);
     let press =
         |mode: &mut TextMode, command, after| mode.card_press(&view, command, shown + after);
     assert!(matches!(
@@ -530,7 +531,8 @@ fn the_overlays_boxes_blend_over_the_picture_and_repaint_only_what_changed() {
     assert_eq!(row(&new, 1, 0, 40), [255; 160]);
     let whole = row(&new, 5, 0, 40);
     assert_eq!(whole[..8], [255; 8]);
-    assert_ne!(whole[8..12], [255; 4]);
+    // A line that was only read has nothing on it.
+    assert_eq!(whole[8..12], [255; 4]);
     assert_eq!(row(&new, 5, 6, 10), whole[24..64]);
     assert!(whole[4 * 6 + 2] < whole[4 * 20 + 2]);
 
@@ -538,9 +540,10 @@ fn the_overlays_boxes_blend_over_the_picture_and_repaint_only_what_changed() {
     let codes = Overlaid::new(&[], &[quad]);
     let middle = row(&codes, 20, 0, 40);
     let green = |x: usize| middle[4 * x + 1] > middle[4 * x + 2];
-    assert!(green(10) && green(29) && !green(20) && !green(3));
+    // The outline stands 3 pixels off the code.
+    assert!(green(7) && green(32) && !green(10) && !green(20) && !green(3));
     assert_eq!(
         Overlaid::changed(None, Some(&codes)),
-        Some(rect(8, 8, 24, 24))
+        Some(rect(5, 5, 30, 30))
     );
 }

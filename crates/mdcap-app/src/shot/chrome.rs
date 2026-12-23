@@ -571,7 +571,7 @@ fn sizes(aim: &Aim<'_>) -> Vec<menu::Item<Row>> {
             let label = if preset.name.is_empty() {
                 measure(&preset.measure())
             } else {
-                preset.name.clone()
+                format!("{} · {}", preset.name, measure(&preset.measure()))
             };
             let mut row = menu::Item::new(Row::Preset(i), label);
             if i < 9 {

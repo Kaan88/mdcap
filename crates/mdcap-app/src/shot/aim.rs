@@ -253,6 +253,11 @@ impl<'a> Aim<'a> {
         aim
     }
 
+    #[cfg(test)]
+    pub fn work_in(&mut self, works: Vec<Rect>) {
+        self.works = works;
+    }
+
     /// Takes in where the taskbars are.
     pub fn find_works(&mut self) {
         let works = self
