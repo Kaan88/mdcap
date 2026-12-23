@@ -17,6 +17,7 @@ use mdcap_model::search::Day;
 use mdshared_text::image::Image;
 use mdshared_ui::{
     controls::button::{self, Kind},
+    focus,
     gfx::{Face, Painter, Rect, Rgb},
     slider,
     tooltip::Over,
@@ -53,6 +54,8 @@ pub(super) struct Part<K> {
     pub enabled: bool,
     /// What it opened is open.
     pub open: bool,
+    /// The mode it switches is on.
+    pub on: bool,
     /// A line stands before it, closing off the group.
     pub line: bool,
 }
@@ -66,6 +69,7 @@ impl<K> Part<K> {
             tip: tip.into(),
             enabled: true,
             open: false,
+            on: false,
             line: false,
         }
     }
@@ -77,6 +81,11 @@ impl<K> Part<K> {
 
     pub fn open(mut self, open: bool) -> Self {
         self.open = open;
+        self
+    }
+
+    pub fn on(mut self, on: bool) -> Self {
+        self.on = on;
         self
     }
 
@@ -439,6 +448,12 @@ impl<K: Copy + PartialEq> Bar<K> {
                 parts::star(p, r.cx(), r.cy());
             }
             Art::Star(_) => parts::icon_btn(p, look, r, parts::icons::STAR, pose),
+            Art::Icon(icon) if part.on && part.enabled => {
+                parts::icon_on(p, look, r, icon, ground);
+                if pose.focused {
+                    focus::draw_ring(p, &look.pal, r, R_CONTROL);
+                }
+            }
             Art::Icon(icon) => parts::icon_btn(p, look, r, icon, pose),
             Art::Drag => parts::drag_chip(p, look, r, state.picture, ground, false, pose),
             Art::Button { icon, kind, .. } => {

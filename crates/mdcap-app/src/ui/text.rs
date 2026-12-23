@@ -185,6 +185,9 @@ pub(super) struct Found {
     pub no_pieces: String,
     pub no_codes: String,
     pub no_text: String,
+    /// Why it could not be read. An info bar says it too, but over a sheet it may not have the
+    /// room.
+    pub failure: String,
     /// What was not checked for sensitive text.
     pub caution: String,
     pub codes: Vec<Code>,
@@ -198,7 +201,11 @@ impl Found {
     pub fn of(mode: &TextMode, redacted: impl Fn(&Piece) -> bool) -> Self {
         let (tags, used) = mode.languages();
         let mut found = Self {
-            language: used.map_or_else(|| "Text".into(), language_name),
+            language: match used {
+                Some(tag) => language_name(tag),
+                None if mode.failure().is_some() => "Not read".into(),
+                None => "Text".into(),
+            },
             languages: tags.iter().map(|tag| language_name(tag)).collect(),
             used: tags.iter().position(|tag| Some(tag.as_str()) == used),
             ..Self::default()
@@ -211,6 +218,7 @@ impl Found {
         } else {
             Phase::Read
         };
+        found.failure = mode.failure().unwrap_or_default();
         let Some(reader) = mode.reader() else {
             found.no_pieces = "Not checked".into();
             found.no_codes = "Not looked for".into();
@@ -316,15 +324,10 @@ impl Set {
     fn new(found: &Found, w: f32, measure: Measure<'_>) -> Self {
         let space = measure(Face::Ui, T_META, "a a") - measure(Face::Ui, T_META, "aa");
         let mut set = Self::default();
-        let mut before: Option<Area> = None;
         for (index, row) in found.rows.iter().enumerate() {
-            // A wide gap on the picture is one here, so that its parts stay apart.
-            if let (Some(last), Some(now)) = (before, row.bounds)
-                && now.top - last.bottom > 0.9 * (last.bottom - last.top)
-            {
+            if index > 0 && apart(&found.rows, index) {
                 set.height += LINE_H;
             }
-            before = row.bounds.or(before);
             let mut line = Vec::new();
             let mut x = 0.;
             for (word, said) in row.words.iter().enumerate() {
@@ -404,6 +407,25 @@ pub(super) enum Wanted {
     Spot(Spot),
     /// A code with its buttons.
     Code(usize),
+}
+
+/// Whether a line stands apart from the one before it on the picture, as a new part of the text
+/// does: further than lines that belong together, and further than its neighbours are from each
+/// other, which the rows of a table are not.
+fn apart(rows: &[Row], index: usize) -> bool {
+    // The space above a line, in heights of the line before it.
+    let above = |index: usize| {
+        let last = rows.get(index.checked_sub(1)?)?.bounds?;
+        let now = rows.get(index)?.bounds?;
+        Some((now.top - last.bottom) / (last.bottom - last.top).max(1.))
+    };
+    let Some(gap) = above(index) else {
+        return false;
+    };
+    let near = [above(index - 1), above(index + 1)].into_iter().flatten();
+    let near = near.filter(|gap| *gap > 0.).fold(f32::MAX, f32::min);
+    // Upwards is the top of another column.
+    gap < -1.5 || gap > 0.9 && (near == f32::MAX || gap > 1.3 * near)
 }
 
 /// How the user stands on what was found.
@@ -868,7 +890,7 @@ impl Laid {
         let offset = panel.offset;
         let found = Arc::clone(&panel.found);
         let reading = found.phase == Phase::Reading;
-        let top = view.y + if at.side { S4 } else { S2 } - offset;
+        let top = view.y + if at.side { S4 } else { S2 - 1. } - offset;
         let mut flow = Flow {
             x: r.x + S4,
             w,
@@ -916,6 +938,10 @@ impl Laid {
             match tab {
                 Tab::Sensitive => flow.sensitive(),
                 Tab::Codes => flow.codes(),
+                Tab::Text if !at.side && !found.failure.is_empty() => {
+                    flow.y += S1;
+                    flow.note(&found.failure, false);
+                }
                 Tab::Text if found.rows.is_empty() => flow.note(&found.no_text, false),
                 Tab::Text => {
                     let r = flow.take(set.height);
@@ -1382,6 +1408,10 @@ fn draw_control(p: &mut Painter, look: &Look, c: &Control, pose: &Pose) {
             }
         }
         Spot::Close => parts::icon_btn(p, look, c.r, glyph::CLOSE, state),
+        // Without the toolkit's frame, which beside frameless buttons reads as a field.
+        _ if state.disabled && c.kind == Kind::Subtle => {
+            p.text_center(Face::Ui, button::TEXT, c.r, &c.label, pal.faint);
+        }
         _ => button::draw_with_icon(p, pal, c.r, c.icon, &c.label, c.kind, state),
     }
 }
@@ -1485,7 +1515,7 @@ fn draw_block(
             let code = &found.codes[*index];
             if panel.code == Some(*index) {
                 let row = Rect::new(r.x - S2, r.y, r.w + 2. * S2, r.h + S2 + button::HEIGHT);
-                p.rbox(row, R_CONTROL, look.tint(look.card()));
+                p.rbox(row, R_CONTROL, look.hover(look.card()));
             }
             let icon = match code.tag() {
                 "Barcode" => parts::icons::BARCODE,
@@ -1616,10 +1646,13 @@ pub(super) fn draw_marks(
         if found.redacted[i] {
             continue;
         }
-        let r = boxed(piece.bounds).inset(-2.);
+        let r = boxed(piece.bounds);
+        // On a picture made small the line would be all there is to see.
+        let (air, line) = if r.h < 5. { (0.5, 1.) } else { (2., 1.5) };
+        let r = r.inset(-air);
         let share = if lit == Some(i) { 0.34 } else { 0.16 };
         p.rbox_a(r, 3., AMBER, share);
-        p.frame_dashed(r, 3., 1.5, 1000., 0., AMBER_DEEP);
+        p.frame_dashed(r, 3., line, 1000., 0., AMBER_DEEP);
     }
     let ring = if look.high_contrast {
         pal.accent
@@ -1640,6 +1673,9 @@ pub(super) fn draw_marks(
             }
         }
         let w = p.measure(Face::Semibold, T_MICRO, code.tag()) + 18.;
+        if r.w < w {
+            continue;
+        }
         let y = (r.y - 22.).max(stage.y + 2.);
         let tag = Rect::new(r.x.max(stage.x + 2.), y, w, 18.);
         p.rbox(tag, R_SMALL, ring);
@@ -1692,4 +1728,124 @@ fn side(p: &mut Painter, a: (f32, f32), b: (f32, f32), c: Rgb) {
         (a.0 - nx, a.1 - ny),
     ];
     p.polygon(&corners, c);
+}
+
+#[cfg(test)]
+mod tests {
+    use mdshared_text::Bitmap;
+    use mdshared_ui::{gfx::Gfx, segments::underline_rects};
+
+    use super::*;
+
+    /// The tabs are placed without a painter, where the toolkit draws them.
+    #[test]
+    fn the_sheets_tabs_are_hit_where_the_toolkit_draws_them() {
+        let mut bitmap = Bitmap::new(8, 8);
+        let mut gfx = Gfx::new();
+        let mut p = Painter::new(&mut bitmap, &mut gfx, 1.);
+        let piece = Piece {
+            kind: "Bank account",
+            text: String::new(),
+            bounds: Area {
+                left: 0.,
+                top: 0.,
+                right: 9.,
+                bottom: 9.,
+            },
+            covered: Area {
+                left: 0.,
+                top: 0.,
+                right: 9.,
+                bottom: 9.,
+            },
+        };
+        let found = Found {
+            pieces: vec![piece; 12],
+            ..Found::default()
+        };
+        let row = Rect::new(8., 100., 460., UNDERLINE_H);
+        let ours = tab_rects(row, &segments(&found), &mut |f, s, t| p.measure(f, s, t));
+        let theirs = underline_rects(&mut p, row, &segments(&found));
+        for (a, b) in ours.iter().zip(&theirs) {
+            for (a, b) in [(a.x, b.x), (a.y, b.y), (a.w, b.w), (a.h, b.h)] {
+                assert!((a - b).abs() < 0.1, "{ours:?} {theirs:?}");
+            }
+        }
+        assert_eq!(theirs.len(), 3);
+    }
+
+    fn even(_: Face, size: f32, words: &str) -> f32 {
+        words.chars().count() as f32 * size * 0.5
+    }
+
+    fn row(words: &[&str], top: f32) -> Row {
+        let words = words.iter().enumerate();
+        Row {
+            words: words
+                .map(|(i, text)| mdcap_recognize::RowWord {
+                    text: (*text).into(),
+                    spaced: i > 0,
+                    covered: false,
+                })
+                .collect(),
+            whole: false,
+            bounds: Some(Area {
+                left: 0.,
+                top,
+                right: 50.,
+                bottom: top + 10.,
+            }),
+        }
+    }
+
+    /// A line of the picture goes on as many lines as it needs, and none of it is lost; parts
+    /// that stand apart on the picture stand apart here.
+    #[test]
+    fn the_read_words_are_set_in_the_width_there_is() {
+        let long = "x".repeat(50);
+        let found = Found {
+            rows: vec![
+                row(&["one", "two", "three"], 0.),
+                row(&["four"], 12.),
+                row(&[&long], 60.),
+            ],
+            ..Found::default()
+        };
+        // Ten letters a line.
+        let set = Set::new(&found, 60., &mut even);
+        let said: Vec<String> = set
+            .lines
+            .iter()
+            .map(|line| line.words.iter().map(|w| w.text.as_str()).collect())
+            .collect();
+        assert_eq!(said[..3], ["onetwo", "three", "four"]);
+        assert_eq!(said[3..].concat(), long);
+        assert!(
+            set.lines
+                .iter()
+                .flat_map(|l| &l.words)
+                .all(|w| w.x + w.w <= 60.)
+        );
+        // A gap before the third line, and none before the second.
+        assert_eq!(set.lines[2].y, 2. * LINE_H);
+        assert_eq!(set.lines[3].y, 4. * LINE_H);
+        assert_eq!(set.height, 9. * LINE_H);
+        // The part of a word is that word.
+        let at = set.at(&found, 5., 8.5 * LINE_H).unwrap();
+        assert_eq!((at.line, at.word), (2, 0));
+        // Text that reads from the right starts there.
+        let turned = Found {
+            right_to_left: true,
+            ..found
+        };
+        let set = Set::new(&turned, 60., &mut even);
+        assert_eq!(set.lines[0].words[0].x + set.lines[0].words[0].w, 60.);
+        assert!(set.lines[0].words[1].x < set.lines[0].words[0].x);
+    }
+
+    #[test]
+    fn a_long_note_is_wrapped_at_its_spaces() {
+        let lines = wrap("aaa bbb cccc d", 10., 40., &mut even);
+        assert_eq!(lines, ["aaa bbb", "cccc d"]);
+    }
 }

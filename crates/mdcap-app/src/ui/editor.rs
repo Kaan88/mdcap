@@ -93,6 +93,12 @@ pub(super) fn view_only_words(
     })
 }
 
+/// The info bar of a picture whose text could not be read.
+pub(super) fn text_failed(why: String) -> Notice {
+    let title = "Could not read this capture";
+    Notice::new(Topic::Text, Severity::Error, title, why).act(Act::ReadAgain)
+}
+
 /// A failed delivery's words as an info bar's title and text.
 pub(super) fn delivery_words(error: &str) -> (&'static str, &str) {
     for (lead, title) in [
@@ -281,7 +287,7 @@ impl Shell {
             state: self.state_words().into(),
             parts: vec![
                 star,
-                Command::Text.part().enabled(deliver).open(reading),
+                Command::Text.part().enabled(deliver).on(reading),
                 Command::DragOut.part().enabled(deliver).line(),
                 Command::SaveAs
                     .button(button::Kind::Secondary, true)
@@ -346,9 +352,7 @@ impl Shell {
             all.push(notice);
         }
         if let Some(why) = self.text_failure() {
-            let title = "Could not read this capture";
-            let notice = Notice::new(Topic::Text, Severity::Error, title, why);
-            all.push(notice.act(Act::ReadAgain));
+            all.push(text_failed(why));
         }
         if !viewer.note.is_empty() {
             let notice = Notice::new(Topic::Edit, Severity::Warning, "", viewer.note.clone());

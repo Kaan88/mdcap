@@ -42,7 +42,11 @@ fn bar_nodes(bar: &bar::Bar<commands::Command>, tree: &mut Tree) -> Vec<NodeId> 
         let node = if part.key == commands::Command::More {
             a11y::menu_button(&part.name, &author, *r, part.open, !part.enabled)
         } else {
-            a11y::button(&part.name, &author, *r, !part.enabled)
+            let mut node = a11y::button(&part.name, &author, *r, !part.enabled);
+            if part.key == commands::Command::Text {
+                node.set_toggled(Toggled::from(part.on));
+            }
+            node
         };
         all.push(add(tree, &author, node));
     }

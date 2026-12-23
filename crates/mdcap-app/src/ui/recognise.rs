@@ -263,7 +263,13 @@ impl Shell {
         };
         match text.mode.settle(&viewer.edit.document) {
             None => {}
-            Some(Read::Done) => text.refresh(&viewer.edit.document),
+            Some(Read::Done) => {
+                text.refresh(&viewer.edit.document);
+                // The sheet shows one thing at a time: why there is nothing comes first.
+                if text.mode.failure().is_some() && text.panel.found.codes.is_empty() {
+                    text.panel.choose(Tab::Text);
+                }
+            }
             Some(Read::Changed) => {
                 viewer.leave_text();
                 viewer.note = "The picture changed while it was read. Try again.".into();
@@ -1136,5 +1142,253 @@ mod tests {
         // A gap in the check is said where the pieces are.
         let gap = super::tests::reading(sample_with_a_gap(), (300, 100), &Document::default());
         assert!(gap.panel.found.caution.contains("without a certain place"));
+    }
+
+    /// An invoice as it was read, with places at twice the mockup's 440 by 576.
+    fn invoice(link: &str) -> mdcap_recognize::Recognition {
+        use mdcap_recognize::*;
+        let lines = [
+            (70., 46., 92., 15., "Cinder & Rye"),
+            (288., 44., 120., 20., "Invoice 2041"),
+            (270., 66., 138., 11., "Issued 21 December 2026"),
+            (32., 104., 54., 11., "BILLED TO"),
+            (32., 124., 80., 12., "Halden Works"),
+            (32., 142., 148., 12., "14 Quarry Row, Alder Quay"),
+            (32., 202., 376., 12., "Sourdough, large 40 220.00"),
+            (32., 236., 376., 12., "Rye loaf 25 112.50"),
+            (32., 270., 376., 12., "Seeded rolls, dozen 12 86.40"),
+            (32., 304., 376., 12., "Delivery, weekly 4 48.00"),
+            (280., 356., 128., 15., "Total \u{20ac} 466.90"),
+            (32., 420., 38., 11., "PAY TO"),
+            (32., 440., 160., 12., "NL00 EXMP 0123 4567 89"),
+            (32., 472., 62., 11., "QUESTIONS"),
+            (32., 491., 176., 12., "accounts@cinder-rye.example"),
+            (32., 509., 94., 12., "+31 20 555 0142"),
+            (
+                32.,
+                536.,
+                226.,
+                12.,
+                "Thank you. Payment is due within 14 days.",
+            ),
+        ];
+        let made = lines.iter().map(|(x, cy, w, h, text)| {
+            let each = w / text.chars().count() as f32;
+            let mut at = 0;
+            let words = text.split(' ').map(|word| {
+                let from = x + at as f32 * each;
+                at += word.chars().count() + 1;
+                let to = from + word.chars().count() as f32 * each;
+                Word {
+                    text: word.into(),
+                    bounds: Rect {
+                        left: from * 2.,
+                        top: (cy - h / 2.) * 2.,
+                        right: to * 2.,
+                        bottom: (cy + h / 2.) * 2.,
+                    },
+                }
+            });
+            let words = words.collect();
+            TextLine::new((*text).into(), words).unwrap()
+        });
+        let made: Vec<_> = made.collect();
+        let region = |kind, line: usize| SensitiveRegion {
+            kind,
+            bounds: made[line].bounds().unwrap(),
+            line,
+        };
+        let regions = vec![
+            region(SensitiveKind::Iban, 12),
+            region(SensitiveKind::Email, 14),
+            region(SensitiveKind::Phone, 15),
+        ];
+        let (x, y, size) = (648., 840., 168.);
+        let corner = |dx: f32, dy: f32| Point {
+            x: x + dx * size,
+            y: y + dy * size,
+        };
+        let mut text = Text::new(Some("en-US".into()), Direction::LeftToRight, made);
+        text.available = vec!["en-US".into(), "tr-TR".into()];
+        Recognition {
+            text: Ok(text),
+            codes: Ok(vec![Code {
+                format: CodeFormat::QR_CODE,
+                text: link.into(),
+                quad: Some([
+                    corner(0., 0.),
+                    corner(1., 0.),
+                    corner(1., 1.),
+                    corner(0., 1.),
+                ]),
+                link: inspect_link(link),
+            }]),
+            sensitive: Ok(SensitiveReport {
+                regions,
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Draws the text mode in every state into PNGs: `MDCAP_SPECIMEN` is the folder for them,
+    /// `MDCAP_SAMPLES` one with `invoice-880x1152.rgba`, and `MDCAP_ONLY` picks by name.
+    #[test]
+    #[ignore = "draws pictures to look at"]
+    fn specimen_of_the_text_mode() {
+        use mdcap_recognize::{Direction, Error, Recognition, SensitiveError, Text, WordIndex};
+        let env = |name| std::env::var(name).unwrap_or_default();
+        let (out, samples, only) = (
+            env("MDCAP_SPECIMEN"),
+            env("MDCAP_SAMPLES"),
+            env("MDCAP_ONLY"),
+        );
+        let directory = crate::annotation::TestDirectory::new("text-specimen");
+        let mut viewer = viewer(&directory, 880, 1152);
+        let rgba = std::fs::read(format!("{samples}/invoice-880x1152.rgba")).unwrap();
+        viewer.image = Arc::new(Image::new(880, 1152, rgba).unwrap());
+        let link = "https://pay.cinder-rye.example/i/2041";
+        for (state, w, h, dark) in [
+            "read", "reading", "redacted", "nothing", "failed", "doubt", "long", "codes", "words",
+        ]
+        .into_iter()
+        .flat_map(|state| {
+            let sizes = [(1120., 740.), (1720., 960.), (640., 640.), (560., 360.)];
+            sizes.map(|(w, h)| (state, w, h))
+        })
+        .flat_map(|(state, w, h)| [false, true].map(|dark| (state, w, h, dark)))
+        {
+            let theme = if dark { "dark" } else { "light" };
+            let name = format!("{state}-{w}x{h}-{theme}.png");
+            if !name.contains(&only) {
+                continue;
+            }
+            let mut found = invoice(link);
+            match state {
+                "nothing" => {
+                    found = Recognition {
+                        text: Ok(Text::new(
+                            Some("en-US".into()),
+                            Direction::LeftToRight,
+                            vec![],
+                        )),
+                        codes: Ok(Vec::new()),
+                        sensitive: Ok(Default::default()),
+                    }
+                }
+                "failed" => {
+                    found.text = Err(Error::NoOcrLanguage);
+                    found.sensitive = Err(SensitiveError::OcrUnavailable);
+                }
+                "doubt" => {
+                    if let Ok(report) = &mut found.sensitive {
+                        report.regions.truncate(2);
+                        report.unreconciled_lines = vec![15];
+                    }
+                }
+                "long" => {
+                    found = invoice(
+                        "https://xn--pypal-4ve.example/session/renew?next=%2Faccount%2Fbilling&token=0123456789abcdef",
+                    );
+                }
+                _ => {}
+            }
+            viewer.edit = crate::annotation::Session::new(Document::default());
+            viewer.render().unwrap();
+            let mut read = if state == "reading" {
+                let picture = Arc::new(Image::new(1, 1, vec![0; 4]).unwrap());
+                Reading::new(TextMode::start(picture, &Document::default(), || {}))
+            } else {
+                reading(found, (880, 1152), &Document::default())
+            };
+            if state == "read"
+                && let Some(reader) = read.mode.reader_mut()
+            {
+                let at = |line, word| WordIndex { line, word };
+                reader.pick(at(2, 0), at(3, 4));
+            }
+            match state {
+                "codes" | "long" => read.choose_code(Some(0)),
+                "words" | "failed" => read.panel.choose(Tab::Text),
+                _ => {}
+            }
+            if state == "redacted" {
+                read.panel.ticks[2] = false;
+                let picked = |i| read.panel.picked(i);
+                let covering = read
+                    .mode
+                    .redactions_of(&Document::default(), [0., 0.], picked);
+                viewer.edit.redact_all(&covering.unwrap().boxes);
+                read.made = viewer.edit.document.objects.clone();
+                read.refresh(&viewer.edit.document);
+                viewer.render().unwrap();
+            }
+            viewer.text = Some(read);
+            let look = Look::new(dark);
+            let mut gfx = Gfx::new();
+            let mut bitmap = Bitmap::new(w as u32, h as u32);
+            let mut p = Painter::new(&mut bitmap, &mut gfx, 1.);
+            let s = shell(w, h, View::Editor, Words::measure(&mut p));
+            let about = super::super::bar::About {
+                title: "Invoice 2041".into(),
+                program: "Fennel".into(),
+                day: "Today".into(),
+                clock: "11:02".into(),
+                size: Some((880, 1152)),
+            };
+            let content = Content {
+                title: about.title.clone(),
+                meta: about.meta(s.card.w >= 760., &[]),
+                state: "Saved".into(),
+                parts: vec![
+                    Do::Star.part(),
+                    Do::Text.part().on(true),
+                    Do::DragOut.part().line(),
+                    Do::SaveAs.button(mdshared_ui::controls::button::Kind::Secondary, true),
+                    Do::Copy.button(mdshared_ui::controls::button::Kind::Secondary, false),
+                    Do::More.part(),
+                ],
+            };
+            let mut notices = super::super::Notices::default();
+            let failure = viewer.text.as_ref().unwrap().mode.failure();
+            let wanted = failure.map(super::super::editor::text_failed).into_iter();
+            let area = viewer::stage(&s, Foot::Text);
+            notices.place(wanted.collect(), area, 1., |lay| lay(&mut p));
+            let lay = |viewer: &mut Viewer, p: &mut Painter| {
+                let panel = &mut viewer.text.as_mut().unwrap().panel;
+                panel.frame(&mut mdshared_ui::anim::Animator::new(), 1.);
+                let content = content.clone();
+                Laid::new(
+                    &s,
+                    notices.room(),
+                    content,
+                    None,
+                    Foot::Text,
+                    Some(panel),
+                    &mut |f, s, t| p.measure(f, s, t),
+                )
+            };
+            // The second one is where the first scrolled to.
+            lay(&mut viewer, &mut p);
+            let laid = lay(&mut viewer, &mut p);
+            p.fill(Rect::new(0., 0., w, h), look.chrome());
+            super::super::shell::draw_card(&mut p, &look, &s);
+            if let Some(left) = s.left {
+                super::super::shell::draw_library_row(&mut p, &look, left, 214, false);
+            }
+            let small = viewer.image.scaled_to_fit(160, 160).unwrap();
+            let pose = Pose {
+                hover: (state == "read").then_some(Hit::Text(Spot::Piece(1))),
+                thumbnail: Some(&small),
+                progress: (state == "reading")
+                    .then_some(super::super::bar::Progress::Running(Some(0.55))),
+                ..Default::default()
+            };
+            viewer::draw(&mut p, &look, &laid, &Shown::Capture(&viewer), &pose);
+            notices.draw(&mut p, &look);
+            super::super::shell::draw_controls(&mut p, &look, &s, &Default::default());
+            bitmap
+                .write_png(&std::path::Path::new(&out).join(name))
+                .unwrap();
+        }
     }
 }
