@@ -584,15 +584,7 @@ mod tests {
         store.keep(&gone, &image).unwrap();
         store.write(std::slice::from_ref(&gone)).unwrap();
         assert_eq!(store.restore().unwrap().deleted, 1);
-        let journal = fs::read_dir(&dir.0)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| {
-                path.is_file()
-                    && fs::read(path)
-                        .is_ok_and(|b| String::from_utf8_lossy(&b).contains(&stored.id.to_text()))
-            })
-            .unwrap();
+        let journal = dir.0.join("journal.txt");
         let mut bytes = fs::read(&journal).unwrap();
         bytes.extend_from_slice(b"garbage without a checksum\n");
         fs::write(&journal, bytes).unwrap();

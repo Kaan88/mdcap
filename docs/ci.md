@@ -198,7 +198,7 @@ tray's notice on screen, a proxy, and a network with a sign-in page.
 ## Flaky tests, fixed on 2026-12-16 and 2026-12-23
 
 Recorder tests failed now and then on the hosted runner. Each had a cause, and each is
-fixed without retries or longer waits. Fifty runs of the `mdcap-app` unit suite on the
+fixed without retries. Fifty runs of the `mdcap-app` unit suite on the
 runner gave these failures on `main` before the fix and none after it:
 
 | Test | Failures in 50 runs before |
@@ -234,5 +234,8 @@ runner gave these failures on `main` before the fix and none after it:
 - Sound tests of the recorder (`record::audio`) could fail with "prepare sound" (found on
   2026-12-23): the setup thread has one second, and a busy runner may not schedule it in that
   time. The tests now give it ten. The shipped limit is unchanged and has its own test.
+- `h264_opens_its_gate_at_once` failed once more on 2026-12-23: the test's picture source got to
+  hand out two pictures in 1.5 seconds, and the checks need ten. The take of the `start_tests`
+  now goes on until there are ten. What held the thread up for that long was not found.
 
 A failure in any of them is now worth reading, not rerunning.
