@@ -100,9 +100,7 @@ impl Updates {
         };
         self.work(move || {
             let stage = Stage::new(&local);
-            if let Ok(Some(lock)) = stage.lock() {
-                stage.sweep(&lock);
-            }
+            sweep(stage.clone());
             Note::Found {
                 hub: managed_by_hub(&local),
                 place: update::place(),
@@ -300,6 +298,22 @@ impl Updates {
         }
         Page::new(TITLE, rows).help_under()
     }
+}
+
+/// Remove what an installation left. The runner that opened this window may still be ending, and
+/// Windows keeps its file until then, so this tries for a few seconds.
+fn sweep(stage: Stage) {
+    std::thread::spawn(move || {
+        for _ in 0..5 {
+            match stage.lock() {
+                Ok(Some(lock)) if stage.sweep(&lock) => return,
+                // Another window downloads: what is there is its own.
+                Ok(None) | Err(_) => return,
+                Ok(Some(_)) => {}
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    });
 }
 
 #[cfg(test)]

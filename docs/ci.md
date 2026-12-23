@@ -56,6 +56,10 @@ The runner's desktop is interactive, so the strict list really captures the scre
   copies a dragged range, covers the address and checks that no window of ours was activated.
   They are `#[ignore]` for PCs without that language and fail here if it ever goes missing.
 
+- The updater asks GitHub for the newest release twice, once through the library and once through
+  `mdcap-app update --check` in a profile of its own (`mdcap-update` `http::tests`,
+  `mdcap-app --test update`). They need the network and a published release that carries `hub.txt`.
+
 Columns of `runner-tests.csv` are those of `scripts/live-batch-tests.csv`. Add a row
 only for a test that passes on the runner without printing `SKIP`.
 

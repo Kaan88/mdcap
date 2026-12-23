@@ -190,3 +190,12 @@ playable prefix, the tray reports its published duration when that update arrive
 The watcher and its race paths are tested using isolated fake named pipes, without starting a
 tray on the desktop. The actual shell icon, tooltip, balloon presentation and registered hotkey
 were not visually or interactively exercised in this worktree.
+
+## The look for updates
+
+`sys/update.rs` is one slot for `mdcap-app update --check`, beside the cleaner's and made like it:
+launched on a thread, read through the pipe, no timer. `update::Once` settles when: the first
+reading of the settings that decides. A "no" is final for that run, and nothing decided keeps the
+question open, because a new installation's file is written a moment after the first reading. Only
+the resident that follows the user's own settings asks. A quit ends the child, as it ends a cleanup
+pass; Setup waits for it by name otherwise.

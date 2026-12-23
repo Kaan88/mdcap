@@ -901,6 +901,26 @@ Use a named instance with its own library for the cleanup rows.
   and the next screenshots the log shows the passes, and after ten minutes a pass deletes what the
   count named. Turning it off stops that.
 
+### Updater hand checks
+
+CI proved the parts in [ci.md](ci.md#the-updater). These need a PC and, for the last three, a
+published release that is newer than the installed one.
+
+- [ ] **Undecided after the upgrade.** Install the first version with the updater over 0.5.0 and
+  start it. Settings ▸ Updates says "Not decided yet", and the resident log has no "Update check"
+  line. "Check now" answers in one line. "Keep off" and the switch each write one record.
+- [ ] **No network, and a network with a sign-in page.** "Check now" says which of the two it is.
+  At the start only the log has it.
+- [ ] **A portable copy.** Unpack the ZIP elsewhere and start its window: the button for a newer
+  release opens the release page.
+- [ ] **The notice.** With the check turned on, start mdcap with a newer release published. One
+  notice names it, a click opens Settings at Updates, and the next start shows no second one.
+- [ ] **Restart to update.** With an unsaved annotation open, press it: the window saves or asks as
+  on any close, closes, and comes back at Updates in the new version. The tray icon is back, and
+  the folder `%LOCALAPPDATA%\mdcap\update\setup` is gone a few seconds later.
+- [ ] **While recording.** Press it during a recording: it is refused at once, and the recording
+  goes on.
+
 ### Settings hand checks
 
 These rows run as REVIEW stages in the R26 plan. Select them with

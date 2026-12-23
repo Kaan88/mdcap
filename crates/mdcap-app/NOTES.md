@@ -494,3 +494,16 @@ module of `shot/annotate.rs`, because it works on the frozen selection and its l
 - On the overlay the wake for a finished reading comes through `Event::Wake`, as every worker's
   does. `Woken::Close` becomes the user's own close key.
 - `MDCAP_TEXT_MODE_OUT=<file.png>` makes the editor's toolbar test write what it drew.
+
+## Updates
+
+`ui/updates.rs` is the Updates page and its workers; the words and what a press may do are
+`mdcap_update::Model`'s, which a test drives without a window. The settings page hands it its own
+actions and notes, and `ui.rs` asks `take_close` after each note. `Updates::bar` is for the main
+window's info bar.
+
+`update.rs` has the two processes. The runner is recognised before anything else in `main`,
+because it must not hold the launch gate Setup takes. The window's process keeps the updater's
+lock (`update\lock`) until it has ended, and the runner takes the lock first, so "the window is
+gone" needs no process id. `winhttp.dll` is a delayed import (`build.rs`); `tests/update.rs` checks
+that in the MSVC build.

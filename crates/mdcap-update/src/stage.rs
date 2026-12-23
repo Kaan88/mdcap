@@ -77,8 +77,12 @@ impl Stage {
 
     /// Remove what an earlier download or installation left. Holding the lock shows that
     /// nobody uses it. A file that Windows still holds stays for the next time.
-    pub fn sweep(&self, _: &Lock) {
-        let _ = fs::remove_dir_all(self.setup_dir());
+    /// Whether nothing is left.
+    pub fn sweep(&self, _: &Lock) -> bool {
+        match fs::remove_dir_all(self.setup_dir()) {
+            Ok(()) => true,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
     }
 
     /// Keep the manifest of a newer release.
@@ -380,8 +384,9 @@ pub(crate) mod tests {
         fs::write(&path, vec![7u8; 5001]).unwrap();
         assert_eq!(open_checked(&path, &setup).err(), Some(Failure::Length));
         // The next download starts from an empty folder.
-        stage.sweep(&lock);
+        assert!(stage.sweep(&lock));
         assert!(!path.exists() && !prepared.runner.exists());
+        assert!(stage.sweep(&lock));
     }
 
     #[test]

@@ -49,6 +49,9 @@ impl Failure {
                     .into()
             }
             Self::Status(404) => "The newest release has no update information.".into(),
+            Self::Status(407) => {
+                "This network's proxy asks for a sign-in, which mdcap does not have.".into()
+            }
             Self::Status(code) => format!("GitHub answered with error {code}. Try again later."),
             Self::Length => "The download was incomplete. Try again.".into(),
             Self::Damaged(_) => "The newest release's update information is damaged.".into(),
@@ -251,6 +254,7 @@ pub(crate) mod tests {
             Failure::Slow,
             Failure::Interrupted,
             Failure::Status(404),
+            Failure::Status(407),
             Failure::Status(503),
             Failure::Length,
             Failure::Damaged("line 3: unknown key".into()),

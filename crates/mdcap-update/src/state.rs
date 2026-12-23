@@ -103,10 +103,17 @@ impl Model {
         self.place = place;
     }
 
-    /// A newer release that an earlier check found.
+    /// The newest release that a check elsewhere (the one at start) found. It replaces an older
+    /// one on offer, but not one that is being downloaded.
     pub fn found(&mut self, offer: Option<Offer>) {
-        if self.step == Step::Idle && self.offer.is_none() {
-            self.offer = offer.filter(|offer| offer.version > self.current);
+        let known = self
+            .offer
+            .as_ref()
+            .map_or(&self.current, |offer| &offer.version);
+        if self.step == Step::Idle
+            && let Some(offer) = offer.filter(|offer| offer.version > *known)
+        {
+            self.offer = Some(offer);
         }
     }
 
@@ -462,6 +469,15 @@ mod tests {
         assert!(m.bar().is_none());
         m.found(Some(manifest::parse(release("0.5.1").as_bytes()).unwrap()));
         assert!(m.bar().unwrap().warning);
+        // A newer one still replaces it, an older one does not, and none changes nothing.
+        for (found, offered) in [
+            (Some("0.5.2"), "0.5.2"),
+            (Some("0.5.1"), "0.5.2"),
+            (None, "0.5.2"),
+        ] {
+            m.found(found.map(|text| manifest::parse(release(text).as_bytes()).unwrap()));
+            assert_eq!(m.offer().unwrap().version, version(offered));
+        }
         // Set after the model was made, since finding out reads the registry.
         m.set_place(Place::Portable);
         assert_eq!(m.act(), Some(Act::OpenPage));
