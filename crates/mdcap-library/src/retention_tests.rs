@@ -1878,6 +1878,84 @@ fn a_journal_that_changed_since_it_was_verified_is_not_appended_to() {
     assert_eq!(sweep(&lib.root, AGE, &PLENTY).deleted, []);
 }
 
+/// The page's own star and delete, made at every point of a pass before its commit.
+#[test]
+fn what_the_user_does_in_the_library_ends_a_pass_under_way() {
+    for at in [Step::BeforeIntent, Step::Opened, Step::Intent] {
+        let lib = Library::new("retention-user-star");
+        let old = lib.shot(1, 100, 1);
+        lib.recent();
+        let report = sweep_steps(&lib.root, AGE, &|step| {
+            if step == at {
+                let done = crate::set_starred(&lib.root, &[old], true).unwrap();
+                assert_eq!(done.written, [old]);
+            }
+            Ok(())
+        });
+        assert_eq!(
+            report.stopped.as_deref(),
+            Some("the journal changed since it was verified"),
+            "{at:?}"
+        );
+        assert!(report.deleted.is_empty() && lib.exists(old) && !lib.pending());
+        assert_eq!(sweep(&lib.root, AGE, &PLENTY).deleted, []);
+        crate::set_starred(&lib.root, &[old], false).unwrap();
+        assert_eq!(sweep(&lib.root, AGE, &PLENTY).deleted, [old]);
+    }
+    for at in [Step::Opened, Step::Intent] {
+        let lib = Library::new("retention-user-delete");
+        let old = lib.shot(1, 100, 1);
+        lib.recent();
+        let report = sweep_steps(&lib.root, AGE, &|step| {
+            if step == at {
+                // The cleaner holds the files, so they stay for the next recovery.
+                let done = crate::delete_captures(&lib.root, &[old]).unwrap();
+                assert_eq!((done.deleted, done.leftover), (vec![old], vec![old]));
+            }
+            Ok(())
+        });
+        assert!(report.deleted.is_empty() && !report.uncertain(), "{at:?}");
+        assert!(!lib.live(old) && lib.exists(old) && !lib.pending());
+        crate::recover(&lib.root, None).unwrap();
+        assert!(!lib.exists(old));
+        let report = sweep(&lib.root, AGE, &PLENTY);
+        assert!(!report.uncertain() && report.orphans == 0, "{report:?}");
+    }
+}
+
+/// An editor holds what it has open (`in_use`): the page lets go before it deletes.
+#[test]
+fn a_capture_open_in_the_editor_is_deleted_only_once_it_is_closed() {
+    let lib = Library::new("delete-open");
+    let shot = lib.shot(1, 1, 1);
+    let open = crate::in_use::hold(&lib.root, shot).unwrap();
+    let done = crate::delete_captures(&lib.root, &[shot]).unwrap();
+    assert_eq!(done.kept, [(shot, crate::Kept::InUse)]);
+    assert!(lib.live(shot) && lib.exists(shot));
+    drop(open);
+    let done = crate::delete_captures(&lib.root, &[shot]).unwrap();
+    assert_eq!(done.deleted, [shot]);
+    assert!(done.leftover.is_empty() && !lib.live(shot) && !lib.exists(shot));
+}
+
+/// A file another program has open keeps only itself; the delete stands and is finished later.
+#[test]
+fn a_file_that_is_open_elsewhere_is_left_for_the_next_recovery() {
+    let lib = Library::new("delete-shared");
+    let shot = lib.shot(1, 1, 1);
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(folder(&lib.root, shot).join("original.png"))
+        .unwrap();
+    let done = crate::delete_captures(&lib.root, &[shot]).unwrap();
+    assert_eq!((done.deleted, done.leftover), (vec![shot], vec![shot]));
+    assert!(!lib.live(shot) && lib.exists(shot));
+    drop(held);
+    crate::recover(&lib.root, None).unwrap();
+    assert!(!lib.exists(shot));
+}
+
 #[test]
 fn a_second_cleaner_and_an_expired_budget_do_nothing() {
     let lib = Library::new("retention-budget");
