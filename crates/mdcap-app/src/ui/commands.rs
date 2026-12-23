@@ -701,6 +701,9 @@ impl Shell {
                 self.editor_menu_key(cx);
             }
             Some(KeyName::Tab) if !k.mods.ctrl && !k.mods.alt => self.tab(cx, k.mods.shift),
+            Some(KeyName::Left | KeyName::Right) if plain && self.ring.is_some() => {
+                self.tab(cx, k.name == Some(KeyName::Left));
+            }
             Some(KeyName::Enter | KeyName::Space) if plain && self.ring.is_some() => {
                 if let Some(hit) = self.ring.filter(|_| !k.repeat) {
                     self.activate(cx, hit);

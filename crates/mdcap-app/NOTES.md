@@ -15,8 +15,11 @@ The shot role serves one capture. In standby it prints Ready and waits on stdin 
 | `title.rs` | What the shell's controls do: menu, search field, keys that work in every view, info bar presses, their accessibility nodes |
 | `notices.rs` | Info bars. `Shell::wanted_notices` says what to show; `Notices::room` is what they take of a view's content |
 | `capture_menu.rs` | The Capture menu's rows and the request to the resident |
-| `captures.rs` | The strip at the left of a capture |
-| `viewer.rs`, `editor.rs` | The open screenshot: `layout -> EditorRects`, its bars and picture; its events, saves and deliveries |
+| `bar.rs` | The command bar over one capture, for the Editor and the Recording view alike: `Content` (title, meta, state words, a list of `Part`s) and `Bar::layout`, which folds and drops by width; `About`, the title and facts of a capture; `date` and `today` |
+| `commands.rs` | One table of what can be done with a capture (`Command`: label, key, icon). Menus, buttons, tooltips and names read it. Also the open menu, the toast, star, delete with undo and the keys of a view of one capture (`capture_key`, `F6` regions) |
+| `captures.rs` | The strip at the left of a capture: `strip_rows` places days and thumbnails of their own heights, `Strip` scrolls and draws them |
+| `access.rs` | What a screen reader finds in a view of one capture, and its presses |
+| `viewer.rs`, `editor.rs` | The open screenshot. `Laid::new` lays out the bar, the stage, the dock and the zoom control; drawing, hits, tips, Tab and names all read it. `Desk` is what is open over it: the colour picker, Details, the dock's flyout; then its events, saves and deliveries |
 | `recording.rs`, `trimming.rs`, `transport.rs` | The recording view: `layout -> RecordingRects`, drawing and pointer; edits and export; the playback clock |
 | `library_view.rs`, `library.rs` | The Library view: `layout -> LibraryRects`, a plain grid for now; the snapshot, the thumbnail batches and their decode gate |
 | `settings.rs` | The settings page. It takes one rectangle (`Shell::settings_area`) |

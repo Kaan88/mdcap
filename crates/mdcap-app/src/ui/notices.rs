@@ -503,7 +503,7 @@ mod tests {
             .act(Act::Discard)
             .stays();
         for area in [AREA, Rect::new(1., 89., 559., 271.)] {
-            place(&mut notices, &[save.clone()], area);
+            place(&mut notices, std::slice::from_ref(&save), area);
             let all: Vec<_> = notices.placed()[0].buttons().collect();
             assert_eq!(all.len(), 2, "{area:?}");
             for (act, r) in all {
