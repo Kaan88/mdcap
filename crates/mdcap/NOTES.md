@@ -14,9 +14,13 @@ real `mdcap-app.exe`.
 | `mdcap-app.exe recover-recordings --ack-offer` | in the resident's kill-on-close job, below-normal priority, stdin and stdout piped | after the first standby-ready event |
 | `mdcap-app.exe ui --open <capture id>` | **outside** the job, no inherited handles | the shot child said `done <id> opened-in-editor`, or the user opens a recovered clip |
 | `mdcap-app.exe pin --add <capture id>` | **outside** the job, no inherited handles | the shot child said `done <id> pinned` |
+| `mdcap-app.exe pin --restore` | **outside** the job, no inherited handles | the first settings reading has "Restore pins at startup" on |
 
-The resident starts `pin --add` every time; a `pin` process already running is expected to take
-the id over from the new one (single instance in the `pin` role itself). The `ui` and `pin`
+The resident starts `pin --add` every time; a `pin` process already running takes
+the id over from the new one (single instance in the `pin` role itself). Both `pin` forms and `ui`
+get `--library` and `--instance` for a named resident. `sys/pins.rs` holds both ends of what the two
+say: the list in shared memory, read when the menu opens (`pins.rs` turns it into the submenu), the
+posted orders, and the plain `WM_CLOSE` a quit and Setup send. None of these waits. The `ui` and `pin`
 processes must survive the resident quitting or crashing, so they are never put in the job (the
 resident also asks to break away from any job it runs in itself, where that is allowed). Words
 come from `mdcap_proto::args` where they exist (`ui`, `pin`); `--open` and `--add` are defined

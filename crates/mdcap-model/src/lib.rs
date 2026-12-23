@@ -24,6 +24,7 @@ pub mod outline;
 pub mod overlay;
 pub mod pacing;
 pub mod picker;
+pub mod pins;
 pub mod presets;
 pub mod recording;
 pub mod retention;

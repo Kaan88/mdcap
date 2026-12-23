@@ -58,6 +58,7 @@ macro_rules! frame {
 }
 
 pub mod codec;
+pub mod pins;
 pub mod recording;
 pub mod recovery;
 pub mod update;
@@ -415,6 +416,10 @@ pub mod args {
     pub const UPDATE: &str = "update";
     /// The process that holds the pins.
     pub const PIN: &str = "pin";
+    /// The flag of `pin` that names the capture to pin.
+    pub const PIN_ADD: &str = "--add";
+    /// The flag of `pin` that brings back the pins of the last run.
+    pub const PIN_RESTORE: &str = "--restore";
     /// The flag that starts `shot` asleep, waiting for a line instead of taking a capture.
     pub const STANDBY: &str = "--standby";
 }

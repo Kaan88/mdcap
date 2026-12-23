@@ -97,9 +97,18 @@ pub enum Role {
     LibraryEditor(String, std::path::PathBuf),
     /// The pin process, given this capture id: `mdcap-app pin --add <id>`.
     Pin(String),
+    /// The pin process, to bring back the pins of the last run: `mdcap-app pin --restore`. It
+    /// ends at once when there are none.
+    RestorePins,
 }
 
 impl Role {
+    /// Whether this is the pin process. It shows no window that takes focus, so it starts at
+    /// once and never waits its turn as an editor does.
+    pub fn pins(&self) -> bool {
+        matches!(self, Role::Pin(_) | Role::RestorePins)
+    }
+
     /// The role's command-line arguments, after the program's name.
     pub fn args(&self) -> Vec<String> {
         match self {
@@ -126,8 +135,12 @@ impl Role {
             }
             Role::Pin(id) => vec![
                 String::from(mdcap_proto::args::PIN),
-                String::from("--add"),
+                String::from(mdcap_proto::args::PIN_ADD),
                 id.clone(),
+            ],
+            Role::RestorePins => vec![
+                String::from(mdcap_proto::args::PIN),
+                String::from(mdcap_proto::args::PIN_RESTORE),
             ],
         }
     }

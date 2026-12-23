@@ -507,3 +507,22 @@ because it must not hold the launch gate Setup takes. The window's process keeps
 lock (`update\lock`) until it has ended, and the runner takes the lock first, so "the window is
 gone" needs no process id. `winhttp.dll` is a delayed import (`build.rs`); `tests/update.rs` checks
 that in the MSVC build.
+
+## Pins
+
+`pin.rs` is the role and owns the windows; `pin/work.rs` is everything that touches a file, the
+clipboard, a dialog or a process. `mdcap_model::pins` has the rules (steps, limits, the visible
+place, the saved text), `mdcap_draw::pin_picture` the pixels, `mdcap_capture::PinWindow` and
+`PinHost` the Win32 side, `mdcap_library::PinStore` the saved state, `mdcap_proto::pins` the words.
+
+- Messages other threads or the system *send* are delivered inside `GetMessage`, which then goes on
+  waiting. `pins.rs` in mdcap-capture therefore posts itself a message with the first queued event;
+  without it an accepted request lay in the inbox until the mouse moved.
+- Wakes go to the hidden window and not to the thread: a menu's own message loop drops thread
+  messages.
+- The library worker does its jobs in order, so a picture is on disk before the state names it, and
+  the restore at the start comes before the first new pin takes a number.
+- The process ends when there is no pin *and* no result is awaited: a Save as dialog outlives the
+  pin it was opened from, and a notice stays its time.
+- `tests/pins.rs` drives the program with real windows and synthetic input. It also runs under wine
+  with a virtual display, apart from the exclusion (wine has none) and the overlay.

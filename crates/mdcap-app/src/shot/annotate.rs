@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::annotation::{Command, Session, Tool};
-use mdcap_capture::{Event, Key, Overlay, Shown};
+use mdcap_capture::{Event, HINT_PIN, Key, Overlay, Shown};
 use mdcap_draw::{
     Bar, Draw, Sprite,
     toolbar::{Row, Strip},
@@ -197,6 +197,7 @@ impl Edit {
                 event,
                 Event::Down(..)
                     | Event::Key(Key::Enter | Key::Copy | Key::CopyFile | Key::Save | Key::Edit)
+                    | Event::Key(Key::Unavailable(HINT_PIN))
             )
     }
 
@@ -281,7 +282,10 @@ impl Edit {
         });
         let tools_row = Row {
             left: self.session.tool_groups(false),
-            right: vec![Session::file_group()],
+            right: vec![
+                Session::pin_group("Pin to the screen · Ctrl+P"),
+                Session::file_group(),
+            ],
         };
         Some((
             [
@@ -443,6 +447,7 @@ impl Edit {
                 "Spotlight" => Some(Command::Tool(Tool::Spotlight)),
                 "Magnifier" => Some(Command::Tool(Tool::Magnifier)),
                 "Measure" => Some(Command::Tool(Tool::Measure)),
+                HINT_PIN => Some(Command::Pin),
                 // Until annotation begins the key only shows the pointer over the picture,
                 // so the selection can still change. The loop does that.
                 mdcap_capture::HINT_POINTER if self.locked() => Some(Command::Pointer),
@@ -462,6 +467,9 @@ impl Edit {
             }
             if command == Command::File {
                 return Ok(Some(Some(Action::CopyFile)));
+            }
+            if command == Command::Pin {
+                return Ok(Some(Some(Action::Pin)));
             }
             if command == Command::Pointer && !self.locked() {
                 return Ok(Some(Some(Action::Pointer)));
@@ -588,7 +596,14 @@ mod tests {
         edit.session.command(Command::Tool(Tool::Pen));
         edit.session.press([5., 5.], 7.);
         edit.session.moved([30., 11.], false);
-        for key in [Key::Enter, Key::Copy, Key::CopyFile, Key::Save, Key::Edit] {
+        for key in [
+            Key::Enter,
+            Key::Copy,
+            Key::CopyFile,
+            Key::Save,
+            Key::Edit,
+            Key::Unavailable(HINT_PIN),
+        ] {
             assert!(edit.blocks_output(Event::Key(key)));
         }
         edit.session.release();

@@ -21,6 +21,7 @@ pub mod logline;
 pub mod menu;
 pub mod owned;
 pub mod pe;
+pub mod pins;
 pub mod standby;
 pub mod startup;
 pub mod status;

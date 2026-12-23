@@ -6,6 +6,7 @@ mod export;
 #[path = "ui/library.rs"]
 #[allow(unsafe_code)]
 mod library;
+pub(crate) use library::{choose_path_alone, save as save_picture};
 #[path = "ui/playback.rs"]
 mod playback;
 #[path = "ui/recognise.rs"]
@@ -3061,13 +3062,13 @@ impl Shell {
         };
         if let Some(command) = command {
             match command {
-                Command::File | Command::Drag => {
+                Command::File | Command::Drag | Command::Pin => {
                     self.screenshot_tool(
                         cx,
-                        if command == Command::File {
-                            library::Tool::CopyFile
-                        } else {
-                            library::Tool::Drag
+                        match command {
+                            Command::File => library::Tool::CopyFile,
+                            Command::Drag => library::Tool::Drag,
+                            _ => library::Tool::Pin,
                         },
                         (canvas.cx(), canvas.cy()),
                     );
@@ -3205,7 +3206,7 @@ impl Shell {
                     self.reload(cx, id);
                 }
             }
-            Tool::Copy | Tool::Save | Tool::CopyFile | Tool::Drag => {
+            Tool::Copy | Tool::Save | Tool::CopyFile | Tool::Drag | Tool::Pin => {
                 // A view-only picture has no output: the buttons are drawn disabled and the
                 // reason is in the status line, so nothing is attempted.
                 if self.screenshot_output || !viewer.can_edit() {
@@ -3259,6 +3260,7 @@ impl Shell {
                 self.screenshot_output = true;
                 self.output_error = None;
                 let proxy = self.item_sender(cx);
+                let instance = self.instance.clone();
                 track_worker(std::thread::spawn(move || {
                     let what = if job.is_some() { "Save" } else { "Copy" };
                     let (result, stale) = guarded_output(what, move || {
@@ -3292,6 +3294,11 @@ impl Shell {
                                         .map_err(|error| {
                                             format!("Save failed for {}: {error}", path.display())
                                         })
+                                }
+                                None if matches!(tool, Tool::Pin) => {
+                                    crate::pin::start(&root, instance.as_deref(), prepared.id())
+                                        .map(|()| "Pinned to the screen".into())
+                                        .map_err(|error| format!("Not pinned: {error}"))
                                 }
                                 None if matches!(tool, Tool::CopyFile | Tool::Drag) => {
                                     library::handoff(&root, &prepared, matches!(tool, Tool::Drag))

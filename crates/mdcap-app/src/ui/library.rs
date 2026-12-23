@@ -428,6 +428,8 @@ pub(super) enum Tool {
     Copy,
     CopyFile,
     Drag,
+    /// Pin the saved picture to the screen.
+    Pin,
     /// Give up the edits that could not be saved and load the capture as it is now.
     Reload,
 }
@@ -644,6 +646,11 @@ impl Viewer {
         // annotations failed to load is view-only, though its file itself may be written.
         let output = edit;
         let right = vec![
+            // No key: `P` shows the pointer here.
+            edits(
+                crate::annotation::Session::pin_group("Pin to the screen"),
+                edit,
+            ),
             edits(crate::annotation::Session::file_group(), edit),
             Group::new(vec![
                 Item::button(
@@ -1093,7 +1100,21 @@ pub(super) fn choose_path(parent: HWND, id: CaptureId) -> io::Result<Option<(Pat
     chosen(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]))).map(Some)
 }
 
-pub(super) fn save(image: &Image, path: &Path, library: &Path, replace: bool) -> io::Result<()> {
+/// [`choose_path`] for a process without a main window, on a worker thread of its own.
+pub(crate) fn choose_path_alone(id: CaptureId) -> io::Result<Option<(PathBuf, bool)>> {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    // SAFETY: the shell parts of the dialog need an apartment, which this thread enters and
+    // leaves once.
+    let entered = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let chosen = choose_path(HWND::default(), id);
+    if entered {
+        // SAFETY: balances the call above.
+        unsafe { CoUninitialize() };
+    }
+    chosen
+}
+
+pub(crate) fn save(image: &Image, path: &Path, library: &Path, replace: bool) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("Choose a destination folder"))?

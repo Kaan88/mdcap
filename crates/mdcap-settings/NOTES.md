@@ -37,7 +37,7 @@ by reading settings. The installer startup task is checked by default. Theme fol
 the main-window design specifies acrylic chrome.
 The startup update check is a safety field: undecided in a file without the record (every upgrade
 from 0.5.0, which never wrote it), on in a new installation, and `Loaded::check_updates_at_start`
-is what the resident asks. Pins are not restored at startup.
+is what the resident asks. Pins are left out of captures and are not restored at startup.
 Size presets start empty because none are specified. Folder paths left empty use the Windows known
 Pictures/Screenshots and Videos/Screen Recordings folders. Folder copy is on for all captures.
 Retention is 90 days, 20 decimal GB, and one day for unused captures; starred captures are always

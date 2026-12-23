@@ -104,7 +104,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
-        role if is_ui_role(role) || matches!(role, ["pin", "--add", _]) => {
+        role if is_ui_role(role) || matches!(role, ["pin", "--add", _, ..]) => {
             record_role("MDCAP_FAKE_ROLES", &args);
             std::process::exit(exit::OK);
         }

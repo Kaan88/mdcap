@@ -276,6 +276,8 @@ pub(crate) enum Command {
     Backward,
     File,
     Drag,
+    /// Put the finished picture on the screen as a pin.
+    Pin,
     /// Shows or hides the mouse pointer. Whoever has its picture does it, with
     /// [`Session::toggle_pointer`].
     Pointer,
@@ -551,6 +553,7 @@ impl Session {
             }
             Command::File
             | Command::Drag
+            | Command::Pin
             | Command::Pointer
             | Command::Recognise
             | Command::Text(_) => {}
@@ -1125,6 +1128,11 @@ impl Session {
             Item::icon(Command::Forward, icons::FORWARD, front).enabled(on),
             Item::icon(Command::Delete, glyph::DELETE, "Delete · Del").enabled(on),
         ])
+    }
+
+    /// Pin to the screen, with the key it has where it is shown.
+    pub(crate) fn pin_group(tip: &str) -> Group<Command> {
+        Group::new(vec![Item::icon(Command::Pin, glyph::PIN, tip)])
     }
 
     /// Copy as a file and drag the file out.
