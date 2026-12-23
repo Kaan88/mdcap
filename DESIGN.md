@@ -24,9 +24,9 @@ user can reach fails or says "Not built yet":
   of what is not built (I, K, Ctrl+Shift+S, Ctrl+P, Shift+F, Shift+I) are
   still swallowed and do nothing. Ctrl+T reads the text of the selection; while text is shown,
   Ctrl+A and Ctrl+C mean the text, and otherwise Ctrl+A does nothing and Ctrl+C copies the
-  picture. In the recording picker, S, P, R, T, V and H are the
-  sound, pointer, rate, countdown, codec and Keep HDR keys. Typing a size still works; a first
-  `x` is ignored, so Redact is Shift+X on the overlay (the editor takes X too).
+  picture. In the recording picker, S, P, R, T, V and H are the sound, pointer, rate, countdown,
+  codec and Keep HDR keys, and O does nothing. Typing a size still works; a first `x` is
+  ignored, so Redact is Shift+X on the overlay (the editor takes X too).
 - Recording offers H.264 (the default), HEVC and AV1, and Keep HDR with the last two, in the
   picker and in Settings. A saved choice is used as saved. H.264 with Keep HDR loads with Keep
   HDR off, and Keep HDR stays saved but unused for a window or a display that is not in HDR mode.
@@ -36,6 +36,8 @@ user can reach fails or says "Not built yet":
   hardware encoder, and the hand checks are in [Live batch](docs/live-batch.md#recording-options-and-cleanup-hand-checks).
 - `mdcap-app pin` prints "pin is not available in this version" and exits 1; no capture ends
   as pinned.
+- The search and the grouping of the library by day are logic without a page: nothing in the
+  main window leads to them yet.
 - Settings page (0.5.0): the rows for what this release does not act on are left off the page
   (`OFFER_UNBUILT`, `OFFER_CONSTANT_RATE`, `OFFER_QUALITY` in `ui/settings.rs`): save format,
   image encoding, picture quality, frame rate mode (the recorder only writes
@@ -800,7 +802,11 @@ Built 2026-12-23. The two sections above are what it does; these are the choices
   A press on a word selects it and a drag extends the range. The options row has Copy (the
   selection, or all text without one), Redact all with the number of items, an item for each code
   that could not be placed, the other installed languages, and Done. `Esc` closes a code's card,
-  then the mode. Any drawing tool, undo or delete ends the mode and does what it does.
+  then the mode. Any drawing tool, undo, delete or `P` ends the mode and does what it does.
+- **The pointer and the outline.** What is read is what shows: with the pointer shown, a word
+  under it is read as far as it can be seen, so hide the pointer first when Redact all must find
+  everything. Outside a freeform outline there is nothing to read. Leaving the mode without a
+  change gives the selection back as it was, with the pointer over it.
 - **`Ctrl+C` with nothing selected** copies nothing and says how to select: the mode never
   guesses between the picture and the text. The Copy button in the toolbar and `Enter` still
   copy the picture.

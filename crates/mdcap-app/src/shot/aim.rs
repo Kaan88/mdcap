@@ -738,7 +738,7 @@ impl<'a> Aim<'a> {
                 return Some(Action::Pointer);
             }
             // Keys reserved for features this version does not have do nothing in the
-            // screenshot overlay (the recording picker reads S, R, P and T before this point).
+            // screenshot overlay (the recording picker reads S, R, P, T, V and H before this point).
             Event::Key(Key::Unavailable(_)) => {}
             Event::Key(Key::Window) => self.pick_window(),
             Event::Key(Key::Full) => self.pick_display(),
