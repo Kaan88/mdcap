@@ -753,10 +753,10 @@ unsafe fn late_escape_ends() {
     }
 }
 
-/// One more try, when `timer` is the one for it.
-unsafe fn escape_again(timer: usize) {
+/// One more try, when `timer` is the one for it. False is that the timer is somebody else's.
+unsafe fn escape_again(timer: usize) -> bool {
     let Some((ours, left)) = LATE_ESCAPE.get().filter(|(ours, _)| *ours == timer) else {
-        return;
+        return false;
     };
     // SAFETY: The thread owns its hotkey queue. Keys removes the registration.
     unsafe {
@@ -767,6 +767,7 @@ unsafe fn escape_again(timer: usize) {
             LATE_ESCAPE.set(Some((ours, left - 1)));
         }
     }
+    true
 }
 
 struct Wheel(HHOOK);
@@ -1407,10 +1408,7 @@ pub fn next_event(timeout: Option<u32>) -> Result<Event> {
                 .map_or(Event::Wake, |b| Event::Key(b.2)),
             WM_QUIT | WM_DISPLAYCHANGE => Event::Close,
             WM_CLOSE | WAKE => Event::Wake,
-            WM_TIMER if message.hwnd.is_invalid() => {
-                escape_again(message.wParam.0);
-                Event::Wake
-            }
+            WM_TIMER if message.hwnd.is_invalid() && escape_again(message.wParam.0) => Event::Wake,
             _ => {
                 DispatchMessageW(&message);
                 Event::Wake
