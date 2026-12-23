@@ -1188,7 +1188,7 @@ mod tests {
             &theirs.saved,
             &theirs.edit.document,
         );
-        super::super::log_annotation_save(&library, &theirs.source, &saved);
+        super::super::editor::log_annotation_save(&library, &theirs.source, &saved);
         saved.unwrap();
         draw(&mut mine, [10., 25.]);
         let edits = mine.edit.document.clone();
@@ -1199,7 +1199,7 @@ mod tests {
             &mine.saved,
             &mine.edit.document,
         );
-        super::super::log_annotation_save(&library, &mine.source, &refused);
+        super::super::editor::log_annotation_save(&library, &mine.source, &refused);
         // One line per save: the lock time of the one that published, the reason of the other.
         let log = std::fs::read_to_string(library.join("log").join("annotation-save.log")).unwrap();
         let lines: Vec<_> = log.lines().collect();
