@@ -379,6 +379,16 @@ fn committed_region(capture: &journal::Capture) -> io::Result<Option<Rect>> {
         .transpose()
 }
 
+/// The size of a capture's picture for its shape in a list: the confirmed selection's, or the
+/// whole capture's. Nothing is verified by it, unlike [`screenshot_provenance`].
+pub(super) fn confirmed_size(capture: &journal::Capture) -> (u32, u32) {
+    field(capture.extras.used.iter().map(String::as_str), "selection")
+        .and_then(|selection| geometry(selection).ok())
+        .map_or((capture.width, capture.height), |selection| {
+            (selection.w as u32, selection.h as u32)
+        })
+}
+
 fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
     let directory = entry.directory()?;
     let lines = &entry.capture.extras.used;

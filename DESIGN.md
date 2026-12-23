@@ -1756,6 +1756,36 @@ toolkit's buttons with icons, Export the primary one.
 - The window follows the toolkit's look: its own title row, acrylic behind the chrome (flat colours when unfocused, under high contrast or with transparency off), light, dark
   or the system's.
 
+**Status of the grid and its search (2026-12-23): the logic is built, the page is not.** Nothing
+of it is reachable yet. `mdcap_model::search` lists and searches the captures and
+`mdcap_library` feeds it (`search_items`, `bytes_on_disk`). The page is drawn separately. The rules,
+for the page and its tests:
+
+- **The list.** Kinds (all, screenshots, recordings, starred, annotated) and programs with their
+  counts, programs with the most captures first. Two spellings of a program that differ only in
+  case or accents are one program. Captures are grouped by local day: today, yesterday, a
+  weekday of this week, last week, then a month at a time. Weeks start on Monday. A capture dated
+  after today is under today. Sorted newest, oldest or largest first; by size there are no days,
+  and captures not measured yet come last.
+- **The search** runs on every keystroke. Every word must be in the program's name or the window's
+  title, anywhere in it. Case and accents do not matter, and `I`, `ı`, `İ` and `i` are one letter,
+  so "istanbul", "İstanbul" and "ISTANBUL" find each other. Dashes and quotes match the ones on
+  the keyboard. The marks are ranges of the original text.
+- **Dates** in a search: `today`, `yesterday`, an English month written out, a year, `2026-12`,
+  `2026-12-23`, `23.12.2026`, `23/12`, `12/2026` (`-`, `.` and `/` alike; the day comes before the
+  month unless the year is first), and a month beside a number (`16 dec`, `december 2026`,
+  `2026 dec`), where three letters are enough. Three letters alone are only text, because "mar" is
+  more often the start of "market". A date is searched as text too: `3.11` finds "Python 3.11" and
+  3 November.
+- **A refresh** keeps the selection, the cursor and the scroll position by capture id. Where a
+  capture has gone, the next one still listed takes its place, or else the one before it. A measured
+  size is kept until the capture is finished, annotated or gone.
+- **Speed.** A keystroke over 10,000 captures takes about 1 ms at most in a release build on the Linux
+  build machine (a budget of 5 ms). It has not been measured on Windows.
+- **A delete that can still be undone** is a hidden capture: `Index::hide` takes it out of every
+  list and count and writes nothing, and `Index::unhide` brings it back. `Index::set_starred` shows
+  a star before the library is read again. Writing the star and deleting are not part of this.
+
 ## Architecture
 
 ### Programs
