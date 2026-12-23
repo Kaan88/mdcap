@@ -1,4 +1,6 @@
 //! The library cleaner: the only code that deletes captures the user did not ask to delete.
+//! [`delete`] and [`delete_all`] are the deletions the user did ask for; they go the same way
+//! through the same checks, for the captures named and no others (see `retention/user.rs`).
 //!
 //! One rule governs it: **when anything is uncertain, the pass deletes nothing more and says
 //! why.** A pass is one straight line with no state carried over from an earlier pass:
@@ -1193,11 +1195,14 @@ enum Append {
 ///
 /// The shared journal lock is only tried, and held for one write; the flush happens after it
 /// is released, and the caller unlinks nothing before this returns. The process leaves
-/// background mode for exactly the time it holds the lock.
+/// background mode for exactly the time it holds the lock. `why` says in the record who asked
+/// for the deletion, and `last` is asked once more, under the lock, whether it may happen.
 fn append_deleted(
     root: &Path,
     expected: Stamp,
     id: CaptureId,
+    why: &str,
+    last: &dyn Fn() -> Result<(), Stop>,
     control: &Control<'_>,
 ) -> Result<Stamp, Append> {
     let not_written = |stop| Append::NotWritten(stop);
@@ -1237,9 +1242,10 @@ fn append_deleted(
         )));
     }
     (control.step)(Step::Locked).map_err(not_written)?;
+    last().map_err(not_written)?;
     let line = journal::encode(&Record::Deleted {
         id,
-        extra: vec!["retention".into()],
+        extra: vec![why.into()],
     });
     file.write_all(line.as_bytes())
         .map_err(|error| Append::Unknown(uncertain(format!("the journal append: {error}"))))?;
@@ -1641,6 +1647,18 @@ fn owes_folder_copy(folder: &Folder) -> bool {
 
 /// Whether this folder is the capture's, beyond doubt. See the module's "Ownership".
 fn verify(root: &Path, capture: &Capture, folder: &Folder) -> Result<Owned, String> {
+    verify_for(root, capture, folder, false)
+}
+
+/// [`verify`]. `asked` is a deletion of this very capture that the user asked for: it accepts a
+/// screenshot by an mdcap that did not yet write the region into the journal, on the id, the
+/// kind and the time alone.
+fn verify_for(
+    root: &Path,
+    capture: &Capture,
+    folder: &Folder,
+    asked: bool,
+) -> Result<Owned, String> {
     let names = crate::owned::names(&capture.kind).ok_or("the capture is of an unknown kind")?;
     if folder.unnamed != 0 {
         return Err("the folder holds an entry whose name is not text".into());
@@ -1704,9 +1722,14 @@ fn verify(root: &Path, capture: &Capture, folder: &Folder) -> Result<Owned, Stri
                 capture.extras.created.iter().map(String::as_str),
                 "region",
                 "the journal",
-            )?
-            .ok_or("the journal's record has no region: the capture predates verifiable records")?;
-            if committed != region {
+            )?;
+            if committed.is_none() && !asked {
+                return Err(
+                    "the journal's record has no region: the capture predates verifiable records"
+                        .into(),
+                );
+            }
+            if committed.is_some_and(|committed| committed != region) {
                 return Err("meta.txt and the journal disagree about the region".into());
             }
         }
@@ -2088,6 +2111,135 @@ fn lock_worker(root: &Path) -> Result<File, Stop> {
     }
 }
 
+/// The library's directory held open, and its identity; `None` when there is none.
+fn pin_library(root: &Path) -> Result<Option<(File, Identity)>, Stop> {
+    let pin = match open_directory(root, 0, ALL) {
+        Ok(pin) => pin,
+        Err(error) if not_found(&error) => return Ok(None),
+        Err(error) => return Err(uncertain(format!("the library cannot be opened: {error}"))),
+    };
+    let stat = Stat::of(&pin).map_err(unreadable("the library"))?;
+    if !stat.plain_directory() {
+        return Err(uncertain("the library is a link, not a directory"));
+    }
+    if stable_file_identity(&pin) != Some(stat.identity) {
+        return Err(uncertain(
+            "the library's volume has no stable file identities; nothing is deleted",
+        ));
+    }
+    Ok(Some((pin, stat.identity)))
+}
+
+/// Settles the deletion an earlier pass left. Returns the capture whose deletion was finished
+/// by this call.
+fn settle(
+    root: &Path,
+    root_id: Identity,
+    intent: &Intent,
+    journal: &Journal,
+    control: &Control<'_>,
+    report: &mut Report,
+) -> Result<Option<CaptureId>, Stop> {
+    let mut settled = None;
+    if intent.root != root_id {
+        return Err(uncertain(
+            "the pending deletion belongs to another library directory",
+        ));
+    }
+    let drop_intent = || remove_state(root, INTENT_FILE).map_err(unreadable("retention-intent"));
+    if journal.replayed.get(intent.id).is_some() {
+        // The journal never committed it, so nothing was unlinked.
+        drop_intent()?;
+    } else if journal.deleted.contains(&intent.id) {
+        (control.step)(Step::Replay)?;
+        settled = Some(intent.id);
+        match open_for_unlink(root, intent, true) {
+            Ok(opened) => {
+                if let Some(opened) = opened {
+                    unlink(intent.id, opened, control)?;
+                }
+                drop_intent()?;
+                (control.step)(Step::Complete)?;
+                report.deleted.push(intent.id);
+            }
+            Err(Unfit::Unreadable(what)) => {
+                return Err(uncertain(format!(
+                    "the deletion of {} is pending and was stopped: {what}",
+                    intent.id
+                )));
+            }
+            Err(Unfit::Changed(what)) => {
+                // The folder is no longer what was committed for deletion, so nothing
+                // more of it is unlinked, now or later. Dropping the intent is one
+                // unlink: killed before it, the next pass compares again and comes
+                // here again; after it, the folder is counted with the orphans below.
+                drop_intent()?;
+                settled = None;
+                report.abandoned = Some(format!("{}: {what}", intent.id));
+            }
+        }
+    } else {
+        return Err(uncertain(
+            "the pending deletion names a capture the journal does not know",
+        ));
+    }
+    Ok(settled)
+}
+
+/// A last look at an opened folder, under the journal lock, before the deletion is committed.
+type LastLook<'a> = &'a dyn Fn(&Intent, &Path) -> Result<(), Stop>;
+
+/// What became of one deletion that was not stopped.
+enum Deletion {
+    /// Committed and carried out; the journal now has this stamp.
+    Done(Stamp),
+    /// The folder is not what was verified, or it is in use: nothing was written.
+    Kept(String),
+}
+
+/// Deletes one capture whose folder was just read and verified: see "A deletion" at the top.
+fn remove_capture(
+    root: &Path,
+    root_id: Identity,
+    capture: &Capture,
+    folder: &Folder,
+    stamp: Stamp,
+    (why, last): (&str, LastLook<'_>),
+    control: &Control<'_>,
+) -> Result<Deletion, Stop> {
+    let id = capture.id;
+    let intent = Intent::new(id, &capture.kind, root_id, folder);
+    (control.step)(Step::BeforeIntent)?;
+    // Hold the folder and every member, denying writers, and compare them before
+    // anything is committed. Whatever does not fit is found here, with nothing written.
+    let opened = match open_for_unlink(root, &intent, false) {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return Ok(Deletion::Kept("the folder is gone".into())),
+        Err(Unfit::Changed(what) | Unfit::Unreadable(what)) => return Ok(Deletion::Kept(what)),
+    };
+    (control.step)(Step::Opened)?;
+    control.check()?;
+    write_state(root, INTENT_FILE, &intent.encode())
+        .map_err(unreadable("the deletion intent cannot be written"))?;
+    (control.step)(Step::Intent)?;
+    let last = || last(&intent, &opened.path);
+    let after = match append_deleted(root, stamp, id, why, &last, control) {
+        Ok(after) => after,
+        Err(Append::NotWritten(stop)) => {
+            // The capture is still live. Without this the next pass drops the intent.
+            drop(opened);
+            let _ = remove_state(root, INTENT_FILE);
+            return Err(stop);
+        }
+        Err(Append::Unknown(stop)) => return Err(stop),
+    };
+    (control.step)(Step::Journaled)?;
+    unlink(id, opened, control)?;
+    remove_state(root, INTENT_FILE).map_err(unreadable("retention-intent"))?;
+    (control.step)(Step::Complete)?;
+    Ok(Deletion::Done(after))
+}
+
 // ---------------------------------------------------------------------------------------
 // The pass.
 
@@ -2100,21 +2252,9 @@ fn pass(
     control.check()?;
     let root = std::path::absolute(root).map_err(unreadable("the library path"))?;
     let root = root.as_path();
-    let pin = match open_directory(root, 0, ALL) {
-        Ok(pin) => pin,
-        Err(error) if not_found(&error) => return Ok(()),
-        Err(error) => return Err(uncertain(format!("the library cannot be opened: {error}"))),
+    let Some((pin, root_id)) = pin_library(root)? else {
+        return Ok(());
     };
-    let root_stat = Stat::of(&pin).map_err(unreadable("the library"))?;
-    if !root_stat.plain_directory() {
-        return Err(uncertain("the library is a link, not a directory"));
-    }
-    if stable_file_identity(&pin) != Some(root_stat.identity) {
-        return Err(uncertain(
-            "the library's volume has no stable file identities; nothing is deleted",
-        ));
-    }
-    let root_id = root_stat.identity;
     // From here on what the pass finds is worth keeping for the user interface.
     report.examined = open_attributes(&root.join("journal.txt")).is_ok();
 
@@ -2143,52 +2283,10 @@ fn pass(
     walk(&mut scan, root, "", true, 0, control)?;
 
     // Everything is verified. First settle the deletion an earlier pass left.
-    let mut settled = None;
-    if let Some(intent) = intent {
-        if intent.root != root_id {
-            return Err(uncertain(
-                "the pending deletion belongs to another library directory",
-            ));
-        }
-        let drop_intent =
-            || remove_state(root, INTENT_FILE).map_err(unreadable("retention-intent"));
-        if journal.replayed.get(intent.id).is_some() {
-            // The journal never committed it, so nothing was unlinked.
-            drop_intent()?;
-        } else if journal.deleted.contains(&intent.id) {
-            (control.step)(Step::Replay)?;
-            settled = Some(intent.id);
-            match open_for_unlink(root, &intent, true) {
-                Ok(opened) => {
-                    if let Some(opened) = opened {
-                        unlink(intent.id, opened, control)?;
-                    }
-                    drop_intent()?;
-                    (control.step)(Step::Complete)?;
-                    report.deleted.push(intent.id);
-                }
-                Err(Unfit::Unreadable(what)) => {
-                    return Err(uncertain(format!(
-                        "the deletion of {} is pending and was stopped: {what}",
-                        intent.id
-                    )));
-                }
-                Err(Unfit::Changed(what)) => {
-                    // The folder is no longer what was committed for deletion, so nothing
-                    // more of it is unlinked, now or later. Dropping the intent is one
-                    // unlink: killed before it, the next pass compares again and comes
-                    // here again; after it, the folder is counted with the orphans below.
-                    drop_intent()?;
-                    settled = None;
-                    report.abandoned = Some(format!("{}: {what}", intent.id));
-                }
-            }
-        } else {
-            return Err(uncertain(
-                "the pending deletion names a capture the journal does not know",
-            ));
-        }
-    }
+    let settled = match &intent {
+        Some(intent) => settle(root, root_id, intent, &journal, control, report)?,
+        None => None,
+    };
     report.orphans = scan
         .placed
         .iter()
@@ -2324,37 +2422,22 @@ fn pass(
             report.keep(id, "the capture is in use");
             return Ok(false);
         }
-        let intent = Intent::new(id, &capture.kind, root_id, &folder);
-        (control.step)(Step::BeforeIntent)?;
-        // Hold the folder and every member, denying writers, and compare them before
-        // anything is committed. Whatever does not fit is found here, with nothing written.
-        let opened = match open_for_unlink(root, &intent, false) {
-            Ok(Some(opened)) => opened,
-            Ok(None) => return Ok(false),
-            Err(Unfit::Changed(what) | Unfit::Unreadable(what)) => {
+        let last = |_: &Intent, _: &Path| Ok(());
+        match remove_capture(
+            root,
+            root_id,
+            capture,
+            &folder,
+            stamp,
+            ("retention", &last),
+            control,
+        )? {
+            Deletion::Done(after) => stamp = after,
+            Deletion::Kept(what) => {
                 report.keep(id, &what);
                 return Ok(false);
             }
-        };
-        (control.step)(Step::Opened)?;
-        control.check()?;
-        write_state(root, INTENT_FILE, &intent.encode())
-            .map_err(unreadable("the deletion intent cannot be written"))?;
-        (control.step)(Step::Intent)?;
-        match append_deleted(root, stamp, id, control) {
-            Ok(after) => stamp = after,
-            Err(Append::NotWritten(stop)) => {
-                // The capture is still live. Without this the next pass drops the intent.
-                drop(opened);
-                let _ = remove_state(root, INTENT_FILE);
-                return Err(stop);
-            }
-            Err(Append::Unknown(stop)) => return Err(stop),
         }
-        (control.step)(Step::Journaled)?;
-        unlink(id, opened, control)?;
-        remove_state(root, INTENT_FILE).map_err(unreadable("retention-intent"))?;
-        (control.step)(Step::Complete)?;
         report.deleted.push(id);
         Ok(true)
     };
@@ -2427,6 +2510,9 @@ fn pass(
     drop(pin);
     Ok(())
 }
+
+mod user;
+pub use user::{Removal, delete, delete_all};
 
 #[cfg(test)]
 #[path = "retention_tests.rs"]

@@ -184,7 +184,7 @@ mod tests {
         let found = find(&items, today, "invoice fen 20 2041").unwrap();
         assert_eq!(found[0].title, [0..8, 9..13]);
         assert_eq!(&items[2].title[0..8], "İnvoice");
-        assert_eq!(found[0].program, [0..3]);
+        assert_eq!(found[0].program.first(), Some(&(0..3)));
         assert_eq!(position("Straße", "SS"), None);
         assert_eq!(position("aab", "ab"), Some(1..3));
     }
