@@ -2133,6 +2133,7 @@ dependencies = [
  "mdcap-proto",
  "mdcap-recorder-ipc",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

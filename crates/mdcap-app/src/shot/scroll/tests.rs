@@ -247,6 +247,7 @@ fn a_page_is_in_the_library_before_it_goes_anywhere() {
         Action::CopyFile,
         Action::Save,
         Action::Edit,
+        Action::Pin,
         Action::Keep,
         // The overlay's side is gone, by a panic for one.
         Action::Cancel,
@@ -307,6 +308,8 @@ fn a_page_is_in_the_library_before_it_goes_anywhere() {
             }
             Action::Save => (Outcome::Saved, "Saved"),
             Action::Edit => (Outcome::OpenedInEditor, "Saved"),
+            // The pin itself says it.
+            Action::Pin => (Outcome::Pinned, ""),
             Action::Discard => (Outcome::Discarded, ""),
             _ => (Outcome::Saved, ""),
         };
@@ -339,6 +342,10 @@ fn a_page_is_in_the_library_before_it_goes_anywhere() {
         ] {
             assert!(meta.lines().any(|l| l == line), "{line} is not in {meta}");
         }
+        // What a pin takes: the whole page, from the corner it was scrolled at.
+        let pinned = mdcap_library::pinned_picture(&shot.root(), shot.commit.stored.id).unwrap();
+        assert_eq!(pinned.image.rgba, want.rgba);
+        assert_eq!(pinned.rect, Rect::new(-250, 40, 200, 900));
         // "Last region" is the region that was scrolled, not the height of its page.
         let last = mdcap_library::last_region(&shot.root(), &shot.frozen.region_displays);
         assert_eq!(last.unwrap().unwrap().pieces, [region]);
@@ -565,6 +572,14 @@ fn live_scrolling_joins_the_screen_without_taking_focus() {
                 let mut hand = hand.borrow_mut();
                 hand.scrolls();
                 Ok(if hand.window.top() >= 240 {
+                    let names = mdcap_capture::window_names();
+                    let bar = "mdcap scrolling capture controls: Auto, Done, Cancel. ";
+                    assert!(names.iter().any(|name| name.starts_with(bar)), "{names:?}");
+                    let size = format!("mdcap: the page so far is {width} \u{d7} ");
+                    assert!(
+                        names.iter().any(|name| name.starts_with(&size)),
+                        "{names:?}"
+                    );
                     Event::Key(Key::Escape)
                 } else {
                     Event::Wake
@@ -581,6 +596,19 @@ fn live_scrolling_joins_the_screen_without_taking_focus() {
                 if ended {
                     // The finished page is up. It is in the library already.
                     assert_eq!(shot.shown().height as usize, rows);
+                    let names = mdcap_capture::window_names();
+                    for name in [
+                        &format!(
+                            "mdcap scrolled page: ready {width} \u{d7} {rows}. In the library"
+                        ),
+                        "mdcap scrolled page actions: Edit, Copy the text, Pin to the screen, \
+                         Save, Copy, Close",
+                    ] {
+                        assert!(
+                            names.iter().any(|shown| shown == name),
+                            "{name} in {names:?}"
+                        );
+                    }
                     return Ok(Event::Key(Key::Copy));
                 }
                 let mut hand = hand.borrow_mut();

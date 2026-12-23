@@ -37,6 +37,8 @@ user can reach fails or says "Not built yet":
 - Pins are open (after 0.5.0): `Ctrl+P` and a toolbar item on the overlay, a toolbar item in the
   editor, "Pins" in the tray menu, and the two pin rows in Settings. See [Pins](#pins) for what
   was never tried on real hardware.
+- Scrolling capture is open (after 0.5.0): `S` on a selection, `A` for the automatic mode. See
+  [Scrolling](#scrolling).
 - The search and the grouping of the library by day are logic without a page: nothing in the
   main window leads to them yet.
 - Settings page (0.5.0): the rows for what this release does not act on are left off the page
@@ -528,7 +530,7 @@ What happens:
 - `Esc` brings back the frozen selection as it was, and what was joined is dropped.
 - `Enter` takes one last picture and stores the page: it is the capture's picture on disk and in
   the journal before it is shown or goes anywhere. Then it is shown whole over the dimmed desktop
-  with Edit, Copy the text, Save, **Copy** and Close. Closing keeps it in the library, `Shift+Esc`
+  with Edit, Copy the text, Pin, Save, **Copy** and Close. Closing keeps it in the library, `Shift+Esc`
   discards the capture. Marking up is for the main window's editor, because a page several screens
   high cannot be drawn on in one. When nothing was scrolled the page is the region as it is now.
 
@@ -561,7 +563,9 @@ The automatic mode turns the wheel one notch at a time and waits for the page to
 turn is a message posted to one window, the one under the middle of the region when the mode was
 started, and it is posted only while that window is still the one there. It is never input to the
 system, so it can reach nothing else. The mode ends when nothing moves any more, when the mouse is
-moved, when the place is lost, when another window comes in front, or on `A`. Some programs read
+moved, when the place is lost, when another window comes in front, or on `A`. A pin over that
+point would take the turns and zoom, so the mode does not start there and the bar says to move
+the pin aside. Some programs read
 only real pointer input and ignore such messages; for those, and for programs that run with more
 rights, which refuse them, the bar says to scroll by hand.
 
@@ -984,6 +988,10 @@ the overlay design (`docs/ui-design-overlay.md`, section j), except where this s
   has Copy, Save as (PNG, the system's dialog, which takes focus as every Save as does), Open in
   mdcap, Let the mouse through, Opacity (100, 75, 50, 25), Actual size, Close, Close all pins. The
   design's soft shadow is not drawn: a shadow that is part of the window would catch the mouse.
+- **A scrolled page** can be pinned from its result (`Ctrl+P` or the pin icon). A picture with a side
+  longer than all displays together starts at the largest zoom step that shows it whole on the
+  display it was scrolled on, or at 10 % when none does; "Actual size" is in the menu. A page holds
+  at most 50 million pixels, so one always fits the pins' limit alone.
 - **Zoom** goes in fixed steps from 10 to 800 %, so 100 % is always passed, and keeps the point
   under the pointer. It scales by the area each pixel covers: smooth when smaller, square pixels
   when larger. **Opacity** goes from 25 to 100 % in steps of 5.
@@ -1024,7 +1032,7 @@ the overlay design (`docs/ui-design-overlay.md`, section j), except where this s
 - **Limits.** 24 pins, and 64 million picture pixels in all (256 MiB); one more is refused with
   the reason. Zooming in stops at a window of 16 million pixels.
 - **Quit.** Quitting mdcap closes the pins, and Setup asks them to close when no tray program is
-  running. After a crash of the tray program they stay, and the next one finds them.
+  running. An update ends them the same way: see [Updating](#updating). After a crash of the tray program they stay, and the next one finds them.
 - **Cleanup** makes way for every announced role, and pins are one: while a pin is on the screen no
   library cleanup runs, "Clean now" included.
 
@@ -2085,6 +2093,14 @@ again": Setup asks the resident to quit, and the resident refuses while a captur
 recovery runs. A press during one is refused at once. No process is ended from here, and a Setup
 that takes longer than 20 minutes is left alone.
 
+**Pins.** The process that holds the pins holds the launch gate too, and Setup has the tray program
+quit, which closes them, or closes them itself when there is no tray program. The updater does not
+close them before that: a Setup that is refused as busy would then have cost the pins for nothing.
+With "Restore pins at startup" on they come back when the tray program starts again. With it off,
+or in doubt, they are lost, so the line beside "Restart to update" says how many pins close and
+stay closed. A pin made after that line was drawn is said on the press, which then starts nothing;
+the next press does.
+
 **A portable copy** (its folder is not the one the uninstall entry names) is offered the release
 page instead: Setup would put a second mdcap beside it. **Under Hub**, while
 `%LOCALAPPDATA%\Hub\managed\mdcap` exists, nothing is checked and Settings says "Updates come
@@ -2280,6 +2296,46 @@ Typing a Text annotation is different: text needs the real keyboard path (dead k
 panel, input methods), so at the first character the overlay becomes the active window, the
 toolkit's `textarea` takes the typing, and when the text is committed the window that was active
 before is made active again. The picture was taken long before, so nothing in it changes.
+
+### Screen readers
+
+Built on 2026-12-23 for what is outside the main window. Nothing there takes the focus, so there
+are no controls to walk through. Each panel is a window whose **name** says what it is, which
+controls can be used now and which are chosen, for a reader that follows the pointer or a finger or
+lists windows:
+
+| Window | Name |
+|---|---|
+| Overlay | `mdcap screenshot: select an area`, `: selected 780 × 352`, `: reading the text`, `: text shown`, then the hint or the reason that is on the screen |
+| Its rows | `mdcap capture tools: Select, Arrow (selected), …`, `mdcap capture options: …`, `mdcap text tools: …`, `mdcap capture actions: Copy, Save, Close` |
+| A code's card | `mdcap code`, all the card says, then its buttons |
+| Recording picker | `mdcap recording: select what to record`, `: selected …`, `: starts in 3`; its bar `mdcap recording options: No sound, System sound (selected), …` |
+| Recording bar | `mdcap recording controls: Pause, Stop, Discard`, then `Paused` and what is wrong; `Discard recording? Discard, Keep recording` |
+| Delay pill | `mdcap: screenshot in 5 seconds. Esc cancels` |
+| Scrolling | `mdcap scrolling capture controls: Auto, Done, Cancel`, then what to do; the plate `mdcap: the page so far is 780 × 3400`; the result `mdcap scrolled page: ready …` and `mdcap scrolled page actions: …` |
+| Pin | `mdcap pin: <title>, 780 × 352 at 50 %`, then how it is closed, or that the tray unlocks it |
+| Notice | its words, as a status |
+
+Windows reports every change of a name. What has to be heard at once is also **announced**: the
+window is marked as a polite live region (`IAccPropServices`, the annotation Microsoft gives for
+windows without a provider of their own) and `EVENT_OBJECT_LIVEREGIONCHANGED` is raised, so a reader
+speaks the name. Announced are: every notice, a new stage of the overlay and of the picker, a hint
+or reason, the first second of a delay, what to do next while scrolling, a pause and its end, the
+question before a discard, and a recording's trouble. Not announced: sizes, the seconds that
+follow, the recorded time (it is in no name), and the start of the recording itself, because the
+picker has said it and the speech would be in a recording with sound. During a drag the names
+stand still.
+
+The names come from the items the panels are drawn from, so a new drawing keeps them. Naming is a
+call to the window's own thread. The mark and the event need COM and are left to a thread that
+starts with the first announcement and then sleeps, so the overlay waits for neither. The tray
+program has none of it: its menu and its notifications are Windows' own. The pins' menu is
+Windows' own too.
+
+CI proves that UI Automation sees a notice as a live status bar and delivers its event with the new
+words, and reads the overlay's names back from Windows. **Not tried:** Narrator or any other
+reader, by hand, and how much it says when the overlay changes fast. The keys of a panel are in its
+tooltips and not in its name.
 
 ### Clipboard
 

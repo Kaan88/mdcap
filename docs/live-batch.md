@@ -870,6 +870,7 @@ clipboard, HDR and more than one display have not been tried, and nobody has use
   stops it. In an elevated window (Task Manager) the bar says to scroll by hand, and that works.
 - [ ] **The end.** The finished page is shown whole. Copy pastes into Paint at full size, Save
   puts it in the folder, Edit opens it in the main window, and Close leaves it in the library.
+  Pin shows a long page small enough to be seen whole, and "Actual size" in its menu enlarges it.
 - [ ] **Cancel.** `Esc` during the scrolling brings the frozen selection back, and its own keys
   work again.
 - [ ] **Two displays and scales.** On a display at another scale the strip, bar and plate are
@@ -878,6 +879,23 @@ clipboard, HDR and more than one display have not been tried, and nobody has use
   wrong, as in the frozen picture.
 - [ ] **Speed.** On a full-height region of the 3440 x 1440 display the strip follows without
   trailing far behind, and the program scrolls as smoothly as without mdcap.
+
+### Screen reader hand checks
+
+CI proves the names and the event through UI Automation. No screen reader has been tried. Start
+Narrator (`Ctrl+Win+Enter`) and, if it is there, repeat the first two with NVDA.
+
+- [ ] **Overlay.** Print Screen: "mdcap screenshot: select an area" is heard. `F`: "selected" and the
+  size. `Esc` twice closes it. The active program keeps the focus all the time.
+- [ ] **Notices.** Copy, and copy a colour with `C`: the notice is spoken before it fades.
+- [ ] **Under the pointer.** With the pointer on the tools, the options and the pins, Narrator reads
+  the window's name with the chosen tool. Choosing another tool changes it.
+- [ ] **Recording.** The picker says that the recording starts; pause, resume and Discard are heard.
+  A recording with system sound has nothing spoken at its start by the bar.
+- [ ] **Scrolling.** What to do next is heard when it changes, and not again and again while the page
+  moves.
+- [ ] **A quick hand.** Change tools and selections fast for a while: Narrator does not lag behind
+  with old names, and the overlay stays as quick as without it.
 
 ### Element detection hand checks
 
@@ -973,6 +991,9 @@ published release that is newer than the installed one.
   the folder `%LOCALAPPDATA%\mdcap\update\setup` is gone a few seconds later.
 - [ ] **While recording.** Press it during a recording: it is refused at once, and the recording
   goes on.
+- [ ] **With pins.** With two pins on the screen and "Restore pins at startup" off, the line beside
+  the button says that they close and stay closed. With it on nothing is said, and after the
+  update both are back in their places.
 
 ### Settings hand checks
 

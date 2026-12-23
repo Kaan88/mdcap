@@ -251,16 +251,22 @@ impl Edit {
         Some(Row { left, right })
     }
 
-    pub(super) fn text_card_sprite(&self, draw: &mut Draw, aim: &Aim<'_>) -> Option<Sprite> {
+    /// The card and its rectangle in device pixels.
+    pub(super) fn card_place(&self, aim: &Aim<'_>) -> Option<(Rect, CardView)> {
         let (display, dpi, view) = self.text_card(aim)?;
-        let scale = dpi as f32 / 96.;
-        let device = |v: f32| (v * scale).round() as i32;
+        let device = |v: f32| (v * dpi as f32 / 96.).round() as i32;
         let rect = Rect::new(
             display.x + device(view.rect.x),
             display.y + device(view.rect.y),
             device(view.rect.w),
             device(view.rect.h),
         );
+        Some((rect, view))
+    }
+
+    pub(super) fn text_card_sprite(&self, draw: &mut Draw, aim: &Aim<'_>) -> Option<Sprite> {
+        let (display, dpi, _) = self.text_card(aim)?;
+        let (rect, view) = self.card_place(aim)?;
         let hover = self
             .text_card_at(aim, aim.pointer)
             .and_then(|(_, item)| item);

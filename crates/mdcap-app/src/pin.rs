@@ -14,6 +14,8 @@
 //! Where the pins are and what zoom and opacity may be is in [`mdcap_model::pins`]; the pixels
 //! are drawn by [`mdcap_draw::pin_picture`].
 
+#[path = "pin/spoken.rs"]
+mod spoken;
 #[path = "pin/work.rs"]
 mod work;
 
@@ -353,7 +355,8 @@ impl Board {
                         self.say(full.text());
                         return;
                     }
-                    let pin = Pin::new(self.next, id, r);
+                    let mut pin = Pin::new(self.next, id, r);
+                    pin.fit(&self.displays.iter().map(|d| d.rect).collect::<Vec<_>>());
                     let image = Arc::new(picture.image);
                     if self.options.restore == Some(true) && library == self.library {
                         self.workers
@@ -487,6 +490,7 @@ impl Board {
             if let Err(error) = held.window.show(&tile, held.pin.alpha()) {
                 eprintln!("Pin {}: {error}", held.pin.serial);
             }
+            held.window.called(&spoken::words(&held.title, &held.pin));
         }
         if std::mem::take(&mut self.list_changed) {
             let list: Vec<_> = self
@@ -781,6 +785,7 @@ impl Board {
                 .ok()
             });
         if let Some(window) = shown {
+            window.says(text);
             self.notices += 1;
             self.notice = Some((self.notices, window));
             self.workers.notice(self.notices, text);
@@ -840,12 +845,18 @@ fn say_alone(text: &str) {
     let sprite =
         Draw::new(system_is_dark()).tip(display.rect, at.x + 14, at.y + 18, text, display.dpi);
     if let Some(sprite) = sprite
-        && let Ok(_window) = Notice::new(&Tile {
+        && let Ok(window) = Notice::new(&Tile {
             rect: sprite.rect,
             bgra: &sprite.bgra,
         })
     {
-        std::thread::sleep(work::notice_time(text));
+        window.says(text);
+        // A screen reader asks the window for the words, so its messages are served meanwhile.
+        let until = Instant::now() + work::notice_time(text);
+        while let left = until.saturating_duration_since(Instant::now())
+            && !left.is_zero()
+            && mdcap_capture::next_event(Some(left.as_millis() as u32 + 1)).is_ok()
+        {}
     }
 }
 

@@ -11,7 +11,7 @@ use super::{
 };
 use mdcap_capture::{
     Capture, Clock, EarlyKeys, Event, HINT_CODEC, HINT_COUNTDOWN, HINT_HDR, HINT_POINTER,
-    HINT_RATE, HINT_SOUND, Key, Overlay, Snapshot, Tile, Wake, display_bounds, next_event,
+    HINT_RATE, HINT_SOUND, Key, Overlay, Snapshot, Spoken, Tile, Wake, display_bounds, next_event,
     window_process_created,
 };
 use mdcap_draw::{Cell, Draw, Look, RecordBar};
@@ -1021,7 +1021,32 @@ fn paint(
         })
         .collect();
     overlay.controls(&tiles, 255)?;
+    if !aim.dragging() {
+        overlay.spoken(&words(aim, session, now_ms, bar.as_ref()));
+    }
     Ok(())
+}
+
+/// What a screen reader is told of the picker.
+fn words(aim: &Aim<'_>, session: &Session, now_ms: u64, bar: Option<&RecordBar>) -> Spoken {
+    let (stage, detail) = match (session.digit(now_ms), aim.selection.rect()) {
+        (Some(digit), _) => ("starts in", digit.to_string()),
+        (None, Some(rect)) => ("selected", format!("{} \u{d7} {}", rect.w, rect.h)),
+        (None, None) => ("select what to record", String::new()),
+    };
+    Spoken {
+        title: "mdcap recording",
+        stage,
+        detail,
+        said: aim
+            .hint
+            .and_then(shown_hint)
+            .map(mdcap_draw::spoken::sentences),
+        panels: bar
+            .map(|bar| (bar.rect(), bar.spoken(&session.effective(aim))))
+            .into_iter()
+            .collect(),
+    }
 }
 
 #[cfg(test)]

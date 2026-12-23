@@ -542,3 +542,11 @@ place, the saved text), `mdcap_draw::pin_picture` the pixels, `mdcap_capture::Pi
 - `join.rs` in the model has the method and its limits in its module comment. `many_pages` and
   `speed` are ignored tests for changes to it: run them with `--release`, and `SEEDS=1500` for the
   first. On a loaded 2.1 GHz virtual machine a 3440 x 1440 picture took 45 ms (median).
+
+## Screen readers
+
+Each window that never takes the focus is told what it is by one call beside the one that draws it:
+`edit.spoken` in `paint`, `overlay.spoken` in the picker and the scrolled page, `Notice::says` and
+`Notice::called`, `PinWindow::called`, and `window_says` in the recording bar. The words are in
+`shot/spoken.rs`, `pin/spoken.rs`, `record/spoken.rs` and `words` in `shot/pick.rs`; DESIGN.md has
+the table. A mode bar is to use `mdcap_draw::spoken::MODES`.

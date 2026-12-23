@@ -23,6 +23,8 @@ mod recognise;
 pub(super) use recognise::Woken;
 
 mod pointer;
+#[path = "spoken.rs"]
+mod spoken;
 
 /// The panel's two rows, each with its device rectangle.
 type Rows = [(Rect, Strip<Command>); 2];

@@ -66,6 +66,14 @@ The runner's desktop is interactive, so the strict list really captures the scre
   copies a dragged range, covers the address and checks that no window of ours was activated.
   They are `#[ignore]` for PCs without that language and fail here if it ever goes missing.
 
+- Pins and an update: `mdcap-app --test pins` runs `mdcap --quit --wait`, which Setup runs before it
+  replaces anything, while a pin is on the screen. The pin's process ends, the launch gate is free,
+  and the pin comes back with "Restore pins at startup" on and not with it off. The test ends every
+  mdcap of the account, so it does nothing outside a hosted runner.
+- Screen readers: `mdcap-capture` `spoken::tests` opens a notice, listens to UI Automation as a reader
+  does, and gets the event with the new words from a window that is a status bar with a polite live
+  setting. `shot::annotate::spoken::tests` reads the overlay's window names back while its state
+  changes, and the scrolling test does the same for its bar and its result. No reader runs.
 - The updater asks GitHub for the newest release twice, once through the library and once through
   `mdcap-app update --check` in a profile of its own (`mdcap-update` `http::tests`,
   `mdcap-app --test update`). They need the network and a published release that carries `hub.txt`.

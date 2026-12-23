@@ -30,5 +30,8 @@
 "crates/mdcap-app/tests/pins.rs","mdcap-app","--test pins","a_pin_is_left_out_of_a_screen_copy_until_the_setting_says_otherwise","1","","0","",""
 "crates/mdcap-app/tests/pins.rs","mdcap-app","--test pins","pins_come_back_after_a_restart_unless_closed_or_deleted","1","","0","",""
 "crates/mdcap-app/tests/pins.rs","mdcap-app","--test pins","ctrl_p_on_the_overlay_pins_the_selection_where_it_was","1","","0","",""
+"crates/mdcap-app/tests/pins.rs","mdcap-app","--test pins","setup_ends_the_pins_and_they_come_back_only_with_the_setting","1","","0","",""
 "crates/mdcap-app/tests/capture_modes.rs","mdcap-app","--test capture_modes","s_makes_the_selection_a_scrolling_capture","1","","0","",""
 "crates/mdcap-app/src/shot/scroll/tests.rs","mdcap-app","--bin mdcap-app","shot::scroll::tests::live_scrolling_joins_the_screen_without_taking_focus","1","","0","",""
+"crates/mdcap-capture/src/spoken.rs","mdcap-capture","--lib","spoken::tests::ui_automation_hears_a_notice_and_takes_it_for_a_status","1","","0","",""
+"crates/mdcap-app/src/shot/spoken.rs","mdcap-app","--bin mdcap-app","shot::annotate::spoken::tests::live_overlay_windows_are_named_after_its_state","1","","0","",""

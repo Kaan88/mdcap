@@ -6,6 +6,7 @@ use mdcap_capture::{Display, Notice, Tile, work_area};
 use mdcap_draw::{
     Draw, Sprite,
     scroll::Page,
+    spoken::{SCROLLING, panel, sentences},
     toolbar::{Group, Item, Row, Strip},
 };
 use mdcap_model::{
@@ -131,6 +132,9 @@ impl<'a> View<'a> {
             let bounds = work_area(self.display.rect);
             let plate = self.draw.scroll_tag(bounds, self.layout.tag, dpi, &words);
             present(&mut self.tag, plate, false);
+            if let Some(tag) = &self.tag {
+                tag.called(&format!("mdcap: the page so far is {words}"), |_| false);
+            }
             self.size = Some(seen.rows);
         }
         let page = (seen.moved, seen.rows, seen.place, trouble);
@@ -178,6 +182,14 @@ impl<'a> View<'a> {
             items.draw(p, pal, hover, said.2);
         });
         present(&mut self.bar, picture, true);
+        if let Some(window) = &self.bar {
+            let controls = panel(SCROLLING, items.items().map(|(item, _)| item));
+            let state = sentences(bar.words);
+            // What to do next is spoken when it changes, the controls are not.
+            window.called(&format!("{controls}. {state}"), |before| {
+                !before.ends_with(&state)
+            });
+        }
         let tip = hover
             .and_then(|key| items.item(key))
             .and_then(|(item, at)| {

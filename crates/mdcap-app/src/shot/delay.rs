@@ -216,6 +216,10 @@ impl Pill {
             Some(window) => window.opacity(&tile, 255),
             None => Notice::new(&tile).map(|window| self.window = Some(window)),
         };
+        if let Some(window) = &self.window {
+            // Every second is in the name, and only the start of the countdown is spoken.
+            window.called(&words(seconds), str::is_empty);
+        }
         if let Err(error) = result {
             eprintln!("countdown pill: {error}");
         }
@@ -228,6 +232,19 @@ impl Pill {
             mdcap_capture::wait_for_composition();
         }
     }
+}
+
+/// The pill's name for a screen reader.
+fn words(seconds: u32) -> String {
+    let unit = match seconds {
+        1 => " second",
+        0..60 => " seconds",
+        _ => "",
+    };
+    format!(
+        "mdcap: screenshot in {}{unit}. {NOTE}",
+        delay::text(seconds)
+    )
 }
 
 /// The work area and scale of the display under the pointer.
@@ -245,6 +262,13 @@ fn corner() -> Option<(mdcap_model::geom::Rect, u32)> {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn the_pill_is_named_after_the_time_that_is_left() {
+        assert_eq!(words(5), "mdcap: screenshot in 5 seconds. Esc cancels");
+        assert_eq!(words(1), "mdcap: screenshot in 1 second. Esc cancels");
+        assert_eq!(words(65), "mdcap: screenshot in 1:05. Esc cancels");
+    }
 
     /// Runs a countdown whose clock advances by every wait it asks for, except where an event
     /// comes sooner. Returns how it ended, when, and what was shown.

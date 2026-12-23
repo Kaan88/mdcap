@@ -206,11 +206,11 @@ impl Drop for Hwnd {
     }
 }
 
-struct Surface {
+pub(crate) struct Surface {
     rect: Rect,
-    image: Hwnd,
+    pub(crate) image: Hwnd,
     shade: Hwnd,
-    live_input: Option<Hwnd>,
+    pub(crate) live_input: Option<Hwnd>,
 }
 
 /// The top-down BGRA bytes of one display's replacement picture. The overlay keeps them for
@@ -414,7 +414,7 @@ impl HiddenSurfaces {
 }
 
 /// A click-through notification window, independent of the capture overlay.
-pub struct Notice(Hwnd);
+pub struct Notice(pub(crate) Hwnd);
 
 impl Notice {
     /// Opens the pill at the supplied device-pixel rectangle without taking focus.
@@ -661,12 +661,12 @@ unsafe extern "system" fn wheel_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
 
 /// The frozen overlay. Its windows borrow the capture's pixels until this object is dropped.
 pub struct Overlay<'a> {
-    surfaces: Vec<Surface>,
+    pub(crate) surfaces: Vec<Surface>,
     /// What each surface shows, in the order of `surfaces`. Only [`track`] changes it.
     shown: Vec<Shown>,
     /// The annotation layer's bitmap, kept between frames.
     preview: Option<Canvas>,
-    controls: Vec<Hwnd>,
+    pub(crate) controls: Vec<Hwnd>,
     early: EarlyKeys,
     keys: Option<Keys>,
     wheel_enabled: bool,

@@ -250,3 +250,14 @@ whether that window is still at the point. `SendInput` would go to whatever is u
 `Overlay::suspend` hides the windows and drops the early keys, the keys and the wheel hook;
 `resume` brings back what was there. Wine cannot run any of this: it has no
 `WDA_EXCLUDEFROMCAPTURE`, and mdcap makes no window without it.
+
+## Screen readers
+
+`spoken.rs` names windows and announces them. A window without a UI Automation provider gets the
+system's own, whose name is the window text; `SetWindowTextW` raises the name change by itself.
+`IAccPropServices::SetHwndProp` adds the live setting and the role, which that provider reads. The
+annotation outlives the call and goes with the window, so nothing clears it. All of it is on the
+`announcer` thread, which keeps its one COM object. `Overlay::spoken` finds a panel's window by its
+rectangle, the smallest one that holds it: a panel drawn with a shadow has a larger window, and
+the overlay hands its windows out anew at every paint. Panels' words are in `mdcap_draw::spoken`,
+which takes any iterator over `toolbar::Item`.

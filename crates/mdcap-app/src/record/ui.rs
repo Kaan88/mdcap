@@ -114,6 +114,8 @@ thread_local! { static TEST_MOUSE_TIME: std::cell::Cell<Option<u32>> = const { s
 #[cfg(test)]
 #[path = "ui_live_batch.rs"]
 mod live_batch;
+#[path = "spoken.rs"]
+mod spoken;
 
 fn mouse_time() -> u32 {
     #[cfg(test)]
@@ -537,7 +539,11 @@ unsafe fn create(class: PCWSTR, transparent: bool) -> windows::core::Result<HWND
         let hwnd = CreateWindowExW(
             ex,
             class,
-            w!("mdcap recording controls: Stop, Discard"),
+            if transparent {
+                PCWSTR::null()
+            } else {
+                w!("mdcap recording controls")
+            },
             WS_POPUP,
             0,
             0,
@@ -1108,13 +1114,21 @@ unsafe fn paint(hwnd: HWND) {
                 } else {
                     status_text(&status, s.sound_enabled, false)
                 };
-                let short = if confirm.is_some() || hdr_notice.is_some() { text.clone() } else { status_text(&status, s.sound_enabled, true) };
+                let short = if confirm.is_some() || hdr_notice.is_some() {
+                    text.clone()
+                } else {
+                    status_text(&status, s.sound_enabled, true)
+                };
                 let minimal = if confirm.is_some() || hdr_notice.is_some() {
                     text.clone()
                 } else if let Some(warning) = &status.video_warning {
                     warning.clone()
                 } else {
-                    let paused = if status.phase == mdcap_model::recording::Phase::Paused { "Paused  " } else { "" };
+                    let paused = if status.phase == mdcap_model::recording::Phase::Paused {
+                        "Paused  "
+                    } else {
+                        ""
+                    };
                     compact_sound_text(&status, s.sound_enabled, paused)
                 };
                 let index = |action| match action {
@@ -1129,12 +1143,28 @@ unsafe fn paint(hwnd: HWND) {
                     minimal_text: &minimal,
                     sound_level: status.sound_level,
                     confirm: confirm.is_some(),
-                    pause_label: (!mdcap_draw::recording_control_buttons_px(s.bar_rect.w, s.bar_rect.h, s.scale as u32)[2].is_empty()).then(|| pause_action(&status)).flatten().map(|a| if a == Action::Pause { "Pause" } else { "Resume" }),
+                    pause_label: (!mdcap_draw::recording_control_buttons_px(
+                        s.bar_rect.w,
+                        s.bar_rect.h,
+                        s.scale as u32,
+                    )[2]
+                    .is_empty())
+                    .then(|| pause_action(&status))
+                    .flatten()
+                    .map(|a| {
+                        if a == Action::Pause {
+                            "Pause"
+                        } else {
+                            "Resume"
+                        }
+                    }),
 
                     hover: index(s.hover),
                     pressed: index(s.pressed),
                 };
-                let presented = s.draw.recording_controls(s.bar_rect, s.scale as u32, &view)
+                let presented = s
+                    .draw
+                    .recording_controls(s.bar_rect, s.scale as u32, &view)
                     .is_some_and(|sprite| {
                         let shown = present(hwnd, &sprite).is_ok();
                         #[cfg(test)]
@@ -1143,17 +1173,47 @@ unsafe fn paint(hwnd: HWND) {
                         }
                         shown
                     });
-                let flipped = accept_presented_confirmation(&mut s.confirm_visible, confirm, presented);
-                if !presented { presentation_failed_at(s, Instant::now()); }
-                else { s.presentation_failure_since = None; }
-                let pause = if view.pause_label.is_some() { pause_action(&status) } else { None };
-                let changed = presented && (s.pause_visible != pause || s.displayed_rect.w != s.bar_rect.w || s.displayed_rect.h != s.bar_rect.h || s.displayed_scale != s.scale);
-                if presented { s.pause_visible = pause; s.displayed_rect = s.bar_rect; s.displayed_scale = s.scale; }
-                if presented { publish_control_points(hwnd, s.displayed_rect.w, s.displayed_rect.h, s.displayed_scale, confirm.is_some(), pause.is_some()); }
+                let flipped =
+                    accept_presented_confirmation(&mut s.confirm_visible, confirm, presented);
+                if !presented {
+                    presentation_failed_at(s, Instant::now());
+                } else {
+                    s.presentation_failure_since = None;
+                }
+                let pause = if view.pause_label.is_some() {
+                    pause_action(&status)
+                } else {
+                    None
+                };
+                let changed = presented
+                    && (s.pause_visible != pause
+                        || s.displayed_rect.w != s.bar_rect.w
+                        || s.displayed_rect.h != s.bar_rect.h
+                        || s.displayed_scale != s.scale);
+                if presented {
+                    s.pause_visible = pause;
+                    s.displayed_rect = s.bar_rect;
+                    s.displayed_scale = s.scale;
+                }
+                if presented {
+                    publish_control_points(
+                        hwnd,
+                        s.displayed_rect.w,
+                        s.displayed_rect.h,
+                        s.displayed_scale,
+                        confirm.is_some(),
+                        pause.is_some(),
+                    );
+                }
                 if presented && (flipped || changed) {
                     s.flipped = Instant::now();
                     s.pressed = None;
-                    let _ = SetWindowTextW(hwnd, if confirm.is_some() { w!("mdcap recording controls: Discard recording? Discard, Keep recording") } else if pause == Some(Action::Pause) { w!("mdcap recording controls: Pause, Stop, Discard") } else if pause == Some(Action::Resume) { w!("mdcap recording controls: Resume, Stop, Discard") } else { w!("mdcap recording controls: Stop, Discard") });
+                }
+                if presented {
+                    let words = spoken::words(&status, confirm.is_some(), pause);
+                    mdcap_capture::window_says(hwnd.0 as isize, &words, |before| {
+                        spoken::aloud(before, &words)
+                    });
                 }
             }
         });

@@ -24,7 +24,7 @@ use std::{
 
 use mdcap_capture::{
     Event, HINT_ARROW, HINT_SOUND, Key, Overlay, ScrollKeys, Wake, WheelError, WheelTarget,
-    next_event, pointer_position, wait_for_composition,
+    next_event, pin_at, pointer_position, wait_for_composition,
 };
 use mdcap_draw::Draw;
 use mdcap_library::scroll::Rows;
@@ -325,6 +325,10 @@ fn follow(region: Rect, rows: Rows, view: &mut View<'_>, input: Input<'_>) -> Re
                         let mouse = pointer_position().unwrap_or_default();
                         auto = Some((Auto::start(mouse), target));
                         note = None;
+                    }
+                    // The turns would zoom the pin and leave the page under it where it is.
+                    None if pin_at(middle) => {
+                        note = Some("A pin is in the way \u{b7} Move it aside");
                     }
                     _ => note = Some("There is nothing to scroll here"),
                 }

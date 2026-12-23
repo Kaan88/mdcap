@@ -4,9 +4,12 @@
 
 use std::sync::Arc;
 
-use mdcap_capture::{Display, Event, Key, Overlay, RegionCopy, Tile, Wake, work_area};
+use mdcap_capture::{
+    Display, Event, HINT_PIN, Key, Overlay, RegionCopy, Spoken, Tile, Wake, work_area,
+};
 use mdcap_draw::{
     Draw, Sprite, icons,
+    spoken::{PAGE, panel},
     toolbar::{Group, Item, ROW, Row, Strip},
 };
 use mdcap_library::annotations::Document;
@@ -25,7 +28,7 @@ const SIDE: f32 = 32.;
 const OVER: f32 = 20. + TAG_H;
 const UNDER: f32 = ROW + 28.;
 const GAP: f32 = 12.;
-const BAR_W: f32 = 590.;
+const BAR_W: f32 = 622.;
 /// The longest note the bar has room for beside its buttons. A longer one, as the reader of the
 /// text can give, is on a plate over the bar.
 const NOTE: usize = 40;
@@ -35,6 +38,7 @@ const STORED: &str = "In the library";
 enum Choice {
     Edit,
     Text,
+    Pin,
     Save,
     Copy,
     Close,
@@ -83,6 +87,7 @@ fn items(rect: Rect, dpi: u32, note: &str, reading: bool) -> Strip<Choice> {
                         "Copy the text \u{b7} Ctrl+T",
                     )
                     .enabled(!reading),
+                    Item::icon(Choice::Pin, glyph::PIN, "Pin to the screen \u{b7} Ctrl+P"),
                     Item::icon(Choice::Save, glyph::SAVE, "Save \u{b7} Ctrl+S"),
                 ]),
                 Group::new(vec![
@@ -123,6 +128,7 @@ fn meant(event: Event, open_editor: bool) -> Option<Result<Action, Choice>> {
         Key::Edit => Ok(Action::Edit),
         Key::Discard => Ok(Action::Discard),
         Key::Escape | Key::Close => Ok(Action::Keep),
+        Key::Unavailable(HINT_PIN) => Ok(Action::Pin),
         Key::Unavailable("Recognise text") => Err(Choice::Text),
         _ => return None,
     })
@@ -232,6 +238,14 @@ pub(super) fn choose(
             })
             .collect();
         overlay.controls(&tiles, 255)?;
+        let words = panel(PAGE, strip.items().map(|(item, _)| item));
+        overlay.spoken(&Spoken {
+            title: "mdcap scrolled page",
+            stage: "ready",
+            detail: size.clone(),
+            said: Some(note.clone()),
+            panels: vec![(bar, words)],
+        });
 
         // Wait for something that changes the picture or ends it.
         let chosen = loop {
@@ -280,6 +294,7 @@ pub(super) fn choose(
                         .filter(|&key| hit(bar, dpi, &strip, at) == Some(key));
                     break key.map(|key| match key {
                         Choice::Edit => Ok(Action::Edit),
+                        Choice::Pin => Ok(Action::Pin),
                         Choice::Save => Ok(Action::Save),
                         Choice::Copy => Ok(Action::Copy),
                         Choice::Close => Ok(Action::Keep),
@@ -360,6 +375,7 @@ mod tests {
             key(Key::Unavailable("Recognise text")),
             Some(Err(Choice::Text))
         );
+        assert_eq!(key(Key::Unavailable(HINT_PIN)), Some(Ok(Action::Pin)));
         assert_eq!(key(Key::Full), None);
         assert_eq!(meant(Event::Wake, false), None);
     }

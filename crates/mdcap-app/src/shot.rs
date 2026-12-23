@@ -2561,6 +2561,7 @@ fn paint(
         rows: &mut rows,
     });
     overlay.controls_with_preview(&tiles, 255, preview)?;
+    edit.spoken(overlay, aim, hint, live.transparent());
     // Only now is the outline on its way to the screen. A click refers to this.
     aim.presented(
         if live.transparent() {
@@ -2650,6 +2651,7 @@ fn show_notice(
         rect: sprite.rect,
         bgra: &sprite.bgra,
     })?;
+    window.says(&mdcap_draw::spoken::sentences(message));
     if scripted {
         eprintln!("notice_ready_ms={}", confirmed.elapsed().as_millis());
     }
@@ -2700,6 +2702,7 @@ fn quiet_thumbnail(
     } else {
         Notice::interactive(&tile)?
     };
+    window.says("Screenshot taken. Click it to edit, or drag it into a program");
     if scripted {
         eprintln!("thumbnail_ready=true");
     }
