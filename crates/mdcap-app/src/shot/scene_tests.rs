@@ -603,12 +603,13 @@ fn picture_of(path: &Path) -> Image {
 
 /// Every state over the mockups' desktops, to look at beside `mockups/out`:
 /// `MDCAP_DESK=<folder of desk-web-light.png …>`, which also gets the pictures. `MDCAP_ONLY`
-/// picks states by the start of their names.
+/// picks states by the start of their names, `MDCAP_CONTRAST` draws them in a contrast theme.
 #[test]
 #[ignore = "writes pictures to look at"]
 fn specimen_of_the_overlay() {
     let dir = PathBuf::from(std::env::var("MDCAP_DESK").unwrap());
     let only = std::env::var("MDCAP_ONLY").unwrap_or_default();
+    let contrast = std::env::var_os("MDCAP_CONTRAST").is_some();
     let out = dir.join("app");
     std::fs::create_dir_all(&out).unwrap();
     let name = |dark| if dark { "dark" } else { "light" };
@@ -635,7 +636,12 @@ fn specimen_of_the_overlay() {
                     rounded: None,
                     pass_through: None,
                 }];
-                let mut stage = Stage::new(Draw::new(dark), &displays, &windows, &desk);
+                let draw = if contrast {
+                    Draw::system(dark, true)
+                } else {
+                    Draw::new(dark)
+                };
+                let mut stage = Stage::new(draw, &displays, &windows, &desk);
                 stage
                     .aim
                     .work_in(vec![Rect::new(0, 0, px(SIZE.0), px(WORK))]);
