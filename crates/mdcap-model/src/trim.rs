@@ -370,6 +370,10 @@ impl Trim {
         self.commit(new)
     }
 
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
     /// Ctrl+Z. Ignored in the middle of a drag.
     pub fn undo(&mut self) -> bool {
         if self.grab.is_some() {

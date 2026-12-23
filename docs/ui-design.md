@@ -624,7 +624,7 @@ Existing keys keep working. New ones are marked.
 | `S`, `P` | Star, Pin to the screen (Library and Editor with no text being typed) (new) |
 | `Alt+Enter` | Details (new) |
 | `V K A Shift+A R E D H T N B X G M U I` | Tools, as today |
-| `Ctrl+Z`, `Ctrl+Y`, `Ctrl+D`, `[`, `]` | Undo, redo, duplicate, backward, forward |
+| `Ctrl+Z`, `Ctrl+Y`, `Ctrl+D`, `[`, `]` | Undo (also a deletion, while its toast offers it), redo, duplicate, backward, forward |
 | `Ctrl+-`, `Ctrl+=`, `Ctrl+0`, `Ctrl+1` | Zoom out, in, fit, actual size (`Ctrl+1` new) |
 | `Ctrl+T` | Text mode |
 | `Ctrl+R` | Discard my changes and reload (after a failed save) |

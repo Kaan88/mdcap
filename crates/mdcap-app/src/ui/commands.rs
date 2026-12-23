@@ -518,7 +518,7 @@ impl Shell {
             _ => return false,
         };
         self.hide_tip(cx);
-        if self.text_key(cx, k) {
+        if self.text_key(cx, k) || self.undo_key(cx, k) {
             return true;
         }
         let plain = !k.mods.ctrl && !k.mods.alt && !k.mods.shift;

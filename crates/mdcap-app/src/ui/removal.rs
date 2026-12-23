@@ -7,7 +7,7 @@
 //! from being deleted.
 //!
 //! **How the seven seconds can end.** The time runs out, or another deletion begins: they are
-//! deleted. Undo, `Ctrl+Z`, or an open request for one of them: nothing was written, and they are
+//! deleted. Undo, `Ctrl+Z` (over an open capture after the edits made since), or an open request for one of them: nothing was written, and they are
 //! listed again. The window is closed: the user asked for the deletion and has let go of Undo, so
 //! it is done then, before the process ends ([`finish_deletions`]). The process is killed or
 //! Windows shuts down hard: nothing was written, and they are there next time. A deletion that is
@@ -68,11 +68,30 @@ fn delete(root: PathBuf, ids: Vec<CaptureId>, then: impl FnOnce(Removal) + Send 
     }));
 }
 
+/// The edits of an open capture: its annotations, or the pieces its trim keeps.
+#[derive(Clone, Debug, PartialEq)]
+enum Edits {
+    Drawn(mdcap_library::annotations::Document),
+    Kept(Vec<Range>),
+}
+
+/// Whether `Ctrl+Z` takes back a deletion that waits before the edits of the open capture, which
+/// were `before` when it began: there are none to take back, or none was made since.
+fn goes_first(
+    before: Option<&(CaptureId, Edits)>,
+    now: Option<&(CaptureId, Edits)>,
+    can_undo: bool,
+) -> bool {
+    !can_undo || before.is_some() && before == now
+}
+
 /// The deletions of this window.
 pub(super) struct Removals {
     leaving: Leaving,
     /// The capture that was open when it was deleted; Undo opens it again.
     was_open: Option<CaptureId>,
+    /// The edits of the capture that stayed open, as they were when it began.
+    beside: Option<(CaptureId, Edits)>,
     began: Instant,
     /// Why the last deletion kept some.
     pub kept: Option<String>,
@@ -83,6 +102,7 @@ impl Removals {
         Self {
             leaving: Leaving::default(),
             was_open: None,
+            beside: None,
             began: Instant::now(),
             kept: None,
         }
@@ -292,6 +312,7 @@ impl Shell {
         self.delete_for_good(cx, due);
         let open = self.id.filter(|id| ids.contains(id));
         self.library.removal.was_open = open;
+        self.library.removal.beside = self.open_edits();
         let next = open.and_then(|id| self.neighbour(id, &ids));
         self.history.hide(&ids);
         if let Some(id) = open {
@@ -359,6 +380,48 @@ impl Shell {
         let older = entries[at..].iter().find(stays);
         let newer = || entries[..at].iter().rev().find(stays);
         older.or_else(newer).map(|entry| entry.capture.id)
+    }
+
+    fn open_edits(&self) -> Option<(CaptureId, Edits)> {
+        let edits = match &self.state {
+            State::Screenshot(viewer) => Edits::Drawn(viewer.edit.document.clone()),
+            State::Ready(_) => Edits::Kept(self.transport.trim.kept().to_vec()),
+            _ => return None,
+        };
+        Some((self.id?, edits))
+    }
+
+    /// Whether `Ctrl+Z` over an open capture means the deletion that still waits: it is the last
+    /// thing that was done, or the capture has nothing of its own to undo. An edit made since
+    /// goes first.
+    fn deletion_is_last(&self) -> bool {
+        let removal = &self.library.removal;
+        if removal.leaving.is_empty() || self.drawing() || self.grab.is_some() {
+            return false;
+        }
+        let edited = match &self.state {
+            State::Screenshot(viewer) => viewer.edit.can_undo(),
+            State::Ready(_) => self.transport.trim.can_undo(),
+            _ => false,
+        };
+        goes_first(removal.beside.as_ref(), self.open_edits().as_ref(), edited)
+    }
+
+    /// `Ctrl+Z` in the view of one capture. False when it is for the capture's own edits.
+    pub(super) fn undo_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
+        let undo = k.name == Some(KeyName::Char('z'))
+            && k.mods.ctrl
+            && !k.mods.shift
+            && !k.mods.alt
+            && self.desk.picker.is_none();
+        if !undo || !self.deletion_is_last() {
+            return false;
+        }
+        // A key held to undo edits stops here.
+        if !k.repeat {
+            self.undo_delete(cx);
+        }
+        true
     }
 
     /// Puts the deletion back that still waits. Nothing was written, so there is nothing to undo
@@ -639,6 +702,72 @@ mod tests {
         drop(shell);
         assert_eq!(still, ids);
         assert_eq!(std::fs::read(&journal).unwrap(), before);
+    }
+
+    /// Deleting another capture beside the open one: `Ctrl+Z` takes back what was done last.
+    #[test]
+    fn undo_over_a_capture_takes_the_deletion_back_unless_an_edit_is_newer() {
+        use crate::annotation::{Command, Tool};
+        let (_directory, mut shell, ids) = window("delete-key");
+        let entry = shell.history.entry(ids[0]).unwrap();
+        let (image, source) = mdcap_library::load_screenshot(entry, &|| Ok(())).unwrap();
+        shell.state = State::Screenshot(Box::new(viewer::Viewer::new(image, source)));
+        fn draw(shell: &mut Shell) {
+            let State::Screenshot(viewer) = &mut shell.state else {
+                panic!("no picture");
+            };
+            viewer.edit.command(Command::Tool(Tool::Line));
+            viewer.edit.press([1., 1.], 0.);
+            viewer.edit.moved([7., 7.], false);
+            viewer.edit.release();
+            assert!(viewer.edit.can_undo());
+        }
+        fn undo(shell: &mut Shell) {
+            let State::Screenshot(viewer) = &mut shell.state else {
+                panic!("no picture");
+            };
+            viewer.edit.command(Command::Undo);
+        }
+        assert!(!shell.deletion_is_last(), "nothing is leaving");
+        // An older edit waits for the deletion.
+        draw(&mut shell);
+        assert!(
+            shell
+                .library
+                .removal
+                .leaving
+                .put(vec![ids[1]], 0)
+                .is_empty()
+        );
+        shell.library.removal.beside = shell.open_edits();
+        assert!(shell.deletion_is_last());
+        // A newer one goes first, and then the deletion.
+        draw(&mut shell);
+        assert!(!shell.deletion_is_last());
+        undo(&mut shell);
+        assert!(shell.deletion_is_last());
+        // The next capture, which opened in place of the deleted one, has no edits yet.
+        shell.library.removal.beside = None;
+        undo(&mut shell);
+        assert!(shell.deletion_is_last());
+        draw(&mut shell);
+        assert!(!shell.deletion_is_last());
+        shell.state = State::Empty;
+        assert!(shell.deletion_is_last());
+        assert_eq!(shell.library.removal.leaving.undo(), ids[1..]);
+        assert!(!shell.deletion_is_last());
+
+        // The trim of a recording goes by the pieces it keeps.
+        let mut trim = Trim::new(1_000_000_000, None);
+        let kept = |trim: &Trim| Some((ids[0], Edits::Kept(trim.kept().to_vec())));
+        assert!(trim.set_in(100_000_000));
+        let before = kept(&trim);
+        let first = |trim: &Trim| goes_first(before.as_ref(), kept(trim).as_ref(), trim.can_undo());
+        assert!(first(&trim));
+        assert!(trim.set_out(900_000_000));
+        assert!(!first(&trim));
+        assert!(trim.undo());
+        assert!(first(&trim));
     }
 
     #[test]

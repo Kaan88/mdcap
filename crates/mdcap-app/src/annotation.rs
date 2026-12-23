@@ -509,6 +509,11 @@ impl Session {
         self.gesture.is_some()
     }
 
+    /// Whether an edit made since the picture was opened can be taken back.
+    pub(crate) fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
     pub(crate) fn command(&mut self, cmd: Command) {
         self.cancel();
         let old = self.document.clone();

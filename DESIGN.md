@@ -1806,8 +1806,8 @@ block is readable by the same user only and writable by nobody else.
   back, `F6` from region to region and `Tab` inside one, `Alt+Up` and `Alt+Down` the next
   capture, `S` star, `Del` delete, `Alt+Enter` details, `Ctrl+C`, `Ctrl+Shift+C` and `Ctrl+S`
   copy, copy as a file and save, `Ctrl+0` and `Ctrl+1` fit and actual size, the menu key or
-  `Shift+F10` the menu of what the keyboard is on. `Ctrl+Z` undoes a drawing step in the Editor
-  and a deletion in the Library.
+  `Shift+F10` the menu of what the keyboard is on. `Ctrl+Z` takes back a deletion while
+  Undo is offered for it, and over an open capture an edit; what was done last goes first.
 - The window follows the toolkit's look: its own title row, acrylic behind the chrome (flat colours when unfocused, under high contrast or with transparency off), light, dark
   or the system's.
 
