@@ -34,6 +34,11 @@ pub(super) fn node(part: Part) -> NodeId {
 
 const LIBRARY_ROW: &str = "library";
 
+/// The name of an info bar's button. Two bars can have the same one.
+fn act_name(topic: Topic, act: Act) -> String {
+    format!("act-{topic:?}-{act:?}")
+}
+
 impl Shell {
     /// Gives an event to the open Capture menu. While it is open the pointer, the wheel and the
     /// keyboard are its alone; a press outside only closes it.
@@ -41,30 +46,12 @@ impl Shell {
         let Some(menu) = &mut self.capture_menu else {
             return false;
         };
-        let outcome = match event {
-            Event::PointerMove { x, y } => {
-                if menu.route_pointer(*x, *y).changed {
-                    Outcome::Changed
-                } else {
-                    Outcome::Nothing
-                }
-            }
-            Event::PointerLeave | Event::Release { .. } => Outcome::Nothing,
-            Event::Press { x, y, .. } => menu.click(*x, *y),
-            Event::Wheel { dy, .. } => {
-                let (x, y) = self.pointer;
-                if menu.route_wheel(x, y, *dy).changed {
-                    Outcome::Changed
-                } else {
-                    Outcome::Nothing
-                }
-            }
-            Event::Key(k) => capture_menu::key(menu, k),
-            Event::Focus(false) | Event::Resize { .. } | Event::Scale(_) => {
-                self.close_menu(cx);
-                return false;
-            }
-            _ => return false,
+        if commands::ends_menu(event) {
+            self.close_menu(cx);
+            return false;
+        }
+        let Some(outcome) = commands::menu_outcome(menu, self.pointer, event) else {
+            return false;
         };
         match outcome {
             Outcome::Chosen(ask) => {
@@ -187,7 +174,8 @@ impl Shell {
                 self.begin_close(cx, true);
             }
             Some(KeyName::Char('w')) if ctrl && !k.mods.shift => self.request_close(cx),
-            // Esc in a drag or a drawing is that one's; at rest it leads back to the library.
+            Some(KeyName::Escape) if self.cancel_drawing(cx) => {}
+            // Esc in a drag is that one's; at rest it leads back to the library.
             Some(KeyName::Escape)
                 if view.of_capture()
                     && !k.repeat
@@ -205,7 +193,7 @@ impl Shell {
     }
 
     /// An annotation is being drawn or moved.
-    fn drawing(&self) -> bool {
+    pub(super) fn drawing(&self) -> bool {
         matches!(&self.state, State::Screenshot(viewer) if viewer.edit.active())
     }
 
@@ -347,14 +335,18 @@ impl Shell {
         match act {
             Act::Repair => self.repair_library(cx),
             Act::Settings => self.open_settings(cx),
+            Act::Retry => self.run(cx, commands::Command::Retry),
+            Act::Discard => self.run(cx, commands::Command::Discard),
+            Act::ShowCopy => self.run(cx, commands::Command::ShowInFolder),
         }
     }
 
     /// Whether the pointer holds something of the open capture.
-    fn dragging(&self) -> bool {
+    pub(super) fn dragging(&self) -> bool {
         self.grab.is_some()
             || self.transport.slider.dragging()
             || self.screenshot_strip_drag.is_some()
+            || self.held.is_some()
             || matches!(&self.state, State::Screenshot(viewer) if viewer.held())
     }
 
@@ -439,8 +431,8 @@ impl Shell {
                 &words,
                 a11y::live_text(&bar.notice.words(), &words, bar.rect),
             );
-            if let Some((act, r)) = bar.button() {
-                let author = format!("act-{act:?}");
+            for (act, r) in bar.buttons() {
+                let author = act_name(bar.notice.topic, act);
                 add(tree, &author, a11y::button(act.label(), &author, r, false));
             }
             if let Some(r) = bar.close() {
@@ -488,8 +480,8 @@ impl Shell {
             if target == a11y::id(&format!("dismiss-{topic:?}")) {
                 return Some(Press::Close(topic));
             }
-            let (act, _) = bar.button()?;
-            (target == a11y::id(&format!("act-{act:?}"))).then_some(Press::Act(act))
+            let named = |(act, _): &(Act, Rect)| target == a11y::id(&act_name(topic, *act));
+            bar.buttons().find(named).map(|(act, _)| Press::Act(act))
         });
         match bar {
             Some(Press::Act(act)) => self.act_on_notice(cx, act),

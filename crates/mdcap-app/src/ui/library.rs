@@ -100,8 +100,7 @@ pub(super) struct History {
     pub thumbnails: HashMap<CaptureId, (HistoryEntry, Option<Thumbnail>)>,
     pub batch: Option<ThumbnailBatch>,
     pub batches: u64,
-    /// The first capture the strip shows, and the first row of the library view.
-    pub strip_from: usize,
+    /// The first row of the library view.
     pub grid_from: usize,
 }
 

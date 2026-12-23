@@ -1,10 +1,15 @@
 //! The library window and recording editor. Media loads and preview decoding run off the window thread.
+#[path = "ui/bar.rs"]
+#[allow(dead_code)] // The Recording view takes the rest.
+mod bar;
 #[path = "ui/capture_menu.rs"]
 mod capture_menu;
 #[path = "ui/captures.rs"]
 mod captures;
 #[path = "ui/closing.rs"]
 mod closing;
+#[path = "ui/commands.rs"]
+mod commands;
 #[path = "ui/deliver.rs"]
 #[allow(unsafe_code)]
 mod deliver;
@@ -64,7 +69,7 @@ mod trimming;
 mod viewer;
 
 use mdcap_media::preview_timing::composition_timing;
-use mdcap_model::{ids::CaptureId, journal::CaptureKind};
+use mdcap_model::{grid::leaving::Leaving, ids::CaptureId, journal::CaptureKind};
 use mdcap_mux::{cut::FrameBoundaries, movie::Movie};
 use mdshared_app::backdrop::Backdrop;
 use mdshared_text::bitmap::Bitmap;
@@ -110,7 +115,7 @@ use capture_menu::Ask;
 use closing::{CloseProgress, SaveProgress, SaveStatus};
 use load::{FragmentInfo, Loaded, State, check_load, guarded_load, load_entry};
 use look::Look;
-use notices::{Act, Notice, Notices, Topic};
+use notices::{Act, Notice, Notices, Said, Topic};
 use recording::{HandleGrab, device_bounds};
 use shell::{Part, ShellRects, View, Words};
 use transport::{EditPlayback, TICKS_PER_SECOND, Transport};
@@ -181,6 +186,10 @@ enum Msg {
     ThumbStopped,
     SoundStatus(Option<u64>, Result<(), String>),
     Saved(u64, io::Result<()>),
+    /// Something done with a capture's file: what to say of it, or why it was not done.
+    Said(Result<String, String>),
+    /// Stars or deletions were written; the reason when one was not.
+    LibraryChanged(Option<String>),
     /// Whether the resident took a capture asked for from the Capture menu.
     CaptureAsked(Result<(), String>),
     ExportProgress(u8),
@@ -236,10 +245,31 @@ struct Shell {
     /// What the pointer is on in the strip, and in the library view.
     strip_hot: Option<captures::Hit>,
     library_hot: Option<CaptureId>,
-    /// The screenshot editor's toolbar tip.
+    /// Where the strip's captures are and where it is scrolled to.
+    strip: captures::Strip,
+    /// The tip of what is under the pointer in a view of one capture: its bar, its strip, what
+    /// floats on it.
     tip: Tooltip<viewer::Hit>,
-    /// The screenshot editor's toolbar item under the pointer.
+    /// What of such a view is under the pointer, what a held press began on and where, and what
+    /// the keyboard is on.
     lit: Option<viewer::Hit>,
+    held: Option<(viewer::Hit, (f32, f32))>,
+    ring: Option<viewer::Hit>,
+    /// The open menu of such a view.
+    menu: Option<commands::Open>,
+    /// What of the screenshot editor is laid out and open.
+    desk: editor::Desk,
+    /// A delivery asked for before the capture was open or its edits were saved.
+    queued: Option<(CaptureId, commands::Command)>,
+    /// What went well, said for a moment.
+    toast: Option<Said>,
+    /// Captures deleted a moment ago that can still be taken back, and their entries.
+    leaving: Leaving,
+    gone: Vec<mdcap_library::HistoryEntry>,
+    /// The time [`Leaving`] counts from.
+    clock: Instant,
+    /// Why a star or a deletion failed.
+    library_error: Option<String>,
     cancel: Arc<AtomicBool>,
     transport: Transport,
     thumbs: strip::Thumbs,
@@ -260,6 +290,7 @@ struct Shell {
 
 const PRESENT: &str = "present video";
 const TIP: &str = "toolbar tip";
+const TOAST: &str = "toast";
 const SHOW_WHEN_ADMITTED: &str = "show when capture is idle";
 const OPEN_DEADLINE: &str = "open recording deadline";
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -309,8 +340,19 @@ impl Shell {
             notices: Notices::default(),
             strip_hot: None,
             library_hot: None,
+            strip: captures::Strip::default(),
             tip: Tooltip::new(),
             lit: None,
+            held: None,
+            ring: None,
+            menu: None,
+            desk: editor::Desk::default(),
+            queued: None,
+            toast: None,
+            leaving: Leaving::default(),
+            gone: Vec::new(),
+            clock: Instant::now(),
+            library_error: None,
             cancel: Arc::new(AtomicBool::new(false)),
             transport: Transport::default(),
             thumbs: strip::Thumbs::default(),
@@ -372,7 +414,7 @@ impl Shell {
                 Rect::new(card.x - left, card.y, card.w + left, card.h)
             }
             (View::Library, _) => library_view::layout(s, 0.).content,
-            (_, State::Screenshot(_)) => viewer::layout(s, 0.).content,
+            (View::Editor, _) => viewer::layout(s, 0., true).stage,
             _ => recording::layout(s, 0.).content,
         }
     }
@@ -406,6 +448,27 @@ impl Shell {
                 cx.request_redraw_all();
             }
         }
+        self.strip.follow(&self.history, bar::today());
+        if self.view() == View::Editor {
+            let s = self.rects(cx);
+            if let Some(gfx) = cx.gfx() {
+                measure(gfx, &mut |p| {
+                    let px = p.px();
+                    self.lay_editor(&s, px, &mut |face, size, words| {
+                        p.measure(face, size, words)
+                    });
+                });
+            }
+        } else {
+            self.desk = editor::Desk::default();
+        }
+        // A thing that is gone cannot keep the keyboard.
+        if let (Some(viewer::Hit::Do(_) | viewer::Hit::Dock(_)), Some(laid)) =
+            (self.ring, &self.desk.laid)
+            && !laid.items().iter().any(|(hit, ..)| Some(*hit) == self.ring)
+        {
+            self.ring = None;
+        }
         if self.view() == View::Recording && matches!(self.state, State::Ready(_)) {
             let preview = self.recording_rects(cx).preview;
             self.transport.dimensions(cx, preview);
@@ -415,13 +478,19 @@ impl Shell {
     /// What the info bars say, worst first.
     fn wanted_notices(&self) -> Vec<Notice> {
         let view = self.view();
-        let mut all = Vec::new();
+        let mut all = if view == View::Editor {
+            self.editor_notices()
+        } else {
+            Vec::new()
+        };
         for (topic, error) in [
             (Topic::Delivery, &self.output_error),
+            (Topic::Library, &self.library_error),
             (Topic::Capture, &self.capture_error),
         ] {
             if let Some(error) = error {
-                all.push(Notice::new(topic, Severity::Error, "", error));
+                let (title, text) = editor::delivery_words(error);
+                all.push(Notice::new(topic, Severity::Error, title, text));
             }
         }
         if self.restart_notice {
@@ -488,6 +557,8 @@ impl Shell {
             _ => {}
         }
         if self.menu_event(cx, &event)
+            || self.command_menu_event(cx, &event)
+            || self.toast_event(cx, &event)
             || self.search_event(cx, &event)
             || self.shell_key(cx, &event)
             || self.title_event(cx, &event)
@@ -499,7 +570,7 @@ impl Shell {
             View::Settings => self.settings_event(cx, event),
             View::Library => self.library_event(cx, &event),
             _ => {
-                if !self.strip_event(cx, &event) {
+                if !self.strip_event(cx, &event) && !self.capture_key(cx, &event) {
                     // Each has its own state to answer for; the other's leaves the event alone.
                     self.editor_event(cx, &event);
                     self.recording_event(cx, &event);
@@ -533,27 +604,39 @@ impl Shell {
     /// Gives an event to the strip at the left of a capture. Returns whether it was the strip's
     /// alone.
     fn strip_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        let left = self.rects(cx).left;
-        let at = |x: f32, y: f32| left.and_then(|left| self.history.strip_hit(left, x, y));
+        let Some(left) = self.rects(cx).left else {
+            return false;
+        };
         match event {
             Event::PointerMove { x, y } => {
-                let hot = at(*x, *y);
-                if hot != self.strip_hot {
-                    self.strip_hot = hot;
-                    cx.request_redraw_all();
-                }
+                let at = (*x, *y);
                 if let Some((id, from_x, from_y)) = self.screenshot_strip_drag
                     && (x - from_x).hypot(y - from_y) >= 6.
                 {
                     self.screenshot_strip_drag = None;
                     self.drag_screenshot(cx, id);
                 }
-                false
-            }
-            Event::PointerLeave => {
-                if self.strip_hot.take().is_some() {
+                if self.strip.pointer(left, Some(at)) {
                     cx.request_redraw_all();
                 }
+                // What is held in the view goes on over the strip.
+                if !left.contains(*x, *y) || self.dragging() {
+                    self.strip_hot = None;
+                    return false;
+                }
+                let hot = self.strip.hit(&self.history, left, *x, *y);
+                if hot != self.strip_hot {
+                    self.strip_hot = hot;
+                    cx.request_redraw_all();
+                }
+                let over = self.strip_tip(left, hot);
+                self.hover(cx, hot.map(viewer::Hit::Strip), over, at);
+                true
+            }
+            Event::PointerLeave => {
+                self.strip.pointer(left, None);
+                self.strip_hot = None;
+                cx.request_redraw_all();
                 false
             }
             Event::Press {
@@ -561,43 +644,81 @@ impl Shell {
                 y,
                 button: Button::Left,
                 ..
-            } if !self.closing.requested => match at(*x, *y) {
-                Some(captures::Hit::Library) => {
-                    self.open_library(cx);
-                    true
+            } if !self.closing.requested && left.contains(*x, *y) => {
+                self.ring = None;
+                self.tip.press(self.lit);
+                if self.strip.press_bar(left, *x, *y) {
+                    cx.request_redraw_all();
+                    return true;
                 }
-                Some(captures::Hit::Capture(id)) => {
-                    self.select(cx, id);
-                    self.screenshot_strip_drag = Some((id, *x, *y));
-                    true
+                match self.strip.hit(&self.history, left, *x, *y) {
+                    Some(captures::Hit::Library) => self.open_library(cx),
+                    Some(captures::Hit::Capture(id)) => {
+                        self.select(cx, id);
+                        self.screenshot_strip_drag = Some((id, *x, *y));
+                    }
+                    None => {}
                 }
-                None => false,
-            },
+                true
+            }
+            Event::Press {
+                x,
+                y,
+                button: Button::Right,
+                ..
+            } if !self.closing.requested && left.contains(*x, *y) => {
+                if let Some(captures::Hit::Capture(id)) =
+                    self.strip.hit(&self.history, left, *x, *y)
+                {
+                    self.thumb_menu(cx, id, (*x, *y));
+                }
+                true
+            }
             Event::Release { .. } | Event::PressLost { .. } => {
                 self.screenshot_strip_drag = None;
-                false
+                self.strip.release()
             }
             Event::Wheel { dy, .. } if *dy != 0. && !self.closing.requested => {
                 let (x, y) = self.pointer;
-                let Some(left) = left.filter(|left| left.contains(x, y)) else {
+                if !left.contains(x, y) {
                     return false;
-                };
-                self.history
-                    .scroll_strip(left, if *dy > 0. { -1 } else { 1 });
+                }
+                self.tip.hide();
+                self.strip.wheel(left, *dy);
                 cx.request_redraw_all();
-                true
-            }
-            Event::Key(k)
-                if !k.mods.ctrl
-                    && !k.mods.alt
-                    && !k.mods.shift
-                    && matches!(k.name, Some(KeyName::Up | KeyName::Down)) =>
-            {
-                self.select_next(cx, k.name == Some(KeyName::Down));
                 true
             }
             _ => false,
         }
+    }
+
+    /// What a thumbnail's tooltip says, beside the strip.
+    fn strip_tip(
+        &self,
+        left: Rect,
+        hot: Option<captures::Hit>,
+    ) -> Option<mdshared_ui::tooltip::Over<viewer::Hit>> {
+        let hit = hot?;
+        let captures::Hit::Capture(id) = hit else {
+            return None;
+        };
+        let entry = self.history.entries.iter().find(|e| e.capture.id == id)?;
+        Some(mdshared_ui::tooltip::Over {
+            key: viewer::Hit::Strip(hit),
+            text: captures::tip(entry, bar::today()),
+            anchor: self.strip.place(&self.history, left, id)?,
+        })
+    }
+
+    /// The menu of a thumbnail. It is for the capture it is on, which opens.
+    fn thumb_menu(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId, (x, y): (f32, f32)) {
+        self.select(cx, id);
+        if self.id != Some(id) {
+            // The open one waits for the user's decision, or for its save: no menu for another.
+            return;
+        }
+        let rows = commands::thumb_rows(self.can());
+        self.show_menu(cx, rows, commands::Place::At(x, y), None);
     }
 
     /// Opens the capture before or after the open one in the strip.
@@ -658,6 +779,9 @@ impl Shell {
     /// Another view is open: nothing of the last one is under the pointer any more.
     fn view_changed(&mut self, cx: &mut Cx<'_, Msg>) {
         self.unlight(cx);
+        self.held = None;
+        self.ring = None;
+        self.close_command_menu(cx);
         self.strip_hot = None;
         self.library_hot = None;
         cx.accessibility_changed();
@@ -727,7 +851,9 @@ impl Shell {
                 }
                 match result {
                     Ok(history) => {
-                        self.history.replace(history.entries);
+                        let mut entries = history.entries;
+                        entries.retain(|entry| !self.leaving.has(entry.capture.id));
+                        self.history.replace(entries);
                         self.history.stamp = history.stamp;
                         self.history.damaged = history.damaged;
                         if history.damaged != 0 && !self.repairing {
@@ -780,6 +906,7 @@ impl Shell {
             }
             Msg::Thumbnails(batch, thumbnails) => {
                 if self.history.finish_batch(batch, thumbnails) {
+                    self.strip.new_pictures();
                     self.visible_thumbnails(cx);
                     cx.request_redraw_all();
                 }
@@ -793,14 +920,9 @@ impl Shell {
                 match result {
                     Ok(()) => {
                         viewer.saved = document;
-                        viewer.save_failure = None;
-                        viewer.discard_on_close = false;
-                        if viewer.note.starts_with("Annotation save failed:")
-                            || viewer.note == "Wait for the annotations to save before sharing"
-                        {
-                            viewer.note.clear();
-                        }
+                        viewer.saved_well();
                         self.start_annotation_save(cx);
+                        self.run_queued(cx);
                         self.refresh_history(cx);
                         if !matches!(&self.state, State::Screenshot(viewer) if viewer.dirty())
                             && std::mem::take(&mut self.annotation_close)
@@ -813,9 +935,11 @@ impl Shell {
                     Err((conflict, error)) => {
                         // The edits stay on screen either way. A close that was waiting for
                         // this save is not repeated behind the user's back: the next close
-                        // discards, and the note says so.
+                        // discards, and the info bar says so. What waited for the save is
+                        // given up with it.
                         let closing = std::mem::take(&mut self.annotation_close);
                         self.next_item = None;
+                        self.queued = None;
                         viewer.save_failed(conflict, &error, closing);
                     }
                 }
@@ -835,8 +959,10 @@ impl Shell {
                     {
                         self.reload(cx, id);
                     }
-                } else if let State::Screenshot(viewer) = &mut self.state {
-                    viewer.note = result.unwrap_or_else(|error| error);
+                } else if let Ok(words) = result
+                    && !words.is_empty()
+                {
+                    self.say(cx, words);
                 }
                 cx.request_redraw_all();
                 self.switch_if_saved(cx);
@@ -903,6 +1029,23 @@ impl Shell {
                 cx.request_redraw_all();
                 return;
             }
+            Msg::Said(result) => {
+                match result {
+                    Ok(words) if words.is_empty() => {}
+                    Ok(words) => self.say(cx, words),
+                    Err(error) => self.output_error = Some(error),
+                }
+                cx.request_redraw_all();
+                return;
+            }
+            Msg::LibraryChanged(failed) => {
+                if failed.is_some() {
+                    self.library_error = failed;
+                }
+                self.refresh_history(cx);
+                cx.request_redraw_all();
+                return;
+            }
             Msg::CaptureAsked(result) => {
                 self.capture_error = result.err();
                 return;
@@ -947,6 +1090,7 @@ impl Shell {
         }
         if matches!(self.state, State::Screenshot(_)) {
             cx.set_title("Screenshot - mdcap");
+            self.run_queued(cx);
         }
         if let State::Ready(clip) = &self.state {
             cx.set_title(&format!("{} - mdcap", clip.title));
@@ -1074,6 +1218,14 @@ impl App for Shell {
         if name == TIP && self.tip.tick(Instant::now()) {
             cx.request_redraw_all();
         }
+        if name == TOAST
+            && let Some(toast) = &mut self.toast
+        {
+            toast.until = None;
+            self.finish_leaving(cx);
+            cx.accessibility_changed();
+            cx.request_redraw_all();
+        }
         if name == "settings-hotkeys" && self.settings.shown {
             self.settings.refresh_hotkeys(self.instance.as_deref());
             cx.accessibility_changed();
@@ -1147,8 +1299,7 @@ impl App for Shell {
         if view.of_capture()
             && let Some(left) = s.left
         {
-            self.history
-                .draw_strip(p, &look, left, self.id, self.strip_hot);
+            self.draw_captures(cx, p, left);
         }
         match (view, &self.state) {
             (View::Settings, _) => {
@@ -1156,17 +1307,19 @@ impl App for Shell {
                 self.settings.draw(p, &look.pal, area);
             }
             (View::Library, _) => self.draw_library(p, &s),
-            (_, State::Screenshot(viewer)) => self.draw_editor(p, &s, viewer),
+            (View::Editor, _) => {
+                let px = p.px();
+                self.lay_editor(&s, px, &mut |face, size, words| {
+                    p.measure(face, size, words)
+                });
+                let pose = self.editor_pose(cx);
+                self.draw_editor(p, pose);
+            }
             _ => self.draw_recording(p, &s),
         }
         self.notices.draw(p, &look);
         self.draw_title(cx, p, &s);
-        if view == View::Editor
-            && let Some(tip) = self.tip.shown()
-        {
-            let bubble = mdshared_ui::overlay::Bubble::tip(p, &tip.text, tip.anchor, w, h);
-            bubble.draw(p, &look.pal);
-        }
+        self.draw_floating(cx, p, &s);
         self.search_input.draw_menu(p, &look.pal, window);
         if let Some(menu) = &mut self.capture_menu {
             menu.draw_in(p, &look.pal, window);

@@ -5,17 +5,27 @@
 //! their room changes ([`Notices::place`]), and drawing, hit tests and the accessibility tree
 //! read that layout. A view lays its content out under [`Notices::room`].
 
-use super::look::*;
+use super::{commands::Command, look::*};
 use mdshared_ui::{
     gfx::{Painter, Rect},
     infobar::{self, ActionKind, Hit, InfoBar, Parts, Severity},
+    overlay::{RichToast, Toast, ToastHit},
 };
+use std::time::{Duration, Instant};
 
 /// What a bar is about. One bar a topic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Topic {
+    /// The edits on screen could not be saved.
+    Save,
+    /// The capture can be looked at and nothing more.
+    ViewOnly,
     /// A copy, a save or a drag that failed.
     Delivery,
+    /// An edit that was refused.
+    Edit,
+    /// A star or a deletion that failed.
+    Library,
     /// A capture asked for from the Capture menu that could not be started.
     Capture,
     /// The resident is another build.
@@ -32,15 +42,37 @@ pub(super) enum Topic {
 pub(super) enum Act {
     Repair,
     Settings,
+    /// Save the edits again, or give them up.
+    Retry,
+    Discard,
+    /// Show the copy of the capture in the user's own folder.
+    ShowCopy,
 }
 
 impl Act {
-    const ALL: [Self; 2] = [Self::Repair, Self::Settings];
+    const ALL: [Self; 5] = [
+        Self::Repair,
+        Self::Settings,
+        Self::Retry,
+        Self::Discard,
+        Self::ShowCopy,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Repair => "Repair library",
             Self::Settings => "Open Settings",
+            Self::Retry => Command::Retry.face().label,
+            Self::Discard => Command::Discard.face().label,
+            Self::ShowCopy => "Show the copy",
+        }
+    }
+
+    /// Giving something up is the quieter of two buttons.
+    fn kind(self) -> ActionKind {
+        match self {
+            Self::Discard => ActionKind::Subtle,
+            _ => ActionKind::Secondary,
         }
     }
 }
@@ -52,7 +84,8 @@ pub(super) struct Notice {
     pub severity: Severity,
     pub title: String,
     pub text: String,
-    pub act: Option<Act>,
+    /// Its buttons, first to last.
+    pub acts: Vec<Act>,
     /// Whether the user can put it away. It comes back when its words change.
     pub closable: bool,
 }
@@ -64,13 +97,13 @@ impl Notice {
             severity,
             title: title.into(),
             text: text.into(),
-            act: None,
+            acts: Vec::new(),
             closable: true,
         }
     }
 
     pub fn act(mut self, act: Act) -> Self {
-        self.act = Some(act);
+        self.acts.push(act);
         self
     }
 
@@ -83,8 +116,8 @@ impl Notice {
         let mut bar = InfoBar::new(self.severity, &self.title, &self.text)
             .side_actions(true)
             .closable(self.closable);
-        if let Some(act) = self.act {
-            bar = bar.action_with(act as u32, act.label(), ActionKind::Secondary);
+        for act in &self.acts {
+            bar = bar.action_with(*act as u32, act.label(), act.kind());
         }
         bar
     }
@@ -108,11 +141,12 @@ pub(super) struct Placed {
 }
 
 impl Placed {
-    /// The bar's button and where it is.
-    pub fn button(&self) -> Option<(Act, Rect)> {
-        let (id, rect) = self.parts.actions.first()?;
-        let act = Act::ALL.into_iter().find(|act| *act as u32 == *id)?;
-        Some((act, *rect))
+    /// The bar's buttons and where they are.
+    pub fn buttons(&self) -> impl Iterator<Item = (Act, Rect)> + '_ {
+        self.parts.actions.iter().filter_map(|(id, rect)| {
+            let act = Act::ALL.into_iter().find(|act| *act as u32 == *id)?;
+            Some((act, *rect))
+        })
     }
 
     pub fn close(&self) -> Option<Rect> {
@@ -298,6 +332,83 @@ impl Notices {
     }
 }
 
+/// What a toast's link does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Link {
+    /// Take the last deletion back.
+    Undo,
+}
+
+/// How long a toast without a link stays.
+const SAID: Duration = Duration::from_millis(2_600);
+
+/// Something that went well, said for a moment over the view's foot. What went wrong is an info
+/// bar, which stays.
+pub(super) struct Said {
+    toast: Toast,
+    pub link: Option<Link>,
+    /// When it goes; `None` once it is going.
+    pub until: Option<Instant>,
+    placed: Option<RichToast>,
+    hover: Option<ToastHit>,
+}
+
+impl Said {
+    pub fn new(text: impl Into<String>, now: Instant) -> Self {
+        Self {
+            toast: Toast::new(text),
+            link: None,
+            until: Some(now + SAID),
+            placed: None,
+            hover: None,
+        }
+    }
+
+    /// The same with a link, until `until`.
+    pub fn link(mut self, link: Link, until: Instant) -> Self {
+        let label = match link {
+            Link::Undo => "Undo",
+        };
+        self.toast = self.toast.action(label);
+        self.link = Some(link);
+        self.until = Some(until);
+        self
+    }
+
+    pub fn text(&self) -> &str {
+        self.toast.text()
+    }
+
+    /// Whether it is still there to be read and pressed.
+    pub fn live(&self) -> bool {
+        self.until.is_some()
+    }
+
+    /// Whether a point is on one with a link, and whether on the link itself.
+    pub fn at(&self, x: f32, y: f32) -> Option<bool> {
+        // Words alone are in nobody's way.
+        let placed = self
+            .placed
+            .as_ref()
+            .filter(|_| self.live() && self.link.is_some())?;
+        placed.hit(x, y).map(|hit| hit == ToastHit::Action)
+    }
+
+    /// The pointer moved or left. Whether the link's look changed.
+    pub fn pointer(&mut self, at: Option<(f32, f32)>) -> bool {
+        let placed = self.placed.as_ref();
+        let hover = at.and_then(|(x, y)| placed?.hit(x, y));
+        std::mem::replace(&mut self.hover, hover) != hover
+    }
+
+    /// Draws it `there` (0 to 1), the middle of its bottom edge at `at` and at most `w` wide.
+    pub fn draw(&mut self, p: &mut Painter, look: &Look, at: (f32, f32), w: f32, there: f32) {
+        let placed = self.toast.place(p, at.0, at.1, w);
+        placed.draw_presence(p, &look.pal, there, self.hover);
+        self.placed = Some(placed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,7 +469,7 @@ mod tests {
     fn a_button_acts_where_it_is_drawn_and_only_when_let_go_on_it() {
         let mut notices = Notices::default();
         place(&mut notices, &[history()], AREA);
-        let (act, r) = notices.placed()[0].button().unwrap();
+        let (act, r) = notices.placed()[0].buttons().next().unwrap();
         assert_eq!(act, Act::Repair);
         assert!(notices.press(r.cx(), r.cy()));
         assert_eq!(
@@ -373,6 +484,24 @@ mod tests {
         assert!(notices.press(bar.x + 2., bar.y + 2.));
         assert_eq!(notices.release(bar.x + 2., bar.y + 2.), None);
         assert!(!notices.press(AREA.x, AREA.bottom() - 1.));
+    }
+
+    #[test]
+    fn a_bar_can_have_two_buttons_and_each_does_its_own() {
+        let mut notices = Notices::default();
+        let save = Notice::new(Topic::Save, Severity::Error, "Changes not saved", "Full.")
+            .act(Act::Retry)
+            .act(Act::Discard)
+            .stays();
+        for area in [AREA, Rect::new(1., 89., 559., 271.)] {
+            place(&mut notices, &[save.clone()], area);
+            let all: Vec<_> = notices.placed()[0].buttons().collect();
+            assert_eq!(all.len(), 2, "{area:?}");
+            for (act, r) in all {
+                notices.press(r.cx(), r.cy());
+                assert_eq!(notices.release(r.cx(), r.cy()), Some(Press::Act(act)));
+            }
+        }
     }
 
     #[test]
@@ -403,7 +532,7 @@ mod tests {
         let bar = &notices.placed()[0];
         assert!(bar.close().is_none());
         assert!(bar.rect.x >= narrow.x + S3 - 1. && bar.rect.right() <= narrow.right() - S3 + 1.);
-        let (_, button) = bar.button().unwrap();
+        let (_, button) = bar.buttons().next().unwrap();
         assert!(button.x >= bar.rect.x && button.right() <= bar.rect.right());
         assert!(button.y >= bar.rect.y && button.bottom() <= bar.rect.bottom());
         notices.close(Topic::History);
