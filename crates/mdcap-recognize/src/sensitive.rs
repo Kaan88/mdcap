@@ -1,4 +1,5 @@
 mod iban_registry;
+mod wrapped;
 
 use std::{
     cmp::Reverse,
@@ -131,7 +132,8 @@ pub struct SensitiveDetector {
 }
 impl SensitiveDetector {
     /// Compile user rules once on settings changes. Match each logical OCR line
-    /// independently using Rust regex syntax. Empty matches are ignored.
+    /// independently using Rust regex syntax. Empty matches are ignored. Only the
+    /// built-in rules follow an item that is broken over lines.
     pub fn new(patterns: &[impl AsRef<str>]) -> Result<Self, SensitiveError> {
         if patterns.len() > MAX_CUSTOM_RULES {
             return Err(SensitiveError::TooManyRules);
@@ -184,6 +186,7 @@ impl SensitiveDetector {
         if text.lines().len() > MAX_OCR_LINES {
             return Err(SensitiveError::InputLimit);
         }
+        let mut found: Vec<Vec<Match>> = Vec::with_capacity(text.lines().len());
         for (index, line) in text.lines().iter().enumerate() {
             check()?;
             let source = line.text();
@@ -195,12 +198,12 @@ impl SensitiveDetector {
                 report.unreconciled_lines.push(index);
             }
             let mut matches = Vec::new();
-            let mut record = |kind, range| {
+            let mut record = |slot, kind, range| {
                 total_matches += 1;
                 if total_matches > MAX_MATCHES {
                     return Err(SensitiveError::MatchLimit);
                 }
-                matches.push((kind, range));
+                matches.push(Match { slot, kind, range });
                 Ok(())
             };
             for (slot, rule) in rules.iter().enumerate() {
@@ -209,14 +212,9 @@ impl SensitiveDetector {
                 }
                 check()?;
                 let scan = catch_panic(|| {
-                    for captures in rule.regex.captures_iter(source) {
-                        check()?;
-                        let candidate = captures.get(1).or_else(|| captures.get(0)).unwrap();
-                        if let Some(range) = (rule.validate)(source, candidate.range()) {
-                            record(rule.kind, range)?;
-                        }
-                    }
-                    Ok(())
+                    rule.scan(source, source.len(), &check, |range| {
+                        record(slot, rule.kind, range)
+                    })
                 });
                 self.record_scan(scan, slot, rule.kind, &mut disabled)?;
             }
@@ -231,13 +229,56 @@ impl SensitiveDetector {
                     for hit in regex.find_iter(source) {
                         check()?;
                         if !hit.is_empty() {
-                            record(kind, hit.range())?;
+                            record(slot, kind, hit.range())?;
                         }
                     }
                     Ok(())
                 });
                 self.record_scan(scan, slot, kind, &mut disabled)?;
             }
+            found.push(matches);
+        }
+        let layout = wrapped::Layout::new(text.lines());
+        let mut pieces: Vec<(usize, SensitiveKind, Range<usize>)> = Vec::new();
+        for first in 0..text.lines().len() {
+            for (slot, rule) in rules.iter().enumerate() {
+                if disabled.contains_key(&slot) || !layout.may_wrap(rule.kind, first) {
+                    continue;
+                }
+                check()?;
+                let scan = catch_panic(|| {
+                    layout.follow(rule, slot, first, &found, &check, |piece| {
+                        total_matches += 1;
+                        if total_matches > MAX_MATCHES {
+                            return Err(SensitiveError::MatchLimit);
+                        }
+                        let wrapped::Piece { line, range, sure } = piece;
+                        if sure {
+                            pieces.push((line, rule.kind, range));
+                        } else {
+                            let gap = IncompleteGeometry {
+                                kind: rule.kind,
+                                line,
+                                range,
+                            };
+                            if !report.incomplete_geometry.contains(&gap) {
+                                report.incomplete_geometry.push(gap);
+                            }
+                        }
+                        Ok(())
+                    })
+                });
+                self.record_scan(scan, slot, rule.kind, &mut disabled)?;
+            }
+        }
+        let mut found: Vec<Vec<_>> = found
+            .into_iter()
+            .map(|line| line.into_iter().map(|m| (m.kind, m.range)).collect())
+            .collect();
+        for (line, kind, range) in pieces {
+            found[line].push((kind, range));
+        }
+        for (index, (line, matches)) in text.lines().iter().zip(found).enumerate() {
             append_regions(line, index, matches, &mut report, &check)?;
         }
         report.failed_detectors = self.disabled.lock().unwrap().values().copied().collect();
@@ -307,16 +348,60 @@ fn append_regions(
     }
     Ok(())
 }
+
+/// What a rule found in one line.
+struct Match {
+    slot: usize,
+    kind: SensitiveKind,
+    range: Range<usize>,
+}
+
 struct Rule {
     regex: Regex,
     kind: SensitiveKind,
     validate: fn(&str, Range<usize>) -> Option<Range<usize>>,
 }
 
+impl Rule {
+    /// Every match that starts before `limit`, its label included.
+    fn scan(
+        &self,
+        text: &str,
+        limit: usize,
+        check: &impl Fn() -> Result<(), SensitiveError>,
+        mut found: impl FnMut(Range<usize>) -> Result<(), SensitiveError>,
+    ) -> Result<(), SensitiveError> {
+        let mut at = 0;
+        while let Some(captures) = self.regex.captures_at(text, at) {
+            check()?;
+            let whole = captures.get(0).unwrap();
+            if whole.start() >= limit {
+                break;
+            }
+            let candidate = captures.get(1).unwrap_or(whole);
+            at = whole.end();
+            if let Some(range) = (self.validate)(text, candidate.range()) {
+                // What a match leaves of its candidate can be the start of the next one.
+                if range.end < at {
+                    at = range.end;
+                }
+                found(range)?;
+            } else if self.kind == SensitiveKind::Phone
+                && let Some(digits) = candidate.as_str().rfind(|c: char| !c.is_ascii_digit())
+                && candidate.as_str()[digits + 1..].starts_with('0')
+            {
+                // Other figures before a number took its first group with them.
+                at = candidate.start() + digits + 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 static BUILTIN: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     use SensitiveKind::*;
     [
-        rule(Email, r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", email),
+        rule(Email, r"[\p{L}\p{M}\p{N}.!#$%&'*+/=?^_`{|}~-]+@[\p{L}\p{M}\p{N}-]+(?:\.[\p{L}\p{M}\p{N}-]+)+", email),
         rule(AwsKey, r"\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b", accept),
         rule(AwsKey, r#"(?i)\baws_secret_access_key\s*["']?\s*[:=]\s*["']?([A-Z0-9/+=]{40})"#, token_boundary),
         rule(GitHubToken, r"\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59})\b", accept),
@@ -326,9 +411,7 @@ static BUILTIN: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         rule(Ipv6, r"[A-Fa-f0-9:][A-Fa-f0-9:.]*:[A-Fa-f0-9:.]*", ipv6),
         rule(Ipv4, r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b", ipv4),
         rule(Card, r"[0-9]+", card),
-        rule(Phone, r"(?:(?:\+|00)[0-9]{1,3}[ .-]?)?(?:\([0-9]{2,4}\)|[0-9]{2,5})(?:[ .-][0-9]{2,5}){1,4}", phone),
-        rule(Phone, r"(?:\+|00)[1-9][0-9]{7,14}\b", phone),
-        rule(Phone, r"(?i)\b(?:tel|phone|mobile|fax)\s*[:=]\s*([0-9]{8,15})\b", phone),
+        rule(Phone, r"(?:(?:\+|00)[ .-]?[0-9]{1,3}[ .-]?|0[ .-]?)?(?:\([0-9]{2,5}\)[ .-]?[0-9]{2,8}|[0-9]{2,15})(?:[ .-][0-9]{2,8}){0,4}", phone),
         rule(GenericSecret, r"[A-Za-z0-9_+/-]{24,}={0,2}", generic_secret),
     ].into()
 });
@@ -365,23 +448,30 @@ fn token_boundary(text: &str, range: Range<usize>) -> Option<Range<usize>> {
 }
 
 fn email(text: &str, range: Range<usize>) -> Option<Range<usize>> {
+    // Letters of any alphabet: an internationalised address is as private as a plain one.
     let (name, domain) = text[range.clone()].split_once('@')?;
     let (_, tld) = domain.rsplit_once('.')?;
-    let valid = name.len() <= 64
-        && domain.len() <= 253
+    let length = |part: &str| part.chars().count();
+    let valid = length(name) <= 64
+        && length(domain) <= 253
         && !name.starts_with('.')
         && !name.ends_with('.')
         && !name.contains("..")
-        && ((2..=63).contains(&tld.len()) && tld.bytes().all(|c| c.is_ascii_alphabetic())
+        && ((2..=63).contains(&length(tld)) && !tld.contains(|c: char| c == '-' || c.is_numeric())
             || tld.starts_with("xn--"))
         && domain
             .split('.')
-            .all(|label| label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-'))
+            .all(|label| length(label) <= 63 && !label.starts_with('-') && !label.ends_with('-'))
         && boundary(text, &range, |c| {
             c.is_alphanumeric() || matches!(c, '@' | '_' | '-')
         })
         && !text[range.end..].starts_with("..");
     valid.then_some(range)
+}
+
+fn decode_json(part: &str) -> Option<serde_json::Value> {
+    let bytes = URL_SAFE_NO_PAD.decode(part).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn jwt(text: &str, range: Range<usize>) -> Option<Range<usize>> {
@@ -393,10 +483,6 @@ fn jwt(text: &str, range: Range<usize>) -> Option<Range<usize>> {
     }
     let (header, remaining) = text[range.clone()].split_once('.')?;
     let (payload, signature) = remaining.split_once('.')?;
-    let decode_json = |part| {
-        let bytes = URL_SAFE_NO_PAD.decode(part).ok()?;
-        serde_json::from_slice::<serde_json::Value>(&bytes).ok()
-    };
     let header = decode_json(header)?;
     if header.get("alg")?.as_str()?.eq_ignore_ascii_case("none")
         || !decode_json(payload)?.is_object()
@@ -547,49 +633,123 @@ fn luhn(digits: &[u8]) -> bool {
     sum.is_multiple_of(10)
 }
 fn phone(text: &str, range: Range<usize>) -> Option<Range<usize>> {
-    if !boundary(text, &range, |c| {
-        c.is_alphanumeric() || matches!(c, '_' | '+' | '-')
-    }) {
-        return None;
-    }
     let candidate = &text[range.clone()];
-    let digits = candidate.bytes().filter(u8::is_ascii_digit).count();
-    let groups: Vec<_> = candidate
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let international = candidate.starts_with('+') || candidate.starts_with("00");
-    let label = text[..range.start].trim_end_matches([' ', '\t', ':', '=']);
-    let labelled = ["phone", "mobile", "tel", "fax"].iter().any(|word| {
-        label
-            .rsplit(|c: char| !c.is_alphabetic())
-            .next()
-            .is_some_and(|last| last.eq_ignore_ascii_case(word))
+    let mut groups: Vec<Range<usize>> = Vec::new();
+    for (i, _) in candidate.char_indices().filter(|(_, c)| c.is_ascii_digit()) {
+        let at = range.start + i;
+        match groups.last_mut() {
+            Some(last) if last.end == at => last.end += 1,
+            _ => groups.push(at..at + 1),
+        }
+    }
+    let digits: Vec<&str> = groups.iter().map(|group| &text[group.clone()]).collect();
+    if phone_edges(text, &range) && is_phone(candidate, &digits, phone_label(&text[..range.start]))
+    {
+        return Some(range);
+    }
+    // Other figures can stand beside a number. Without the whole run to go by, only the
+    // shapes of a number with its trunk 0 count.
+    for first in 0..groups.len() {
+        for last in (first..groups.len()).rev() {
+            let part = groups[first].start..groups[last].end;
+            if with_trunk(&digits[first..=last]) && phone_edges(text, &part) {
+                return Some(part);
+            }
+        }
+    }
+    None
+}
+
+/// Whether figures stand on their own, and are not a decimal number or part of one.
+fn phone_edges(text: &str, range: &Range<usize>) -> bool {
+    let candidate = &text[range.clone()];
+    boundary(text, range, |c| {
+        c.is_alphanumeric() || matches!(c, '_' | '+' | '-')
+    }) && !(candidate.contains('.') && !candidate.bytes().all(|c| c.is_ascii_digit() || c == b'.'))
+        && !candidate.starts_with("0.")
+        && !text[..range.start].ends_with('.')
+        && !text[range.end..]
+            .strip_prefix('.')
+            .is_some_and(|suffix| suffix.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+fn is_phone(candidate: &str, groups: &[&str], labelled: bool) -> bool {
+    let digits: usize = groups.iter().map(|group| group.len()).sum();
+    let abroad = candidate
+        .strip_prefix('+')
+        .or_else(|| candidate.strip_prefix("00"));
+    if let Some(number) = abroad {
+        let digits = digits - if candidate.starts_with('+') { 0 } else { 2 };
+        return (8..=15).contains(&digits)
+            && !number
+                .trim_start_matches([' ', '.', '-', '('])
+                .starts_with('0');
+    }
+    let year = |group: &str| group.len() == 4 && matches!(&group[..2], "19" | "20");
+    let up_to = |group: &str, max: u8| {
+        group.len() <= 2 && group.parse().is_ok_and(|n: u8| (1..=max).contains(&n))
+    };
+    let dated = groups.windows(3).any(|part| {
+        year(part[0]) && up_to(part[1], 12) && up_to(part[2], 31)
+            || up_to(part[0], 31) && up_to(part[1], 12) && year(part[2])
     });
-    let plausible = match groups.as_slice() {
+    if labelled {
+        let date = matches!(groups, [y, m, d] if y.len() == 4 && m.len() == 2 && d.len() == 2);
+        return (8..=15).contains(&digits) && !date && !(dated && groups.len() == 3);
+    }
+    let local = match groups {
         [area, exchange, local] => area.len() == 3 && exchange.len() == 3 && local.len() == 4,
         [prefix, area, exchange, local] => {
-            (prefix.starts_with('0') || *prefix == "1")
+            (prefix.starts_with('0') && prefix.len() > 1 || *prefix == "1")
                 && (2..=4).contains(&area.len())
                 && (2..=4).contains(&exchange.len())
                 && (2..=4).contains(&local.len())
         }
         _ => false,
     };
-    let date =
-        groups.len() == 3 && groups[0].len() == 4 && groups[1].len() == 2 && groups[2].len() == 2;
-    let mixed_dots =
-        candidate.contains('.') && !candidate.bytes().all(|c| c.is_ascii_digit() || c == b'.');
-    let looks_numeric_context = mixed_dots
-        || text[..range.start].ends_with('.')
-        || text[range.end..]
-            .strip_prefix('.')
-            .is_some_and(|suffix| suffix.starts_with(|c: char| c.is_ascii_digit()));
-    ((8..=15 + usize::from(candidate.starts_with("00")) * 2).contains(&digits)
-        && (international || labelled || plausible)
-        && !date
-        && !looks_numeric_context)
-        .then_some(range)
+    (local && (8..=15).contains(&digits) && !dated) || with_trunk(groups)
+}
+
+/// A number written with its trunk 0, as in Turkey: `0532 123 45 67`, `0 532 123 45 67`,
+/// `0532 1234567`, and a mobile number in one piece. The shapes are exact, because a row of
+/// figures can start with 0 too.
+fn with_trunk(groups: &[&str]) -> bool {
+    let (area, rest) = match groups {
+        [number] => return number.len() == 11 && number.starts_with("05"),
+        ["0", area, rest @ ..] => (*area, rest),
+        [area, rest @ ..] => match area.strip_prefix('0') {
+            Some(area) => (area, rest),
+            None => return false,
+        },
+        [] => return false,
+    };
+    let lengths: Vec<usize> = rest.iter().map(|group| group.len()).collect();
+    area.len() == 3
+        && area.starts_with(['2', '3', '4', '5', '8'])
+        && matches!(lengths[..], [3, 2, 2] | [3, 4] | [7])
+}
+
+/// Whether the words before some figures say that they are a telephone number.
+fn phone_label(before: &str) -> bool {
+    let mut words = before
+        .trim_end_matches([' ', '\t', ':', '=', '.'])
+        .rsplit(|c: char| !c.is_alphabetic());
+    let mut word = words.next().unwrap_or_default().to_lowercase();
+    // "Telefon no", "phone number", "GSM numarası".
+    if matches!(
+        word.as_str(),
+        "no" | "nr" | "number" | "numara" | "numarası" | "numaram"
+    ) {
+        word = words
+            .find(|word| !word.is_empty())
+            .unwrap_or_default()
+            .to_lowercase();
+    }
+    word.starts_with("telefon")
+        || matches!(
+            word.as_str(),
+            "tel" | "gsm" | "cep" | "phone" | "mobile" | "fax" | "faks"
+        )
 }
 
 fn generic_secret(text: &str, range: Range<usize>) -> Option<Range<usize>> {
@@ -692,6 +852,31 @@ mod tests {
             (Phone, "Call (202) 555-0123".into()),
             (Phone, "Tel +442079460123".into()),
             (Phone, "phone: 2025550123".into()),
+            (Phone, "0 532 123 45 67".into()),
+            (Phone, "Ara: 0 (532) 123 45 67".into()),
+            (Phone, "0(532) 123 45 67".into()),
+            (Phone, "0532 123 45 67".into()),
+            (Phone, "0212 1234567".into()),
+            (Phone, "0-532-123-4567".into()),
+            (Phone, "Oda 12 0532 123 45 67".into()),
+            (Phone, "0532 123 45 67 24 saat".into()),
+            (Phone, "05321234567".into()),
+            (Phone, "+90 5321234567".into()),
+            (Phone, "00 90 532 123 45 67".into()),
+            (Phone, "Tel: 0532 1234567".into()),
+            (Phone, "Tel. 0532 12345 67".into()),
+            (Phone, "Telefon: 05321234567".into()),
+            (Phone, "TELEFON NO: 02121234567".into()),
+            (Phone, "Cep telefonu 5321234567".into()),
+            (Phone, "GSM: 05321234567".into()),
+            (Phone, "Cep: 5321234567".into()),
+            (Phone, "Mobile 12345 678901".into()),
+            (Email, "ayşe.kaya@example.com".into()),
+            (Email, "kaan.yılmaz@example.com adresine".into()),
+            (Email, "E-posta: alı@example.com".into()),
+            (Email, "info@örnek.com.tr'ye".into()),
+            (Email, "İLETİŞİM@ÖRNEK.COM.TR.".into()),
+            (Email, "почта@пример.рф".into()),
             (Card, "Card 4111 1111 1111 1111.".into()),
             (Card, "Card 3782-822463-10005".into()),
             (Iban, "IBAN: GB82 WEST 1234 5698 7654 32".into()),
@@ -734,6 +919,22 @@ mod tests {
     }
 
     #[test]
+    fn numbers_in_a_row_are_each_found() {
+        let line = "0532 123 45 67 0533 765 43 21 555 88 99 10 0212 556 78 90";
+        let report = SensitiveDetector::default().detect(&text(line)).unwrap();
+        let found: Vec<_> = report
+            .regions
+            .iter()
+            .filter(|r| r.kind == SensitiveKind::Phone)
+            .map(|r| &line[(r.bounds.left / 5.) as usize..(r.bounds.right / 5.) as usize])
+            .collect();
+        assert_eq!(
+            found,
+            ["0532 123 45 67", "0533 765 43 21", "0212 556 78 90"]
+        );
+    }
+
+    #[test]
     fn negative_corpus_avoids_common_ocr_false_positives() {
         let lines = [
             "Version v1.2.3.4 updated at 12:34:56",
@@ -743,6 +944,19 @@ mod tests {
             "operator :: and placeholder foo@example",
             "Broken x..y@example.test and x@-example.test",
             "meeting 2026-12-11",
+            "01-02-2026 12:30",
+            "23 12 2026 1430",
+            "23.12.2026 09.00",
+            "phone 2026-12-11",
+            "Tel: 11 12 2026",
+            "1.234,56 TL 0,50 TL 12 500 000",
+            "0 100 200 300 400",
+            "0 200 400 600",
+            "0 10 20 30 40 50",
+            "Version 0.532.123.45 and 10.0.19045.3803",
+            "0.532.1234567",
+            "Sipariş 00012345 ve 12345678901",
+            "ayşe@örnek ve @ayşe.kaya",
             "coordinates 12.345 77.456",
             "Card 4111 1111 1111 1112",
             "test 0000000000000000",
@@ -1114,5 +1328,327 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Lines under each other, 5 px a character and 20 px a line.
+    fn page(lines: &[&str]) -> Text {
+        let lines = lines
+            .iter()
+            .enumerate()
+            .map(|(row, line)| {
+                let mut words = text(line).lines()[0].words().to_vec();
+                for word in &mut words {
+                    word.bounds.top += 20. * row as f32;
+                    word.bounds.bottom += 20. * row as f32;
+                }
+                TextLine::new((*line).into(), words).unwrap()
+            })
+            .collect();
+        Text::new(None, Direction::LeftToRight, lines)
+    }
+
+    /// What is covered, as the kind and the text under each box, and the lines with gaps.
+    fn covered(lines: &[&str]) -> (Vec<(SensitiveKind, String)>, Vec<usize>) {
+        let report = SensitiveDetector::default().detect(&page(lines)).unwrap();
+        let regions = report
+            .regions
+            .iter()
+            .map(|r| {
+                let (left, right) = (r.bounds.left / 5., r.bounds.right / 5.);
+                (
+                    r.kind,
+                    lines[r.line][left as usize..right as usize].to_owned(),
+                )
+            })
+            .collect();
+        let gaps = report.incomplete_geometry.iter().map(|g| g.line).collect();
+        (regions, gaps)
+    }
+
+    fn token(algorithm: &str, signature: usize) -> String {
+        format!(
+            "{}.{}.{}",
+            URL_SAFE_NO_PAD.encode(format!(r#"{{"alg":"{algorithm}","typ":"JWT"}}"#)),
+            URL_SAFE_NO_PAD.encode(br#"{"sub":"1234567890","name":"synthetic"}"#),
+            URL_SAFE_NO_PAD.encode(
+                (0..signature)
+                    .map(|i| (i * 37 + 11) as u8)
+                    .collect::<Vec<_>>()
+            )
+        )
+    }
+
+    /// Every way to break an item covers all of it, on every line it is on.
+    #[test]
+    fn an_item_that_is_broken_over_lines_is_covered_on_each() {
+        use SensitiveKind::*;
+        let github = format!("ghp_{}", "aB9xY2".repeat(6));
+        let secret = "V7m9xN4pQ5rM8sK2tF6aH1cR3zL0jWqE";
+        for (kind, before, item, after) in [
+            (
+                Jwt,
+                "Authorization: Bearer ",
+                token("HS256", 32).as_str(),
+                "",
+            ),
+            (Jwt, "", token("RS256", 256).as_str(), " expires"),
+            (GitHubToken, "token=", &github, " and more"),
+            (GitHubToken, "", &github, ""),
+            (AwsKey, "id ", "AKIA0123456789ABCDEF", ""),
+            (Iban, "IBAN: ", "TR330006100519786457841326", " Ayşe"),
+            (Iban, "", "TR33 0006 1005 1978 6457 8413 26", ""),
+            (Card, "Kart ", "4111 1111 1111 1111", " 04/29"),
+            (Card, "", "4111111111111111", ""),
+            (Phone, "Tel: ", "0532 123 45 67", ""),
+            (Phone, "", "+90 532 123 45 67", " Ankara"),
+            (Email, "Yaz: ", "kaan.yilmaz@example.com", ""),
+            (GenericSecret, "api_key=", "nx7qszvaxp4rw19d6cfjwtvg", ""),
+            (GenericSecret, "", secret, ""),
+        ] {
+            for cut in 1..item.len() {
+                let (a, b) = item.split_at(cut);
+                // The first name of an address by itself is a word like any other.
+                if kind == Email && a.len() < 4 {
+                    continue;
+                }
+                let second = format!("{b}{after}");
+                let mut first = format!("{before}{a}");
+                // These have no form of their own to go by, so the line has to be full.
+                while matches!(kind, Email | GenericSecret) && first.len() < second.len() {
+                    first.insert_str(0, "so ");
+                }
+                let lines = [
+                    "Some words that come before it",
+                    &first,
+                    &second,
+                    "The end.",
+                ];
+                let (regions, gaps) = covered(&lines);
+                let squeeze = |text: &str| text.replace(' ', "");
+                // Part of a token can be a string of its own, and is named so.
+                assert!(
+                    regions.iter().any(|(k, _)| *k == kind) || !gaps.is_empty(),
+                    "{kind:?} {lines:?}: {regions:?}"
+                );
+                let whole: String = regions.iter().map(|(_, text)| squeeze(text)).collect();
+                assert!(
+                    whole.contains(&squeeze(item)) || !gaps.is_empty(),
+                    "{kind:?} {lines:?}: {regions:?}"
+                );
+            }
+        }
+    }
+
+    /// The common breaks are covered for certain, with nothing beside them.
+    #[test]
+    fn wrapped_items_are_found_exactly_and_over_more_than_two_lines() {
+        use SensitiveKind::*;
+        let exact = |lines: &[&str], kind, pieces: &[&str]| {
+            let (regions, gaps) = covered(lines);
+            let texts: Vec<_> = regions.iter().map(|(_, text)| text.as_str()).collect();
+            assert_eq!(texts, pieces, "{lines:?}");
+            // Part of a token can be a string of its own, and is named so.
+            assert!(regions.iter().any(|(k, _)| *k == kind), "{regions:?}");
+            assert!(gaps.is_empty(), "{lines:?}: {gaps:?}");
+        };
+        let github = format!("ghp_{}", "aB9xY2".repeat(6));
+        exact(
+            &[
+                "Your token is",
+                &github[..25],
+                &github[25..],
+                "Keep it safe",
+            ],
+            GitHubToken,
+            &[&github[..25], &github[25..]],
+        );
+        for (algorithm, bytes) in [("HS256", 32), ("RS256", 256)] {
+            let jwt = token(algorithm, bytes);
+            let rows: Vec<&str> = (0..jwt.len())
+                .step_by(40)
+                .map(|at| &jwt[at..jwt.len().min(at + 40)])
+                .collect();
+            let mut lines = vec!["The answer holds"];
+            lines.extend(&rows);
+            lines.push("and nothing else");
+            exact(&lines, Jwt, &rows);
+        }
+        exact(
+            &["IBAN TR33 0006 1005", "1978 6457 8413 26", "2024 yılında"],
+            Iban,
+            &["TR33 0006 1005", "1978 6457 8413 26"],
+        );
+        exact(
+            &["Card number", "4111 1111", "1111 1111", "04/29"],
+            Card,
+            &["4111 1111", "1111 1111"],
+        );
+        exact(
+            &["Bize 0532 123", "45 67 numarasından ulaşın"],
+            Phone,
+            &["0532 123", "45 67"],
+        );
+        exact(&["GSM:", "5321234567"], Phone, &["5321234567"]);
+        exact(
+            &["Yazmak için ayse.kaya@", "example.com adresi"],
+            Email,
+            &["ayse.kaya@", "example.com"],
+        );
+        exact(
+            &["host 2001:db8::8a2e:", "370:7334 answers"],
+            Ipv6,
+            &["2001:db8::8a2e:", "370:7334"],
+        );
+        // A label is on the first line only, and the string has no capitals.
+        let rows = [
+            "access_token=nx7qszvaxp4rw19d6cfj",
+            "wtvgk3m8b2n5v7c9x1z4l6k8j0h2g",
+            "4f6d8s0a",
+        ];
+        exact(&rows, GenericSecret, &[rows[0], rows[1], rows[2]]);
+    }
+
+    /// The remainder of a random string can look like a word. Then nothing says that all of it
+    /// is covered.
+    #[test]
+    fn a_break_that_stays_open_is_a_gap() {
+        let secret = "V7m9xN4pQ5rM8sK2tF6aH1cR3zL0jWqE";
+        let line = format!("key {secret}");
+        let (regions, gaps) = covered(&[&line, "abc"]);
+        assert_eq!(regions, [(SensitiveKind::GenericSecret, secret.into())]);
+        assert_eq!(gaps, [1]);
+        // Prose under it, a value of its own, and a short line that did not have to break.
+        for (first, second) in [
+            (line.as_str(), "abc and so on"),
+            (&line, "DB_HOST=example9"),
+            (&line, "Port2: 80"),
+            (secret, "abcdefgh ijklmnop qrstuvwx yz, abcdefgh and more"),
+        ] {
+            let (regions, gaps) = covered(&[first, second]);
+            assert_eq!((regions.len(), gaps.len()), (1, 0), "{second}");
+        }
+    }
+
+    #[test]
+    fn joining_lines_adds_nothing_to_prose_lists_and_tables() {
+        let jwt = token("HS256", 32);
+        let github = format!("ghp_{}", "aB9xY2".repeat(6));
+        let pages: &[&[&str]] = &[
+            &[
+                "The release in December 2026 changed the way the",
+                "overlay opens. It was 14 ms before and it is 9 ms",
+                "now, on 3 of 4 displays. See chapter 12 for the",
+                "numbers, or write to the author at the address in",
+                "the README.md file. Version 0.5.0 was the last one",
+            ],
+            &[
+                "Toplantı 23.12.2026 saat 14.30 için ayarlandı ve",
+                "0 312 numaralı odada 45 kişi bekleniyor. Bütçe",
+                "1.250.000 TL, kalan 12.500 TL. Sayfa 10",
+                "20 kişilik liste 2026 yılında 100 200 300",
+                "4000 adet",
+            ],
+            &["2023 412", "2024 555", "2025 1200", "2026 1300"],
+            &["09:30", "10:45", "11:00", "12:15", "13:30", "14:45"],
+            &["10.0.19045", "1.2", "3.4", "192.168"],
+            &["20260001", "20260002", "20260003", "20260004", "20260005"],
+            &["dQw4w9WgXcQ", "aB3dE6gH9jK", "Zx8Cv5Bn2Mq", "Po7Iu4Yt1Re"],
+            &["e3b0c44298fc1c14", "9afbf4c8996fb924", "27ae41e4649b934c"],
+            &["aa:bb:cc:dd:ee:ff", "00:11:22:33:44:55"],
+            &[
+                "C:/Users/name/Pictures/Screenshots",
+                "2026-12-23 14.30.12.png",
+            ],
+        ];
+        for lines in pages {
+            let (regions, gaps) = covered(lines);
+            assert!(
+                regions.is_empty() && gaps.is_empty(),
+                "{lines:?}: {regions:?} {gaps:?}"
+            );
+        }
+        // Whole items above other text or each other stay the only thing covered.
+        for lines in [
+            [
+                "a@example.com",
+                "then some words",
+                "write to",
+                "b@example.com",
+            ],
+            ["0532 123 45 67", "0533 765 43 21", "2026", "12 kişi"],
+            [&github, "and0 more", &github, "x1"],
+            [&jwt, "eyes", &jwt, "Expires in 5"],
+            ["192.168.10.1", "80 open", "10.0.0.7", "2 more"],
+            [
+                "4111 1111 1111 1111",
+                "0429",
+                "5500 0000 0000 0004",
+                "12 30",
+            ],
+        ] {
+            let report = SensitiveDetector::default().detect(&page(&lines)).unwrap();
+            assert_eq!(report.regions.len(), 2, "{lines:?}: {:?}", report.regions);
+            assert!(report.is_complete(), "{lines:?}");
+        }
+    }
+
+    /// Lines of another column, far below, or in larger type are not the next line.
+    #[test]
+    fn only_the_next_line_of_the_same_column_is_joined() {
+        let github = format!("ghp_{}", "aB9xY2".repeat(6));
+        let (a, b) = github.split_at(20);
+        let line = |text: &str, left: f32, top: f32, height: f32| {
+            let bounds = Rect {
+                left,
+                top,
+                right: left + 5. * text.len() as f32,
+                bottom: top + height,
+            };
+            let word = Word {
+                text: text.into(),
+                bounds,
+            };
+            TextLine::new(text.into(), vec![word]).unwrap()
+        };
+        let regions = |lines| {
+            let text = Text::new(None, Direction::LeftToRight, lines);
+            let report = SensitiveDetector::default().detect(&text).unwrap();
+            report.regions.len()
+        };
+        let first = || line(a, 0., 20., 15.);
+        // Another column beside it is read between the two.
+        assert_eq!(
+            regions(vec![
+                first(),
+                line("Status", 107., 20., 15.),
+                line(b, 0., 40., 15.)
+            ]),
+            2
+        );
+        assert_eq!(regions(vec![first(), line(b, 300., 40., 15.)]), 0);
+        assert_eq!(regions(vec![first(), line(b, 0., 120., 15.)]), 0);
+        assert_eq!(regions(vec![first(), line(b, 0., 40., 60.)]), 0);
+    }
+
+    /// A page of nothing but unbroken lines is the most work the joins can make.
+    #[test]
+    fn a_full_page_of_unbroken_lines_is_checked_in_time() {
+        let rows: Vec<String> = (0..500u32)
+            .map(|row| {
+                let bytes: Vec<u8> = (0..57)
+                    .map(|i| {
+                        (row.wrapping_mul(2_654_435_761) >> (i % 24)) as u8
+                            ^ (i as u8).wrapping_mul(91)
+                    })
+                    .collect();
+                URL_SAFE_NO_PAD.encode(bytes)
+            })
+            .collect();
+        let lines: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let start = std::time::Instant::now();
+        SensitiveDetector::default().detect(&page(&lines)).unwrap();
+        // The helper has 20 seconds; this build is not optimised.
+        assert!(start.elapsed() < std::time::Duration::from_secs(15));
+        eprintln!("{:?}", start.elapsed());
     }
 }
