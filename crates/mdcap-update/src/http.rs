@@ -28,8 +28,9 @@ use crate::{
 
 /// GitHub sends a download on to its storage once; more than this is no download.
 const MAX_REDIRECTS: usize = 5;
-/// The longest any single step may take while the whole still has time.
-const STEP: Duration = Duration::from_secs(20);
+/// The longest any single step may take while the whole still has time, and so how long a
+/// download that was stopped may go on before it notices.
+pub const STEP: Duration = Duration::from_secs(20);
 /// Windows Sockets errors that WinHTTP may pass on as they are.
 const WSAENETDOWN: u32 = 10050;
 const WSAENETUNREACH: u32 = 10051;
@@ -623,7 +624,7 @@ mod tests {
     fn the_newest_release_is_read_from_github() {
         let old = crate::Version::parse("0.0.1").unwrap();
         let answer = crate::check(&Http::new(), &old).unwrap();
-        let crate::Answer::Newer(offer, _) = answer else {
+        let crate::Answer::Newer(offer) = answer else {
             panic!("{answer:?}");
         };
         assert!(offer.setup.is_some());

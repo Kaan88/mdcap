@@ -2078,20 +2078,30 @@ which yields to every other notice; clicking it opens Settings at Updates. What 
 (`%LOCALAPPDATA%\mdcap\update\found.txt`), so the window can say so without asking again.
 `check_updates_at_start` is one of the settings that only an explicit record decides
 ([below](#settings-that-reach-outside-the-library)): undecided after an upgrade, on in a new
-installation, portable copies included. "Check now" works whatever it says.
+installation, portable copies included. Turning it on in Settings, from off or from undecided, is
+about the next start and asks nothing at once. "Check now" works whatever it says.
 
-**Installing** happens only on the press of "Restart to update". The Setup is downloaded to
-`update\setup`, and its size and SHA-256 are checked before anything runs. Then the window closes in
-its ordinary way, with its questions about unsaved work; if it stays open, the page says that the
-version installs when it closes, and "Stop" takes that back. Setup waits for every `mdcap.exe` and
-`mdcap-app.exe` to end, so neither can wait for Setup: a copy of the program under another name
-does (`mdcap-update.exe`). It opens the Setup so that nobody can write, replace or delete it, checks
-it again through that handle, holds it while it runs with the manifest's silent arguments, starts
-the tray again if a failed Setup left it stopped, and opens Settings ▸ Updates with what came of
-it. Exit code 7 is "mdcap was busy. Finish the capture or recording, close the editor, then try
-again": Setup asks the resident to quit, and the resident refuses while a capture, recording or
-recovery runs. A press during one is refused at once. No process is ended from here, and a Setup
-that takes longer than 20 minutes is left alone.
+**Installing** happens only on the press of "Restart to update", and installs the release the page
+showed, whatever a later check has found. The Setup is downloaded to `update\setup`, and its size
+and SHA-256 are checked before anything runs. A download that was stopped may take half a minute to
+notice when nothing comes any more; the next press waits for it, or says that it is still stopping.
+Then the window closes. Unsaved work is saved as on any close, but the updater's close never counts
+as one of the two that give up annotations that cannot be saved: the window stays open, leaves
+Settings so that the line under the picture shows why, and the user's own first close still says
+what the second one does. A trim that cannot be saved or a running export keeps it open too. The
+page then says that the version installs when the window closes, and "Stop" takes that back. Setup
+waits for every `mdcap.exe` and `mdcap-app.exe` to end, so neither can wait for Setup: a copy of the
+program under another name does (`mdcap-update.exe`). Its command line holds the SHA-256 of the
+manifest that was shown, which names the Setup's own and its arguments, so a manifest changed on the
+disk since is refused. It opens the Setup so that nobody can write, replace or delete it, checks it
+again through that handle, holds it while it runs with the manifest's silent arguments, starts the
+tray again if a failed Setup left it stopped, and opens Settings ▸ Updates with what came of it.
+Exit code 7 is "mdcap was busy. Finish the capture or recording, close the editor, then try again":
+Setup asks the resident to quit, and the resident refuses while a capture, recording or recovery
+runs. A press during one is refused at once. Codes 3, 4 and 5 mean that Setup stopped before it was
+done, perhaps with one of the two programs replaced (5 is what a silent Setup answers when a file
+cannot be replaced): the page says so and to try again, which repairs it. No process is ended from
+here, and a Setup that takes longer than 20 minutes is left alone.
 
 **Pins.** The process that holds the pins holds the launch gate too, and Setup has the tray program
 quit, which closes them, or closes them itself when there is no tray program. The updater does not
@@ -2675,7 +2685,7 @@ private for resident and child together. This cost awaits the owner's acceptance
 | Free space on the recording's disk falls to about 1 GB | The recording stops by itself, the file is finished and kept, and a notice says why (no length or size cap otherwise) |
 | The chosen AV1 or HEVC encoder cannot start | Records in H.264 SDR and shows the fallback reason on the bar. If H.264 cannot start either, recording reports the error. |
 | A look for updates fails | At the start: a line in the log. After "Check now": one line that says whether GitHub could not be reached, something else answered, or the release's information is damaged. What was known to be newer stays on offer |
-| An update cannot be installed | The version in place stays. A download that is not the release's file is not run. When mdcap was busy, Setup changes nothing; the tray is started again if it had stopped, and Settings says why |
+| An update cannot be installed | A download that is not the release's file is not run, and when mdcap was busy Setup changes nothing: the version in place stays. A Setup that fails while it replaces files may leave one program new and one old; Settings says that mdcap may be only partly updated and to try again, which repairs it. The tray is started again if it had stopped, and Settings says why |
 | mdcap crashes | The toolkit's crash report; at the next start the journal is replayed, unfinished recordings are offered, hotkeys are taken again |
 | mdcap is not running when the key is pressed | Windows' own tool answers if its binding was left on; otherwise nothing. A scheduled task restarts mdcap after a crash (open question 9) |
 | Element scan cannot read a window's whole tree, cannot verify a control, cannot start, or hits its 100 ms window or 450 ms overall deadline | The window remains pickable whole, and the log says why it offers no parts. Each eligible window is visited once. |

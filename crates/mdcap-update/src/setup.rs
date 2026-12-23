@@ -73,10 +73,13 @@ impl Outcome {
                 .into(),
             Ended::Code(8) => "Windows has to be restarted first. Then try again.".into(),
             Ended::Code(1) => "Setup could not start.".into(),
-            Ended::Code(2 | 5) => "Setup was cancelled.".into(),
-            Ended::Code(3 | 4) => {
-                "Setup could not replace mdcap's files. Its log is in the temporary folder.".into()
-            }
+            Ended::Code(2) => "Setup was cancelled.".into(),
+            // 5 too: a silent Setup that cannot replace a file answers its own question with
+            // "Abort". One of the two programs may be the new one already.
+            Ended::Code(3..=5) => "Setup stopped before it was done, so mdcap may be only partly \
+                                   updated. Try again to repair it. Setup's log is in the \
+                                   temporary folder."
+                .into(),
             Ended::Code(code) => format!("Setup ended with code {code}."),
             Ended::NotRun(why) => why.clone(),
             Ended::StillRunning => "Setup is still running. mdcap did not wait for it.".into(),
@@ -158,6 +161,10 @@ mod tests {
         }
         let busy = outcome(Ended::Code(7)).why().unwrap();
         assert!(busy.contains("Finish the capture") && busy.contains("close the editor"));
+        for code in [3, 4, 5] {
+            let halfway = outcome(Ended::Code(code)).why().unwrap();
+            assert!(halfway.contains("partly updated") && halfway.contains("Try again"));
+        }
     }
 
     /// The installer's busy answer is the one the text for 7 is about.

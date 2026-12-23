@@ -499,12 +499,16 @@ module of `shot/annotate.rs`, because it works on the frozen selection and its l
 
 `ui/updates.rs` is the Updates page and its workers; the words and what a press may do are
 `mdcap_update::Model`'s, which a test drives without a window. The settings page hands it its own
-actions and notes, and `ui.rs` asks `take_close` after each note. For the main window's info bar
+actions and notes, and `ui.rs` asks `take_close` after each note. That close is `Closer::Update`: it
+retries a save, but neither warns nor discards (`Viewer::update_requested`), and one that fails is
+taken back, as is one that still waits when "Stop" is pressed (`update_withdrawn`; whatever else
+presses the updater's button has to ask it too). A close that stays undone leaves Settings, for the
+user as well, because the reason is drawn under the picture. For the main window's info bar
 there are `Updates::bar` (title, text, button, or none) and `PageState::press_update`.
 
 `update.rs` has the two processes. The runner is recognised before anything else in `main`,
 because it must not hold the launch gate Setup takes. The window's process keeps the updater's
-lock (`update\lock`) until it has ended, and the runner takes the lock first, so "the window is
+lock (`update\lock`) until it has ended (`hand_over` makes the runner's arguments), and the runner takes the lock first, so "the window is
 gone" needs no process id. `winhttp.dll` is a delayed import (`build.rs`); `tests/update.rs` checks
 that in the MSVC build.
 

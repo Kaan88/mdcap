@@ -182,7 +182,7 @@ impl Model {
         }
         self.step = Step::Idle;
         match result {
-            Ok(Answer::Newer(offer, _)) => self.offer = Some((**offer).clone()),
+            Ok(Answer::Newer(offer)) => self.offer = Some((**offer).clone()),
             Ok(Answer::Newest) => {
                 self.offer = None;
                 self.said = Some("This is the newest version.".into());
@@ -350,10 +350,7 @@ mod tests {
 
     fn newer(text: &str) -> Result<Answer, Failure> {
         let bytes = release(text).into_bytes();
-        Ok(Answer::Newer(
-            Box::new(manifest::parse(&bytes).unwrap()),
-            bytes,
-        ))
+        Ok(Answer::Newer(Box::new(manifest::parse(&bytes).unwrap())))
     }
 
     fn model(place: Place) -> Model {
@@ -452,7 +449,7 @@ mod tests {
     fn a_stopped_download_does_not_close_the_window() {
         let mut m = model(Place::Installed);
         m.found(newer("0.5.1").ok().and_then(|answer| match answer {
-            Answer::Newer(offer, _) => Some(*offer),
+            Answer::Newer(offer) => Some(*offer),
             _ => None,
         }));
         m.install().unwrap();
@@ -491,7 +488,7 @@ mod tests {
         let mut m = model(Place::Installed);
         m.check();
         let bare = manifest::parse(b"hub: 1\napp: mdcap\nversion: 0.6.0\n").unwrap();
-        m.checked(&Ok(Answer::Newer(Box::new(bare), Vec::new())));
+        m.checked(&Ok(Answer::Newer(Box::new(bare))));
         assert_eq!(m.act(), Some(Act::OpenPage));
         assert!(m.install().is_none());
     }

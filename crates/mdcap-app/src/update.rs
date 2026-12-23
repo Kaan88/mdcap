@@ -1,5 +1,5 @@
 //! The updater's processes: `mdcap-app update --check` and
-//! `mdcap-update update --setup --app DIR --release X.Y.Z`.
+//! `mdcap-update update --setup --app DIR --release X.Y.Z --manifest SHA256`.
 //!
 //! **`--check`** is started by the resident once after it has started, when the settings file
 //! holds the user's decision to look for updates. It asks GitHub, keeps what it found for the
@@ -9,7 +9,8 @@
 //! **`--setup`** runs in a copy of this program under another name (`mdcap_update::stage::RUNNER`),
 //! because Setup waits for every `mdcap.exe` and `mdcap-app.exe` to end before it replaces them.
 //! It is started when the window has closed, waits until that process is gone, checks the
-//! downloaded Setup once more and holds it while it runs, waits for it, keeps what became of it
+//! downloaded Setup once more, against the manifest the user's press was about, and holds it while
+//! it runs, waits for it, keeps what became of it
 //! and opens the window again, which says so. It never ends a process: mdcap is asked to quit by
 //! Setup, as in any other installation, and refuses while a capture or recording is running.
 //!
@@ -19,7 +20,7 @@ use std::{
     ffi::OsString,
     io::Write as _,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, MutexGuard, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -31,7 +32,7 @@ use mdcap_proto::{exit, update::CHECK_ARG, update::Event};
 use mdcap_update::{
     Answer, Failure, Offer, Place, Stage, Transport, Version,
     check::{CHECK_LIMIT, within},
-    http::Http,
+    http::{self, Http},
     managed_by_hub,
     setup::{Ended, Outcome},
     stage::{Lock, Prepared, beside, open_checked},
@@ -40,10 +41,14 @@ use mdcap_update::{
 const SETUP_ARG: &str = "--setup";
 const APP_ARG: &str = "--app";
 const RELEASE_ARG: &str = "--release";
+const MANIFEST_ARG: &str = "--manifest";
 /// How long a check may take before it is given up on, whatever the system does.
 const CHECK_END: Duration = CHECK_LIMIT.saturating_add(Duration::from_secs(10));
 /// At sign-in the network is often not up yet: one more try, after this.
 const SECOND_TRY: Duration = Duration::from_secs(30);
+/// How long a download that was stopped may take to notice: it asks between two pieces, and
+/// WinHTTP waits this long for one, and a few seconds more, as it rounds its limits up.
+const DOWNLOAD_STOPS: Duration = http::STEP.saturating_add(Duration::from_secs(10));
 /// How long the runner waits for the window's process to end. Setup itself waits 12 seconds more.
 const WINDOW_ENDS: Duration = Duration::from_secs(60);
 /// How long the runner waits for Setup.
@@ -163,7 +168,7 @@ fn look(
     }
     keep(stage, &answer);
     match answer {
-        Ok(Answer::Newer(offer, _)) => {
+        Ok(Answer::Newer(offer)) => {
             if !stage.announced(&offer.version) {
                 say(&Event::Newer(offer.version.to_string()));
                 if let Err(error) = stage.set_announced(&offer.version) {
@@ -188,8 +193,9 @@ fn look(
 /// Keep what a check found for the windows opened later. A failed check changes nothing.
 pub(crate) fn keep(stage: &Stage, answer: &Result<Answer, Failure>) {
     match answer {
-        Ok(Answer::Newer(_, manifest)) => {
-            if let Err(error) = stage.remember(manifest) {
+        // The window that asked has the offer whether or not this can be written.
+        Ok(Answer::Newer(offer)) => {
+            if let Err(error) = stage.remember(&offer.manifest) {
                 eprintln!("The newer release could not be noted: {error}");
             }
         }
@@ -220,11 +226,39 @@ pub(crate) fn prepare(
     }
     let program = std::env::current_exe()
         .map_err(|error| Failure::Local(format!("mdcap cannot find itself: {error}")))?;
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = turn(&TURN, DOWNLOAD_STOPS, more)?;
     let prepared = prepare_in(&Stage::new(&local), &Http::new(), offer, &program, more)?;
     if capturing() {
         return Err(Failure::Local(BUSY.into()));
     }
     Ok(prepared)
+}
+
+/// Wait for this window's own last download to end. Stopped while it waits for a piece, it goes
+/// on holding the folder until the piece comes or its time is up.
+fn turn<'a>(
+    turn: &'a Mutex<()>,
+    limit: Duration,
+    more: &mut dyn FnMut(u64) -> bool,
+) -> Result<MutexGuard<'a, ()>, Failure> {
+    let until = Instant::now() + limit;
+    loop {
+        match turn.try_lock() {
+            Ok(held) => return Ok(held),
+            Err(TryLockError::Poisoned(held)) => return Ok(held.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if !more(0) {
+            return Err(Failure::Cancelled);
+        }
+        if Instant::now() >= until {
+            return Err(Failure::Local(
+                "The last download is still stopping. Try again in a moment".into(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn prepare_in(
@@ -234,17 +268,11 @@ fn prepare_in(
     program: &Path,
     more: &mut dyn FnMut(u64) -> bool,
 ) -> Result<(Prepared, Lock), Failure> {
-    // A download that was just stopped may still be letting go.
+    // A prepared Setup that was taken back, or the sweep of a page just opened, may be letting go.
     let lock = wait_for_lock(stage, Duration::from_secs(3))?.ok_or_else(|| {
         Failure::Local("mdcap is being updated from another window already".into())
     })?;
-    // The manifest the user saw, not whatever another check has left since.
-    let manifest = stage
-        .known(&current())
-        .filter(|(known, _)| known == offer)
-        .map(|(_, manifest)| manifest)
-        .ok_or_else(|| Failure::Local("The newest release has changed. Check again".into()))?;
-    let prepared = stage.prepare(&lock, transport, &manifest, program, more)?;
+    let prepared = stage.prepare(&lock, transport, offer, program, more)?;
     Ok((prepared, lock))
 }
 
@@ -265,7 +293,7 @@ fn wait_for_lock(stage: &Stage, limit: Duration) -> Result<Option<Lock>, Failure
 /// is what the runner waits for.
 static NEXT: Mutex<Option<(Prepared, Lock)>> = Mutex::new(None);
 
-fn next() -> std::sync::MutexGuard<'static, Option<(Prepared, Lock)>> {
+fn next() -> MutexGuard<'static, Option<(Prepared, Lock)>> {
     NEXT.lock().unwrap_or_else(|error| error.into_inner())
 }
 
@@ -281,39 +309,54 @@ pub(crate) fn after_window(status: i32) -> i32 {
             .ok()
             .and_then(|program| program.parent().map(Path::to_owned))
             .unwrap_or_default();
-        let args = [
-            mdcap_proto::args::UPDATE.into(),
-            SETUP_ARG.into(),
-            APP_ARG.into(),
-            app.to_string_lossy().into_owned(),
-            RELEASE_ARG.into(),
-            prepared.version.to_string(),
-        ];
-        if let Err(error) = Process::start(&prepared.runner, &args, Priority::Normal, false) {
-            tell(
-                &prepared.version,
-                Ended::NotRun(format!("The updater could not be started: {error}.")),
-                &app,
-            );
+        let started = hand_over(prepared, &app, |runner, args| {
+            Process::start(runner, args, Priority::Normal, false).map(drop)
+        });
+        if let Err(ended) = started {
+            tell(&prepared.version, ended, &app);
         }
     }
     status
 }
 
-/// Keep what became of an installation and open the window that says it.
-fn tell(version: &Version, ended: Ended, app: &Path) {
+/// Start the runner of `prepared` for the application in `app`; how it ended if that fails.
+fn hand_over(
+    prepared: &Prepared,
+    app: &Path,
+    start: impl FnOnce(&Path, &[String]) -> std::io::Result<()>,
+) -> Result<(), Ended> {
+    let args = [
+        mdcap_proto::args::UPDATE.into(),
+        SETUP_ARG.into(),
+        APP_ARG.into(),
+        app.to_string_lossy().into_owned(),
+        RELEASE_ARG.into(),
+        prepared.version.to_string(),
+        MANIFEST_ARG.into(),
+        prepared.approved.clone(),
+    ];
+    start(&prepared.runner, &args)
+        .map_err(|error| Ended::NotRun(format!("The updater could not be started: {error}.")))
+}
+
+/// Keep what became of an installation for the window opened next.
+fn keep_outcome(stage: &Stage, version: &Version, ended: Ended) {
     let outcome = Outcome {
         version: version.clone(),
         ended,
     };
+    if outcome.installed() {
+        stage.forget();
+    }
+    if let Err(error) = stage.set_outcome(&outcome) {
+        eprintln!("The outcome could not be kept: {error}");
+    }
+}
+
+/// Keep what became of an installation and open the window that says it.
+fn tell(version: &Version, ended: Ended, app: &Path) {
     if let Some(local) = local_app_data() {
-        let stage = Stage::new(&local);
-        if outcome.installed() {
-            stage.forget();
-        }
-        if let Err(error) = stage.set_outcome(&outcome) {
-            eprintln!("The outcome could not be kept: {error}");
-        }
+        keep_outcome(&Stage::new(&local), version, ended);
     }
     let args = ["ui", "--page", "updates"].map(String::from);
     if let Err(error) = mdcap::sys::child::start_role(&app.join("mdcap-app.exe"), &args) {
@@ -327,23 +370,52 @@ pub(crate) fn is_runner(args: &[OsString]) -> bool {
     matches!(args, [role, what, ..] if role == mdcap_proto::args::UPDATE && what == SETUP_ARG)
 }
 
-/// The application's folder and the release, from the runner's arguments.
-fn runner_args(args: &[OsString]) -> Option<(PathBuf, Version)> {
-    let [_, _, app_arg, app, release_arg, release] = args else {
+/// What the user's press was about, as the runner is told it.
+#[derive(Debug, PartialEq, Eq)]
+struct Asked {
+    /// The application's folder.
+    app: PathBuf,
+    version: Version,
+    /// [`Prepared::approved`].
+    manifest: String,
+}
+
+/// Reads the runner's arguments.
+fn runner_args(args: &[OsString]) -> Option<Asked> {
+    let [
+        _,
+        _,
+        app_arg,
+        app,
+        release_arg,
+        release,
+        manifest_arg,
+        manifest,
+    ] = args
+    else {
         return None;
     };
     let app = PathBuf::from(app);
-    (app_arg == APP_ARG && release_arg == RELEASE_ARG && app.is_absolute())
-        .then(|| Version::parse(release.to_str()?).ok())
-        .flatten()
-        .map(|version| (app, version))
+    if app_arg != APP_ARG
+        || release_arg != RELEASE_ARG
+        || manifest_arg != MANIFEST_ARG
+        || !app.is_absolute()
+    {
+        return None;
+    }
+    Some(Asked {
+        app,
+        version: Version::parse(release.to_str()?).ok()?,
+        manifest: manifest.to_str()?.to_owned(),
+    })
 }
 
 /// The runner. See the head of this file.
 pub(crate) fn runner(args: &[OsString]) -> i32 {
-    let Some((app, version)) = runner_args(args) else {
+    let Some(asked) = runner_args(args) else {
         return exit::BAD_ARGUMENTS;
     };
+    let app = &asked.app;
     let (Some(local), Ok(me)) = (local_app_data(), std::env::current_exe()) else {
         return exit::FAILED;
     };
@@ -356,10 +428,10 @@ pub(crate) fn runner(args: &[OsString]) -> i32 {
         Ok(Some(lock)) => {
             let ended = if managed_by_hub(&local) {
                 Ended::NotRun("Updates come through Hub now.".into())
-            } else if !installed_folder().is_some_and(|installed| same_folder(&app, &installed)) {
+            } else if !installed_folder().is_some_and(|installed| same_folder(app, &installed)) {
                 Ended::NotRun("This copy of mdcap was not installed by Setup.".into())
             } else {
-                install(&me, &version, &current())
+                install(&me, &asked, &current())
             };
             drop(lock);
             ended
@@ -384,17 +456,18 @@ pub(crate) fn runner(args: &[OsString]) -> i32 {
     } else {
         exit::FAILED
     };
-    tell(&version, ended, &app);
+    tell(&asked.version, ended, app);
     code
 }
 
 /// Check the Setup beside `me` once more and run it, held so that nobody can swap it.
-fn install(me: &Path, version: &Version, current: &Version) -> Ended {
-    let (path, offer, setup) = match beside(me) {
+fn install(me: &Path, asked: &Asked, current: &Version) -> Ended {
+    let (path, offer, setup) = match beside(me, &asked.manifest) {
         Ok(found) => found,
         Err(failure) => return Ended::NotRun(failure.text()),
     };
-    if offer.version != *version || offer.version <= *current || offer.version.is_prerelease() {
+    if offer.version != asked.version || offer.version <= *current || offer.version.is_prerelease()
+    {
         return Ended::NotRun("The downloaded release is not the one that was asked for.".into());
     }
     match open_checked(&path, &setup) {

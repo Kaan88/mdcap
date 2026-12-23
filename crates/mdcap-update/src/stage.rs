@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mdshared_app::update::{Sha256, Version};
+use mdshared_app::update::{Sha256, Version, sha256_hex};
 
 use crate::{
     check::{Answer, Failure, Transport, judge},
@@ -47,6 +47,9 @@ pub struct Prepared {
     pub version: Version,
     /// The copy of this program, beside the Setup and its manifest.
     pub runner: PathBuf,
+    /// The SHA-256 of the manifest the user's press was about, which names the Setup's own. The
+    /// runner gets it on its command line: the manifest beside it is only a file.
+    pub approved: String,
 }
 
 impl Stage {
@@ -95,11 +98,11 @@ impl Stage {
         let _ = fs::remove_file(self.0.join("found.txt"));
     }
 
-    /// The newer release a check found last, with its manifest's bytes.
-    pub fn known(&self, current: &Version) -> Option<(Offer, Vec<u8>)> {
+    /// The newer release a check found last.
+    pub fn known(&self, current: &Version) -> Option<Offer> {
         let bytes = self.read("found.txt", manifest::MAX_BYTES)?;
-        match judge(bytes, current) {
-            Ok(Answer::Newer(offer, bytes)) => Some((*offer, bytes)),
+        match judge(&bytes, current) {
+            Ok(Answer::Newer(offer)) => Some(*offer),
             _ => None,
         }
     }
@@ -127,18 +130,18 @@ impl Stage {
         Outcome::parse(std::str::from_utf8(&bytes).ok()?)
     }
 
-    /// Download the Setup of the release `manifest` describes, check it, and put a copy of
+    /// Download the Setup of the release `offer`, check it, and put a copy of
     /// `program` beside it to run it with. On a failure nothing stays behind.
     pub fn prepare(
         &self,
         lock: &Lock,
         transport: &dyn Transport,
-        manifest: &[u8],
+        offer: &Offer,
         program: &Path,
         more: &mut dyn FnMut(u64) -> bool,
     ) -> Result<Prepared, Failure> {
         self.sweep(lock);
-        let result = self.fill(transport, manifest, program, more);
+        let result = self.fill(transport, offer, program, more);
         if result.is_err() {
             self.sweep(lock);
         }
@@ -148,13 +151,13 @@ impl Stage {
     fn fill(
         &self,
         transport: &dyn Transport,
-        manifest: &[u8],
+        offer: &Offer,
         program: &Path,
         more: &mut dyn FnMut(u64) -> bool,
     ) -> Result<Prepared, Failure> {
-        let offer = manifest::parse(manifest).map_err(Failure::Damaged)?;
         let setup = offer
             .setup
+            .as_ref()
             .ok_or_else(|| Failure::Local("This release has no Setup".into()))?;
         let dir = self.setup_dir();
         let path = dir.join(&setup.name);
@@ -182,14 +185,15 @@ impl Stage {
         file.sync_all()
             .map_err(|error| cannot("write", &path, &error))?;
         drop(file);
-        drop(open_checked(&path, &setup)?);
+        drop(open_checked(&path, setup)?);
         let beside = dir.join(MANIFEST);
-        fs::write(&beside, manifest).map_err(|error| cannot("write", &beside, &error))?;
+        fs::write(&beside, &offer.manifest).map_err(|error| cannot("write", &beside, &error))?;
         let runner = dir.join(RUNNER);
         fs::copy(program, &runner).map_err(|error| cannot("write", &runner, &error))?;
         Ok(Prepared {
-            version: offer.version,
+            version: offer.version.clone(),
             runner,
+            approved: sha256_hex(&offer.manifest),
         })
     }
 
@@ -217,8 +221,9 @@ impl Stage {
     }
 }
 
-/// The Setup and its manifest as they lie beside the running copy of this program.
-pub fn beside(runner: &Path) -> Result<(PathBuf, Offer, Setup), Failure> {
+/// The Setup and its manifest as they lie beside the running copy of this program. The manifest
+/// has to be the one with this SHA-256 ([`Prepared::approved`]).
+pub fn beside(runner: &Path, approved: &str) -> Result<(PathBuf, Offer, Setup), Failure> {
     let dir = runner
         .parent()
         .ok_or_else(|| Failure::Local("The updater has no folder".into()))?;
@@ -230,6 +235,11 @@ pub fn beside(runner: &Path) -> Result<(PathBuf, Offer, Setup), Failure> {
                 .read_to_end(&mut bytes)
         })
         .map_err(|error| cannot("read", &path, &error))?;
+    if sha256_hex(&bytes) != approved {
+        return Err(Failure::Local(
+            "The release's information was changed after the download, so nothing was run".into(),
+        ));
+    }
     let offer = manifest::parse(&bytes).map_err(Failure::Damaged)?;
     let setup = offer
         .setup
@@ -295,20 +305,20 @@ pub(crate) mod tests {
         manifest::tests::{SAMPLE, release},
         testing::Scratch,
     };
-    use mdshared_app::update::sha256_hex;
 
     fn version(text: &str) -> Version {
         Version::parse(text).unwrap()
     }
 
-    /// A manifest whose Setup is `bytes`.
-    pub(crate) fn release_of(version: &str, bytes: &[u8]) -> String {
-        release(version)
+    /// A release whose Setup is `bytes`.
+    fn release_of(version: &str, bytes: &[u8]) -> Offer {
+        let text = release(version)
             .replace(
                 "ea7edafb53a32bcd83343811351e19fc54bd1bdf979bcffac769fa02e1a18c58",
                 &sha256_hex(bytes),
             )
-            .replace("4867517", &bytes.len().to_string())
+            .replace("4867517", &bytes.len().to_string());
+        manifest::parse(text.as_bytes()).unwrap()
     }
 
     #[test]
@@ -317,9 +327,9 @@ pub(crate) mod tests {
         let stage = Stage::new(dir.path());
         assert!(stage.known(&version("0.5.0")).is_none());
         stage.remember(release("0.5.1").as_bytes()).unwrap();
-        let (offer, bytes) = stage.known(&version("0.5.0")).unwrap();
+        let offer = stage.known(&version("0.5.0")).unwrap();
         assert_eq!(offer.version, version("0.5.1"));
-        assert_eq!(bytes, release("0.5.1").as_bytes());
+        assert_eq!(offer.manifest, release("0.5.1").as_bytes());
         assert!(stage.known(&version("0.5.1")).is_none());
         stage.remember(b"damaged").unwrap();
         assert!(stage.known(&version("0.5.0")).is_none());
@@ -347,12 +357,12 @@ pub(crate) mod tests {
         let program = dir.path().join("mdcap-app.exe");
         fs::write(&program, "the program").unwrap();
         let bytes = vec![7u8; 5000];
-        let manifest = release_of("0.5.1", &bytes);
+        let offer = release_of("0.5.1", &bytes);
         let lock = stage.lock().unwrap().unwrap();
         let fake = Fake::with(Ok(bytes.clone()));
         let mut seen = Vec::new();
         let prepared = stage
-            .prepare(&lock, &fake, manifest.as_bytes(), &program, &mut |done| {
+            .prepare(&lock, &fake, &offer, &program, &mut |done| {
                 seen.push(done);
                 true
             })
@@ -364,7 +374,10 @@ pub(crate) mod tests {
             *fake.asked.borrow(),
             ["https://github.com/Kaan88/mdcap/releases/download/v0.5.1/mdcap-Setup-0.5.1.exe"]
         );
-        let (path, offer, setup) = beside(&prepared.runner).unwrap();
+        // Another manifest in its place is refused, also one that is a good release's.
+        assert!(beside(&prepared.runner, &sha256_hex(SAMPLE.as_bytes())).is_err());
+        let (path, found, setup) = beside(&prepared.runner, &prepared.approved).unwrap();
+        assert_eq!(found, offer);
         assert_eq!(offer.version, version("0.5.1"));
         let held = open_checked(&path, &setup).unwrap();
         // Held, it cannot be swapped for another file before it runs.
@@ -396,7 +409,7 @@ pub(crate) mod tests {
         let program = dir.path().join("mdcap-app.exe");
         fs::write(&program, "the program").unwrap();
         let bytes = vec![7u8; 5000];
-        let manifest = release_of("0.5.1", &bytes);
+        let offer = release_of("0.5.1", &bytes);
         let lock = stage.lock().unwrap().unwrap();
         let mut wrong = bytes.clone();
         wrong[4999] = 0;
@@ -410,24 +423,24 @@ pub(crate) mod tests {
         ] {
             let fake = Fake::with(answer);
             let failure = stage
-                .prepare(&lock, &fake, manifest.as_bytes(), &program, &mut |_| more)
+                .prepare(&lock, &fake, &offer, &program, &mut |_| more)
                 .unwrap_err();
             // 404 means another thing here than for the manifest.
             assert!(!failure.text().contains("update information"));
             assert!(!stage.setup_dir().exists());
         }
         // A release without a Setup, and a program that is gone.
-        let bare = b"hub: 1\napp: mdcap\nversion: 0.6.0\n";
+        let bare = manifest::parse(b"hub: 1\napp: mdcap\nversion: 0.6.0\n").unwrap();
         assert!(
             stage
-                .prepare(&lock, &Fake::default(), bare, &program, &mut |_| true)
+                .prepare(&lock, &Fake::default(), &bare, &program, &mut |_| true)
                 .is_err()
         );
         let fake = Fake::with(Ok(bytes));
         let gone = dir.path().join("gone.exe");
         assert!(
             stage
-                .prepare(&lock, &fake, manifest.as_bytes(), &gone, &mut |_| true)
+                .prepare(&lock, &fake, &offer, &gone, &mut |_| true)
                 .is_err()
         );
         assert!(!stage.setup_dir().exists());
@@ -461,8 +474,9 @@ pub(crate) mod tests {
     fn a_runner_without_its_manifest_says_so() {
         let dir = Scratch::new();
         let runner = dir.path().join(RUNNER);
-        assert!(beside(&runner).is_err());
+        let approved = sha256_hex(SAMPLE.as_bytes());
+        assert!(beside(&runner, &approved).is_err());
         fs::write(dir.path().join(MANIFEST), SAMPLE).unwrap();
-        assert!(beside(&runner).is_ok());
+        assert!(beside(&runner, &approved).is_ok());
     }
 }

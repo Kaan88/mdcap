@@ -295,10 +295,20 @@ struct SaveProgress {
     status: SaveStatus,
 }
 
+/// Who asked the window to close.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Closer {
+    User,
+    /// The updater, whose Setup is ready. Its close never gives anything up.
+    Update,
+}
+
 #[derive(Default)]
 struct CloseProgress {
     requested: bool,
     force_trim: bool,
+    /// Only the updater asked. A close that fails is taken back, so that the window can be used.
+    for_update: bool,
 }
 
 impl CloseProgress {
@@ -370,7 +380,8 @@ struct Shell {
     /// The Repair library action is running.
     repairing: bool,
     screenshot_output: bool,
-    annotation_close: bool,
+    /// The close that waits for the annotations to be saved.
+    annotation_close: Option<Closer>,
     screenshot_strip_drag: Option<(CaptureId, f32, f32)>,
     output_error: Option<String>,
     root: io::Result<PathBuf>,
@@ -1380,7 +1391,7 @@ impl Shell {
             deferred_since: None,
             repairing: false,
             screenshot_output: false,
-            annotation_close: false,
+            annotation_close: None,
             screenshot_strip_drag: None,
             output_error: None,
             root,
@@ -1613,20 +1624,62 @@ impl Shell {
         }
     }
 
+    /// The user closes the window.
     fn request_close(&mut self, cx: &mut Cx<'_, Msg>) {
-        // Edits that could not be saved never keep the window open for good, and are never
-        // dropped without the user having been told: the first close says what closing
-        // will do, the second one does it.
-        if let State::Screenshot(viewer) = &mut self.state
-            && !viewer.close_requested()
-        {
+        self.close_for(cx, Closer::User);
+    }
+
+    fn close_for(&mut self, cx: &mut Cx<'_, Msg>, closer: Closer) {
+        if !self.may_close(closer) {
+            cx.accessibility_changed();
             cx.request_redraw_all();
             return;
         }
         if self.flush_annotations(cx) {
-            self.begin_close(cx, false);
-        } else {
-            self.annotation_close = true;
+            self.begin_close(cx, closer, false);
+        } else if self.annotation_close != Some(Closer::User) {
+            self.annotation_close = Some(closer);
+        }
+    }
+
+    /// Whether the shown capture lets the window close. Edits that could not be saved never
+    /// keep the window open for good, and are never dropped without the user having been told:
+    /// the first close says what closing will do, the second one does it. It is said under the
+    /// picture, which Settings covers, so Settings is left for it.
+    fn may_close(&mut self, closer: Closer) -> bool {
+        let State::Screenshot(viewer) = &mut self.state else {
+            return true;
+        };
+        let may = match closer {
+            Closer::User => viewer.close_requested(),
+            Closer::Update => viewer.update_requested(),
+        };
+        if !may {
+            self.settings.leave();
+        }
+        may
+    }
+
+    /// The annotations could not be saved. The edits stay on screen. A close that was waiting
+    /// for them is not repeated behind the user's back: if it was the user's, the next one
+    /// discards, and the note says so.
+    fn annotations_not_saved(&mut self, conflict: bool, error: &str) {
+        let closer = self.annotation_close.take();
+        self.next_item = None;
+        if let State::Screenshot(viewer) = &mut self.state {
+            viewer.save_failed(conflict, error, closer == Some(Closer::User));
+        }
+        if closer.is_some() {
+            self.settings.leave();
+        }
+    }
+
+    /// The window was to close and stays open because of the trim or an export. The line under
+    /// the picture says why, and Settings covers it.
+    fn close_failed(&mut self) {
+        self.settings.leave();
+        if self.closing.for_update {
+            self.closing = CloseProgress::default();
         }
     }
 
@@ -1643,13 +1696,16 @@ impl Shell {
         }
     }
 
-    fn begin_close(&mut self, cx: &mut Cx<'_, Msg>, force_trim: bool) {
+    fn begin_close(&mut self, cx: &mut Cx<'_, Msg>, closer: Closer, force_trim: bool) {
         if !self.allows_close() {
+            self.close_failed();
+            cx.accessibility_changed();
             cx.request_redraw_all();
             return;
         }
         self.next_item = None;
         let was_waiting = self.closing.waiting_for_save(&self.save);
+        self.close_wanted(closer);
         self.pause_for_close(cx.now(), force_trim);
         cx.cancel_timer(PRESENT);
         self.release_handle(cx);
@@ -1663,7 +1719,27 @@ impl Shell {
             cx.timer_at(SAVE_DEADLINE, cx.now() + SAVE_TIMEOUT);
         }
         self.finish_close_if_ready(cx);
+        if self.closing.requested && self.save_error.is_some() {
+            self.close_failed();
+            cx.accessibility_changed();
+        }
         cx.request_redraw_all();
+    }
+
+    /// "Stop" was pressed while the updater's close still waited for a save: the window stays.
+    fn update_withdrawn(&mut self) {
+        if self.annotation_close == Some(Closer::Update) {
+            self.annotation_close = None;
+        }
+        if self.closing.for_update {
+            self.closing = CloseProgress::default();
+        }
+    }
+
+    /// The user's close stays the user's when the updater asks too.
+    fn close_wanted(&mut self, closer: Closer) {
+        self.closing.for_update =
+            closer == Closer::Update && (self.closing.for_update || !self.closing.requested);
     }
 
     fn pause_for_close(&mut self, now: Instant, force_trim: bool) {
@@ -2370,7 +2446,7 @@ impl Shell {
                     && self.save.status != SaveStatus::Saved
                     && self.save_error.is_some() =>
             {
-                self.begin_close(cx, true)
+                self.begin_close(cx, Closer::User, true)
             }
             Event::Key(k)
                 if k.name == Some(KeyName::Escape)
@@ -2841,7 +2917,7 @@ impl Shell {
             return;
         }
         self.closing = CloseProgress::default();
-        self.annotation_close = false;
+        self.annotation_close = None;
         cx.cancel_timer(SAVE_DEADLINE);
         self.refresh_history(cx);
         let mut capture = None;
@@ -3015,7 +3091,7 @@ impl Shell {
         };
         if !viewer.can_edit()
             || self.closing.requested
-            || self.annotation_close
+            || self.annotation_close.is_some()
             || self.screenshot_output
         {
             return false;
@@ -3200,7 +3276,7 @@ impl Shell {
                     return;
                 }
                 viewer.abandon_edits();
-                self.annotation_close = false;
+                self.annotation_close = None;
                 self.refresh_history(cx);
                 if let Some(id) = self.id {
                     self.reload(cx, id);
@@ -3380,7 +3456,7 @@ impl App for Shell {
             Msg::Settings(note) => {
                 self.settings.note(note);
                 if self.settings.updates.take_close() {
-                    self.request_close(cx);
+                    self.close_for(cx, Closer::Update);
                 }
                 self.schedule_hotkey_status(cx);
                 self.apply_appearance(cx, platform::system_is_dark());
@@ -3470,20 +3546,16 @@ impl App for Shell {
                         self.start_annotation_save(cx);
                         self.refresh_history(cx);
                         if !matches!(&self.state, State::Screenshot(viewer) if viewer.dirty())
-                            && std::mem::take(&mut self.annotation_close)
+                            && let Some(closer) = self.annotation_close.take()
                         {
-                            self.begin_close(cx, false);
+                            self.begin_close(cx, closer, false);
                         } else {
                             self.switch_if_saved(cx);
                         }
                     }
                     Err((conflict, error)) => {
-                        // The edits stay on screen either way. A close that was waiting for
-                        // this save is not repeated behind the user's back: the next close
-                        // discards, and the note says so.
-                        let closing = std::mem::take(&mut self.annotation_close);
-                        self.next_item = None;
-                        viewer.save_failed(conflict, &error, closing);
+                        self.annotations_not_saved(conflict, &error);
+                        cx.accessibility_changed();
                     }
                 }
                 cx.request_redraw_all();
@@ -3575,6 +3647,10 @@ impl App for Shell {
                     }
                     Err(e) => {
                         self.save_error = Some(format!("The trim could not be saved: {e}"));
+                        if self.closing.requested {
+                            self.close_failed();
+                            cx.accessibility_changed();
+                        }
                     }
                 }
                 self.finish_close_if_ready(cx);
@@ -3709,6 +3785,10 @@ impl App for Shell {
             && let Some(warning) = self.closing.on_save_deadline(&self.save)
         {
             self.save_error = Some(warning.into());
+            // It goes on waiting. The line that says so, and the key that does not wait, are
+            // under the picture.
+            self.settings.leave();
+            cx.accessibility_changed();
             cx.request_redraw_all();
         }
     }
@@ -3736,6 +3816,9 @@ impl App for Shell {
                 if self.settings.event(event, cx.mods(), self.pointer) {
                     self.apply_appearance(cx, platform::system_is_dark());
                     cx.accessibility_changed();
+                }
+                if !self.settings.updates.closing() {
+                    self.update_withdrawn();
                 }
                 if std::mem::take(&mut self.settings.choose_folder)
                     && let Some(parent) = reuse::hwnd(cx.window())
@@ -4612,6 +4695,147 @@ pub(crate) mod tests {
         sound.publish_current(heard);
         transport.sound = Some(sound);
         shell
+    }
+
+    /// A window on Settings, over a screenshot with an annotation that is not saved.
+    fn editing_behind_settings(directory: &crate::annotation::TestDirectory) -> Shell {
+        use crate::annotation::{Command, Tool};
+        let mut viewer = recognise::tests::viewer(directory, 40, 30);
+        viewer.edit.command(Command::Tool(Tool::Line));
+        viewer.edit.press([2., 2.], 5.);
+        viewer.edit.moved([30., 20.], false);
+        viewer.edit.release();
+        assert!(viewer.dirty());
+        let mut shell = Shell::new(CaptureId::new(2, 0), Ok(PathBuf::new()), LIGHT);
+        shell.state = State::Screenshot(Box::new(viewer));
+        shell.settings.shown = true;
+        shell
+    }
+
+    fn viewer(shell: &Shell) -> &library::Viewer {
+        let State::Screenshot(viewer) = &shell.state else {
+            panic!("no screenshot");
+        };
+        viewer
+    }
+
+    /// The note about closing is under the picture, so it is only said once Settings is gone.
+    fn told_to_close_again(shell: &Shell) -> bool {
+        !shell.settings.shown && viewer(shell).note.to_lowercase().contains("close again")
+    }
+
+    #[test]
+    fn a_close_from_settings_shows_why_the_window_stays() {
+        let directory = crate::annotation::TestDirectory::new("close-settings");
+        let mut shell = editing_behind_settings(&directory);
+        shell.annotations_not_saved(true, "conflict");
+        // Nobody is closing: Settings stays.
+        assert!(shell.settings.shown);
+        assert!(!shell.may_close(Closer::User));
+        assert!(told_to_close_again(&shell) && viewer(&shell).dirty());
+        assert!(shell.may_close(Closer::User));
+        assert!(!viewer(&shell).dirty());
+
+        // The save that a close was waiting for fails.
+        let directory = crate::annotation::TestDirectory::new("close-settings-save");
+        let mut shell = editing_behind_settings(&directory);
+        shell.annotation_close = Some(Closer::User);
+        shell.annotations_not_saved(false, "disk full");
+        assert!(told_to_close_again(&shell) && viewer(&shell).dirty());
+
+        // The trim's line and an export's are under the picture too.
+        let mut shell = editor_playing_sound(Instant::now());
+        shell.settings.shown = true;
+        shell.exporting = Some(Arc::new(AtomicBool::new(false)));
+        assert!(!shell.allows_close());
+        shell.close_failed();
+        assert!(!shell.settings.shown);
+        assert!(shell.footer_status().unwrap().contains("before closing"));
+    }
+
+    /// "Restart to update" with Settings open and annotations that cannot be saved: whatever the
+    /// order, the user's own closes are two, and the first one says what the second does.
+    #[test]
+    fn the_updaters_close_is_neither_of_the_two_that_discard_edits() {
+        // The edits are in conflict already.
+        let directory = crate::annotation::TestDirectory::new("update-conflict");
+        let mut shell = editing_behind_settings(&directory);
+        shell.annotations_not_saved(true, "conflict");
+        assert!(!shell.may_close(Closer::Update));
+        assert!(!shell.settings.shown && viewer(&shell).dirty());
+        assert!(
+            viewer(&shell)
+                .note
+                .contains("Discard my changes and reload")
+        );
+        assert!(!told_to_close_again(&shell));
+        assert!(!shell.may_close(Closer::User));
+        assert!(told_to_close_again(&shell) && viewer(&shell).dirty());
+        // Asked again after the user was warned, it does not discard, and takes the warning
+        // it writes over back.
+        shell.settings.shown = true;
+        assert!(!shell.may_close(Closer::Update));
+        assert!(viewer(&shell).dirty() && !told_to_close_again(&shell));
+        assert!(!shell.may_close(Closer::User));
+        assert!(told_to_close_again(&shell) && viewer(&shell).dirty());
+        assert!(shell.may_close(Closer::User));
+        assert!(!viewer(&shell).dirty());
+
+        // The save it waits for fails, by a conflict or otherwise.
+        for conflict in [false, true] {
+            let directory = crate::annotation::TestDirectory::new("update-save");
+            let mut shell = editing_behind_settings(&directory);
+            assert!(shell.may_close(Closer::Update));
+            shell.annotation_close = Some(Closer::Update);
+            shell.annotations_not_saved(conflict, "disk full");
+            assert!(!shell.settings.shown && viewer(&shell).dirty());
+            assert!(!viewer(&shell).note.is_empty() && !told_to_close_again(&shell));
+            // The user's first close: told, or the save is tried once more. Never discarded.
+            assert_eq!(shell.may_close(Closer::User), !conflict);
+            assert!(viewer(&shell).dirty());
+        }
+        // Told by a failed save of their own close, the user still has both.
+        let directory = crate::annotation::TestDirectory::new("update-armed");
+        let mut shell = editing_behind_settings(&directory);
+        shell.annotation_close = Some(Closer::User);
+        shell.annotations_not_saved(false, "disk full");
+        assert!(shell.may_close(Closer::Update));
+        assert!(viewer(&shell).dirty() && !viewer(&shell).discard_on_close);
+    }
+
+    #[test]
+    fn the_updaters_close_is_taken_back_when_it_fails_or_is_stopped() {
+        let now = Instant::now();
+        let mut shell = editor_playing_sound(now);
+        shell.close_wanted(Closer::Update);
+        shell.pause_for_close(now, false);
+        assert!(shell.closing.requested && shell.closing.for_update);
+        // The trim could not be saved: the window can be used again.
+        shell.close_failed();
+        assert!(!shell.closing.requested);
+
+        shell.annotation_close = Some(Closer::Update);
+        shell.close_wanted(Closer::Update);
+        shell.pause_for_close(now, false);
+        shell.update_withdrawn();
+        assert!(!shell.closing.requested && shell.annotation_close.is_none());
+
+        // The user's own close is not the updater's to take back, whoever asked first.
+        for order in [
+            [Closer::User, Closer::Update],
+            [Closer::Update, Closer::User],
+        ] {
+            let mut shell = editor_playing_sound(now);
+            for closer in order {
+                shell.close_wanted(closer);
+                shell.pause_for_close(now, false);
+            }
+            shell.annotation_close = Some(Closer::User);
+            shell.update_withdrawn();
+            shell.close_failed();
+            assert!(shell.closing.requested, "{order:?}");
+            assert_eq!(shell.annotation_close, Some(Closer::User));
+        }
     }
 
     #[test]

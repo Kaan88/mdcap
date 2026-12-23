@@ -372,7 +372,7 @@ fn is_edit_key(name: Option<&KeyName>, ctrl: bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use mdcap_library::annotations::{Crop, Document, Geometry};
     use mdcap_model::geom::Rect as Area;
     use mdshared_text::{Bitmap, image::Image};
@@ -382,7 +382,11 @@ mod tests {
     use crate::recognise::{CardCommand, tests::sample};
 
     /// A viewer on a stored white capture of this size.
-    fn viewer(directory: &crate::annotation::TestDirectory, w: i32, h: i32) -> library::Viewer {
+    pub(in crate::ui) fn viewer(
+        directory: &crate::annotation::TestDirectory,
+        w: i32,
+        h: i32,
+    ) -> library::Viewer {
         let root = directory.path().join("library");
         let bounds = Area::new(0, 0, w, h);
         let stored = mdcap_library::store(

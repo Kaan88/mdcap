@@ -972,6 +972,18 @@ impl PageState {
         }
     }
 
+    /// Closes the page if it is open. A key or a text that was not committed is dropped.
+    pub(super) fn leave(&mut self) {
+        if self.shown {
+            self.shown = false;
+            self.drop_question();
+            self.capturing = false;
+            self.draft.clear();
+            self.new_key.clear();
+            self.refresh_form();
+        }
+    }
+
     /// The page was opened: look at Windows and the cleanup again.
     pub(super) fn opened(&mut self) {
         self.shown = true;
@@ -1755,12 +1767,7 @@ impl PageState {
                 self.change(id, Value::Bool(false), base, None)
             }
             Outcome::Closed => {
-                self.shown = false;
-                self.drop_question();
-                self.capturing = false;
-                self.draft.clear();
-                self.new_key.clear();
-                self.refresh_form();
+                self.leave();
                 return true;
             }
             Outcome::Redraw => return true,

@@ -979,7 +979,8 @@ published release that is newer than the installed one.
 
 - [ ] **Undecided after the upgrade.** Install the first version with the updater over 0.5.0 and
   start it. Settings ▸ Updates says "Not decided yet", and the resident log has no "Update check"
-  line. "Check now" answers in one line. "Keep off" and the switch each write one record.
+  line. "Check now" answers in one line. "Keep off" and the switch each write one record, and turning
+  the switch on adds no "Update check" line to the log before the next start.
 - [ ] **No network, and a network with a sign-in page.** "Check now" says which of the two it is.
   At the start only the log has it.
 - [ ] **A portable copy.** Unpack the ZIP elsewhere and start its window: the button for a newer
@@ -989,6 +990,10 @@ published release that is newer than the installed one.
 - [ ] **Restart to update.** With an unsaved annotation open, press it: the window saves or asks as
   on any close, closes, and comes back at Updates in the new version. The tray icon is back, and
   the folder `%LOCALAPPDATA%\mdcap\update\setup` is gone a few seconds later.
+- [ ] **Restart to update with annotations that cannot be saved.** Open one capture in two editor
+  windows as in `main-window-annotation-conflict`, so that the second one's drawing is in conflict,
+  and press it there from Settings: Settings closes, the picture and its drawing stay, and the line
+  under it says why. The first close by hand says to close again, the second closes and installs.
 - [ ] **While recording.** Press it during a recording: it is refused at once, and the recording
   goes on.
 - [ ] **With pins.** With two pins on the screen and "Restore pins at startup" off, the line beside
