@@ -338,6 +338,7 @@ impl Shell {
             Act::Retry => self.run(cx, commands::Command::Retry),
             Act::Discard => self.run(cx, commands::Command::Discard),
             Act::ShowCopy => self.run(cx, commands::Command::ShowInFolder),
+            Act::SettingsFile => self.settings.open_file(),
         }
     }
 

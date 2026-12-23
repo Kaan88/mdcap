@@ -2203,7 +2203,11 @@ mod tests {
                 });
             }
         });
-        assert_eq!(store.load().unwrap().settings.retention.max_age_days, 250);
+        let first = Settings::default().retention.max_age_days;
+        assert_eq!(
+            store.load().unwrap().settings.retention.max_age_days,
+            first + 160
+        );
     }
     #[test]
     fn concurrent_process_worker() {
@@ -2232,7 +2236,11 @@ mod tests {
         for child in &mut children {
             assert!(child.wait().unwrap().success());
         }
-        assert_eq!(store.load().unwrap().settings.retention.max_age_days, 135);
+        let first = Settings::default().retention.max_age_days;
+        assert_eq!(
+            store.load().unwrap().settings.retention.max_age_days,
+            first + 45
+        );
     }
     #[test]
     fn directory_notification_signals_and_rearms() {

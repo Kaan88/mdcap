@@ -411,21 +411,11 @@ impl Shell {
     /// The open view's content under its bars, whose top the info bars take.
     fn content(&self, s: &ShellRects) -> Rect {
         match (self.view(), &self.state) {
-            (View::Settings, _) => {
-                let (left, card) = (s.left.map_or(0., |left| left.w), s.card);
-                Rect::new(card.x - left, card.y, card.w + left, card.h)
-            }
+            (View::Settings, _) => settings::content(s),
             (View::Library, _) => library_view::layout(s, 0.).content,
             (View::Editor, _) => viewer::layout(s, 0., true).stage,
             _ => recording::layout(s, 0.).content,
         }
-    }
-
-    /// Where the settings form goes: it still has its own list, so it takes the left column too.
-    fn settings_area(&self, s: &ShellRects) -> Rect {
-        let content = self.content(s);
-        let room = self.notices.room().min(content.h);
-        Rect::new(content.x, content.y + room, content.w, content.h - room)
     }
 
     /// Brings what is measured in line with the state after an event, a message or a timer: the
@@ -439,6 +429,9 @@ impl Shell {
         if let Some(gfx) = cx.gfx() {
             measure(gfx, &mut |p| self.words = Words::measure(p));
         }
+        let known = self.history.has_snapshot;
+        self.settings
+            .set_captures(known.then_some(self.history.entries.len()));
         let content = self.content(&self.rects(cx));
         let notices = self.wanted_notices();
         if let Some(gfx) = cx.gfx() {
@@ -520,8 +513,23 @@ impl Shell {
             }
             all.push(notice);
         }
-        // Settings shows these two in full on its own page.
-        if view != View::Settings {
+        if view == View::Settings {
+            let (said, warnings) = self.settings.notices();
+            if let Some((text, failed)) = said {
+                let severity = if failed {
+                    Severity::Error
+                } else {
+                    Severity::Info
+                };
+                all.push(Notice::new(Topic::Settings, severity, "", text));
+            }
+            if let Some(text) = warnings {
+                let title = "The settings file needs a look";
+                let notice = Notice::new(Topic::SettingsFile, Severity::Warning, title, text);
+                all.push(notice.act(Act::SettingsFile));
+            }
+        } else {
+            // Settings shows these two in full on its own page.
             for (topic, text) in [
                 (Topic::Cleanup, self.settings.cleanup_paused()),
                 (Topic::FolderCopies, self.settings.stuck_copies()),
@@ -594,14 +602,16 @@ impl Shell {
             self.apply_appearance(cx, platform::system_is_dark());
             cx.accessibility_changed();
         }
-        if std::mem::take(&mut self.settings.choose_folder)
+        let (x, y) = self.pointer;
+        if let Some(cursor) = self.settings.cursor(x, y) {
+            cx.set_cursor(cursor);
+        }
+        if let Some(what) = self.settings.browse.take()
             && let Some(parent) = reuse::hwnd(cx.window())
-            && let Some(folder) = deliver::choose_folder(
-                parent,
-                "Choose the folder for the recordings that still owe a copy",
-            )
+            && let Some(folder) = deliver::choose_folder(parent, what.title())
         {
-            self.settings.copy_stuck(Some(folder));
+            self.settings.browsed(what, folder);
+            cx.request_redraw_all();
         }
         if shown != self.settings.shown {
             self.view_changed(cx);
@@ -819,7 +829,6 @@ impl Shell {
             Theme::Dark => true,
         };
         self.look = Look::system(dark, cx.high_contrast());
-        self.settings.set_high_contrast(self.look.high_contrast);
         cx.set_dark(dark);
         let backdrop = match self.settings.settings.backdrop {
             Style::Off => Backdrop::Off,
@@ -1320,8 +1329,9 @@ impl App for Shell {
         }
         match (view, &self.state) {
             (View::Settings, _) => {
-                let area = self.settings_area(&s);
-                self.settings.draw(p, &look.pal, area);
+                let keyboard = cx.focused() && !self.search_focused;
+                let room = self.notices.room();
+                self.settings.draw(p, &look, &s, room, keyboard);
             }
             (View::Library, _) => self.draw_library(p, &s),
             (View::Editor, _) => {

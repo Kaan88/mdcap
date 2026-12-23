@@ -17,6 +17,17 @@
 //!   choices when it was changed outside mdcap.
 //! - **Nothing here waits on the window's thread**: reads, saves, registry work and cleanup
 //!   run on workers and come back as messages.
+//!
+//! This file has the state, what an edit saves and the workers. `settings/rows.rs` says what
+//! stands on each page, `settings/keys.rs` is the key table, and `settings/page.rs` lays the
+//! view out, draws it and gives it its events.
+
+#[path = "settings/keys.rs"]
+mod keys;
+#[path = "settings/page.rs"]
+mod page;
+#[path = "settings/rows.rs"]
+mod rows;
 
 use mdcap_model::ids::CaptureId;
 use std::{
@@ -26,7 +37,7 @@ use std::{
 
 use mdcap_library::retention;
 use mdcap_model::{
-    keytable::{KeyTable, Problem},
+    keytable::{After, Key, KeyTable, Mode, Problem, Row as KeyRow},
     recording::{Codec, FrameRate},
     settings::{
         Backdrop, FolderCopy, FolderCopyMode, RecordingSound, ScreenshotAfter, Settings, Theme,
@@ -34,18 +45,10 @@ use mdcap_model::{
 };
 use mdcap_settings::{Baseline, Loaded, Store};
 use mdshared_ui::{
-    a11y::{
-        self,
-        accesskit::{Node, NodeId, Role},
-    },
-    gfx::{Painter, Rect},
-    host::{Button, Cx, Event, Proxy},
-    keys::{KeyName, Mods},
-    settings::{
-        Outcome, Row, Value,
-        pages::{Form, Item, Page},
-    },
-    theme::Palette,
+    host::{Cx, Proxy},
+    keys::KeyName,
+    menu::ChipTone,
+    settings::{Form, Outcome, Row, Value},
 };
 
 use mdcap::{
@@ -54,6 +57,8 @@ use mdcap::{
 };
 
 use super::Msg;
+pub(super) use page::content;
+use rows::{About, Page, PageId};
 
 const TAKEOVER: u32 = 1;
 const RESTORE: u32 = 2;
@@ -72,10 +77,8 @@ const THEME: u32 = 14;
 const BACKDROP: u32 = 15;
 const STARTUP: u32 = 16;
 const OPEN_FILE: u32 = 17;
-const NEW_KEY: u32 = 18;
 const RETRY_KEYS: u32 = 20;
 const RETRY_STARTUP: u32 = 21;
-const CAPTURE_KEY: u32 = 22;
 /// "Keep off" for a safety setting the file does not decide.
 const KEEP_COPY_OFF: u32 = 30;
 const KEEP_KEYS_OFF: u32 = 31;
@@ -97,6 +100,20 @@ const CLEANUP_HELD: u32 = 305;
 const STUCK_STATUS: u32 = 306;
 const STUCK_COPY_NOW: u32 = 307;
 const STUCK_CHOOSE: u32 = 308;
+/// Lines that only say something: nothing is changed or pressed there.
+const USAGE: u32 = 330;
+const TAKEOVER_NOTE: u32 = 331;
+const STUCK_ONE: u32 = 332;
+/// A named instance's line in place of what Windows holds. A row's kind goes with its id, so
+/// these are not the ids of the rows they stand for.
+const TAKEOVER_NAMED: u32 = 336;
+const STARTUP_NAMED: u32 = 337;
+const TEMPLATE_NOTE: u32 = 339;
+const OPEN_LIBRARY: u32 = 340;
+const OPEN_NOTICES: u32 = 341;
+/// Further values that were changed outside mdcap, one a line.
+const TAKEOVER_ALSO: u32 = 350;
+const STARTUP_ALSO: u32 = 360;
 const KEY_FIRST: u32 = 1000;
 const REMOVE_FIRST: u32 = 100_000;
 
@@ -131,12 +148,49 @@ struct Stuck {
     list: Option<Result<Vec<mdcap_library::StuckCopy>, String>>,
     /// "Copy now" is running.
     busy: bool,
-    /// What the last "Copy now" said.
-    said: String,
+}
+
+/// What became of the last thing done on the page.
+struct Said {
+    /// The row it is about: it is said there, or in an info bar when it has none on the page.
+    row: Option<u32>,
+    text: String,
+    tone: ChipTone,
+}
+
+/// How the resident answers for a key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum KeyState {
+    Works,
+    Paused,
+    /// Windows refused it: why.
+    Refused(String),
+}
+
+/// A folder the page wants chosen in the system's dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Browse {
+    /// For the recordings that still owe a copy.
+    Owed,
+    Screenshots,
+    Recordings,
+}
+
+impl Browse {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Owed => "Choose the folder for the recordings that still owe a copy",
+            Self::Screenshots => "Choose the folder screenshots are also saved to",
+            Self::Recordings => "Choose the folder recordings are also saved to",
+        }
+    }
 }
 
 pub(super) struct PageState {
     form: Form,
+    /// The pages this version offers, as they stand now.
+    pages: Vec<Page>,
+    ui: page::Ui,
     /// What the page shows: the last reading, with earlier values kept for damaged fields.
     pub(super) settings: Settings,
     /// The reading the next edit is drafted against. `None` until the first one arrives.
@@ -147,14 +201,16 @@ pub(super) struct PageState {
     store: Option<Store>,
     root: Option<PathBuf>,
     instance: Option<String>,
-    status: String,
+    status: Option<Said>,
     warnings: String,
     present: bool,
     saving: bool,
+    /// The edit being saved, or saved and not read back yet: the page shows it until the watch
+    /// delivers a reading, so a switch never springs back for a moment.
+    sent: Option<(u32, Value)>,
     /// Text being edited: the text, and the reading it was started from.
     draft: std::collections::BTreeMap<u32, (String, Baseline)>,
     profile: bool,
-    capturing: bool,
     proxy: Option<Proxy<Msg>>,
     windows: Option<Result<Profile, String>>,
     /// Looks at the Windows settings asked for and answered: a look that is not answered
@@ -164,13 +220,14 @@ pub(super) struct PageState {
     windows_slow: bool,
     cleanup: Cleanup,
     stuck: Stuck,
-    /// "Choose folder" was pressed: the window asks for a folder (it owns the dialog's
-    /// parent) and hands it to [`PageState::copy_stuck`].
-    pub(super) choose_folder: bool,
-    status_bounds: Rect,
+    /// A folder was asked for: the window shows the dialog (it owns its parent) and hands what
+    /// was chosen to [`PageState::browsed`].
+    pub(super) browse: Option<Browse>,
+    /// How many captures the library has, when it was read.
+    captures: Option<usize>,
+    about: About,
     watch: Option<Watch>,
-    new_key: String,
-    hotkeys: Vec<(String, String)>,
+    hotkeys: Vec<(String, KeyState)>,
     pub(super) shown: bool,
     /// A capture the editor shows but could not mark as in use for the cleaner, which
     /// "Clean now" then refuses to run beside. The window sets it before each event.
@@ -188,224 +245,6 @@ const OFFER_CODECS: bool = false;
 /// The cleanup limits and "Clean now": this release deletes no capture.
 const OFFER_CLEANUP: bool = false;
 const NOT_DECIDED: &str = "Not decided yet";
-
-fn unavailable(id: u32, label: &str, value: &str) -> Item {
-    Item::new(Row::text(id, label, value)).disabled(UNAVAILABLE)
-}
-
-/// The row that says a safety setting is not decided, with the button that decides "off".
-fn keep_off(id: u32, what: &str, why: &str) -> Item {
-    Item::new(Row::action(
-        id,
-        format!("{NOT_DECIDED}: {what} ({why}). Nothing happens until you choose."),
-        "Keep off",
-    ))
-    .stacked()
-}
-
-/// What the page says about one of the two things in Windows.
-fn windows_text(
-    which: Which,
-    windows: &Option<Result<Profile, String>>,
-    slow: bool,
-    profile: bool,
-) -> String {
-    if !profile {
-        return "A named instance changes nothing in Windows.".into();
-    }
-    if slow {
-        return "Windows is not answering. A change you make waits until it does.".into();
-    }
-    match windows {
-        None => "Checking the registry\u{2026}".into(),
-        Some(Err(why)) => format!("Not verified: {why}"),
-        Some(Ok(state)) => report(which, state).text(which),
-    }
-}
-
-fn report(which: Which, profile: &Profile) -> &SetReport {
-    match which {
-        Which::Takeover => &profile.takeover,
-        Which::Startup => &profile.startup,
-    }
-}
-
-fn conflict(which: Which, windows: &Option<Result<Profile, String>>) -> bool {
-    matches!(windows, Some(Ok(profile)) if matches!(report(which, profile).state, Ok(State::Conflict(_))))
-}
-
-/// The captures an interrupted drawing save holds back from cleanup, each with the file
-/// that holds it; `None` when there are none.
-fn held_text(status: &retention::Status) -> Option<(String, String)> {
-    const SHOWN: usize = 3;
-    if status.held == 0 {
-        return None;
-    }
-    let label = format!(
-        "Held: interrupted drawing save ({} capture{})",
-        status.held,
-        if status.held == 1 { "" } else { "s" }
-    );
-    let mut value = status
-        .held_captures
-        .iter()
-        .take(SHOWN)
-        .map(|held| format!("{} ({})", held.id, held.file))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let more = status
-        .held
-        .saturating_sub(SHOWN.min(status.held_captures.len()) as u64);
-    if more != 0 {
-        value.push_str(&format!(" and {more} more"));
-    }
-    Some((label, value))
-}
-
-fn cleanup_rows(cleanup: &Cleanup) -> Vec<Item> {
-    let mut rows = Vec::new();
-    let mut size = match cleanup.bytes {
-        Some(bytes) => format!("Library size: {:.2} GB", bytes as f64 / GB as f64),
-        None => "Library size: counting\u{2026}".into(),
-    };
-    let mut clock = false;
-    let mut held = None;
-    let state = match &cleanup.status {
-        None => "Cleanup: reading its status\u{2026}".to_owned(),
-        Some(Err(why)) => format!("Cleanup status cannot be read: {why}"),
-        Some(Ok(None)) => "Cleanup has not run yet.".to_owned(),
-        Some(Ok(Some(status))) => {
-            if status.unmanaged != 0 {
-                size.push_str(&format!(
-                    ". Not managed by cleanup: {} captures, {:.2} GB",
-                    status.unmanaged,
-                    status.unmanaged_bytes as f64 / GB as f64
-                ));
-            }
-            if status.orphans != 0 {
-                size.push_str(&format!(
-                    ". {} folders of deleted captures are still on disk",
-                    status.orphans
-                ));
-            }
-            clock = status.outcome == retention::Outcome::Uncertain && status.clock;
-            held = held_text(status);
-            cleanup_text(status)
-        }
-    };
-    rows.push(Item::new(Row::action(CLEANUP_STATUS, state, "Refresh")).stacked());
-    if let Some((label, value)) = held {
-        rows.push(Item::new(Row::text(CLEANUP_HELD, label, value)).stacked());
-    }
-    if clock {
-        rows.push(
-            Item::new(Row::action(
-                CONFIRM_CLOCK,
-                "If the date and time of this computer are right, confirm them.",
-                "The clock is right",
-            ))
-            .stacked(),
-        );
-    }
-    let clean = Item::new(Row::action(
-        CLEAN_NOW,
-        if cleanup.said.is_empty() {
-            size
-        } else {
-            format!("{size}. {}", cleanup.said)
-        },
-        "Clean now",
-    ))
-    .stacked();
-    rows.push(if cleanup.busy {
-        clean.disabled("Cleanup is running")
-    } else {
-        clean
-    });
-    rows
-}
-
-/// The recordings whose folder copy waits for the user, with "Copy now" and "Choose
-/// folder". Nothing is shown while there are none.
-fn stuck_rows(stuck: &Stuck, folder: &Result<PathBuf, String>) -> Vec<Item> {
-    const SHOWN: usize = 3;
-    let list = match &stuck.list {
-        None => return Vec::new(),
-        Some(Ok(list)) if list.is_empty() => {
-            return if stuck.said.is_empty() {
-                Vec::new()
-            } else {
-                vec![Item::new(Row::text(STUCK_STATUS, "Folder copies", &stuck.said)).stacked()]
-            };
-        }
-        Some(Err(why)) => {
-            return vec![
-                Item::new(Row::action(
-                    STUCK_STATUS,
-                    format!("Recordings that still owe a folder copy can't be listed: {why}"),
-                    "Refresh",
-                ))
-                .stacked(),
-            ];
-        }
-        Some(Ok(list)) => list,
-    };
-    let mut text = format!(
-        "{} still owe{} a folder copy: ",
-        plural(list.len(), "recording"),
-        if list.len() == 1 { "s" } else { "" }
-    );
-    text.push_str(
-        &list
-            .iter()
-            .take(SHOWN)
-            .map(|stuck| format!("{} ({})", stuck.id, stuck.reason.text()))
-            .collect::<Vec<_>>()
-            .join("; "),
-    );
-    if list.len() > SHOWN {
-        text.push_str(&format!("; and {} more", list.len() - SHOWN));
-    }
-    text.push_str(
-        ". A folder that comes back (a drive plugged in again) gets its copy then; otherwise \
-         nothing is copied until you choose.",
-    );
-    if !stuck.said.is_empty() {
-        text.push_str(&format!(" {}", stuck.said));
-    }
-    let busy = |item: Item| {
-        if stuck.busy {
-            item.disabled("Copying")
-        } else {
-            item
-        }
-    };
-    let copy_now = match folder {
-        Ok(folder) => busy(Item::new(Row::action(
-            STUCK_COPY_NOW,
-            format!("Copy them to {}", folder.display()),
-            "Copy now",
-        ))),
-        Err(why) => {
-            Item::new(Row::action(STUCK_COPY_NOW, "Copy them now", "Copy now")).disabled(why)
-        }
-    };
-    let choose = Item::new(Row::action(
-        STUCK_CHOOSE,
-        "Or copy them to another folder",
-        "Choose folder\u{2026}",
-    ));
-    // The name template comes from the same settings, so another folder needs them too.
-    let choose = match folder {
-        Ok(_) => busy(choose),
-        Err(why) => choose.disabled(why),
-    };
-    vec![
-        Item::new(Row::action(STUCK_STATUS, text, "Refresh")).stacked(),
-        copy_now.stacked(),
-        choose.stacked(),
-    ]
-}
 
 fn plural(count: usize, what: &str) -> String {
     format!("{count} {what}{}", if count == 1 { "" } else { "s" })
@@ -446,359 +285,13 @@ pub(super) fn cleanup_text(status: &retention::Status) -> String {
     text
 }
 
-struct View<'a> {
-    s: &'a Settings,
-    undecided: &'a Undecided,
-    new_key: &'a str,
-    hotkeys: &'a [(String, String)],
-    windows: &'a Option<Result<Profile, String>>,
-    windows_slow: bool,
-    profile: bool,
-    cleanup: &'a Cleanup,
-    stuck: &'a Stuck,
-    /// Where "Copy now" copies, or why it can't.
-    copy_folder: Result<PathBuf, String>,
-}
-
-fn pages(view: &View<'_>) -> Vec<Page> {
-    use FolderCopyMode::{All, Explicit, Off};
-    let s = view.s;
-    let item = Item::new;
-    let mut keys = vec![item(
-        Row::toggle(
-            TAKEOVER,
-            "Use the Windows capture keys",
-            s.windows_key_takeover,
-        )
-        .help("When enabled, Win+S Search and Win+R Run are disabled after Explorer restarts."),
-    )];
-    if let Some(why) = &view.undecided.keys {
-        keys.push(keep_off(KEEP_KEYS_OFF, "the Windows capture keys", why));
-    }
-    keys.push(
-        item(Row::action(
-            RETRY_KEYS,
-            windows_text(
-                Which::Takeover,
-                view.windows,
-                view.windows_slow,
-                view.profile,
-            ),
-            "Check again",
-        ))
-        .stacked(),
-    );
-    if conflict(Which::Takeover, view.windows) {
-        keys.push(item(Row::action(
-            KEYS_KEEP_WINDOWS,
-            "Leave those values as Windows has them and give the rest back",
-            "Keep the Windows values",
-        )));
-        keys.push(item(Row::action(
-            KEYS_TAKE_AGAIN,
-            "Set the values for mdcap again",
-            "Take the keys again",
-        )));
-    }
-    keys.push(item(Row::action(
-        RESTORE,
-        "Windows Search, Run and Snipping Tool keys",
-        "Restore Windows keys",
-    )));
-    for (index, row) in s.keys.rows().iter().enumerate() {
-        let Ok(index) = u32::try_from(index) else {
-            break;
-        };
-        let text = row.to_text();
-        let status = view
-            .hotkeys
-            .iter()
-            .find_map(|(key, status)| (key == &text).then_some(status.as_str()))
-            .unwrap_or("");
-        keys.push(
-            item(Row::text(KEY_FIRST + index, format!("Hotkey {}", index + 1), text).help(status))
-                .stacked()
-                .button(REMOVE_FIRST + index, "Remove", true),
-        );
-    }
-    keys.push(item(Row::action(
-        CAPTURE_KEY,
-        "Capture a chord for the new hotkey",
-        "Capture key",
-    )));
-    keys.push(
-        item(
-            Row::text(NEW_KEY, "New hotkey", view.new_key)
-                .help("Enter a row such as Ctrl+Shift+F8 = window, quiet."),
-        )
-        .stacked()
-        .button(ADD_KEY, "Add", true),
-    );
-
-    let mut library = vec![item(Row::choice(
-        COPY,
-        "Folder copy",
-        &["All captures", "Explicit saves only", "Off"],
-        match s.folder_copy.mode {
-            All => 0,
-            Explicit => 1,
-            Off => 2,
-        },
-    ))];
-    if let Some(why) = &view.undecided.copy {
-        library.push(keep_off(KEEP_COPY_OFF, "the folder copy", why));
-    }
-    library.extend([
-        item(
-            Row::text(
-                SCREENSHOTS,
-                "Screenshot folder",
-                s.folder_copy.screenshots_folder.as_deref().unwrap_or(""),
-            )
-            .placeholder(r"Pictures\Screenshots"),
-        ),
-        item(
-            Row::text(
-                RECORDINGS,
-                "Recording folder",
-                s.folder_copy.recordings_folder.as_deref().unwrap_or(""),
-            )
-            .placeholder(r"Videos\Screen Recordings"),
-        ),
-        item(
-            Row::text(
-                TEMPLATE,
-                "File name template",
-                &s.folder_copy.filename_template,
-            )
-            .help("{yyyy} {MM} {dd} {HH} {mm} {ss} {program} {title} {w} {h} {n}"),
-        )
-        .stacked(),
-    ]);
-    if OFFER_CLEANUP {
-        library.extend([
-            item(
-                Row::text(
-                    RETENTION_AGE,
-                    "Delete captures older than (days)",
-                    s.retention.max_age_days.to_string(),
-                )
-                .help("0 keeps captures however old. Starred captures are never cleaned."),
-            ),
-            item(
-                Row::text(
-                    RETENTION_SIZE,
-                    "Library size limit (GB)",
-                    (s.retention.max_bytes / GB).to_string(),
-                )
-                .help("0 sets no size limit. The oldest captures go first."),
-            ),
-            item(
-                Row::text(
-                    RETENTION_UNUSED,
-                    "Delete cancelled screenshots after (days)",
-                    s.retention.unused_age_days.to_string(),
-                )
-                .help("Only a screenshot you cancelled yourself. 0 treats it like any other."),
-            ),
-        ]);
-        library.extend(cleanup_rows(view.cleanup));
-    }
-    library.extend(stuck_rows(view.stuck, &view.copy_folder));
-    if OFFER_UNBUILT {
-        library.extend([
-            unavailable(
-                112,
-                "Exclude pins from captures",
-                if s.exclude_pins { "On" } else { "Off" },
-            ),
-            unavailable(
-                113,
-                "Restore pins at startup",
-                if s.restore_pins { "On" } else { "Off" },
-            ),
-        ]);
-    }
-
-    let mut appearance = vec![
-        item(Row::choice(
-            THEME,
-            "Theme",
-            &["System", "Light", "Dark"],
-            match s.theme {
-                Theme::System => 0,
-                Theme::Light => 1,
-                Theme::Dark => 2,
-            },
-        )),
-        item(Row::choice(
-            BACKDROP,
-            "Window backdrop",
-            &["Off", "Mica", "Acrylic"],
-            match s.backdrop {
-                Backdrop::Off => 0,
-                Backdrop::Mica => 1,
-                Backdrop::Acrylic => 2,
-            },
-        )),
-        item(Row::toggle(
-            STARTUP,
-            "Start at sign-in",
-            s.start_with_windows,
-        )),
-    ];
-    if let Some(why) = &view.undecided.startup {
-        appearance.push(keep_off(KEEP_STARTUP_OFF, "starting at sign-in", why));
-    }
-    appearance.push(
-        item(Row::action(
-            RETRY_STARTUP,
-            windows_text(
-                Which::Startup,
-                view.windows,
-                view.windows_slow,
-                view.profile,
-            ),
-            "Check again",
-        ))
-        .stacked(),
-    );
-    if conflict(Which::Startup, view.windows) {
-        appearance.push(item(Row::action(
-            STARTUP_KEEP_WINDOWS,
-            "Leave the Run entry as Windows has it",
-            "Keep it as it is",
-        )));
-        appearance.push(item(Row::action(
-            STARTUP_ON_AGAIN,
-            "Write mdcap's Run entry again",
-            "Turn it on again",
-        )));
-    }
-
-    let mut screenshots = vec![item(Row::choice(
-        AFTER,
-        "After a screenshot",
-        &["Annotate in place", "Quiet", "Open editor"],
-        match s.screenshot_after {
-            ScreenshotAfter::Annotate => 0,
-            ScreenshotAfter::Quiet => 1,
-            ScreenshotAfter::Editor => 2,
-        },
-    ))];
-    if OFFER_UNBUILT {
-        screenshots.extend([
-            unavailable(101, "Save format", &format!("{:?}", s.picture_format)),
-            unavailable(102, "Image encoding", &format!("{:?}", s.picture_encoding)),
-            unavailable(
-                103,
-                "Picture quality",
-                &s.picture_quality
-                    .map_or_else(|| "Encoder default".into(), |q| q.to_string()),
-            ),
-            unavailable(
-                104,
-                "Size presets",
-                &format!("{} configured", s.presets.len()),
-            ),
-        ]);
-    }
-
-    let mut recording = vec![
-        item(Row::choice(
-            RATE,
-            "Frame rate",
-            &["30 fps", "60 fps", "120 fps", "Display"],
-            match s.recording.frame_rate {
-                FrameRate::Fps30 => 0,
-                FrameRate::Fps60 => 1,
-                FrameRate::Fps120 => 2,
-                FrameRate::Display => 3,
-            },
-        )),
-        item(Row::choice(
-            SOUND,
-            "Sound source",
-            &["Off", "System", "One application"],
-            match s.recording.sound {
-                RecordingSound::Off => 0,
-                RecordingSound::System => 1,
-                RecordingSound::Application => 2,
-            },
-        )),
-        item(Row::toggle(
-            POINTER,
-            "Capture the pointer",
-            s.recording.cursor,
-        )),
-        item(Row::toggle(COUNTDOWN, "Countdown", s.recording.countdown)),
-        item(Row::toggle(
-            SILENT,
-            "Stop without opening the editor",
-            s.silent_recording_stop,
-        )),
-    ];
-    if OFFER_CODECS {
-        recording.push(item(Row::choice(
-            CODEC,
-            "Video codec",
-            &["H.264", "AV1", "HEVC"],
-            match s.recording.codec {
-                Codec::H264 => 0,
-                Codec::Av1 => 1,
-                Codec::Hevc => 2,
-            },
-        )));
-    }
-    if OFFER_UNBUILT {
-        recording.push(unavailable(106, "Frame rate mode", "Variable"));
-    }
-    if OFFER_CODECS {
-        recording.push(item(Row::toggle(
-            KEEP_HDR,
-            "Keep HDR (AV1 or HEVC)",
-            s.recording.keep_hdr,
-        )));
-    }
-    if OFFER_UNBUILT {
-        recording.push(unavailable(108, "Recording quality", "High"));
-    }
-
-    let mut about = vec![item(Row::action(
-        OPEN_FILE,
-        format!("mdcap {}", env!("CARGO_PKG_VERSION")),
-        "Open settings file",
-    ))];
-    if OFFER_UNBUILT {
-        about.extend([
-            unavailable(
-                114,
-                "Check for updates at startup",
-                if s.check_updates_at_start {
-                    "On"
-                } else {
-                    "Off"
-                },
-            ),
-            Item::new(Row::action(302, "Updates", "Check now")).disabled(UNAVAILABLE),
-        ]);
-    }
-
-    vec![
-        Page::new("Keys", keys).help_under(),
-        Page::new("Screenshots", screenshots),
-        Page::new("Recording", recording),
-        Page::new("Library", library).help_under(),
-        Page::new("Appearance", appearance),
-        Page::new("About", about),
-    ]
-}
-
 impl PageState {
     pub(super) fn new() -> Self {
         let settings = Settings::default();
         let mut page = Self {
-            form: Form::new("Settings", Vec::new()),
+            form: Form::new("", Vec::new()),
+            pages: Vec::new(),
+            ui: page::Ui::default(),
             settings,
             base: None,
             undecided: Undecided::default(),
@@ -807,15 +300,14 @@ impl PageState {
             root: None,
             instance: None,
             watch: None,
-            new_key: String::new(),
             hotkeys: Vec::new(),
-            status: String::new(),
+            status: None,
             warnings: String::new(),
             present: false,
             saving: false,
+            sent: None,
             draft: Default::default(),
             profile: false,
-            capturing: false,
             proxy: None,
             windows: None,
             windows_asked: Default::default(),
@@ -823,18 +315,14 @@ impl PageState {
             windows_slow: false,
             cleanup: Cleanup::default(),
             stuck: Stuck::default(),
-            choose_folder: false,
-            status_bounds: Rect::new(0., 0., 0., 0.),
+            browse: None,
+            captures: None,
+            about: About::default(),
             shown: false,
             unprotected_open: None,
         };
         page.refresh_form();
         page
-    }
-
-    /// The palette is the system's contrast theme: the form's highlights follow it at once.
-    pub(super) fn set_high_contrast(&mut self, on: bool) {
-        self.form.set_high_contrast(on);
     }
 
     pub(super) fn start(
@@ -854,11 +342,49 @@ impl PageState {
             Ok(store) => {
                 match Watch::start(store.clone(), cx.proxy()) {
                     Ok(watch) => self.watch = Some(watch),
-                    Err(error) => self.status = format!("Live settings updates: {error}"),
+                    Err(error) => self.failed(None, format!("Live settings updates: {error}")),
                 }
                 self.store = Some(store);
             }
-            Err(error) => self.status = error.to_string(),
+            Err(error) => self.failed(None, error.to_string()),
+        }
+        self.about = About {
+            settings: self.store.as_ref().map(|store| store.path().to_owned()),
+            library: self.root.clone(),
+            notices: std::env::current_exe()
+                .ok()
+                .and_then(|exe| Some(exe.parent()?.join("THIRD-PARTY-NOTICES.txt")))
+                .filter(|path| path.is_file()),
+        };
+        self.refresh_form();
+    }
+
+    /// Says what went wrong with a row's edit, or with something that has no row.
+    fn failed(&mut self, row: Option<u32>, text: String) {
+        let tone = ChipTone::Error;
+        self.status = Some(Said { row, text, tone });
+    }
+
+    /// What is not about a row of the page that is open, for the info bars: what failed (`true`)
+    /// or was done, and what the settings file itself has wrong with it.
+    pub(super) fn notices(&self) -> (Option<(&str, bool)>, Option<&str>) {
+        let said = self.status.as_ref().filter(|said| {
+            let row = said.row.filter(|row| self.has_row(*row));
+            // A row with a box has no room for a sentence: it says that it failed, the bar why.
+            row.is_none_or(|row| self.has_box(row)) && said.tone != ChipTone::Success
+        });
+        let warnings = Some(self.warnings.as_str()).filter(|text| !text.is_empty());
+        let said = said.map(|said| (said.text.as_str(), said.tone == ChipTone::Error));
+        (said, warnings)
+    }
+
+    /// How many captures the library has now.
+    pub(super) fn set_captures(&mut self, count: Option<usize>) {
+        if self.captures != count {
+            self.captures = count;
+            if self.shown {
+                self.refresh_form();
+            }
         }
     }
 
@@ -891,9 +417,9 @@ impl PageState {
     /// Leaves the page. A key or a text that was not committed is dropped.
     pub(super) fn close(&mut self) {
         self.shown = false;
-        self.capturing = false;
+        self.ui.rest();
         self.draft.clear();
-        self.new_key.clear();
+        self.status = None;
         self.refresh_form();
     }
 
@@ -906,10 +432,27 @@ impl PageState {
 
     /// The page was opened: look at Windows and the cleanup again.
     pub(super) fn opened(&mut self) {
+        if !self.shown {
+            self.ui.enter();
+        }
         self.shown = true;
         self.request_windows_state();
         self.request_cleanup_status();
         self.request_stuck_copies();
+        self.refresh_form();
+    }
+
+    /// The folder chosen in the system's dialog.
+    pub(super) fn browsed(&mut self, what: Browse, folder: PathBuf) {
+        let row = match what {
+            Browse::Owed => return self.copy_stuck(Some(folder)),
+            Browse::Screenshots => SCREENSHOTS,
+            Browse::Recordings => RECORDINGS,
+        };
+        self.draft.remove(&row);
+        let text = folder.display().to_string();
+        let base = self.base.clone();
+        self.save(row, Value::Text(text), base, None);
     }
 
     fn request_stuck_copies(&self) {
@@ -947,7 +490,7 @@ impl PageState {
         let (folder, template) = match target {
             Ok(target) => target,
             Err(why) => {
-                self.stuck.said = format!("Not copied: {why}.");
+                self.failed(None, format!("Not copied: {why}."));
                 self.refresh_form();
                 return;
             }
@@ -1018,6 +561,7 @@ impl PageState {
     /// A reading from the watch thread: the only way a snapshot reaches the page.
     fn loaded(&mut self, result: io::Result<Loaded>) {
         let before = (self.settings.clone(), self.undecided.clone());
+        let sent = if self.saving { None } else { self.sent.take() };
         match result {
             Ok(loaded) if self.present && !loaded.present() => {
                 // The baseline stays the one of the file that was there: an edit made now
@@ -1054,7 +598,7 @@ impl PageState {
                 self.recording_copy = Err(format!("the settings could not be read: {error}"));
             }
         }
-        if before != (self.settings.clone(), self.undecided.clone()) {
+        if sent.is_some() || before != (self.settings.clone(), self.undecided.clone()) {
             self.refresh_form();
         }
     }
@@ -1082,23 +626,32 @@ impl PageState {
                 }
             }
             Note::Applied(which, result) => {
-                self.status = match result {
+                let row = Some(if which == Which::Takeover {
+                    TAKEOVER
+                } else {
+                    STARTUP
+                });
+                self.status = None;
+                match result {
                     Ok(report) => match &report.state {
-                        Ok(State::On | State::Off) if !report.changed.is_empty() => {
-                            if which == Which::Takeover {
-                                format!(
-                                    "{}: changed. Restart Explorer or sign out and in for the keys.",
-                                    which.name()
-                                )
-                            } else {
-                                format!("{}: changed.", which.name())
+                        Ok(State::On | State::Off) => {
+                            if which == Which::Takeover && !report.changed.is_empty() {
+                                self.status = Some(Said {
+                                    row,
+                                    text: "Changed. Restart Explorer or sign out and in for the \
+                                           keys."
+                                        .into(),
+                                    tone: ChipTone::Success,
+                                });
                             }
                         }
-                        Ok(State::On | State::Off) => String::new(),
-                        _ => report.text(which),
+                        // The row under the setting says these in full.
+                        Ok(_) => {}
+                        Err(_) => self.failed(row, report.text(which)),
                     },
-                    Err(error) => format!("{}: {error}", which.name()),
-                };
+                    Err(error) => self.failed(row, format!("{}: {error}", which.name())),
+                }
+                self.refresh_form();
             }
             Note::Stuck(list) => {
                 self.stuck.list = Some(list);
@@ -1106,7 +659,11 @@ impl PageState {
             }
             Note::StuckDone(said) => {
                 self.stuck.busy = false;
-                self.stuck.said = said;
+                self.status = Some(Said {
+                    row: None,
+                    text: said,
+                    tone: ChipTone::Info,
+                });
                 self.refresh_form();
             }
             Note::Cleanup(note) => {
@@ -1147,12 +704,13 @@ impl PageState {
     }
 
     fn request_cleanup_status(&self) {
-        // Without the cleanup rows nothing shows the status: no walk of the library for it.
-        if !OFFER_CLEANUP {
+        // The library is walked for its size only while the page that says it is open.
+        let size = self.shown && self.ui.page == PageId::Library;
+        if !OFFER_CLEANUP && !size {
             return;
         }
         if let (Some(proxy), Some(root)) = (self.proxy.clone(), self.root.clone()) {
-            std::thread::spawn(move || post_cleanup_state(&proxy, &root));
+            std::thread::spawn(move || post_cleanup_state(&proxy, &root, size));
         }
     }
 
@@ -1160,7 +718,7 @@ impl PageState {
     /// conflict), on a worker.
     fn apply_windows(&mut self, which: Which, decide: bool) {
         if !self.profile {
-            self.status = "A named instance changes nothing in Windows.".into();
+            self.failed(None, "A named instance changes nothing in Windows.".into());
             return;
         }
         if let Some(proxy) = self.proxy.clone() {
@@ -1197,7 +755,7 @@ impl PageState {
         std::thread::spawn(move || {
             let said = run_cleaner(&root, instance.as_deref());
             proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::Done(said))));
-            post_cleanup_state(&proxy, &root);
+            post_cleanup_state(&proxy, &root, true);
         });
     }
 
@@ -1220,27 +778,99 @@ impl PageState {
                 String::new()
             };
             proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::Done(said))));
-            post_cleanup_state(&proxy, &root);
+            post_cleanup_state(&proxy, &root, true);
         });
     }
 
+    /// Brings the page in line with what is known: its rows, the key table and what is said of
+    /// an edit.
     fn refresh_form(&mut self) {
-        let pages = pages(&View {
-            s: &self.settings,
+        let mut shown = self.settings.clone();
+        if let Some((id, value)) = self.sent.clone() {
+            let _ = apply(&mut shown, id, value);
+        }
+        self.pages = rows::pages(&rows::View {
+            s: &shown,
             undecided: &self.undecided,
-            new_key: &self.new_key,
-            hotkeys: &self.hotkeys,
             windows: &self.windows,
             windows_slow: self.windows_slow,
             profile: self.profile,
             cleanup: &self.cleanup,
             stuck: &self.stuck,
             copy_folder: self.copy_target().map(|(folder, _)| folder),
+            captures: self.captures,
+            about: &self.about,
         });
-        self.form.set_pages(pages);
-        for (&id, (text, _)) in &self.draft {
-            self.form.set_value(id, Value::Text(text.clone()));
+        for page in &mut self.pages {
+            for item in &mut page.items {
+                if let Some((text, _)) = item.id().and_then(|id| self.draft.get(&id)) {
+                    item.set_text(text);
+                }
+            }
         }
+        if !self.pages.iter().any(|page| page.id == self.ui.page) {
+            self.ui.page = self.pages[0].id;
+        }
+        let said = self.status.as_ref().and_then(|said| {
+            let row = said.row?;
+            let text = if self.has_box(row) {
+                "Not saved"
+            } else {
+                said.text.as_str()
+            };
+            Some((row, text, said.tone))
+        });
+        let page = self.pages.iter().find(|page| page.id == self.ui.page);
+        if let Some(page) = page {
+            rows::fill(&mut self.form, &page.items, said);
+        }
+        self.ui.table.set(keys::shown(&shown, |i, row| {
+            let said = said.filter(|(id, ..)| *id == KEY_FIRST + i as u32);
+            said.map(|(_, text, _)| (text.to_owned(), true))
+                .or_else(|| rows::key_note(row, &self.hotkeys))
+        }));
+        self.settle_table();
+    }
+
+    /// The rows of the page that is open.
+    fn items(&self) -> &[rows::Item] {
+        let page = self.pages.iter().find(|page| page.id == self.ui.page);
+        page.map_or(&[], |page| &page.items)
+    }
+
+    /// Whether the page that is open has a place for what is said about `id`.
+    fn has_row(&self, id: u32) -> bool {
+        match id {
+            KEY_FIRST..REMOVE_FIRST => {
+                let place = (id - KEY_FIRST) as usize;
+                self.ui.page == PageId::Keys && place < self.ui.table.shown.len()
+            }
+            _ => self.items().iter().any(|item| item.id() == Some(id)),
+        }
+    }
+
+    /// Whether `id` is a row of the open page with a box to type in.
+    fn has_box(&self, id: u32) -> bool {
+        let mut items = self.items().iter().filter(|item| item.id() == Some(id));
+        items.any(|item| matches!(item.row(), Row::Text { .. }))
+    }
+
+    /// [`Self::change`], with a refusal said on the row.
+    fn save(
+        &mut self,
+        id: u32,
+        value: Value,
+        base: Option<Baseline>,
+        then: Option<(Which, bool)>,
+    ) -> bool {
+        self.status = None;
+        let result = self.change(id, value, base, then);
+        let saved = result.is_ok();
+        if let Err(error) = result {
+            self.failed(Some(said_on(id)), error.to_string());
+        }
+        self.refresh_form();
+        saved
     }
 
     /// Save one edit, drafted against `base`, on a worker. `then` is what follows a save in
@@ -1271,6 +901,7 @@ impl PageState {
         // Checked here against what the page shows, and again by the store, under its lock,
         // against the same legacy-aware reading as it is then.
         apply(&mut self.settings.clone(), id, value.clone())?;
+        let sent = (id, value.clone());
         let then = then.filter(|_| self.profile);
         if then.is_some() {
             self.watch_windows(&proxy);
@@ -1298,6 +929,7 @@ impl PageState {
                 }
             })?;
         self.saving = true;
+        self.sent = Some(sent);
         Ok(())
     }
 
@@ -1312,9 +944,6 @@ impl PageState {
                 if self.base.as_ref().is_some_and(|base| !base.present()) {
                     self.base = Some(saved);
                 }
-                if reply.id == ADD_KEY && reply.draft.as_ref() == Some(&self.new_key) {
-                    self.new_key.clear();
-                }
                 if self
                     .draft
                     .get(&reply.id)
@@ -1322,7 +951,6 @@ impl PageState {
                 {
                     self.draft.remove(&reply.id);
                 }
-                self.status.clear();
                 if let Some(watch) = &self.watch {
                     watch.refresh();
                 }
@@ -1330,7 +958,8 @@ impl PageState {
             // The draft stays as the user left it, and the page reads the file again: it may
             // have been created or changed since the draft began.
             Err(error) => {
-                self.status = error;
+                self.sent = None;
+                self.failed(Some(said_on(reply.id)), error);
                 if let Some(watch) = &self.watch {
                     watch.refresh();
                 }
@@ -1339,24 +968,18 @@ impl PageState {
         self.refresh_form();
     }
 
+    /// Does what the form reports.
     fn outcome(&mut self, result: Outcome) -> bool {
         let base = self.base.clone();
-        let result = match result {
-            Outcome::Changed {
-                id: NEW_KEY,
-                value: Value::Text(text),
-            } => {
-                self.form.set_value(NEW_KEY, Value::Text(text.clone()));
-                self.new_key = text;
-                return true;
-            }
+        let decide = |id, on, which| (id, Value::Bool(on), Some((which, true)));
+        let (id, value, then) = match result {
             Outcome::Changed {
                 id,
                 value: Value::Text(text),
             } => {
                 // A text draft keeps the reading it was started from.
                 let Some(base) = base else {
-                    self.status = "The settings are still being read.".into();
+                    self.failed(Some(id), "The settings are still being read.".into());
                     self.refresh_form();
                     return true;
                 };
@@ -1364,125 +987,103 @@ impl PageState {
                     .draft
                     .entry(id)
                     .or_insert_with(|| (String::new(), base));
-                entry.0 = text.clone();
-                self.form.set_value(id, Value::Text(text));
+                entry.0 = text;
+                self.refresh_form();
                 return true;
             }
             Outcome::Changed {
                 id: id @ (TAKEOVER | STARTUP),
                 value,
-            } => self.change(id, value, base, Some((which_of(id), false))),
-            Outcome::Changed { id, value } => self.change(id, value, base, None),
-            Outcome::Action(ADD_KEY) => {
-                self.change(ADD_KEY, Value::Text(self.new_key.clone()), base, None)
-            }
+            } => (id, value, Some((which_of(id), false))),
+            Outcome::Changed { id, value } => (id, value, None),
             // "Keep off": the same record the control would write, stating "off".
-            Outcome::Action(KEEP_COPY_OFF) => self.change(COPY, Value::Choice(2), base, None),
-            Outcome::Action(KEEP_KEYS_OFF) => self.change(
-                TAKEOVER,
-                Value::Bool(false),
-                base,
-                Some((Which::Takeover, false)),
-            ),
-            Outcome::Action(KEEP_STARTUP_OFF) => self.change(
-                STARTUP,
-                Value::Bool(false),
-                base,
-                Some((Which::Startup, false)),
-            ),
+            Outcome::Action(KEEP_COPY_OFF) => (COPY, Value::Choice(2), None),
+            Outcome::Action(KEEP_KEYS_OFF) => {
+                (TAKEOVER, Value::Bool(false), Some((Which::Takeover, false)))
+            }
+            Outcome::Action(KEEP_STARTUP_OFF) => {
+                (STARTUP, Value::Bool(false), Some((Which::Startup, false)))
+            }
             // The user's own answers: saved as the decision, then carried out as one.
-            Outcome::Action(RESTORE | KEYS_KEEP_WINDOWS) => self.change(
-                TAKEOVER,
-                Value::Bool(false),
-                base,
-                Some((Which::Takeover, true)),
-            ),
-            Outcome::Action(KEYS_TAKE_AGAIN) => self.change(
-                TAKEOVER,
-                Value::Bool(true),
-                base,
-                Some((Which::Takeover, true)),
-            ),
-            Outcome::Action(STARTUP_KEEP_WINDOWS) => self.change(
-                STARTUP,
-                Value::Bool(false),
-                base,
-                Some((Which::Startup, true)),
-            ),
-            Outcome::Action(STARTUP_ON_AGAIN) => self.change(
-                STARTUP,
-                Value::Bool(true),
-                base,
-                Some((Which::Startup, true)),
-            ),
-            Outcome::Action(RETRY_KEYS) => {
-                self.apply_windows(Which::Takeover, false);
-                return true;
+            Outcome::Action(RESTORE | KEYS_KEEP_WINDOWS) => {
+                decide(TAKEOVER, false, Which::Takeover)
             }
-            Outcome::Action(RETRY_STARTUP) => {
-                self.apply_windows(Which::Startup, false);
-                return true;
-            }
-            Outcome::Action(CLEANUP_STATUS) => {
-                self.request_cleanup_status();
-                return true;
-            }
-            Outcome::Action(STUCK_STATUS) => {
-                self.stuck.said.clear();
-                self.request_stuck_copies();
-                return true;
-            }
-            Outcome::Action(STUCK_COPY_NOW) => {
-                self.copy_stuck(None);
-                return true;
-            }
-            Outcome::Action(STUCK_CHOOSE) => {
-                self.choose_folder = true;
-                return true;
-            }
-            Outcome::Action(CLEAN_NOW) => {
-                self.clean_now();
-                return true;
-            }
-            Outcome::Action(CONFIRM_CLOCK) => {
-                self.confirm_clock();
-                return true;
-            }
-            Outcome::Action(CAPTURE_KEY) => {
-                self.capturing = true;
-                self.status = "Press a hotkey chord. Escape cancels.".into();
-                return true;
-            }
-            Outcome::Action(OPEN_FILE) => self.open_file(),
-            Outcome::Action(id) if id >= REMOVE_FIRST => {
-                self.change(id, Value::Bool(false), base, None)
-            }
-            Outcome::Closed => {
-                self.close();
-                return true;
-            }
+            Outcome::Action(KEYS_TAKE_AGAIN) => decide(TAKEOVER, true, Which::Takeover),
+            Outcome::Action(STARTUP_KEEP_WINDOWS) => decide(STARTUP, false, Which::Startup),
+            Outcome::Action(STARTUP_ON_AGAIN) => decide(STARTUP, true, Which::Startup),
+            Outcome::Action(id) => return self.act(id),
             Outcome::Redraw => return true,
-            _ => return false,
+            Outcome::None | Outcome::Unused | Outcome::Closed => return false,
         };
-        match result {
-            Ok(()) => self.status.clear(),
-            Err(error) => {
-                self.status = error.to_string();
-                self.refresh_form();
+        self.save(id, value, base, then);
+        true
+    }
+
+    /// Does what a button that saves nothing is for.
+    fn act(&mut self, id: u32) -> bool {
+        match id {
+            RETRY_KEYS => self.apply_windows(Which::Takeover, false),
+            RETRY_STARTUP => self.apply_windows(Which::Startup, false),
+            CLEANUP_STATUS => self.request_cleanup_status(),
+            STUCK_STATUS => {
+                self.request_stuck_copies();
             }
+            STUCK_COPY_NOW => self.copy_stuck(None),
+            STUCK_CHOOSE => self.browse = Some(Browse::Owed),
+            SCREENSHOTS => self.browse = Some(Browse::Screenshots),
+            RECORDINGS => self.browse = Some(Browse::Recordings),
+            CLEAN_NOW => self.clean_now(),
+            CONFIRM_CLOCK => self.confirm_clock(),
+            OPEN_FILE => self.open(id, "notepad.exe", self.about.settings.clone()),
+            OPEN_NOTICES => self.open(id, "notepad.exe", self.about.notices.clone()),
+            OPEN_LIBRARY => self.open(id, "explorer.exe", self.about.library.clone()),
+            _ => return false,
         }
         true
+    }
+
+    /// Opens a file or a folder in a program of Windows.
+    fn open(&mut self, row: u32, program: &str, path: Option<PathBuf>) {
+        let Some(path) = path else { return };
+        self.status = None;
+        if let Err(error) = std::process::Command::new(program).arg(path).spawn() {
+            self.failed(Some(row), format!("It could not be opened: {error}"));
+        }
+        self.refresh_form();
+    }
+
+    /// Opens the settings file, for the info bar that says what is wrong with it.
+    pub(super) fn open_file(&mut self) {
+        self.act(OPEN_FILE);
     }
 
     fn commit_draft(&mut self, id: u32) -> bool {
         let Some((text, base)) = self.draft.get(&id).cloned() else {
             return false;
         };
-        match self.change(id, Value::Text(text), Some(base), None) {
-            Ok(()) => self.status.clear(),
-            Err(error) => self.status = error.to_string(),
-        }
+        self.save(id, Value::Text(text), Some(base), None);
         true
+    }
+
+    /// Saves the key that was pressed or typed for the row in `place`; one past the last is a
+    /// new key. The error says why it can't be used.
+    fn save_key(&mut self, place: usize, key: KeyText) -> Result<(), String> {
+        let rows = self.settings.keys.rows();
+        let id = match rows.get(place) {
+            Some(_) => KEY_FIRST + place as u32,
+            None => ADD_KEY,
+        };
+        let text = match (key, rows.get(place)) {
+            (KeyText::Row(text), _) => text,
+            (KeyText::Key(key), Some(row)) => {
+                KeyRow::new(key, row.mode.clone(), row.after).to_text()
+            }
+            (KeyText::Key(key), None) => KeyRow::new(key, Mode::Select, After::AsSetting).to_text(),
+        };
+        self.status = None;
+        let base = self.base.clone();
+        self.change(id, Value::Text(text), base, None)
+            .map_err(|error| error.to_string())
     }
 
     pub(super) fn refresh_hotkeys(&mut self, instance: Option<&str>) {
@@ -1494,15 +1095,18 @@ impl PageState {
         let mut statuses = Vec::new();
         for row in self.settings.keys.rows() {
             let text = row.to_text();
+            let refused = |why: String| KeyState::Refused(why);
             let state = match mdcap::sys::single::send_result_with_timeout(
                 window,
                 &mdcap::args::Request::HotkeyStatus(text.clone()),
                 25,
             ) {
-                Some(1) => "Registered".into(),
-                Some(2) => "Paused or restored to Windows".into(),
-                Some(4) => "Windows registration unavailable".into(),
-                Some(code) if code >= 0x8000_0000 => windows::core::HRESULT(code as i32).message(),
+                Some(1) => KeyState::Works,
+                Some(2) => KeyState::Paused,
+                Some(4) => refused("Windows did not register it.".into()),
+                Some(code) if code >= 0x8000_0000 => {
+                    refused(windows::core::HRESULT(code as i32).message())
+                }
                 Some(_) => continue,
                 None => break,
             };
@@ -1513,326 +1117,11 @@ impl PageState {
             self.refresh_form();
         }
     }
-
-    fn open_file(&self) -> io::Result<()> {
-        let store = self
-            .store
-            .as_ref()
-            .ok_or_else(|| io::Error::other("The settings store is unavailable"))?;
-
-        std::process::Command::new("notepad.exe")
-            .arg(store.path())
-            .spawn()?;
-        Ok(())
-    }
-
-    pub(super) fn event(&mut self, event: Event, mods: Mods, pointer: (f32, f32)) -> bool {
-        if self.capturing
-            && let Event::Key(key) = &event
-        {
-            if key.name == Some(KeyName::Escape) {
-                self.capturing = false;
-                self.status.clear();
-            } else if let Some(chord) = captured_chord(key) {
-                self.capturing = false;
-                self.status.clear();
-                let mode = self
-                    .new_key
-                    .split_once('=')
-                    .map_or("select", |(_, mode)| mode.trim());
-                self.new_key = format!("{chord} = {mode}");
-                self.form
-                    .set_value(NEW_KEY, Value::Text(self.new_key.clone()));
-                self.form.focus_row(NEW_KEY);
-            }
-            return true;
-        }
-        let focus = self.form.focus_id();
-        if matches!(&event, Event::Key(k) if k.name == Some(KeyName::Enter))
-            && focus.is_some_and(|id| self.commit_draft(id))
-        {
-            return true;
-        }
-        if matches!(&event, Event::Key(k) if k.name == Some(KeyName::Escape))
-            && focus.is_some_and(|id| self.draft.remove(&id).is_some())
-        {
-            self.refresh_form();
-            return true;
-        }
-        let result = match event {
-            Event::Focus(false) => return focus.is_some_and(|id| self.commit_draft(id)),
-            Event::Key(k) => self.form.key(
-                &k.name.unwrap_or(KeyName::Char('\0')),
-                k.mods,
-                k.text.as_deref(),
-            ),
-            Event::Text(text) => self
-                .form
-                .key(&KeyName::Char('\0'), Mods::default(), Some(&text)),
-            Event::PressLost { .. } => self.form.cancel(),
-            Event::Press {
-                x,
-                y,
-                button: Button::Left,
-                clicks,
-            } => self.form.press(x, y, mods, clicks as u8),
-            Event::Release {
-                x,
-                y,
-                button: Button::Left,
-            } => self.form.release(x, y),
-            Event::PointerMove { x, y } => return self.form.pointer_move(x, y),
-            Event::Wheel { dy, .. } => return self.form.wheel(pointer.0, pointer.1, dy),
-            Event::Action(action) => {
-                let changed = self.access_action(action);
-                return (self.shown
-                    && self.form.focus_id() != focus
-                    && focus.is_some_and(|id| self.commit_draft(id)))
-                    || changed;
-            }
-            _ => return false,
-        };
-        let changed = self.outcome(result);
-        let committed = self.shown
-            && focus != self.form.focus_id()
-            && focus.is_some_and(|id| self.commit_draft(id));
-        changed || committed
-    }
-
-    /// Whether the page waits for the next key, whatever it is.
-    pub(super) fn capturing(&self) -> bool {
-        self.capturing
-    }
-
-    pub(super) fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect) {
-        let message = self.message();
-        let line = if message.is_empty() { 0. } else { 34. };
-        let form = Rect::new(area.x, area.y, area.w, (area.h - line).max(0.));
-        // The form dims what is round it, and the title row is not its to dim.
-        // Its dimming is as high as the form but starts at the window's top: the rest is here.
-        let clip = p.clip(form);
-        let rest = Rect::new(form.x, form.h, form.w, form.y);
-        p.fill_a(rest, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
-        self.form.draw(p, pal, form, true);
-        p.restore(clip);
-        self.status_bounds = Rect::new(area.x + 16., form.bottom(), (area.w - 32.).max(0.), line);
-        if !message.is_empty() {
-            p.text(
-                mdshared_ui::gfx::Face::Ui,
-                12.,
-                self.status_bounds.x,
-                self.status_bounds.cy(),
-                &message,
-                pal.warn,
-                self.status_bounds.w,
-            );
-        }
-    }
-
-    fn message(&self) -> String {
-        [self.status.as_str(), self.warnings.as_str()]
-            .into_iter()
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join(" • ")
-    }
-
-    fn access_action(&mut self, action: a11y::accesskit::ActionRequest) -> bool {
-        use a11y::accesskit::{Action, ActionData};
-        let id = action.target_node;
-        if id == a11y::id("close-settings") && action.action == Action::Click {
-            return self.outcome(Outcome::Closed);
-        }
-        for index in 0..self.form.pages().len() {
-            if id == a11y::item_id(a11y::id("settings-groups"), index) {
-                return self.form.show_page(index);
-            }
-        }
-        let Some(item) = self.form.pages()[self.form.page()]
-            .items
-            .iter()
-            .find_map(|item| {
-                let row_id = item.row().id()?;
-                (id == control_id(row_id) && !item.is_disabled())
-                    .then_some((row_id, item.row().clone()))
-            })
-        else {
-            for index in 0..self.settings.keys.len() {
-                let row = REMOVE_FIRST + index as u32;
-                if id == control_id(row) && action.action == Action::Click {
-                    return self.outcome(Outcome::Action(row));
-                }
-            }
-            return id == control_id(ADD_KEY)
-                && action.action == Action::Click
-                && self.outcome(Outcome::Action(ADD_KEY));
-        };
-        match (action.action, action.data, item.1) {
-            (Action::Click, _, Row::Action { .. }) => self.outcome(Outcome::Action(item.0)),
-            (Action::Click, _, Row::Toggle { value, .. }) => self.outcome(Outcome::Changed {
-                id: item.0,
-                value: Value::Bool(!value),
-            }),
-            (Action::SetValue, Some(ActionData::Value(value)), Row::Text { .. }) => {
-                self.outcome(Outcome::Changed {
-                    id: item.0,
-                    value: Value::Text(value.into()),
-                })
-            }
-            (Action::Increment, _, Row::Choice { value, options, .. }) => {
-                self.outcome(Outcome::Changed {
-                    id: item.0,
-                    value: Value::Choice((value + 1).min(options.len() - 1)),
-                })
-            }
-            (Action::Decrement, _, Row::Choice { value, .. }) => self.outcome(Outcome::Changed {
-                id: item.0,
-                value: Value::Choice(value.saturating_sub(1)),
-            }),
-            (Action::SetValue, Some(ActionData::Value(value)), Row::Choice { options, .. }) => {
-                options
-                    .iter()
-                    .position(|text| text == value.as_ref())
-                    .is_some_and(|index| {
-                        self.outcome(Outcome::Changed {
-                            id: item.0,
-                            value: Value::Choice(index),
-                        })
-                    })
-            }
-            (Action::Focus | Action::Click, _, _) => self.form.focus_row(item.0),
-            _ => false,
-        }
-    }
-
-    pub(super) fn accessibility(&self, tree: &mut a11y::Tree) -> (Vec<NodeId>, NodeId) {
-        let close = a11y::id("close-settings");
-        tree.add(
-            close,
-            a11y::button(
-                "Close settings",
-                "close-settings",
-                self.form.close_rect(),
-                false,
-            ),
-        );
-        let tab_list = a11y::id("settings-groups");
-        let mut tabs = Vec::new();
-        for (index, name) in self.form.page_names().into_iter().enumerate() {
-            let node = a11y::item_id(tab_list, index);
-            tree.add(
-                node,
-                a11y::tab(
-                    name,
-                    name,
-                    self.form.list_item_rect(index),
-                    index == self.form.page(),
-                    index,
-                ),
-            );
-            tabs.push(node);
-        }
-        tree.add(
-            tab_list,
-            a11y::tab_list(
-                "Settings groups",
-                "settings-groups",
-                self.form.rect(),
-                tabs.clone(),
-            ),
-        );
-        let mut children = vec![close, tab_list];
-        for item in &self.form.pages()[self.form.page()].items {
-            let row = item.row();
-            let Some(id) = row.id() else { continue };
-            let node_id = control_id(id);
-            let Some(rect) = a11y::clip(self.form.control_rect(id), self.form.page_rect()) else {
-                continue;
-            };
-            let author = format!("settings-{id}");
-            let mut node = match row {
-                Row::Toggle { label, value, .. } => {
-                    a11y::switch(label, &author, rect, *value, item.is_disabled())
-                }
-                Row::Choice {
-                    label,
-                    options,
-                    value,
-                    ..
-                } => a11y::combo_box(
-                    label,
-                    &author,
-                    rect,
-                    options.get(*value).map_or("", String::as_str),
-                    false,
-                ),
-                Row::Text { label, value, .. } => {
-                    a11y::text_input(label, &author, rect, value, false)
-                }
-                Row::Action { label, button, .. } => a11y::button(
-                    &format!("{button}. {label}"),
-                    &author,
-                    rect,
-                    item.is_disabled(),
-                ),
-                _ => continue,
-            };
-            if matches!(row, Row::Choice { .. }) {
-                node.remove_action(a11y::accesskit::Action::Expand);
-                node.remove_action(a11y::accesskit::Action::Collapse);
-                node.add_action(a11y::accesskit::Action::Increment);
-                node.add_action(a11y::accesskit::Action::Decrement);
-                node.add_action(a11y::accesskit::Action::SetValue);
-            }
-            // Rows for what is not built are left off the page (`OFFER_UNBUILT`), so a disabled
-            // item is busy or blocked, not "not yet available": it keeps its help like the rest.
-            if item.is_disabled() {
-                node.set_disabled();
-            }
-            if let Row::Toggle { help, .. } | Row::Choice { help, .. } | Row::Text { help, .. } =
-                row
-                && !help.is_empty()
-            {
-                node.set_description(help.as_str());
-            }
-            tree.add(node_id, node);
-            children.push(node_id);
-        }
-        for (id, label) in std::iter::once((ADD_KEY, "Add hotkey".to_string())).chain(
-            (0..self.settings.keys.len()).map(|index| {
-                (
-                    REMOVE_FIRST + index as u32,
-                    format!("Remove hotkey {}", index + 1),
-                )
-            }),
-        ) {
-            if let Some(rect) = a11y::clip(self.form.button_rect(id), self.form.page_rect()) {
-                let node = control_id(id);
-                tree.add(node, a11y::button(&label, &label, rect, false));
-                children.push(node);
-            }
-        }
-        let message = self.message();
-        if !message.is_empty() {
-            let id = a11y::id("settings-status");
-            let mut node = Node::new(Role::Status);
-            node.set_label(message);
-            node.set_live(a11y::accesskit::Live::Polite);
-            tree.add(id, node);
-            children.push(id);
-        }
-        let focus = self
-            .form
-            .focus_id()
-            .map(control_id)
-            .filter(|id| children.contains(id))
-            .or_else(|| self.form.focus_in_list().then(|| tabs[self.form.page()]))
-            .unwrap_or(close);
-        (children, focus)
-    }
 }
 
-fn captured_chord(key: &mdshared_ui::host::KeyPress) -> Option<String> {
+/// The hotkey a key press stands for; `None` for a modifier alone and for keys Windows gives no
+/// name here.
+fn pressed_key(key: &mdshared_ui::host::KeyPress) -> Option<Key> {
     let name = match key.name.as_ref()? {
         KeyName::Char(letter) => letter.to_ascii_uppercase().to_string(),
         KeyName::F(index) => format!("F{index}"),
@@ -1856,13 +1145,39 @@ fn captured_chord(key: &mdshared_ui::host::KeyPress) -> Option<String> {
         parts.push("Win");
     }
     parts.push(&name);
-    mdcap_model::keytable::Key::parse(&parts.join("+"))
-        .ok()
-        .map(|key| key.to_text())
+    Key::parse(&parts.join("+")).ok()
 }
 
-fn control_id(id: u32) -> NodeId {
-    a11y::item_id(a11y::id("settings-controls"), id as usize)
+/// A key as it was given for a row: pressed, or typed, alone or as a whole row of the settings
+/// file ("Ctrl+Shift+F8 = window, quiet").
+#[derive(Clone, Debug, PartialEq)]
+enum KeyText {
+    Key(Key),
+    Row(String),
+}
+
+impl KeyText {
+    fn read(text: &str) -> Result<Self, String> {
+        if text.contains('=') {
+            return Ok(Self::Row(text.trim().into()));
+        }
+        let error = |why: String| {
+            let mut letters = why.chars();
+            let first = letters.next().map(|c| c.to_uppercase().to_string());
+            format!("{}{}.", first.unwrap_or_default(), letters.as_str())
+        };
+        Key::parse(text).map(Self::Key).map_err(error)
+    }
+}
+
+/// The row that says what became of an edit of `id`: a key that was to be removed stays where
+/// it was, and a new one has no row yet.
+fn said_on(id: u32) -> u32 {
+    if id >= REMOVE_FIRST {
+        KEY_FIRST + (id - REMOVE_FIRST)
+    } else {
+        id
+    }
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -1888,6 +1203,11 @@ fn which_of(id: u32) -> Which {
     } else {
         Which::Takeover
     }
+}
+
+fn choice<T: Copy>(all: &[T], index: usize) -> io::Result<T> {
+    let one = all.get(index).copied();
+    one.ok_or_else(|| invalid("Choose one of the list."))
 }
 
 fn whole_number(text: &str, what: &str) -> io::Result<u32> {
@@ -1931,6 +1251,22 @@ fn apply(settings: &mut Settings, id: u32, value: Value) -> io::Result<()> {
         (TEMPLATE, Value::Text(text)) if mdcap_model::names::valid_template(&text) => {
             settings.folder_copy.filename_template = text
         }
+        // A list's choices are made from the value it is changed from, which an edit's
+        // baseline holds still, so the index names the limit that was shown.
+        (RETENTION_AGE, Value::Choice(index)) => {
+            settings.retention.max_age_days =
+                choice(&rows::age_choices(settings.retention.max_age_days), index)?
+        }
+        (RETENTION_SIZE, Value::Choice(index)) => {
+            settings.retention.max_bytes =
+                choice(&rows::size_choices(settings.retention.max_bytes), index)?
+        }
+        (RETENTION_UNUSED, Value::Choice(index)) => {
+            settings.retention.unused_age_days = choice(
+                &rows::unused_choices(settings.retention.unused_age_days),
+                index,
+            )?
+        }
         (RETENTION_AGE, Value::Text(text)) => {
             settings.retention.max_age_days = whole_number(&text, "Age limit")?
         }
@@ -1950,29 +1286,29 @@ fn apply(settings: &mut Settings, id: u32, value: Value) -> io::Result<()> {
         }
         (SOUND, Value::Choice(index)) => {
             settings.recording.sound = [
-                RecordingSound::Off,
                 RecordingSound::System,
                 RecordingSound::Application,
+                RecordingSound::Off,
             ][index]
         }
         (POINTER, Value::Bool(on)) => settings.recording.cursor = on,
         (COUNTDOWN, Value::Bool(on)) => settings.recording.countdown = on,
         (CODEC, Value::Choice(index)) => {
-            let codec = [Codec::H264, Codec::Av1, Codec::Hevc][index];
+            let codec = [Codec::H264, Codec::Hevc, Codec::Av1][index];
             if codec == Codec::H264 && settings.recording.keep_hdr {
-                return Err(invalid("Turn off Keep HDR before choosing H.264."));
+                return Err(invalid("Turn off HDR recording before choosing H.264."));
             }
             settings.recording.codec = codec;
         }
         (KEEP_HDR, Value::Bool(on)) => {
             if on && settings.recording.codec == Codec::H264 {
-                return Err(invalid("Choose AV1 or HEVC before turning on Keep HDR."));
+                return Err(invalid("Choose HEVC or AV1 before recording HDR."));
             }
             settings.recording.keep_hdr = on;
         }
-        (SILENT, Value::Bool(on)) => settings.silent_recording_stop = on,
+        (SILENT, Value::Choice(index)) => settings.silent_recording_stop = index == 1,
         (THEME, Value::Choice(index)) => {
-            settings.theme = [Theme::System, Theme::Light, Theme::Dark][index]
+            settings.theme = [Theme::Light, Theme::Dark, Theme::System][index]
         }
         (BACKDROP, Value::Choice(index)) => {
             settings.backdrop = [Backdrop::Off, Backdrop::Mica, Backdrop::Acrylic][index]
@@ -1980,21 +1316,21 @@ fn apply(settings: &mut Settings, id: u32, value: Value) -> io::Result<()> {
         (id, Value::Text(text)) if id == ADD_KEY || (KEY_FIRST..REMOVE_FIRST).contains(&id) => {
             let parsed = KeyTable::parse(&text);
             if !parsed.errors.is_empty() || parsed.table.len() != 1 {
-                return Err(invalid(&parsed.errors.first().map_or_else(
-                    || "Enter one complete hotkey row.".into(),
-                    ToString::to_string,
-                )));
+                return Err(invalid(
+                    &parsed
+                        .errors
+                        .first()
+                        .map_or_else(|| "Enter one key.".into(), ToString::to_string),
+                ));
             }
             if let Some(problem) = parsed.table.check().first() {
                 let message = match problem {
-                    Problem::DuplicateKey { .. } => {
-                        "That hotkey is already assigned to another row."
-                    }
+                    Problem::DuplicateKey { .. } => "Another row already has this key.",
                     Problem::KeyWithoutModifier { .. } => {
-                        "Add Control, Alt or Windows to a typing or navigation key."
+                        "This key types or moves in other programs. Add Win, Ctrl or Alt."
                     }
                     Problem::AfterOnRecording { .. } => {
-                        "Recording hotkeys use the recording flow without an after-action."
+                        "A recording has no choice of its own afterwards; the Recording page has it."
                     }
                 };
                 return Err(invalid(message));
@@ -2011,7 +1347,7 @@ fn apply(settings: &mut Settings, id: u32, value: Value) -> io::Result<()> {
                 .enumerate()
                 .any(|(index, other)| Some(index) != editing && other.key == row.key)
             {
-                return Err(invalid("That hotkey is already assigned to another row."));
+                return Err(invalid("Another row already has this key."));
             }
             if let Some(index) = editing {
                 if !settings.keys.set(index, row) {
@@ -2092,12 +1428,16 @@ pub(super) enum CleanupNote {
     Done(String),
 }
 
-fn post_cleanup_state(proxy: &Proxy<Msg>, root: &Path) {
-    let status = retention::read_status(root).map_err(|error| error.to_string());
-    proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::Status(status))));
-    proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::Bytes(
-        library_bytes(root),
-    ))));
+fn post_cleanup_state(proxy: &Proxy<Msg>, root: &Path, size: bool) {
+    if OFFER_CLEANUP {
+        let status = retention::read_status(root).map_err(|error| error.to_string());
+        proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::Status(status))));
+    }
+    if size {
+        proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::Bytes(
+            library_bytes(root),
+        ))));
+    }
 }
 
 /// The bytes of every file under the library, as far as it can be listed.
@@ -2262,6 +1602,10 @@ impl Drop for Watch {
 }
 
 #[cfg(test)]
+#[path = "settings/page_tests.rs"]
+mod page_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2289,7 +1633,8 @@ mod tests {
         page.note(Note::WindowsSlow(1));
         assert!(page.windows_slow);
         assert!(
-            windows_text(Which::Takeover, &page.windows, page.windows_slow, true)
+            rows::windows_text(Which::Takeover, &page.windows, page.windows_slow, true)
+                .0
                 .starts_with("Windows is not answering")
         );
         page.note(Note::Windows(Err("busy".into())));
@@ -2298,8 +1643,24 @@ mod tests {
         // The timer of a look that was answered comes later and is ignored.
         page.note(Note::WindowsSlow(1));
         assert!(!page.windows_slow);
-        // A named instance never looks.
-        assert!(!windows_text(Which::Takeover, &None, true, false).starts_with("Windows is not"));
+        // A named instance never looks: its page says that Windows is left alone.
+        page.windows_slow = true;
+        page.refresh_form();
+        let label = |page: &PageState| {
+            let items = page.pages[0].items.iter();
+            let mut rows = items.map(rows::Item::row);
+            let about = [Some(RETRY_KEYS), Some(TAKEOVER_NAMED)];
+            match rows.find(|row| about.contains(&row.id())) {
+                Some(Row::Action { label, .. }) => label.clone(),
+                _ => String::new(),
+            }
+        };
+        assert!(label(&page).contains("changes nothing in Windows"));
+        page.profile = true;
+        page.refresh_form();
+        assert_eq!(label(&page), "Windows is not answering");
+        // What Windows holds as it is asked to has no row at all.
+        assert!(rows::windows_text(Which::Takeover, &None, false, true).2);
     }
 
     /// A recording folder on a network share is refused when it is typed; a screenshot
@@ -2333,6 +1694,14 @@ mod tests {
         assert_eq!(settings.retention.max_age_days, 30);
         assert_eq!(settings.retention.max_bytes, 5 * GB);
         assert_eq!(settings.retention.unused_age_days, 0);
+        // The lists change the same limits, with a limit of the file's own among the choices.
+        settings.retention.max_age_days = 45;
+        assert_eq!(rows::age_choices(45), [0, 30, 45, 90, 365]);
+        apply(&mut settings, RETENTION_AGE, Value::Choice(1)).unwrap();
+        assert_eq!(settings.retention.max_age_days, 30);
+        assert!(apply(&mut settings, RETENTION_AGE, Value::Choice(4)).is_err());
+        apply(&mut settings, RETENTION_SIZE, Value::Choice(0)).unwrap();
+        assert_eq!(settings.retention.max_bytes, 0);
         for bad in ["", "-1", "1.5", "ten", "99999999999"] {
             assert!(apply(&mut settings, RETENTION_AGE, Value::Text(bad.into())).is_err());
         }
@@ -2475,7 +1844,7 @@ mod tests {
         );
         let base = page.base.clone().unwrap();
         let refused = store.edit(&base, edited_fields(THEME), |settings| {
-            apply(settings, THEME, Value::Choice(2))
+            apply(settings, THEME, Value::Choice(1))
         });
         assert!(matches!(
             refused,
@@ -2544,7 +1913,13 @@ mod tests {
             result: Err("recordings_folder was changed somewhere else.".into()),
         });
         assert_eq!(page.draft[&RECORDINGS].0, "D:\\mine");
-        assert!(page.status.contains("changed somewhere else"));
+        assert!(
+            page.status
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("changed somewhere else")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2560,7 +1935,7 @@ mod tests {
             .edit(
                 page.base.as_ref().unwrap(),
                 edited_fields(THEME),
-                |settings| apply(settings, THEME, Value::Choice(1)),
+                |settings| apply(settings, THEME, Value::Choice(0)),
             )
             .unwrap();
         page.saving = true;
@@ -2608,13 +1983,9 @@ mod tests {
         let (store, dir) = scratch("release-scope");
         let mut page = PageState::new();
         page.loaded(store.load());
-        let ids: Vec<u32> = page
-            .form
-            .pages()
-            .iter()
-            .flat_map(|group| &group.items)
-            .filter_map(|item| item.row().id())
-            .collect();
+        let items = page.pages.iter().flat_map(|page| &page.items);
+        let ids: Vec<u32> = items.filter_map(rows::Item::id).collect();
+        assert!(!page.pages.iter().any(|page| page.id == PageId::Updates));
         for hidden in [
             CODEC,
             KEEP_HDR,
@@ -2652,11 +2023,8 @@ mod tests {
         assert_eq!(page.undecided.copy, None);
         assert!(page.undecided.keys.is_some() && page.undecided.startup.is_some());
         let has = |page: &PageState, id: u32| {
-            page.form
-                .pages()
-                .iter()
-                .flat_map(|group| &group.items)
-                .any(|item| item.row().id() == Some(id))
+            let mut items = page.pages.iter().flat_map(|page| &page.items);
+            items.any(|item| item.id() == Some(id))
         };
         assert!(!has(&page, KEEP_COPY_OFF));
         assert!(has(&page, KEEP_KEYS_OFF) && has(&page, KEEP_STARTUP_OFF));

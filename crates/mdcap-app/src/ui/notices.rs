@@ -35,6 +35,10 @@ pub(super) enum Topic {
     Cleanup,
     /// Recordings that still owe a copy to the user's folder.
     FolderCopies,
+    /// Something done in Settings that failed and has no row of its own to say so.
+    Settings,
+    /// The settings file is missing, damaged or holds something this version does not know.
+    SettingsFile,
 }
 
 /// What a bar's button does.
@@ -47,15 +51,17 @@ pub(super) enum Act {
     Discard,
     /// Show the copy of the capture in the user's own folder.
     ShowCopy,
+    SettingsFile,
 }
 
 impl Act {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Repair,
         Self::Settings,
         Self::Retry,
         Self::Discard,
         Self::ShowCopy,
+        Self::SettingsFile,
     ];
 
     pub fn label(self) -> &'static str {
@@ -65,6 +71,7 @@ impl Act {
             Self::Retry => Command::Retry.face().label,
             Self::Discard => Command::Discard.face().label,
             Self::ShowCopy => "Show the copy",
+            Self::SettingsFile => "Open the file",
         }
     }
 
