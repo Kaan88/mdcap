@@ -2,7 +2,7 @@
 //!
 //! This crate holds the plain state and arithmetic the rest of mdcap shares: points and
 //! rectangles in device pixels, the selection while the user aims, snapping edges to what is on
-//! screen, capture ids, the library's journal and cleaning rule, the folder copy's name
+//! screen, capture ids, the library's journal, cleaning rule and search, the folder copy's name
 //! templates, and the table of hotkeys with its text form for the settings file. Nothing here
 //! opens a window, reads a clock or touches a file. The application owns the events, the time and
 //! the settings file; it passes values in and acts on what comes back.
@@ -25,6 +25,7 @@ pub mod picker;
 pub mod recording;
 pub mod retention;
 pub mod revision;
+pub mod search;
 pub mod select;
 pub mod settings;
 pub mod snap;
