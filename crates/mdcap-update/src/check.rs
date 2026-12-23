@@ -91,8 +91,8 @@ pub trait Transport {
 /// What the newest release is to this version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
-    /// Newer. The manifest's bytes come with it, so that they can be kept and read again.
-    Newer(Box<Offer>, Vec<u8>),
+    /// Newer.
+    Newer(Box<Offer>),
     /// The same version, or an older one: a release that was taken back. Never offered.
     Newest,
     /// The newest release is a prerelease, which `releases/latest` should not name. Not offered.
@@ -100,14 +100,14 @@ pub enum Answer {
 }
 
 /// Compare a manifest with this version.
-pub fn judge(bytes: Vec<u8>, current: &Version) -> Result<Answer, Failure> {
-    let offer = manifest::parse(&bytes).map_err(Failure::Damaged)?;
+pub fn judge(bytes: &[u8], current: &Version) -> Result<Answer, Failure> {
+    let offer = manifest::parse(bytes).map_err(Failure::Damaged)?;
     Ok(if offer.version <= *current {
         Answer::Newest
     } else if offer.version.is_prerelease() {
         Answer::Preview(offer.version)
     } else {
-        Answer::Newer(Box::new(offer), bytes)
+        Answer::Newer(Box::new(offer))
     })
 }
 
@@ -135,7 +135,7 @@ pub fn check(transport: &dyn Transport, current: &Version) -> Result<Answer, Fai
         &mut bytes,
         &mut |_| true,
     )?;
-    judge(bytes, current)
+    judge(&bytes, current)
 }
 
 #[cfg(test)]
@@ -197,11 +197,11 @@ pub(crate) mod tests {
     #[test]
     fn only_a_newer_release_is_an_offer() {
         let newer = release("0.5.1").into_bytes();
-        let Ok(Answer::Newer(offer, kept)) = ask(Ok(newer.clone()), "0.5.0") else {
+        let Ok(Answer::Newer(offer)) = ask(Ok(newer.clone()), "0.5.0") else {
             panic!("0.5.1 was not offered to 0.5.0");
         };
         assert_eq!(offer.version.to_string(), "0.5.1");
-        assert_eq!(kept, newer);
+        assert_eq!(offer.manifest, newer);
         for current in ["0.5.1", "0.5.2", "1.0.0"] {
             assert_eq!(ask(Ok(newer.clone()), current), Ok(Answer::Newest));
         }

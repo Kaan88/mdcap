@@ -37,10 +37,7 @@ fn manifest(version: &str, setup: &[u8], silent: &str) -> String {
 }
 
 fn newer(text: &str) -> Result<Answer, Failure> {
-    mdcap_update::check::judge(
-        SAMPLE.replace("0.5.0", text).into_bytes(),
-        &version("0.5.0"),
-    )
+    mdcap_update::check::judge(SAMPLE.replace("0.5.0", text).as_bytes(), &version("0.5.0"))
 }
 
 /// Answers every request with the same bytes.
@@ -92,7 +89,7 @@ fn a_newer_release_is_announced_once_and_kept_for_the_window() {
     let (said, waits) = look_with(&stage, vec![newer("0.5.1")]);
     assert_eq!(said[0], Event::Newer("0.5.1".into()));
     assert_eq!(waits, 0);
-    assert_eq!(stage.known(&old).unwrap().0.version, version("0.5.1"));
+    assert_eq!(stage.known(&old).unwrap().version, version("0.5.1"));
     // The next start: still on offer, and no second notice.
     let (said, _) = look_with(&stage, vec![newer("0.5.1")]);
     assert!(
@@ -168,7 +165,7 @@ fn a_checked_setup_runs_with_the_manifests_arguments_and_its_code_comes_back() {
     for code in [0, 7] {
         let text = manifest("99.0.0", &setup, &format!("/d /c exit {code}"));
         stage.remember(text.as_bytes()).unwrap();
-        let (offer, _) = stage.known(&current()).unwrap();
+        let offer = stage.known(&current()).unwrap();
         let mut seen = 0;
         let (prepared, lock) = prepare_in(
             &stage,
@@ -186,20 +183,38 @@ fn a_checked_setup_runs_with_the_manifests_arguments_and_its_code_comes_back() {
         // While this window holds it, nobody else updates.
         assert!(stage.lock().unwrap().is_none());
         drop(lock);
-        let new = version("99.0.0");
+        let asked = |text: &str, manifest: &str| Asked {
+            app: dir.0.clone(),
+            version: version(text),
+            manifest: manifest.into(),
+        };
+        let new = asked("99.0.0", &prepared.approved);
         assert_eq!(
             install(&prepared.runner, &new, &current()),
             Ended::Code(code)
         );
         // Not the release that was asked for, or no longer a newer one.
-        for (asked, now) in [("99.0.1", "0.5.0"), ("99.0.0", "99.0.0")] {
+        for (text, now) in [("99.0.1", "0.5.0"), ("99.0.0", "99.0.0")] {
             assert!(matches!(
-                install(&prepared.runner, &version(asked), &version(now)),
+                install(
+                    &prepared.runner,
+                    &asked(text, &prepared.approved),
+                    &version(now)
+                ),
                 Ended::NotRun(_)
             ));
         }
+        // Another manifest beside it, though a good one of the same Setup, is not followed.
+        let beside_it = prepared.runner.with_file_name("hub.txt");
+        let kept = fs::read_to_string(&beside_it).unwrap();
+        fs::write(&beside_it, kept.replace("exit", "echo")).unwrap();
+        assert!(matches!(
+            install(&prepared.runner, &new, &current()),
+            Ended::NotRun(_)
+        ));
+        fs::write(&beside_it, kept).unwrap();
         // Another file in its place is not run.
-        let path = beside(&prepared.runner).unwrap().0;
+        let path = beside(&prepared.runner, &prepared.approved).unwrap().0;
         fs::write(&path, vec![0; setup.len()]).unwrap();
         assert!(matches!(
             install(&prepared.runner, &new, &current()),
@@ -208,17 +223,21 @@ fn a_checked_setup_runs_with_the_manifests_arguments_and_its_code_comes_back() {
     }
 }
 
+/// What the user saw is what is prepared: the updater's folder may hold a later release by then,
+/// or nothing, because what the check found could not be written.
 #[test]
-fn a_release_that_changed_or_was_stopped_is_not_prepared() {
+fn the_release_on_offer_is_prepared_and_a_stopped_one_is_not() {
     let dir = Scratch::new("changed");
     let stage = Stage::new(&dir.0);
     let program = dir.0.join("mdcap-app.exe");
     fs::write(&program, "the program").unwrap();
     let setup = b"a setup".to_vec();
-    stage
-        .remember(manifest("99.0.0", &setup, "/S").as_bytes())
-        .unwrap();
-    let (offer, _) = stage.known(&current()).unwrap();
+    let Ok(Answer::Newer(offer)) = mdcap_update::check::judge(
+        manifest("99.0.0", &setup, "/S").as_bytes(),
+        &version("0.5.0"),
+    ) else {
+        panic!("not offered");
+    };
     let served = Served(setup.clone());
     assert_eq!(
         prepare_in(&stage, &served, &offer, &program, &mut |_| false).err(),
@@ -227,10 +246,88 @@ fn a_release_that_changed_or_was_stopped_is_not_prepared() {
     stage
         .remember(manifest("99.0.1", &setup, "/S").as_bytes())
         .unwrap();
+    stage.forget();
+    let (prepared, lock) = prepare_in(&stage, &served, &offer, &program, &mut |_| true).unwrap();
+    assert_eq!(prepared.version, version("99.0.0"));
+    // Another window's turn.
     assert!(prepare_in(&stage, &served, &offer, &program, &mut |_| true).is_err());
-    let _held = stage.lock().unwrap().unwrap();
-    let (offer, _) = stage.known(&current()).unwrap();
-    assert!(prepare_in(&stage, &served, &offer, &program, &mut |_| true).is_err());
+    drop(lock);
+}
+
+/// A stopped download that waits for its next piece is waited for, can be stopped again, and is
+/// not taken for another window.
+#[test]
+fn a_download_waits_for_the_one_that_was_just_stopped() {
+    let last = Mutex::new(());
+    let held = last.lock().unwrap();
+    assert_eq!(
+        turn(&last, Duration::from_secs(60), &mut |_| false).err(),
+        Some(Failure::Cancelled)
+    );
+    let Err(Failure::Local(why)) = turn(&last, Duration::from_millis(1), &mut |_| true) else {
+        panic!("two at once");
+    };
+    assert!(why.contains("still stopping"));
+    let mut held = Some(held);
+    // The last one lets go while this one waits.
+    let waited = turn(&last, Duration::from_secs(60), &mut |_| {
+        held = None;
+        true
+    });
+    assert!(waited.is_ok());
+    assert!(DOWNLOAD_STOPS > http::STEP);
+}
+
+/// The closed window hands over to the runner: the runner's own reading of its arguments is what
+/// was prepared, and the lock is held until the process has ended.
+#[test]
+fn a_closed_window_starts_the_runner_with_what_was_prepared() {
+    let dir = Scratch::new("hand-over");
+    let stage = Stage::new(&dir.0);
+    let app = dir.0.join("App Folder");
+    fs::create_dir_all(&app).unwrap();
+    let program = app.join("mdcap-app.exe");
+    fs::write(&program, "the program").unwrap();
+    let setup = b"a setup".to_vec();
+    let text = manifest("99.0.0", &setup, "/S");
+    let Ok(Answer::Newer(offer)) = mdcap_update::check::judge(text.as_bytes(), &version("0.5.0"))
+    else {
+        panic!("not offered");
+    };
+    let (prepared, lock) =
+        prepare_in(&stage, &Served(setup), &offer, &program, &mut |_| true).unwrap();
+    let mut started = 0;
+    let result = hand_over(&prepared, &app, |runner, args| {
+        started += 1;
+        assert_eq!(fs::read(runner).unwrap(), b"the program");
+        assert!(stage.lock().unwrap().is_none());
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(is_runner(&args));
+        let asked = runner_args(&args).unwrap();
+        assert_eq!((&asked.app, &asked.version), (&app, &version("99.0.0")));
+        assert_eq!(
+            asked.manifest,
+            mdshared_app::update::sha256_hex(text.as_bytes())
+        );
+        assert!(beside(runner, &asked.manifest).is_ok());
+        Ok(())
+    });
+    assert_eq!((result, started), (Ok(()), 1));
+    drop(lock);
+
+    // It cannot be started: the window opened next says so.
+    let ended = hand_over(&prepared, &app, |_, _| {
+        Err(std::io::Error::other("access denied"))
+    })
+    .unwrap_err();
+    stage.remember(text.as_bytes()).unwrap();
+    keep_outcome(&stage, &prepared.version, ended);
+    let outcome = stage.take_outcome().unwrap();
+    assert!(outcome.why().unwrap().contains("access denied"));
+    assert!(stage.known(&version("0.5.0")).is_some());
+    // An installed release is no longer on offer.
+    keep_outcome(&stage, &prepared.version, Ended::Code(0));
+    assert!(stage.known(&version("0.5.0")).is_none());
 }
 
 #[test]
@@ -243,11 +340,17 @@ fn the_runner_is_told_by_its_arguments() {
         r"C:\App Folder",
         "--release",
         "0.5.1",
+        "--manifest",
+        SHA,
     ]);
     assert!(is_runner(&good));
     assert_eq!(
         runner_args(&good),
-        Some((PathBuf::from(r"C:\App Folder"), version("0.5.1")))
+        Some(Asked {
+            app: PathBuf::from(r"C:\App Folder"),
+            version: version("0.5.1"),
+            manifest: SHA.into(),
+        })
     );
     for other in [
         args(&["update", "--check"]),
@@ -266,8 +369,27 @@ fn the_runner_is_told_by_its_arguments() {
             "relative",
             "--release",
             "0.5.1",
+            "--manifest",
+            SHA,
         ]),
-        args(&["update", "--setup", "--app", r"C:\App", "--release", "new"]),
+        args(&[
+            "update",
+            "--setup",
+            "--app",
+            r"C:\App",
+            "--release",
+            "new",
+            "--manifest",
+            SHA,
+        ]),
+        args(&[
+            "update",
+            "--setup",
+            "--app",
+            r"C:\App",
+            "--release",
+            "0.5.1",
+        ]),
         args(&["update", "--setup", "--app", r"C:\App"]),
     ] {
         assert_eq!(runner_args(&bad), None);

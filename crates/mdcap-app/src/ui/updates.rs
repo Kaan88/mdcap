@@ -104,9 +104,7 @@ impl Updates {
             Note::Found {
                 hub: managed_by_hub(&local),
                 place: update::place(),
-                offer: stage
-                    .known(&update::current())
-                    .map(|(offer, _)| Box::new(offer)),
+                offer: stage.known(&update::current()).map(Box::new),
                 outcome: stage.take_outcome(),
             }
         });
@@ -168,6 +166,11 @@ impl Updates {
     /// Whether the window is to close for the update now. Once for each download.
     pub fn take_close(&mut self) -> bool {
         std::mem::take(&mut self.close)
+    }
+
+    /// Whether the window is still to close for the update.
+    pub fn closing(&self) -> bool {
+        self.model.closing()
     }
 
     /// The bar for the top of the window while there is a newer release.
@@ -325,14 +328,14 @@ mod tests {
 
     fn newer() -> Result<Answer, Failure> {
         mdcap_update::check::judge(
-            SAMPLE.replace("0.5.0", "99.0.0").into_bytes(),
+            SAMPLE.replace("0.5.0", "99.0.0").as_bytes(),
             &update::current(),
         )
     }
 
     fn offer() -> Option<Offer> {
         match newer() {
-            Ok(Answer::Newer(offer, _)) => Some(*offer),
+            Ok(Answer::Newer(offer)) => Some(*offer),
             _ => None,
         }
     }
@@ -455,6 +458,7 @@ mod tests {
         let prepared = Prepared {
             version: Version::parse("99.0.0").unwrap(),
             runner: dir.join("mdcap-update.exe"),
+            approved: String::new(),
         };
         let lock = stage.lock().unwrap().unwrap();
         updates.note(Note::Prepared(
@@ -462,10 +466,12 @@ mod tests {
             Ok(Box::new((prepared, lock))),
         ));
         assert!(updates.take_close() && !updates.take_close());
+        assert!(updates.closing());
         assert!(rows(&updates)[1].1.contains("when this window closes"));
         assert!(stage.lock().unwrap().is_none());
         // Taken back, the next one can start: nothing is left to run at the end.
         updates.press();
+        assert!(!updates.closing());
         assert!(stage.lock().unwrap().is_some());
         assert_eq!(update::after_window(3), 3);
         std::fs::remove_dir_all(dir).unwrap();

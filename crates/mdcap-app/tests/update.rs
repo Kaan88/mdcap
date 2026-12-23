@@ -2,7 +2,13 @@
 #![cfg(windows)]
 
 use mdcap_proto::update::Event;
-use std::{fs, path::PathBuf, process::Command};
+use mdcap_update::{Stage, setup::Ended, stage::RUNNER};
+use std::{
+    fs,
+    path::PathBuf,
+    process::Command,
+    time::{Duration, Instant},
+};
 
 const APP: &str = env!("CARGO_BIN_EXE_mdcap-app");
 
@@ -109,6 +115,54 @@ fn winhttp_is_loaded_only_when_it_is_used() {
     };
     assert!(!winhttp(&imports.normal), "{:?}", imports.normal);
     assert!(winhttp(&imports.delayed), "{:?}", imports.delayed);
+}
+
+/// The runner as the closed window starts it, up to its refusal: a copy of the program under its
+/// own name waits until the window's process has let the lock go, installs nothing where Setup did
+/// not install mdcap or Hub updates it, and leaves why for the window opened next.
+#[test]
+fn the_runner_waits_for_the_window_to_end_and_says_why_it_ran_nothing() {
+    let profile = Profile::new("hand-off");
+    let stage = Stage::new(&profile.0);
+    let runner = profile.folder().join("setup").join(RUNNER);
+    fs::create_dir_all(runner.parent().unwrap()).unwrap();
+    fs::copy(APP, &runner).unwrap();
+    for (hub, why) in [
+        (false, "This copy of mdcap was not installed by Setup."),
+        (true, "Updates come through Hub now."),
+    ] {
+        if hub {
+            let managed = profile.0.join("Hub").join("managed");
+            fs::create_dir_all(&managed).unwrap();
+            fs::write(managed.join("mdcap"), "hub").unwrap();
+        }
+        let window = stage.lock().unwrap().unwrap();
+        let mut child = Command::new(&runner)
+            .args(["update", "--setup", "--app"])
+            // No program is there, so that no window opens at the end.
+            .arg(profile.0.join("App Folder"))
+            .args(["--release", "99.0.0", "--manifest", &"0".repeat(64)])
+            .env("APPDATA", &profile.0)
+            .env("LOCALAPPDATA", &profile.0)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(child.try_wait().unwrap(), None);
+        assert_eq!(stage.take_outcome(), None);
+        drop(window);
+        let until = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(status.code(), Some(mdcap_proto::exit::FAILED));
+        let outcome = stage.take_outcome().unwrap();
+        assert_eq!(outcome.version.to_string(), "99.0.0");
+        assert_eq!(outcome.ended, Ended::NotRun(why.into()));
+    }
 }
 
 /// The runner refuses to work from arguments that are not its own.

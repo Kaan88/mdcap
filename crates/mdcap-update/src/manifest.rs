@@ -57,6 +57,9 @@ pub struct Offer {
     pub notes: Option<String>,
     /// `None` when the release has no Setup this program can run.
     pub setup: Option<Setup>,
+    /// The manifest itself. What the user saw is what is installed, whatever another check has
+    /// left in the updater's folder since, and even when that folder could not be written.
+    pub manifest: Vec<u8>,
 }
 
 impl Offer {
@@ -247,6 +250,7 @@ pub fn parse(bytes: &[u8]) -> Result<Offer, String> {
         date: own("date"),
         notes: own("notes").filter(|notes| !notes.is_empty()),
         version,
+        manifest: bytes.to_vec(),
     })
 }
 
