@@ -509,6 +509,100 @@ fn kept_text(kept: &[(CaptureId, String)], title: impl Fn(CaptureId) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mdcap_model::{geom::Rect as Area, names::Fields};
+
+    /// A library of two screenshots, each confirmed, with the newer one open in a window.
+    fn window(name: &str) -> (crate::annotation::TestDirectory, Shell, Vec<CaptureId>) {
+        let directory = crate::annotation::TestDirectory::new(name);
+        let root = directory.path().join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        let bounds = Area::new(0, 0, 2, 1);
+        for time_ms in [1_797_000_000_000, 1_797_000_060_000] {
+            let shot = mdcap_library::Shot {
+                time_ms,
+                fields: Fields {
+                    year: 2026,
+                    month: 12,
+                    day: 11,
+                    ..Fields::default()
+                },
+                bounds,
+                pointer: None,
+                displays: "",
+                coverage: &[bounds],
+                cursor: None,
+            };
+            let pixels = [0x01_02_03, 0x04_05_06];
+            let stored = mdcap_library::store(&root, &shot, &pixels).unwrap();
+            let image = mdcap_library::picture(&pixels, bounds, bounds, &[bounds]).unwrap();
+            let png = mdcap_library::png(&image).unwrap();
+            let picture = mdcap_library::ConfirmedPicture::Key;
+            mdcap_library::commit_confirmed_picture(
+                &root,
+                &stored,
+                bounds,
+                &png,
+                "region",
+                &[],
+                picture,
+            )
+            .unwrap();
+        }
+        let entries = mdcap_library::history(&root).unwrap().entries;
+        let ids: Vec<_> = entries.iter().map(|entry| entry.capture.id).collect();
+        let mut shell = Shell::new(ids[0], Ok(root), Look::new(false));
+        shell.history.replace(entries);
+        shell.hold_open(ids[0]);
+        assert_eq!(shell.open_capture(), Some(ids[0]));
+        (directory, shell, ids)
+    }
+
+    fn listed(shell: &Shell) -> Vec<CaptureId> {
+        let history = mdcap_library::history(shell.root.as_ref().unwrap()).unwrap();
+        history.entries.iter().map(|e| e.capture.id).collect()
+    }
+
+    #[test]
+    fn closing_during_the_undo_time_deletes_also_the_capture_that_is_open() {
+        let (_directory, mut shell, ids) = window("delete-close");
+        let now = shell.library.removal.now();
+        let due = shell.library.removal.leaving.put(vec![ids[0]], now);
+        assert!(due.is_empty());
+        assert_eq!(
+            listed(&shell),
+            ids,
+            "nothing is written while Undo is offered"
+        );
+        shell.delete_before_exit();
+        assert_eq!(shell.open_capture(), None);
+        // The process ends only after this.
+        finish_deletions();
+        assert_eq!(listed(&shell), ids[1..]);
+    }
+
+    #[test]
+    fn undo_and_a_killed_window_leave_the_library_as_it_was() {
+        let (_directory, mut shell, ids) = window("delete-undo");
+        let journal = shell.root.as_ref().unwrap().join("journal.txt");
+        let before = std::fs::read(&journal).unwrap();
+        let removal = &mut shell.library.removal;
+        assert!(removal.leaving.put(vec![ids[0]], 0).is_empty());
+        shell.history.hide(&ids[..1]);
+        assert_eq!(shell.neighbour(ids[1], &ids[1..]), None, "it is hidden");
+        assert_eq!(shell.library.removal.leaving.undo(), ids[..1]);
+        shell.history.show_again(&ids[..1]);
+        assert_eq!(shell.neighbour(ids[0], &ids[..1]), Some(ids[1]));
+        assert_eq!(shell.neighbour(ids[1], &ids[1..]), Some(ids[0]));
+        // After Undo a close has nothing to do.
+        shell.delete_before_exit();
+        finish_deletions();
+        // Killed: the window goes without closing.
+        assert!(shell.library.removal.leaving.put(ids.clone(), 0).is_empty());
+        let still = listed(&shell);
+        drop(shell);
+        assert_eq!(still, ids);
+        assert_eq!(std::fs::read(&journal).unwrap(), before);
+    }
 
     #[test]
     fn the_reason_a_capture_was_kept_is_told_with_its_name() {

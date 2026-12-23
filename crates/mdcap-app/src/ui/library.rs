@@ -84,6 +84,8 @@ pub(super) struct History {
     pub stamp: Option<mdcap_library::JournalStamp>,
     pub has_snapshot: bool,
     pub reading: bool,
+    /// The journal's stamp just before the running read began; `None` when it is not known.
+    pub reading_from: Option<Option<mdcap_library::JournalStamp>>,
     pub refresh_requested: bool,
     pub thumbnails: Thumbnails,
     /// Where each capture is in `entries`.
@@ -100,8 +102,14 @@ impl History {
     /// Whether the journal still is the one the snapshot was read from, so reading it again
     /// would list the same captures. `now` is the journal's stamp at this moment; an
     /// unreadable stamp never counts as unchanged.
+    ///
+    /// While a read runs it is that one's journal that counts: the window gets the keyboard
+    /// just after it opens, and need not read the library twice for it.
     pub fn unchanged(&self, now: io::Result<Option<mdcap_library::JournalStamp>>) -> bool {
-        self.has_snapshot && !self.reading && now.is_ok_and(|now| now == self.stamp)
+        if self.reading {
+            return now.is_ok_and(|now| self.reading_from.as_ref() == Some(&now));
+        }
+        self.has_snapshot && now.is_ok_and(|now| now == self.stamp)
     }
 
     /// Take a fresh snapshot. Thumbnails stay for captures whose pixels did not change; one that
@@ -257,8 +265,12 @@ mod tests {
         assert!(!history.unchanged(stamp()));
         history.stamp = stamp().unwrap();
         assert!(history.unchanged(stamp()));
-        // A read in progress, or a stamp that cannot be read, never counts as unchanged.
+        // A read in progress counts for the journal it began with, and only for that.
         history.reading = true;
+        assert!(!history.unchanged(stamp()));
+        history.reading_from = stamp().ok();
+        assert!(history.unchanged(stamp()));
+        std::fs::write(dir.join("journal.txt"), b"a line\nand another\n").unwrap();
         assert!(!history.unchanged(stamp()));
         history.reading = false;
         assert!(!history.unchanged(Err(io::Error::other("unreadable"))));

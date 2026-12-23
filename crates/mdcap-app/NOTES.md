@@ -18,7 +18,11 @@ The shot role serves one capture. In standby it prints Ready and waits on stdin 
 | `captures.rs` | The strip at the left of a capture |
 | `viewer.rs`, `editor.rs` | The open screenshot: `layout -> EditorRects`, its bars and picture; its events, saves and deliveries |
 | `recording.rs`, `trimming.rs`, `transport.rs` | The recording view: `layout -> RecordingRects`, drawing and pointer; edits and export; the playback clock |
-| `library_view.rs`, `library.rs` | The Library view: `layout -> LibraryRects`, a plain grid for now; the snapshot, the thumbnail batches and their decode gate |
+| `grid.rs`, `grid/*` | The library page (`Page`): what is listed, selected and scrolled to, its layout, drawing, input and accessibility nodes. It knows no window; it answers with `Action`s |
+| `library_view.rs` | The page in the window: its captures, the search, its menus, `F6`, what it asks for |
+| `library.rs`, `thumbnails.rs` | The snapshot (`History`), hidden captures and the decode gate; the thumbnails for the page and the strip |
+| `outgoing.rs` | Copy, Copy as a file, Copy path, Markdown link, Save as, Show in the folder and the file drag, for one capture or many: `Shell::take_out`, `Shell::drag_out` |
+| `removal.rs` | `Shell::star_captures`, `Shell::delete_captures`, Undo, and the toasts of the window (`Shell::say`) |
 | `settings.rs` | The settings page. It takes one rectangle (`Shell::settings_area`) |
 | `open.rs`, `load.rs`, `closing.rs`, `repair.rs`, `deliver.rs` | Choosing and loading a capture, closing the window, repairing the journal, copying and saving out with the system's dialogs |
 
@@ -32,7 +36,17 @@ A view is added or rebuilt in five places, all reading one rectangle struct:
 
 `Shell::settle` runs after every event, message and timer: it measures the title row's words, places the info bars and gives the preview its size. Nothing runs between events, so the window rests when idle.
 
-`Shell::search_changed` is called with every edit of the search field and does nothing yet. `History::next_batch(range)` makes the thumbnails of whatever part of the entries a view shows; `Shell::shown_captures` says which part.
+`Shell::search_changed` is called with every edit of the search field: the Library shows the results from whatever view, and Esc goes back there. `library_view::search` is the one function that says what a query finds.
+
+### The library in the window
+
+- **Reading.** A worker reads the journal and walks the folders (`refresh_history`); a file watcher on `journal.txt` asks for it again, 250 ms after the last change and not while the window is hidden. A second worker then looks into each new or changed folder for its size and an HDR original. The page lists the captures without that until it is known, and the storage line stays empty.
+- **Thumbnails.** What the open view shows is the whole request (`Shell::visible_thumbnails`, after each drawn frame of the page and after events of the other views): in view first, a row beyond after it. It replaces the last one, so a capture that scrolled away leaves the queue and a decode begun for it stops at its next row. Two workers report one by one and end with the queue. Every job ends as a picture or as `Failed`; one that was cut short is asked for again if it is wanted. 64 MiB are kept beside what is shown. A thumbnail is 156 px high at 100 % and at least 117 wide, so the strip can cut 104 px at any of its heights from it, at every scale. It is made from the snapshot's entry without replaying the journal; whatever leaves the window is verified when it leaves, and a drag is refused when its pixels are no longer the thumbnail's.
+- **Deleting.** `History::hide` takes the captures off every list, the open one is left for its neighbour, and the toast offers Undo for seven seconds. Then the window's own in-use mark is released and `retention::delete_all` runs on a worker. What it keeps is listed again, with the reason in an info bar. An open request for a capture on its way out is an Undo.
+- **Closing during the seven seconds deletes at once.** The person asked for the deletion and closing is not Undo. The window hides, and the process waits up to 8 s for the deletion (`removal::finish_deletions`; the library itself waits 5 s for a file another program holds). A process that is killed has written nothing, and the captures are there next time. One killed in the middle leaves the library's own record of the deletion, which the next deletion or cleanup finishes.
+- **Cost.** 5,000 captures, release build under wine: listing them 20 to 40 ms on the window thread, a frame 3 ms at the median and 11 ms at the 95th percentile while scrolling, a letter typed into the search 16 ms. Reading the library is off the window thread. Nothing is drawn at rest.
+
+Wine's own limits here: a capture's folder cannot be held for deletion, so a deletion ends as "Another program is using its files"; `SHDoDragDrop` needs a drop source; and a recording cannot be opened.
 
 Under wine, set `Managed` and `Decorated` to `N` in `HKCU\Software\Wine\X11 Driver`, or the title row is cut off the picture.
 

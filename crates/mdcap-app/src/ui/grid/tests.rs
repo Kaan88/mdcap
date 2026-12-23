@@ -610,12 +610,95 @@ fn a_reader_hears_what_a_tile_is_and_finds_it_again() {
     let nodes = bench.page.accessible(&mut tree);
     let root = a11y::window("mdcap", 1.0, nodes.clone());
     tree.add(tree.root(), root);
-    // Every tile is there, and the buttons and rows.
+    // Every tile near the view is there, and the buttons and rows.
     let update = tree.end(nodes[0]);
-    assert_eq!(update.nodes.len(), 1 + nodes.len() + 30);
+    assert_eq!(
+        update.nodes.len(),
+        1 + nodes.len() + bench.page.told().count()
+    );
     for at in [0, 29] {
         let id = bench.page.listed[at];
         let node = a11y::item_id(a11y::id("library-captures"), access::key(id));
         assert_eq!(bench.page.accessible_part(node), Some(Part::Tile(at)));
     }
+}
+
+#[test]
+fn only_what_is_in_view_is_asked_for_and_that_first() {
+    let mut bench = Bench::new(library(5_000, 12), SIZES[0]);
+    bench
+        .page
+        .scroll
+        .jump_to(40_000.0, bench.page.grid.height(), bench.page.body.h);
+    bench.draw();
+    let wanted = bench.page.wanted(1.0);
+    assert!(wanted.len() < 60, "{}", wanted.len());
+    let seen = bench
+        .page
+        .grid
+        .visible(40_000.0, 40_000.0 + bench.page.body.h);
+    let first: Vec<CaptureId> = wanted[..seen.len()].iter().map(|want| want.id).collect();
+    assert_eq!(first, bench.page.listed[seen]);
+    for want in &bench.asked {
+        assert!(wanted.contains(want), "drawn but not asked for");
+    }
+    // The picture on the drag chip is wanted too, wherever its tile is.
+    bench.page.look_at(bench.page.listed[0]);
+    bench.page.pressed(-10.0, -10.0, 1, NONE);
+    bench.draw();
+    bench.click(0, NONE);
+    bench
+        .page
+        .scroll
+        .jump_to(40_000.0, bench.page.grid.height(), bench.page.body.h);
+    bench.draw();
+    assert!(
+        bench
+            .page
+            .wanted(1.0)
+            .iter()
+            .any(|w| w.id == bench.page.listed[0])
+    );
+}
+
+#[test]
+fn the_window_s_info_bars_push_the_page_down() {
+    let mut bench = Bench::new(library(30, 12), SIZES[0]);
+    let (_, y) = bench.middle(0);
+    bench.page.set_room(72.0);
+    bench.draw();
+    assert_eq!(bench.middle(0).1, y + 80.0);
+    bench.page.set_damaged(true);
+    bench.draw();
+    let bar = bench.page.rect(Part::Repair).unwrap();
+    assert!(bar.y > TITLE_H + HEAD_H + 72.0 && bar.bottom() < bench.page.body.y);
+}
+
+#[test]
+fn a_tree_of_thousands_names_the_tiles_near_the_view_and_the_one_with_the_keyboard() {
+    let mut bench = Bench::new(library(5_000, 12), SIZES[0]);
+    bench.key(KeyName::End, NONE);
+    bench
+        .page
+        .scroll
+        .jump_to(0.0, bench.page.grid.height(), bench.page.body.h);
+    bench.draw();
+    let told: Vec<usize> = bench.page.told().collect();
+    assert_eq!(told.last(), Some(&4_999));
+    assert!(told.len() < 60 && told[0] == 0);
+}
+
+#[test]
+fn another_list_starts_the_keyboard_at_its_top() {
+    let mut bench = Bench::new(library(30, 12), SIZES[0]);
+    bench.click(9, NONE);
+    let program = program(&bench.page.items[1]).to_owned();
+    bench.page.pick(Pick::Program(Some(program)));
+    bench.draw();
+    assert_eq!(bench.page.choice.cursor_place(&bench.page.listed), Some(0));
+    // The list's own place is the row that is chosen.
+    bench.page.enter(Region::List);
+    assert!(matches!(bench.page.focus, Some(Part::Program(_))));
+    bench.page.menu_key();
+    assert_eq!(bench.page.region(), Region::Tiles);
 }

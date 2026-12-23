@@ -375,7 +375,11 @@ impl Page {
             }
             Region::Header => self.in_region(region).next(),
             Region::List => {
-                let chosen = Part::Kind(self.filter.kind);
+                let program = self.filter.program.as_ref().and_then(|name| {
+                    let programs = &self.counts.programs;
+                    programs.iter().position(|(other, _)| other == name)
+                });
+                let chosen = program.map_or(Part::Kind(self.filter.kind), Part::Program);
                 let first = self.in_region(region).next();
                 self.in_region(region)
                     .find(|&part| part == chosen)
@@ -544,6 +548,7 @@ impl Page {
     /// The Menu key or `Shift+F10` (`mdshared_ui::keys::opens_context_menu`).
     pub fn menu_key(&mut self) -> Reply {
         self.ring = true;
+        self.focus = None;
         self.look_at_first();
         let Some(at) = self.choice.cursor_place(&self.listed) else {
             return Reply::default();

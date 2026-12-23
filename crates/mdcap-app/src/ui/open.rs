@@ -9,6 +9,11 @@ impl Shell {
             return;
         }
         self.history.reading = true;
+        self.history.reading_from = self
+            .root
+            .as_ref()
+            .ok()
+            .and_then(|root| mdcap_library::journal_stamp(root).ok());
         let proxy = cx.proxy();
         let root = self
             .root

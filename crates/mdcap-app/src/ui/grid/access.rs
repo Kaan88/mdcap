@@ -85,7 +85,7 @@ impl Page {
 
     /// The tiles the tree names: those in view, a row beyond, and the one the keyboard is on. A
     /// library can hold thousands; each says its place among all of them.
-    fn told(&self) -> impl Iterator<Item = usize> {
+    pub(super) fn told(&self) -> impl Iterator<Item = usize> {
         let (top, bottom) = (self.offset, self.offset + self.body.h);
         let near = self.grid.visible(top - AHEAD, bottom + AHEAD);
         let cursor = self.choice.cursor_place(&self.listed);

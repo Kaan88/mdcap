@@ -502,6 +502,9 @@ mod tests {
             },
             |report| reports.push(report),
         );
+        // The second worker finds nothing left and ends.
+        work(&bench.thumbs.queue(), picture, |_| unreachable!());
+        assert_eq!(locked(&bench.thumbs.queue).workers, 0);
         for report in reports {
             assert!(bench.receive(report));
         }

@@ -45,7 +45,10 @@ pub(super) enum Note {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Origin {
     Capture,
-    Settings,
+    /// Settings, over the Library or a capture.
+    Settings {
+        library: bool,
+    },
 }
 
 /// The state of the Library view, and what of it goes on in the others: a deletion that can
@@ -327,7 +330,9 @@ impl Shell {
                 return;
             }
             self.library.came_from = Some(if view == View::Settings {
-                Origin::Settings
+                Origin::Settings {
+                    library: self.in_library,
+                }
             } else {
                 Origin::Capture
             });
@@ -351,7 +356,10 @@ impl Shell {
         self.focus_search(cx, false);
         self.find_captures();
         match origin {
-            Some(Origin::Settings) => self.open_settings(cx),
+            Some(Origin::Settings { library }) => {
+                self.in_library = library;
+                self.open_settings(cx);
+            }
             Some(Origin::Capture) if self.id.is_some() => {
                 self.in_library = false;
                 self.view_changed(cx);

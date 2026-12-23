@@ -517,7 +517,12 @@ impl Page {
             order.retain(|&i| self.found.contains_key(&self.items[i].id));
         }
         self.listed = order.iter().map(|&i| self.items[i].id).collect();
+        let cursor = self.choice.cursor();
         self.choice.retain(&self.listed);
+        if !stay && self.choice.cursor() != cursor {
+            // Another list, without the capture the keyboard was on: it starts at the top.
+            self.choice.look_at(&self.listed, 0);
+        }
         self.goal = None;
         if self.hot.is_some_and(Part::is_tile) {
             self.hot = None;

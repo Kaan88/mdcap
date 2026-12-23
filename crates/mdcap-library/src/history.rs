@@ -137,7 +137,9 @@ pub(super) fn walk_capture_dirs(
             None
         };
         let child = entry.path();
-        let metadata = match fs::symlink_metadata(&child) {
+        // On Windows it comes with the listing and follows no link: nothing is opened for it,
+        // which counts in a library of thousands.
+        let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
