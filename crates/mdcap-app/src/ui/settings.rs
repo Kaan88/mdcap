@@ -95,6 +95,8 @@ const KEEP_HDR: u32 = 107;
 const RETENTION_AGE: u32 = 109;
 const RETENTION_SIZE: u32 = 110;
 const RETENTION_UNUSED: u32 = 111;
+const EXCLUDE_PINS: u32 = 112;
+const RESTORE_PINS: u32 = 113;
 const CLEAN_NOW: u32 = 301;
 const CLEANUP_STATUS: u32 = 303;
 const CONFIRM_CLOCK: u32 = 304;
@@ -208,7 +210,7 @@ const UNAVAILABLE: &str = "Not yet available";
 
 // Release scope (DESIGN.md, "Release scope"): what is built but not offered stays in the code and
 // only its rows are left off the page, so nothing on it says "Not yet available".
-/// Rows for settings this release does not act on yet (save format, pins, updates).
+/// Rows for settings this release does not act on yet (save format, updates).
 const OFFER_UNBUILT: bool = false;
 /// The recorder refuses a constant frame rate (`Options::supported_by_v1`): it keeps every
 /// picture at the time the compositor made it.
@@ -688,20 +690,17 @@ fn pages(view: &View<'_>) -> Vec<Page> {
     ]);
     library.extend(cleanup_rows(view.cleanup));
     library.extend(stuck_rows(view.stuck, &view.copy_folder));
-    if OFFER_UNBUILT {
-        library.extend([
-            unavailable(
-                112,
-                "Exclude pins from captures",
-                if s.exclude_pins { "On" } else { "Off" },
+    library.extend([
+        item(
+            Row::toggle(EXCLUDE_PINS, "Exclude pins from captures", s.exclude_pins)
+                .help("Screenshots and recordings show what is under a pin."),
+        ),
+        item(
+            Row::toggle(RESTORE_PINS, "Restore pins at startup", s.restore_pins).help(
+                "Keeps a copy of each pinned picture in the library until you close the pin.",
             ),
-            unavailable(
-                113,
-                "Restore pins at startup",
-                if s.restore_pins { "On" } else { "Off" },
-            ),
-        ]);
-    }
+        ),
+    ]);
 
     let mut appearance = vec![
         item(Row::choice(
@@ -1519,6 +1518,7 @@ impl PageState {
         // Checked here against what the page shows, and again by the store, under its lock,
         // against the same legacy-aware reading as it is then.
         edit(&mut self.settings.clone())?;
+        let pins = self.root.clone().filter(|_| id == RESTORE_PINS);
         let then = then.filter(|_| self.profile);
         if then.is_some() {
             self.watch_windows(&proxy);
@@ -1531,6 +1531,9 @@ impl PageState {
                     .map(|loaded| loaded.baseline())
                     .map_err(|error| error.to_string());
                 let saved = result.is_ok();
+                if let Some(root) = pins.filter(|_| saved) {
+                    crate::pin::forget_when_off(&store, &root);
+                }
                 proxy.send(Msg::Settings(Note::Edited(EditReply { id, draft, result })));
                 if let Some((which, decide)) = then.filter(|_| saved) {
                     let result = mdcap::sys::apply_windows_setting(which, decide);
@@ -2217,6 +2220,8 @@ fn apply(settings: &mut Settings, id: u32, value: Value) -> io::Result<()> {
             ][index]
         }
         (POINTER, Value::Bool(on)) => settings.recording.cursor = on,
+        (EXCLUDE_PINS, Value::Bool(on)) => settings.exclude_pins = on,
+        (RESTORE_PINS, Value::Bool(on)) => settings.restore_pins = on,
         (COUNTDOWN, Value::Bool(on)) => settings.recording.countdown = on,
         (CODEC, Value::Choice(index)) => {
             let codec = [Codec::H264, Codec::Av1, Codec::Hevc][index];
@@ -2319,6 +2324,8 @@ fn edited_fields(id: u32) -> &'static [&'static str] {
         RATE => &["record_rate"],
         SOUND => &["record_sound"],
         POINTER => &["record_pointer"],
+        EXCLUDE_PINS => &["exclude_pins"],
+        RESTORE_PINS => &["restore_pins"],
         COUNTDOWN => &["record_countdown"],
         // Each of the two is valid only with the other's value.
         CODEC | KEEP_HDR => &["record_codec", "record_hdr"],
@@ -2668,6 +2675,8 @@ mod tests {
             RATE,
             SOUND,
             POINTER,
+            EXCLUDE_PINS,
+            RESTORE_PINS,
             COUNTDOWN,
             CODEC,
             KEEP_HDR,
@@ -2911,6 +2920,16 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn the_two_pin_switches_change_their_own_setting() {
+        let mut settings = Settings::default();
+        assert!(settings.exclude_pins && !settings.restore_pins);
+        apply(&mut settings, EXCLUDE_PINS, Value::Bool(false)).unwrap();
+        assert!(!settings.exclude_pins && !settings.restore_pins);
+        apply(&mut settings, RESTORE_PINS, Value::Bool(true)).unwrap();
+        assert!(!settings.exclude_pins && settings.restore_pins);
+    }
+
     /// Release scope: nothing "Not yet available".
     #[test]
     fn the_page_offers_nothing_outside_the_release_scope() {
@@ -2934,8 +2953,6 @@ mod tests {
             103,
             106,
             108,
-            112,
-            113,
             114,
             302,
         ] {
@@ -2953,6 +2970,8 @@ mod tests {
             RETENTION_UNUSED,
             CLEANUP_FORECAST,
             CLEAN_NOW,
+            EXCLUDE_PINS,
+            RESTORE_PINS,
             OPEN_FILE,
         ] {
             assert!(ids.contains(&offered), "row {offered} is left off");

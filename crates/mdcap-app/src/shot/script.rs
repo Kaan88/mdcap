@@ -68,6 +68,7 @@ pub(super) fn parse(text: &str) -> Result<Script, String> {
                 "tab" => Key::Live,
                 "copy" => Key::Copy,
                 "save" => Key::Save,
+                "pin" => Key::Unavailable(mdcap_capture::HINT_PIN),
                 "f" => Key::Full,
                 "w" => Key::Window,
                 "s" => Key::Unavailable(mdcap_capture::HINT_SOUND),

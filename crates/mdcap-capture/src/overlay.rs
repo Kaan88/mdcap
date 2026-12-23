@@ -84,6 +84,11 @@ pub fn activation_count() -> u32 {
     ACTIVATIONS.load(Ordering::Relaxed)
 }
 
+/// Counts a focus or activation message, which no window of ours should ever get.
+pub(crate) fn activated() {
+    ACTIVATIONS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Checks for a native close before starting background capture work.
 pub fn close_requested() -> bool {
     CLOSE_REQUESTED.get()
@@ -191,7 +196,7 @@ pub struct Tile<'a> {
     pub bgra: &'a [u8],
 }
 
-struct Hwnd(HWND);
+pub(crate) struct Hwnd(pub(crate) HWND);
 impl Drop for Hwnd {
     fn drop(&mut self) {
         // SAFETY: The handle belongs to this interface thread and is destroyed once.
@@ -1248,7 +1253,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ACTIVATE | WM_SETFOCUS => {
-            ACTIVATIONS.fetch_add(1, Ordering::Relaxed);
+            activated();
             LRESULT(0)
         }
         WM_CLOSE => LRESULT(0),
@@ -1398,7 +1403,7 @@ unsafe fn with_bitmap(image: &Tile<'_>, paint: impl FnOnce(HDC) -> Result<()>) -
     }
 }
 
-unsafe fn present(hwnd: HWND, image: &Tile<'_>, alpha: u8) -> Result<()> {
+pub(crate) unsafe fn present(hwnd: HWND, image: &Tile<'_>, alpha: u8) -> Result<()> {
     let r = image.rect;
     // SAFETY: This copies the temporary DIB into the owner thread's live layered window.
     unsafe {
@@ -1477,6 +1482,8 @@ pub const HINT_CODEC: &str = "Select annotation";
 pub const HINT_HDR: &str = "Highlighter";
 /// `O`, which the screenshot overlay reads and the recording picker leaves alone.
 pub const HINT_FREEFORM: &str = "Freeform";
+/// `Ctrl+P`, which pins the selection in the screenshot overlay.
+pub const HINT_PIN: &str = "Pin";
 
 const BINDINGS: &[(u16, u32, Key)] = &[
     (VK_ESCAPE.0, 0, Key::Escape),
@@ -1550,7 +1557,7 @@ const BINDINGS: &[(u16, u32, Key)] = &[
         MOD_CONTROL.0 | MOD_SHIFT.0,
         Key::Unavailable("Save as"),
     ),
-    (VK_P.0, MOD_CONTROL.0, Key::Unavailable("Pin")),
+    (VK_P.0, MOD_CONTROL.0, Key::Unavailable(HINT_PIN)),
     (VK_T.0, MOD_CONTROL.0, Key::Unavailable("Recognise text")),
     (VK_E.0, MOD_CONTROL.0, Key::Edit),
     (VK_A.0, MOD_CONTROL.0, Key::Unavailable("Select text")),

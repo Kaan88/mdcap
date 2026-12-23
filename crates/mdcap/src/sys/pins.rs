@@ -49,7 +49,10 @@ impl View {
     fn text(&self) -> &[AtomicU8] {
         // SAFETY: as in `head`; the range ends with the block.
         unsafe {
-            std::slice::from_raw_parts(self.0.Value.cast::<AtomicU8>().add(BLOCK_HEAD), BLOCK - BLOCK_HEAD)
+            std::slice::from_raw_parts(
+                self.0.Value.cast::<AtomicU8>().add(BLOCK_HEAD),
+                BLOCK - BLOCK_HEAD,
+            )
         }
     }
 }

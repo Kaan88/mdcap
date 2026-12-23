@@ -25,6 +25,8 @@ pub(super) enum Action {
     Drag,
     Keep,
     Edit,
+    /// Keep the picture on the screen where it was taken.
+    Pin,
     Save,
     Cancel,
     DisplaysChanged,
@@ -48,6 +50,7 @@ impl Action {
                 | Self::Save
                 | Self::Quiet
                 | Self::Edit
+                | Self::Pin
         )
     }
 }

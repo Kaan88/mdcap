@@ -10,8 +10,8 @@
 //! and removed after it. At a restore the journal is asked first: a capture that was deleted is
 //! not brought back, and its PNG is removed.
 //!
-//! Only files with this module's own names are ever removed, and none while the state or the
-//! journal could not be read whole. Call from a file worker.
+//! Only files with this module's own names are ever removed, and a restore removes none when the
+//! state or the journal could not be read whole. Call from a file worker.
 
 use super::*;
 use mdcap_model::pins::{self, Pin};
@@ -62,6 +62,17 @@ pub struct Restored {
     pub pin: Pin,
     pub image: Image,
     pub title: String,
+}
+
+/// What a restore found.
+#[derive(Default)]
+pub struct Back {
+    /// The pins to show, oldest first.
+    pub pins: Vec<Restored>,
+    /// Pins whose capture was deleted. They are forgotten, as the user asked by deleting it.
+    pub deleted: usize,
+    /// What could not be read, in words. Its files stay until the next [`PinStore::write`].
+    pub failed: Vec<String>,
 }
 
 /// The saved state of the pins of one library.
@@ -167,19 +178,18 @@ impl PinStore {
         Ok(())
     }
 
-    /// The pins to bring back, and what was left out in words for the log.
+    /// The pins to bring back.
     ///
     /// A pin whose capture the journal no longer has is forgotten here and now. When the state
     /// or the journal is damaged, whatever can be read comes back and no file is removed.
-    pub fn restore(&self) -> io::Result<(Vec<Restored>, Vec<String>)> {
+    pub fn restore(&self) -> io::Result<Back> {
+        let mut back = Back::default();
         let Some(directory) = self.open(false)? else {
-            return Ok(Default::default());
+            return Ok(back);
         };
         let bytes = match history::bounded_asset(&directory, "pins.txt", 64 * 1024) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Default::default());
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(back),
             Err(error) => return Err(error),
         };
         let saved = std::str::from_utf8(&bytes)
@@ -192,36 +202,30 @@ impl PinStore {
                 )
             })?;
         let journal = read_captures(&self.root)?;
-        let mut restored = Vec::new();
-        let mut left_out = Vec::new();
-        let mut whole = saved.damaged == 0 && journal.damaged == 0;
         if saved.damaged != 0 {
-            left_out.push(format!("{} damaged lines of saved pins", saved.damaged));
+            back.failed
+                .push(format!("{} damaged lines of saved pins", saved.damaged));
         }
         for pin in saved.pins {
-            let id = pin.id.to_text();
             let Some(capture) = journal.get(pin.id) else {
-                left_out.push(format!("{id}: the capture was deleted"));
+                back.deleted += 1;
                 continue;
             };
             match self.saved_picture(&directory, &pin) {
-                Ok(image) => restored.push(Restored {
+                Ok(image) => back.pins.push(Restored {
                     title: title_of(capture),
                     pin,
                     image,
                 }),
-                Err(error) => {
-                    // It may be readable next time, so it stays in the folder.
-                    whole = false;
-                    left_out.push(format!("{id}: {error}"));
-                }
+                // It may be readable next time.
+                Err(error) => back.failed.push(format!("{}: {error}", pin.id.to_text())),
             }
         }
-        if whole && !left_out.is_empty() {
-            let pins: Vec<_> = restored.iter().map(|r| r.pin.clone()).collect();
+        if back.deleted != 0 && back.failed.is_empty() && journal.damaged == 0 {
+            let pins: Vec<_> = back.pins.iter().map(|r| r.pin.clone()).collect();
             self.write(&pins)?;
         }
-        Ok((restored, left_out))
+        Ok(back)
     }
 
     fn saved_picture(&self, directory: &Path, pin: &Pin) -> io::Result<Image> {
@@ -305,7 +309,10 @@ mod tests {
             "pinned",
             None,
             "gdi",
-            &["picture_file=original.png".into(), "selection_rounding=none".into()],
+            &[
+                "picture_file=original.png".into(),
+                "selection_rounding=none".into(),
+            ],
         )
         .unwrap();
         stored
@@ -341,7 +348,7 @@ mod tests {
         let rect = Rect::new(-10, 8, 12, 9);
         let (kept, gone) = (capture(&dir.0, "Kept", rect), capture(&dir.0, "Gone", rect));
         let store = PinStore::new(&dir.0);
-        assert!(store.restore().unwrap().0.is_empty());
+        assert!(store.restore().unwrap().pins.is_empty());
         let mut pins = [pin(1, &kept, rect), pin(2, &gone, rect)];
         pins[0].zoom_by(2, Pt::new(0, 10));
         pins[0].set_opacity(40);
@@ -350,8 +357,9 @@ mod tests {
             store.keep(pin, &image).unwrap();
         }
         store.write(&pins).unwrap();
-        let (back, left_out) = store.restore().unwrap();
-        assert!(left_out.is_empty());
+        let found = store.restore().unwrap();
+        assert!(found.failed.is_empty() && found.deleted == 0);
+        let back = found.pins;
         assert_eq!(back.len(), 2);
         assert_eq!((&back[0].pin, back[0].title.as_str()), (&pins[0], "Kept"));
         assert_eq!(
@@ -360,11 +368,12 @@ mod tests {
         );
         // Deleted by the user: not brought back, and its picture goes now.
         discard(&dir.0, &gone).unwrap();
-        let (back, left_out) = store.restore().unwrap();
-        assert_eq!((back.len(), left_out.len()), (1, 1));
+        let found = store.restore().unwrap();
+        assert_eq!((found.pins.len(), found.deleted), (1, 1));
+        assert!(found.failed.is_empty());
         let files = || fs::read_dir(dir.0.join("pins")).unwrap().count();
         assert_eq!(files(), 2);
-        assert!(store.restore().unwrap().1.is_empty());
+        assert_eq!(store.restore().unwrap().deleted, 0);
         // Closing the last one leaves nothing behind.
         store.write(&[]).unwrap();
         assert!(!dir.0.join("pins").exists());
@@ -389,15 +398,15 @@ mod tests {
         // The second picture is damaged as well: both files stay.
         let second = folder.join(PinStore::picture(&two));
         fs::write(&second, b"not a picture").unwrap();
-        let (back, left_out) = store.restore().unwrap();
-        assert_eq!((back.len(), left_out.len()), (1, 2));
+        let found = store.restore().unwrap();
+        assert_eq!((found.pins.len(), found.failed.len()), (1, 2));
         assert!(second.exists());
         fs::write(&state, "mdcap-pins=9\n").unwrap();
         assert!(store.restore().is_err());
         assert!(second.exists());
         // A picture of another size is not shown.
         fs::write(&state, good.replace("12,9", "9,12")).unwrap();
-        assert!(store.restore().unwrap().0.is_empty());
+        assert!(store.restore().unwrap().pins.is_empty());
         // Only this module's names go.
         for name in ["notes.txt", "x-1.png"] {
             fs::write(folder.join(name), b"mine").unwrap();

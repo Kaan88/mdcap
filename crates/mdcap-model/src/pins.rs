@@ -349,9 +349,7 @@ pub fn tools(w: i32, h: i32, dpi: u32) -> Option<[Rect; 4]> {
     let (side, step, inset) = (px(26), px(30), px(6));
     let span = 3 * step + side;
     (w >= span + 2 * inset && h >= side + 2 * inset).then(|| {
-        std::array::from_fn(|i| {
-            Rect::new(w - inset - span + i as i32 * step, inset, side, side)
-        })
+        std::array::from_fn(|i| Rect::new(w - inset - span + i as i32 * step, inset, side, side))
     })
 }
 

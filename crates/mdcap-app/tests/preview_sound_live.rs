@@ -11,6 +11,11 @@ mod annotation;
 mod mf;
 
 #[cfg(windows)]
+#[allow(dead_code, unused_imports)] // The editor starts a pin.
+#[path = "../src/pin.rs"]
+mod pin;
+
+#[cfg(windows)]
 #[allow(dead_code, unused_imports, unsafe_code)] // The editor's text mode comes with the editor.
 #[path = "../src/recognise.rs"]
 mod recognise;

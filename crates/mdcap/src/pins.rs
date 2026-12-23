@@ -53,7 +53,9 @@ pub fn insert(items: &mut Vec<Item>, pins: &[Listed]) {
     if let Some(submenu) = submenu(pins) {
         let at = items
             .iter()
-            .position(|item| matches!(item, Item::Entry { id, .. } if *id == Command::Settings.id()))
+            .position(
+                |item| matches!(item, Item::Entry { id, .. } if *id == Command::Settings.id()),
+            )
             .unwrap_or(items.len());
         items.insert(at, submenu);
     }
@@ -119,7 +121,14 @@ mod tests {
             panic!("no submenu");
         };
         assert!(matches!(items[0], Item::Entry { enabled: false, .. }));
-        for id in [0, 105, ROW_ID_BASE, RECOVERED_MENU_BASE, FIRST + 2, u32::MAX] {
+        for id in [
+            0,
+            105,
+            ROW_ID_BASE,
+            RECOVERED_MENU_BASE,
+            FIRST + 2,
+            u32::MAX,
+        ] {
             assert_eq!(chosen(id, &pins), None);
         }
     }

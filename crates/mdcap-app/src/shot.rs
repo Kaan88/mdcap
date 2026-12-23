@@ -1753,6 +1753,12 @@ fn take(
                     outcome: report.outcome,
                 };
                 send(done)?;
+                // The tray program starts the pins for its own child.
+                if report.outcome == Outcome::Pinned && !options.standby && !options.headless {
+                    let id = mdcap_model::ids::CaptureId::parse(&report.id)
+                        .ok_or("Invalid screenshot ID")?;
+                    crate::pin::start(&root, options.recorder_instance.as_deref(), id)?;
+                }
                 if report.outcome == Outcome::OpenedInEditor
                     && !options.standby
                     && options.script.is_none()
@@ -2183,7 +2189,10 @@ fn interact(
                 "max_active_pump_gap_us={}",
                 max_pump_us.max(clock.us(last_pump, clock.now()))
             ));
-            let action = if quiet && action.uses_selection() && action != Action::Edit {
+            let action = if quiet
+                && action.uses_selection()
+                && !matches!(action, Action::Edit | Action::Pin)
+            {
                 Action::Quiet
             } else {
                 action
@@ -3552,7 +3561,8 @@ fn write_shot(
     let mut selection_committed = false;
     if let Some(mut rect) = pick.rect {
         outcome = Outcome::Saved;
-        if pick.action != Action::Keep {
+        // A pin is its own notice.
+        if !matches!(pick.action, Action::Keep | Action::Pin) {
             notice = "Saved".into();
         }
         let copy_test = options.hdr_copy_test && pick.action == Action::Copy;
@@ -3659,11 +3669,15 @@ fn write_shot(
         let copying = matches!(pick.action, Action::Copy | Action::Quiet) && !options.no_clipboard;
         let copying_file = pick.action == Action::CopyFile && !options.no_clipboard;
         let dragging = pick.action == Action::Drag && !options.headless;
+        let pinning = pick.action == Action::Pin;
         let has_exact = snapshot
             .as_ref()
             .map_or(exact.is_some(), |s| s.shown_rebuild);
-        if needs_delivery_pixels(saving || dragging || copying_file, copying, has_exact)
-            || !pick.objects.is_empty()
+        if needs_delivery_pixels(
+            saving || dragging || copying_file || pinning,
+            copying,
+            has_exact,
+        ) || !pick.objects.is_empty()
             || exact.is_some()
             || snapshot.is_some()
         {
@@ -3891,6 +3905,9 @@ fn write_shot(
     if outcome != Outcome::Discarded {
         if final_rect.is_some() && failure.is_none() && pick.action == Action::Edit {
             outcome = Outcome::OpenedInEditor;
+        }
+        if final_rect.is_some() && failure.is_none() && pick.action == Action::Pin {
+            outcome = Outcome::Pinned;
         }
         if !selection_committed {
             provenance_update.extend(

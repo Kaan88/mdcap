@@ -239,7 +239,11 @@ impl Draw {
                                 Tool::More => glyph::MORE,
                                 Tool::Close => glyph::CLOSE,
                             },
-                            if tool == Some(item) { PLATE_OVER } else { PLATE },
+                            if tool == Some(item) {
+                                PLATE_OVER
+                            } else {
+                                PLATE
+                            },
                         );
                         self.pin_plate(&mut sprite, area, at.translate(m, m), dpi, plate, icon);
                     }
@@ -326,10 +330,7 @@ mod tests {
         let m = pin_margin(96);
         assert_eq!((m, pin.rect), (2, Rect::new(0, 0, 9, 8)));
         for (x, y) in [(0, 0), (4, 3), (2, 1)] {
-            assert_eq!(
-                at(&pin, x + m, y + m),
-                [7, y as u8 * 60, x as u8 * 50, 255]
-            );
+            assert_eq!(at(&pin, x + m, y + m), [7, y as u8 * 60, x as u8 * 50, 255]);
         }
         // Dark outside, light inside it, and both on every side.
         for (x, y) in [(0, 4), (8, 4), (4, 0), (4, 7), (0, 0)] {
@@ -429,7 +430,8 @@ mod tests {
         }
         // The one under the pointer is lighter, and only that one.
         let hot = draw.pin(&source, 200, 120, 96, over(Some(Tool::Close), 100));
-        let plate = |sprite: &Sprite, i: usize| at(sprite, places[i].x + m + 3, places[i].y + m + 13);
+        let plate =
+            |sprite: &Sprite, i: usize| at(sprite, places[i].x + m + 3, places[i].y + m + 13);
         assert!(plate(&hot, 3)[0] > plate(&shown, 3)[0]);
         assert_eq!(plate(&hot, 0), plate(&shown, 0));
         // The zoom is written only when there is one.

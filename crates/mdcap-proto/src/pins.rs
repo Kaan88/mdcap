@@ -161,12 +161,11 @@ impl Request {
             return Incoming::Invalid;
         };
         let request = match (fields.next(), fields.next(), fields.next()) {
-            (Some("add"), Some(id), Some(library)) if !library.is_empty() => {
-                CaptureId::parse(id).map(|id| Request::Add {
+            (Some("add"), Some(id), Some(library)) if !library.is_empty() => CaptureId::parse(id)
+                .map(|id| Request::Add {
                     id,
                     library: library.to_owned(),
-                })
-            }
+                }),
             (Some("restore"), None, None) => Some(Request::Restore),
             _ => None,
         };
@@ -215,7 +214,11 @@ mod tests {
 
     #[test]
     fn a_list_comes_back_with_titles_made_harmless() {
-        let pins = [listed(1, "Orders\tby\nday"), listed(2, "Çay"), listed(3, "")];
+        let pins = [
+            listed(1, "Orders\tby\nday"),
+            listed(2, "Çay"),
+            listed(3, ""),
+        ];
         let read = read_list(&list_text(&pins)).unwrap();
         assert_eq!(read[0].title, "Orders by day");
         assert_eq!(read[1..], pins[1..]);
@@ -262,10 +265,23 @@ mod tests {
                 Incoming::Request(request, 77)
             );
         }
-        assert_eq!(Request::decode(b"v0\t1\trestore"), Incoming::VersionMismatch);
-        for tail in ["1\tadd\tzz\tC:\\", "x\trestore", "1\tadd", "1\tclose", "1\trestore\t"] {
+        assert_eq!(
+            Request::decode(b"v0\t1\trestore"),
+            Incoming::VersionMismatch
+        );
+        for tail in [
+            "1\tadd\tzz\tC:\\",
+            "x\trestore",
+            "1\tadd",
+            "1\tclose",
+            "1\trestore\t",
+        ] {
             let text = format!("{VERSION}\t{tail}");
-            assert_eq!(Request::decode(text.as_bytes()), Incoming::Invalid, "{tail}");
+            assert_eq!(
+                Request::decode(text.as_bytes()),
+                Incoming::Invalid,
+                "{tail}"
+            );
         }
         assert_eq!(Request::decode(&[0xff]), Incoming::Invalid);
         assert_eq!(Request::decode(&[b'a'; 5000]), Incoming::Invalid);
