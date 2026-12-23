@@ -18,7 +18,13 @@ use super::{Action, Aim, DragStart, click_distance};
 pub(super) enum Tool {
     /// A preset that follows the pointer until a click places it. `digit` is the key that
     /// picked it, which may still turn out to be the first digit of a typed size.
-    Preset { preset: Preset, digit: Option<char> },
+    Preset {
+        preset: Preset,
+        digit: Option<char>,
+        /// Where the pointer was when the preset was picked, until it has left that place.
+        /// From then on the user is placing it and no longer typing.
+        still_at: Option<Pt>,
+    },
     /// A line drawn round what to capture.
     Outline(Stroke),
 }
@@ -44,6 +50,7 @@ impl Aim<'_> {
         self.arm(Tool::Preset {
             preset,
             digit: None,
+            still_at: None,
         });
         true
     }
@@ -56,6 +63,7 @@ impl Aim<'_> {
         self.arm(Tool::Preset {
             preset,
             digit: Some(digit),
+            still_at: Some(self.pointer),
         });
         true
     }
@@ -163,9 +171,19 @@ impl Aim<'_> {
 
     /// Gives an event to the armed tool. `None` means the event is not the tool's.
     pub(super) fn armed_event(&mut self, event: Event) -> Option<Option<Action>> {
-        let tool = &self.armed.as_ref()?.tool;
+        let tool = &mut self.armed.as_mut()?.tool;
+        let mut typing = false;
         let digit = match tool {
-            Tool::Preset { digit, .. } => *digit,
+            Tool::Preset {
+                digit, still_at, ..
+            } => {
+                if let Event::Move(at, ..) = event {
+                    // A hand that types can shake the mouse by a pixel or two.
+                    still_at.take_if(|from| !click_distance(*from, at));
+                }
+                typing = still_at.is_some();
+                *digit
+            }
             Tool::Outline(_) => None,
         };
         let drawing = matches!(tool, Tool::Outline(_));
@@ -206,8 +224,11 @@ impl Aim<'_> {
                     self.arm_outline();
                 }
             }
-            // The digit began a size after all: the selection that was up gets it.
-            Event::Key(Key::Size(next)) if digit.is_some() => {
+            // The digit began a size after all: the selection that was up gets it. Once the
+            // preset was taken somewhere, the digit of another preset picks that one instead.
+            Event::Key(Key::Size(next))
+                if digit.is_some() && (typing || by_digit(&self.presets, next).is_none()) =>
+            {
                 self.disarm();
                 self.size.extend(digit);
                 self.size.push(next);
@@ -378,6 +399,44 @@ mod tests {
         assert_eq!(aim.selection.rect(), Some(up));
         key(&mut aim, Key::Enter);
         assert_eq!(aim.selection.rect(), Some(Rect::new(10, 20, 1280, 720)));
+    }
+
+    #[test]
+    fn once_the_pointer_has_moved_another_presets_digit_picks_that_preset() {
+        let displays = displays();
+        let up = Rect::new(10, 20, 30, 40);
+        let picked = |x: i32| {
+            let mut aim = aim(&displays, "Banner 1200x630; Wide 16:9");
+            aim.selection.set_rect(Some(up));
+            key(&mut aim, Key::Size('1'));
+            aim.event(Event::Move(Pt::new(x, 540), MODS, false));
+            aim
+        };
+        let mut moved = picked(1000);
+        key(&mut moved, Key::Size('2'));
+        assert_eq!(moved.size, "");
+        assert_eq!(moved.armed_frame(), Some(Rect::new(520, 270, 960, 540)));
+        // What was selected before the first preset is still kept behind the second.
+        key(&mut moved, Key::Escape);
+        assert_eq!(moved.selection.rect(), Some(up));
+
+        // Also when the pointer has come back to where it was.
+        let mut back = picked(1000);
+        back.event(Event::Move(Pt::new(960, 540), MODS, false));
+        key(&mut back, Key::Size('2'));
+        assert!(back.armed());
+
+        // Typed in one go, with the mouse shaking a little, it is a size.
+        let mut typed = picked(962);
+        key(&mut typed, Key::Size('2'));
+        assert_eq!((typed.size.as_str(), typed.armed()), ("12", false));
+
+        // A key that is no preset's can only go on with a size.
+        for next in ['8', 'x'] {
+            let mut moved = picked(1000);
+            key(&mut moved, Key::Size(next));
+            assert_eq!(moved.size, format!("1{next}"));
+        }
     }
 
     #[test]

@@ -9,6 +9,11 @@ fn is_pointer(object: &Object) -> bool {
     matches!(object.shape, Geometry::Pointer { .. })
 }
 
+/// Whether the picture carries work of the user's own: anything but the captured pointer.
+pub(crate) fn marked(document: &Document) -> bool {
+    document.crop.is_some() || !document.objects.iter().all(is_pointer)
+}
+
 /// Whether a picture of this size shows any of the pointer.
 fn within(object: &Object, [w, h]: [f32; 2]) -> bool {
     let (low, high) = object.shape.bounds();
@@ -97,9 +102,9 @@ mod tests {
     #[test]
     fn the_pointer_is_shown_hidden_and_undone_like_any_mark() {
         let mut session = session();
-        assert!(!session.pointer_shown());
+        assert!(!session.pointer_shown() && !marked(&session.document));
         session.toggle_pointer(|| captured(10, 20));
-        assert!(session.pointer_shown());
+        assert!(session.pointer_shown() && !marked(&session.document));
         assert_eq!(session.document.objects, [captured(10, 20).unwrap()]);
         session.toggle_pointer(|| panic!("hiding needs no picture"));
         assert!(!session.pointer_shown());
@@ -138,6 +143,7 @@ mod tests {
         session.release();
         session.toggle_pointer(|| captured(10, 20));
         assert_eq!(session.document.objects.len(), 2);
+        assert!(marked(&session.document));
         assert!(is_pointer(&session.document.objects[0]));
         // With a drawing tool in hand nothing is selected.
         assert_eq!(session.handle(), None);
@@ -169,6 +175,7 @@ mod tests {
             width: 30,
             height: 30,
         });
+        assert!(marked(&session.document));
         session.toggle_pointer(|| captured(10, 20));
         assert!(session.take_error().unwrap().contains("outside"));
         session.toggle_pointer(|| captured(17, 20));

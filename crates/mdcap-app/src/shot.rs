@@ -775,6 +775,28 @@ fn speaks_for_the_user(from_script: bool, test_build: bool) -> bool {
     !from_script || test_build
 }
 
+/// How the overlay closes: a cancel keeps a selection the user drew on. The captured pointer
+/// alone is no such work, whatever it took to show it.
+fn closing(action: Action, objects: &mdcap_library::annotations::Document) -> Action {
+    if action == Action::Cancel && crate::annotation::pointer::marked(objects) {
+        Action::Keep
+    } else {
+        action
+    }
+}
+
+/// Whether an event ends a quiet capture that has a selection now. Enter does when it was what
+/// `placed` the preset in hand, as the click that places one does; it also takes a typed size,
+/// which can still be moved.
+fn finishes_quiet(event: Event, placed: bool) -> bool {
+    use mdcap_capture::Key;
+    match event {
+        Event::Up(..) | Event::Key(Key::Window | Key::Full) => true,
+        Event::Key(Key::Enter) => placed,
+        _ => false,
+    }
+}
+
 /// The pick that stands in when the overlay's side is gone without having picked. It ends
 /// the capture like a cancel but is not the user's: nothing here says they meant to.
 fn lost_pick() -> Pick {
@@ -1275,7 +1297,10 @@ fn take(
         let captured = if inject_metadata {
             Err("injected snapshot failure".to_owned())
         } else {
-            Snapshot::sample().map_err(|e| e.to_string())
+            // The original is stored with the pointer read above. The overlay, the pointer's
+            // picture and the window under it go by the same place, however far a hand has
+            // moved since.
+            Snapshot::sample_at(origin.and_then(|(_, pointer)| pointer)).map_err(|e| e.to_string())
         };
         let captured = best_effort(captured.map(Some), "snapshot", None, &mut warnings);
 
@@ -2051,6 +2076,7 @@ fn interact(
         } else {
             event
         };
+        let armed = aim.armed();
         let editing = if !quiet && live.accepts_key_preview() && pressed.is_none() {
             edit.event(event, overlay, aim, &outputs)?
         } else {
@@ -2144,11 +2170,7 @@ fn interact(
                 edit.lay_pointer(rect);
             }
             let (snapshot, objects) = edit.finish();
-            let action = if action == Action::Cancel && !objects.is_empty() {
-                Action::Keep
-            } else {
-                action
-            };
+            let action = closing(action, &objects);
             let by_user = user_cancel(action, event)
                 && speaks_for_the_user(from_script, cfg!(debug_assertions));
             let mut pick = picked(action, by_user, aim, &live, &outputs);
@@ -2164,10 +2186,8 @@ fn interact(
         }
         if quiet
             && aim.selection.rect().is_some()
-            && (matches!(
-                event,
-                Event::Up(..) | Event::Key(mdcap_capture::Key::Window | mdcap_capture::Key::Full)
-            ) || scripted && events.as_ref().is_some_and(|e| e.is_empty()))
+            && (finishes_quiet(event, armed && !aim.armed())
+                || scripted && events.as_ref().is_some_and(|e| e.is_empty()))
         {
             if live.freeze_for_output(&outputs) {
                 continue;
@@ -5308,6 +5328,50 @@ mod tests {
         // A cancel that still left a selection to deliver is a use, not a cancel.
         let left = Some(Rect::new(0, 0, 1, 1));
         assert_eq!(user_cancel_mark(Action::Cancel, true, left), None);
+    }
+
+    #[test]
+    fn closing_keeps_what_was_drawn_and_not_the_pointer_alone() {
+        use mdcap_library::annotations::{Document, Geometry, Object, pointer};
+        let picture = mdshared_text::image::Image::new(2, 2, vec![255; 16]).unwrap();
+        let pointer = pointer::object(&picture, Pt::new(3, 4)).unwrap();
+        let line = Object {
+            colour: [1, 2, 3],
+            shape: Geometry::Line {
+                from: [0., 0.],
+                to: [9., 9.],
+                width: 2.,
+            },
+        };
+        let with = |objects: &[&Object]| Document {
+            crop: None,
+            objects: objects.iter().map(|&object| object.clone()).collect(),
+        };
+        for (objects, closed) in [
+            (with(&[]), Action::Cancel),
+            (with(&[&pointer]), Action::Cancel),
+            (with(&[&line]), Action::Keep),
+            (with(&[&pointer, &line]), Action::Keep),
+        ] {
+            assert_eq!(closing(Action::Cancel, &objects), closed);
+            for action in [Action::Copy, Action::Discard] {
+                assert_eq!(closing(action, &objects), action);
+            }
+        }
+    }
+
+    #[test]
+    fn a_quiet_capture_ends_with_the_enter_that_places_its_preset() {
+        use mdcap_capture::Key;
+        let up = Event::Up(Pt::new(1, 1), Default::default());
+        for event in [up, Event::Key(Key::Window), Event::Key(Key::Full)] {
+            assert!(finishes_quiet(event, false), "{event:?}");
+        }
+        assert!(finishes_quiet(Event::Key(Key::Enter), true));
+        assert!(!finishes_quiet(Event::Key(Key::Enter), false));
+        for event in [Event::Key(Key::Escape), Event::Right, Event::Wake] {
+            assert!(!finishes_quiet(event, true), "{event:?}");
+        }
     }
 
     #[test]

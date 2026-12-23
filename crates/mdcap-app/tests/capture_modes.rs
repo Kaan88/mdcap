@@ -128,6 +128,22 @@ fn a_preset_is_placed_by_its_digit_and_a_click() {
         Some(script),
     );
     assert_eq!((base(&entry).width, base(&entry).height), (64, 48));
+    // Quiet, it is finished by the Enter that places it: the Escape comes too late to put the
+    // selection away.
+    let run = Run::new("quiet-preset");
+    let script = "0 move 300 200\n60 key enter\n100 key escape\n";
+    let (entry, _) = run.shot(
+        &[
+            "--mode",
+            "preset:Icon",
+            "--presets",
+            "Icon 64x48",
+            "--after",
+            "quiet",
+        ],
+        Some(script),
+    );
+    assert_eq!((base(&entry).width, base(&entry).height), (64, 48));
 }
 
 #[test]
