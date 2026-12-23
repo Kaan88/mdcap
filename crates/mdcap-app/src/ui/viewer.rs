@@ -122,6 +122,8 @@ pub(super) enum Hit {
     Dock(DockKey),
     /// The strip at the left.
     Strip(captures::Hit),
+    /// Something of a recording's timeline.
+    Time(super::recording::Spot),
 }
 
 /// The editor laid out for what it shows now.

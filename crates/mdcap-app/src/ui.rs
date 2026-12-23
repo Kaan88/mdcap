@@ -2,7 +2,7 @@
 #[path = "ui/access.rs"]
 mod access;
 #[path = "ui/bar.rs"]
-#[allow(dead_code)] // The Recording view takes the rest.
+#[allow(dead_code)] // Text mode takes the rest.
 mod bar;
 #[path = "ui/capture_menu.rs"]
 mod capture_menu;
@@ -59,6 +59,8 @@ mod strip;
 #[cfg(test)]
 #[path = "ui/tests.rs"]
 pub(crate) mod tests;
+#[path = "ui/timeline.rs"]
+mod timeline;
 #[path = "ui/title.rs"]
 mod title;
 #[path = "ui/transport.rs"]
@@ -84,9 +86,10 @@ use mdshared_ui::{
     infobar::Severity,
     keys::KeyName,
     menu::Menu,
-    platform, slider,
+    platform,
     textfield::FieldInput,
     tooltip::Tooltip,
+    waveform::Peaks,
     window,
 };
 #[cfg(test)]
@@ -194,6 +197,8 @@ enum Msg {
     LibraryChanged(Option<String>),
     /// Whether the resident took a capture asked for from the Capture menu.
     CaptureAsked(Result<(), String>),
+    /// The waveform of a recording's sound, and the file it is of.
+    Outline((PathBuf, u64), Arc<Peaks>),
     ExportProgress(u8),
     Exported(Result<PathBuf, String>),
 }
@@ -285,10 +290,27 @@ struct Shell {
     closing: CloseProgress,
     exporting: Option<Arc<AtomicBool>>,
     export_progress: u8,
-    export_folder: Option<PathBuf>,
-    export_note: Option<String>,
+    /// How the last export ended.
+    exported: Option<trimming::Exported>,
     export_range: Option<Range>,
+    /// A close was asked for while an export runs.
+    close_refused: bool,
+    /// What to do next while a piece is being marked, in the timeline's summary.
+    hint: Option<String>,
+    /// What export writes for the kept pieces it was worked out for.
+    written: Option<(Vec<Range>, timeline::Written)>,
+    /// The waveform of the open recording is made or being made.
+    outline_begun: bool,
+    /// That waveform, and of the last ones that were open.
+    outline: Option<Arc<Peaks>>,
+    outlines: VecDeque<Outline>,
+    timeline_words: timeline::Words,
+    /// The recording view as it is drawn and hit. `None` while another view is open.
+    film: Option<recording::Laid>,
 }
+
+/// A waveform and the file it was made from: its path and its length.
+type Outline = ((PathBuf, u64), Arc<Peaks>);
 
 const PRESENT: &str = "present video";
 const TIP: &str = "toolbar tip";
@@ -366,9 +388,16 @@ impl Shell {
             closing: CloseProgress::default(),
             exporting: None,
             export_progress: 0,
-            export_folder: None,
-            export_note: None,
+            exported: None,
             export_range: None,
+            close_refused: false,
+            hint: None,
+            written: None,
+            outline_begun: false,
+            outline: None,
+            outlines: VecDeque::new(),
+            timeline_words: timeline::Words::default(),
+            film: None,
         }
     }
 }
@@ -414,7 +443,7 @@ impl Shell {
             (View::Settings, _) => settings::content(s),
             (View::Library, _) => library_view::layout(s, 0.).content,
             (View::Editor, _) => viewer::layout(s, 0., true).stage,
-            _ => recording::layout(s, 0.).content,
+            _ => recording::layout(s, 0., None).content,
         }
     }
 
@@ -427,11 +456,15 @@ impl Shell {
             lay(&mut Painter::new(&mut bitmap, gfx, scale));
         };
         if let Some(gfx) = cx.gfx() {
-            measure(gfx, &mut |p| self.words = Words::measure(p));
+            measure(gfx, &mut |p| {
+                self.words = Words::measure(p);
+                self.timeline_words = timeline::Words::measure(p);
+            });
         }
         let known = self.history.has_snapshot;
         self.settings
             .set_captures(known.then_some(self.history.entries.len()));
+        self.settle_written();
         let content = self.content(&self.rects(cx));
         let notices = self.wanted_notices();
         if let Some(gfx) = cx.gfx() {
@@ -454,8 +487,20 @@ impl Shell {
                     });
                 });
             }
+            self.film = None;
         } else {
-            self.desk = editor::Desk::default();
+            // The Details card is every capture's.
+            let details = self.desk.details && self.view() == View::Recording;
+            self.desk = editor::Desk {
+                details,
+                ..Default::default()
+            };
+            let s = self.rects(cx);
+            if let Some(gfx) = cx.gfx() {
+                measure(gfx, &mut |p| {
+                    self.lay_recording(&s, &mut |face, size, words| p.measure(face, size, words));
+                });
+            }
         }
         // A thing that is gone cannot keep the keyboard.
         if let (Some(viewer::Hit::Do(_) | viewer::Hit::Dock(_)), Some(laid)) =
@@ -488,6 +533,9 @@ impl Shell {
                 all.push(Notice::new(topic, Severity::Error, title, text));
             }
         }
+        // A trim that is not saved is news in every view.
+        let recording = self.recording_notices().into_iter();
+        all.extend(recording.filter(|n| n.topic == Topic::Trim || view == View::Recording));
         if self.restart_notice {
             let (title, text) = ("mdcap was updated", "Restart it to carry on.");
             all.push(Notice::new(Topic::Restart, Severity::Warning, title, text).stays());
@@ -554,7 +602,9 @@ impl Shell {
             Event::Contrast(_) => return self.apply_appearance(cx, platform::system_is_dark()),
             Event::CloseRequested => return self.request_close(cx),
             Event::Action(action)
-                if self.shell_action(cx, action) || self.capture_action(cx, action) =>
+                if self.shell_action(cx, action)
+                    || self.capture_action(cx, action)
+                    || self.recording_action(cx, action) =>
             {
                 cx.accessibility_changed();
                 return;
@@ -1000,13 +1050,16 @@ impl Shell {
             Msg::Loaded(_) => return,
             Msg::Preview(reply) => {
                 self.receive_preview(cx, reply);
+                self.start_outline(cx);
                 self.kick_thumbs(cx);
                 return;
             }
             Msg::Thumb(reply) => {
-                if self.thumbs.receive(reply) && self.view() == View::Recording {
-                    let frames = self.recording_rects(cx).frames;
-                    cx.request_redraw(frames);
+                if self.thumbs.receive(reply)
+                    && self.view() == View::Recording
+                    && let Some(panel) = self.recording_rects(cx).panel
+                {
+                    cx.request_redraw(panel.lanes.frames);
                 }
                 self.kick_thumbs(cx);
                 return;
@@ -1066,6 +1119,11 @@ impl Shell {
                 self.capture_error = result.err();
                 return;
             }
+            Msg::Outline(file, peaks) => {
+                self.receive_outline(file, peaks);
+                cx.request_redraw_all();
+                return;
+            }
             Msg::ExportProgress(progress) => {
                 self.export_progress = progress;
                 cx.request_redraw_all();
@@ -1076,21 +1134,16 @@ impl Shell {
                     .exporting
                     .take()
                     .is_some_and(|c| c.load(Ordering::Relaxed));
+                self.close_refused = false;
                 if self.export_range.take().is_none() {
                     self.switch_if_saved(cx);
                     cx.request_redraw_all();
                     return;
                 }
                 match result {
-                    Ok(path) => {
-                        self.export_folder = path.parent().map(Path::to_path_buf);
-                        self.export_note = Some(format!(
-                            "Exported {} — click here to open the folder.",
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
-                    }
-                    Err(_) if cancelled => self.export_note = Some("Export cancelled.".into()),
-                    Err(e) => self.export_note = Some(format!("Export failed: {e}")),
+                    Ok(path) => self.exported = Some(trimming::Exported::Done(path)),
+                    Err(_) if cancelled => self.hint = Some("Export cancelled".into()),
+                    Err(e) => self.exported = Some(trimming::Exported::Failed(e)),
                 }
                 self.switch_if_saved(cx);
                 cx.request_redraw_all();
@@ -1342,7 +1395,11 @@ impl App for Shell {
                 let pose = self.editor_pose(cx);
                 self.draw_editor(p, pose);
             }
-            _ => self.draw_recording(p, &s),
+            _ => {
+                self.lay_recording(&s, &mut |face, size, words| p.measure(face, size, words));
+                let (opening, _) = self.editor_pose(cx);
+                self.draw_recording(p, opening);
+            }
         }
         self.notices.draw(p, &look);
         self.draw_title(cx, p, &s);

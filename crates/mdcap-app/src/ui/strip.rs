@@ -7,17 +7,20 @@ use super::playback::{Action, Reply, Worker};
 use mdshared_text::bitmap::Bitmap;
 use std::io;
 
-pub(super) const STRIP_H: f32 = 44.;
 const MAX_TILES: usize = 64;
 
-/// How many tiles span a strip `width` wide, and the device size of the picture for each.
+/// How many tiles span a strip `width` by `height`, and the device size of the picture for each.
 /// The size depends on the strip's height and the clip's shape only, so a window being
 /// resized does not redo tiles until the count changes.
-pub(super) fn tile_layout(width: f32, aspect: f32, scale: f32) -> (usize, (u32, u32)) {
-    let tile = (STRIP_H * aspect.clamp(0.25, 8.)).max(8.);
+pub(super) fn tile_layout(
+    (width, height): (f32, f32),
+    aspect: f32,
+    scale: f32,
+) -> (usize, (u32, u32)) {
+    let tile = (height * aspect.clamp(0.25, 8.)).max(8.);
     let count = ((width / tile).ceil() as usize).clamp(1, MAX_TILES);
     let device = |logical: f32| (logical * scale).round().max(1.) as u32;
-    (count, (device(tile), device(STRIP_H)))
+    (count, (device(tile), device(height)))
 }
 
 /// The time a tile shows: its middle.
@@ -84,16 +87,16 @@ impl Thumbs {
     /// Advance the current layout by one tile if no other tile is in flight.
     pub fn advance(
         &mut self,
-        geometry: (f32, f32, f32),
+        geometry: ((f32, f32), f32, f32),
         duration: i64,
         keys: &[(i64, usize)],
         start: impl FnOnce() -> io::Result<Worker>,
     ) {
-        let (width, aspect, scale) = geometry;
-        if self.failed || duration <= 0 || width < 1. {
+        let (size, aspect, scale) = geometry;
+        if self.failed || duration <= 0 || size.0 < 1. {
             return;
         }
-        let (count, bounds) = tile_layout(width, aspect, scale);
+        let (count, bounds) = tile_layout(size, aspect, scale);
         let layout = Layout { count, bounds };
         if self.layout != Some(layout) {
             self.suspend();
@@ -162,13 +165,13 @@ mod tests {
 
     #[test]
     fn tiles_cover_the_strip_and_keep_their_size_while_it_is_resized() {
-        let (count, bounds) = tile_layout(800., 16. / 9., 1.5);
-        assert!(count as f32 * STRIP_H * 16. / 9. >= 800.);
-        assert_eq!(bounds, ((STRIP_H * 16. / 9. * 1.5).round() as u32, 66));
-        let (_, wider) = tile_layout(803., 16. / 9., 1.5);
+        let (count, bounds) = tile_layout((800., 44.), 16. / 9., 1.5);
+        assert!(count as f32 * 44. * 16. / 9. >= 800.);
+        assert_eq!(bounds, ((44_f32 * 16. / 9. * 1.5).round() as u32, 66));
+        let (_, wider) = tile_layout((803., 44.), 16. / 9., 1.5);
         assert_eq!(wider, bounds);
-        assert_eq!(tile_layout(0., 1., 1.).0, 1);
-        assert_eq!(tile_layout(1e9, 1., 1.).0, MAX_TILES);
+        assert_eq!(tile_layout((0., 44.), 1., 1.).0, 1);
+        assert_eq!(tile_layout((1e9, 44.), 1., 1.).0, MAX_TILES);
     }
 
     #[test]
@@ -188,7 +191,7 @@ mod tests {
             retiring: true,
             ..Thumbs::default()
         };
-        let geometry = (300., 16. / 9., 1.);
+        let geometry = ((300., 44.), 16. / 9., 1.);
         thumbs.advance(geometry, 100, &[(0, 0)], || {
             panic!("the previous decoder is still retiring");
         });
@@ -211,7 +214,7 @@ mod tests {
 
         let (send, replies) = mpsc::channel();
         let mut thumbs = Thumbs::default();
-        let geometry = (300., 16. / 9., 1.);
+        let geometry = ((300., 44.), 16. / 9., 1.);
         let keys = [(0, 0)];
         thumbs.advance(geometry, 100, &keys, || {
             Worker::start(

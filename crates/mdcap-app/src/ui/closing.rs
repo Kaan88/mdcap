@@ -80,8 +80,7 @@ impl Shell {
             return false;
         }
         if self.exporting.is_some() {
-            self.export_note =
-                Some("Export in progress. Wait for it to finish before closing.".into());
+            self.close_refused = true;
             false
         } else {
             true
@@ -114,7 +113,7 @@ impl Shell {
     pub(super) fn pause_for_close(&mut self, now: Instant, force_trim: bool) {
         self.closing.requested = true;
         self.closing.force_trim |= force_trim;
-        self.transport.play_pressed = false;
+        self.held = None;
         self.transport.pause_at(now, false);
     }
 

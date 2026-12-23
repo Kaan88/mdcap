@@ -19,12 +19,35 @@ fn node(hit: Hit) -> NodeId {
     a11y::id(&author(hit))
 }
 
-fn author(hit: Hit) -> String {
+pub(super) fn author(hit: Hit) -> String {
     match hit {
         Hit::Strip(captures::Hit::Library) => "library".into(),
         Hit::Strip(captures::Hit::Capture(id)) => format!("capture-{}", id.to_text()),
         hit => format!("{hit:?}"),
     }
+}
+
+/// Adds a node and answers its id.
+pub(super) fn add(tree: &mut Tree, author: &str, node: Node) -> NodeId {
+    let id = a11y::id(author);
+    tree.add(id, node);
+    id
+}
+
+/// The command bar: its words as live text, then its buttons.
+fn bar_nodes(bar: &bar::Bar<commands::Command>, tree: &mut Tree) -> Vec<NodeId> {
+    let words = a11y::live_text(&bar.words(), "capture-words", bar.words_rect());
+    let mut all = vec![add(tree, "capture-words", words)];
+    for (part, r) in bar.parts() {
+        let author = author(Hit::Do(part.key));
+        let node = if part.key == commands::Command::More {
+            a11y::menu_button(&part.name, &author, *r, part.open, !part.enabled)
+        } else {
+            a11y::button(&part.name, &author, *r, !part.enabled)
+        };
+        all.push(add(tree, &author, node));
+    }
+    all
 }
 
 impl Shell {
@@ -39,25 +62,13 @@ impl Shell {
         if let Some(left) = s.left {
             all.push(self.strip_list(left, tree));
         }
+        if let Some((bar, _)) = self.capture_bar() {
+            all.extend(bar_nodes(bar, tree));
+        }
+        all.extend(self.recording_nodes(tree));
         let Some(laid) = &self.desk.laid else {
             return all;
         };
-        let add = |tree: &mut Tree, author: &str, node: Node| {
-            let id = a11y::id(author);
-            tree.add(id, node);
-            id
-        };
-        let words = a11y::live_text(&laid.bar.words(), "capture-words", laid.bar.words_rect());
-        all.push(add(tree, "capture-words", words));
-        for (part, r) in laid.bar.parts() {
-            let author = author(Hit::Do(part.key));
-            let node = if part.key == commands::Command::More {
-                a11y::menu_button(&part.name, &author, *r, part.open, !part.enabled)
-            } else {
-                a11y::button(&part.name, &author, *r, !part.enabled)
-            };
-            all.push(add(tree, &author, node));
-        }
         if let State::Screenshot(viewer) = &self.state {
             let r = a11y::clip(viewer.picture(&laid.at), laid.at.stage).unwrap_or(laid.at.stage);
             all.push(add(
@@ -169,13 +180,14 @@ impl Shell {
         }
         let items = self.desk.laid.iter().flat_map(|laid| laid.items());
         let captures = self.history.entries.iter();
-        let hit = items.map(|(hit, ..)| hit).find(|hit| node(*hit) == target);
+        let items = items.map(|(hit, ..)| hit).chain(self.recording_items());
+        let hit = items.into_iter().find(|hit| node(*hit) == target);
         let hit = hit.or_else(|| {
             captures
                 .map(|entry| Hit::Strip(captures::Hit::Capture(entry.capture.id)))
                 .find(|hit| node(*hit) == target)
         });
-        if let Some(hit) = hit {
+        if let Some(hit) = hit.filter(|_| !self.closing.requested) {
             self.activate(cx, hit);
         }
         hit.is_some()

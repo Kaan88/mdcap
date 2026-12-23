@@ -29,6 +29,10 @@
 //! generation. Sound outside the range is written as silence, frame by frame, so
 //! the clock still runs through it, with a few milliseconds of fade at its edges and at the
 //! start of every run.
+//!
+//! **Waveform.** [`outline`] decodes the track once more, on a worker of its own, into the least
+//! and the most of each of at most [`COLUMNS`] parts of the recording. A long recording is
+//! sampled, so the work and the memory have a bound whatever its length.
 
 use super::{playback::PreviewClock, trim::Range};
 use mdcap_media::sound::{
@@ -39,6 +43,7 @@ use mdcap_mux::{
     movie::{Kind, Movie, Sample, Track, to_100ns},
     reader::read_sample,
 };
+use mdshared_ui::waveform::{PeakBuilder, Peaks};
 use std::{
     collections::VecDeque,
     fs::File,
@@ -367,6 +372,119 @@ impl Decode for AacDecoder {
     fn drain(&mut self) -> Result<Vec<Block>, String> {
         AacDecoder::drain(self).map_err(|e| e.to_string())
     }
+}
+
+/// The most parts the waveform has: more than a window is wide.
+const COLUMNS: usize = 16_384;
+
+/// The most access units the waveform decodes: about 25 minutes of sound. Of a longer recording
+/// it takes a run of units, passes over some and takes the next.
+const OUTLINE_UNITS: usize = 72_000;
+const OUTLINE_RUN: usize = 24;
+
+/// The waveform of a recording `length` long, over the whole of its timeline: a part with no
+/// sound is a flat line. `None` without a sound track, when it cannot be decoded, or when
+/// `cancel` was set. It decodes on the calling thread, which must not be the window's.
+pub(super) fn outline(
+    path: &Path,
+    movie: &Movie,
+    length: i64,
+    cancel: &AtomicBool,
+) -> Option<Peaks> {
+    let stream = Stream::find(movie).ok()??;
+    crate::mf::require().ok()?;
+    let _apartment = Apartment::enter().ok()?;
+    let mut decoder = AacDecoder::new(&stream.config, stream.rate, stream.channels).ok()?;
+    let mut file = File::open(path).ok()?;
+    let track = &movie.tracks[stream.track];
+    outline_of(track, &mut decoder, length, cancel, &mut |s| {
+        read_sample(&mut file, s)
+    })
+}
+
+fn outline_of(
+    track: &Track,
+    decoder: &mut impl Decode,
+    length: i64,
+    cancel: &AtomicBool,
+    read: &mut impl FnMut(&Sample) -> io::Result<Vec<u8>>,
+) -> Option<Peaks> {
+    if length <= 0 {
+        return None;
+    }
+    let (rate, channels) = decoder.layout();
+    let channels = usize::from(channels.max(1));
+    // A part is no shorter than 5 ms, so a short recording has fewer.
+    let columns = usize::try_from(length / 50_000)
+        .unwrap_or(COLUMNS)
+        .clamp(1, COLUMNS);
+    let mut parts: Vec<Option<(f32, f32)>> = vec![None; columns];
+    let mut put = |block: &Block, from: i64| {
+        for (i, frame) in block.samples.chunks(channels).enumerate() {
+            let t = frame_time(block.pts, i as u64, rate);
+            if t < from.max(0) || t >= length {
+                continue;
+            }
+            let at = (i128::from(t) * columns as i128 / i128::from(length)) as usize;
+            let part = parts[at].get_or_insert((f32::INFINITY, f32::NEG_INFINITY));
+            for &s in frame {
+                *part = (part.0.min(s), part.1.max(s));
+            }
+        }
+    };
+    let every = track.samples.len().div_ceil(OUTLINE_UNITS).max(1);
+    let runs = track.samples.chunks(OUTLINE_RUN).step_by(every);
+    let mut from = 0;
+    for (i, run) in runs.enumerate() {
+        if i > 0 && every > 1 {
+            for block in decoder.drain().ok()? {
+                put(&block, from);
+            }
+            decoder.flush().ok()?;
+            // The first unit after a flush lacks the overlap with the one before it.
+            from = run.get(1).map_or(0, |s| unit_time(track, s));
+        }
+        for sample in run {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let unit = read(sample).ok()?;
+            let duration = to_100ns(u64::from(sample.duration), track.timescale);
+            let pts = unit_time(track, sample);
+            for block in decoder.decode(&unit, pts, duration).ok()? {
+                put(&block, from);
+            }
+        }
+    }
+    for block in decoder.drain().ok()? {
+        put(&block, from);
+    }
+    // What was passed over looks like the sound before it. A part with no sound at all, before a
+    // late track, in a hole or after its end, is silent.
+    let spacing = to_100ns(
+        (OUTLINE_RUN * every) as u64 * track.samples.first().map_or(0, |s| u64::from(s.duration)),
+        track.timescale,
+    );
+    let passed = if every > 1 {
+        (i128::from(spacing) * columns as i128 / i128::from(length)) as usize + 1
+    } else {
+        0
+    };
+    let mut builder = PeakBuilder::with_capacity(1, columns as u64);
+    let mut last = (0, (0., 0.));
+    for (at, part) in parts.into_iter().enumerate() {
+        let (lo, hi) = match part {
+            Some(part) => {
+                last = (at, part);
+                part
+            }
+            None if at - last.0 <= passed => last.1,
+            None => (0., 0.),
+        };
+        // One frame of two channels, the least and the most, is one part of the outline.
+        builder.push_interleaved(&[lo, hi], 2);
+    }
+    Some(builder.finish())
 }
 
 /// The recording time of frame `frame` of a run that starts at `start`.
@@ -1289,6 +1407,94 @@ mod tests {
 
     fn read(sample: &Sample) -> io::Result<Vec<u8>> {
         Ok(vec![sample.offset as u8])
+    }
+
+    /// The fake decoder a tenth as loud, so that its units stay under full scale.
+    #[derive(Default)]
+    struct Quiet(FakeDecoder);
+
+    impl Quiet {
+        fn soften(blocks: Vec<Block>) -> Vec<Block> {
+            let soft = |mut block: Block| {
+                for s in &mut block.samples {
+                    *s /= 20.;
+                }
+                block
+            };
+            blocks.into_iter().map(soft).collect()
+        }
+    }
+
+    impl Decode for Quiet {
+        fn layout(&self) -> (u32, u16) {
+            self.0.layout()
+        }
+        fn flush(&mut self) -> Result<(), String> {
+            self.0.flush()
+        }
+        fn decode(&mut self, unit: &[u8], pts: i64, d: i64) -> Result<Vec<Block>, String> {
+            self.0.decode(unit, pts, d).map(Self::soften)
+        }
+        fn drain(&mut self) -> Result<Vec<Block>, String> {
+            self.0.drain().map(Self::soften)
+        }
+    }
+
+    #[test]
+    fn the_waveform_lies_on_the_recordings_own_time_and_is_flat_where_there_is_no_sound() {
+        // Ten units of 0.1 s that start 0.03 s late, in a recording of 1.5 s.
+        let (track, cancel) = (track(30), AtomicBool::new(false));
+        let mut decoder = Quiet::default();
+        let peaks = outline_of(&track, &mut decoder, 15_000_000, &cancel, &mut read).unwrap();
+        let all = peaks.samples();
+        assert_eq!(all, 300, "one part each 5 ms");
+        let at = |ms: u64| peaks.columns(1, ms / 5..ms / 5 + 1)[0].unwrap();
+        assert_eq!(at(10), (0., 0.));
+        for unit in 0..10_u64 {
+            let loud = (unit + 1) as f32 / 20.;
+            for ms in [32, 80, 125] {
+                let (lo, hi) = at(unit * 100 + ms);
+                assert!(
+                    (lo - loud).abs() < 1e-3 && (hi - loud).abs() < 1e-3,
+                    "{unit}"
+                );
+            }
+        }
+        assert_eq!(at(1200), (0., 0.));
+        assert!(
+            !decoder.0.log.contains(&"flush".into()),
+            "nothing is passed over"
+        );
+    }
+
+    #[test]
+    fn the_waveform_of_a_long_recording_is_sampled_and_a_cancelled_one_is_none() {
+        let mut long = track(0);
+        let unit = long.samples[0];
+        long.samples = (0..OUTLINE_UNITS as u64 * 3)
+            .map(|i| Sample {
+                offset: i % 9,
+                time: i * u64::from(UNIT),
+                ..unit
+            })
+            .collect();
+        let length = long.end_100ns();
+        let cancel = AtomicBool::new(false);
+        let mut units = 0;
+        let mut counted = |s: &Sample| {
+            units += 1;
+            read(s)
+        };
+        let peaks = outline_of(&long, &mut Quiet::default(), length, &cancel, &mut counted);
+        assert!(units <= OUTLINE_UNITS, "{units}");
+        let peaks = peaks.unwrap();
+        assert_eq!(peaks.samples(), COLUMNS as u64);
+        let columns = peaks.columns(COLUMNS, 0..peaks.samples());
+        // What was passed over is drawn as loud as what is beside it, not as silence.
+        assert!(columns.iter().all(|c| c.unwrap().1 > 0.04));
+        cancel.store(true, Ordering::Relaxed);
+        assert!(outline_of(&long, &mut Quiet::default(), length, &cancel, &mut read).is_none());
+        assert!(outline_of(&long, &mut Quiet::default(), 0, &cancel, &mut read).is_none());
     }
 
     /// Left channel of the written frames.

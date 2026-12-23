@@ -39,6 +39,18 @@ pub(super) enum Topic {
     Settings,
     /// The settings file is missing, damaged or holds something this version does not know.
     SettingsFile,
+    /// The open capture cannot be shown or played.
+    Open,
+    /// The recording's trim was not saved.
+    Trim,
+    /// How the last export ended.
+    Export,
+    /// The saved trim could not be read.
+    Cuts,
+    Playback,
+    Sound,
+    /// The recording's file is cut short.
+    Damage,
 }
 
 /// What a bar's button does.
@@ -52,16 +64,22 @@ pub(super) enum Act {
     /// Show the copy of the capture in the user's own folder.
     ShowCopy,
     SettingsFile,
+    /// Show the file an export wrote.
+    ShowExport,
+    /// Save the trim again.
+    SaveTrim,
 }
 
 impl Act {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Repair,
         Self::Settings,
         Self::Retry,
         Self::Discard,
         Self::ShowCopy,
         Self::SettingsFile,
+        Self::ShowExport,
+        Self::SaveTrim,
     ];
 
     pub fn label(self) -> &'static str {
@@ -72,6 +90,8 @@ impl Act {
             Self::Discard => Command::Discard.face().label,
             Self::ShowCopy => "Show the copy",
             Self::SettingsFile => "Open the file",
+            Self::ShowExport => Command::ShowInFolder.face().label,
+            Self::SaveTrim => Command::Retry.face().label,
         }
     }
 

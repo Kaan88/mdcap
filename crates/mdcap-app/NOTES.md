@@ -20,7 +20,10 @@ The shot role serves one capture. In standby it prints Ready and waits on stdin 
 | `captures.rs` | The strip at the left of a capture: `strip_rows` places days and thumbnails of their own heights, `Strip` scrolls and draws them |
 | `access.rs` | What a screen reader finds in a view of one capture, and its presses |
 | `viewer.rs`, `editor.rs` | The open screenshot. `Laid::new` lays out the bar, the stage, the dock and the zoom control; drawing, hits, tips, Tab and names all read it. `Desk` is what is open over it: the colour picker, Details, the dock's flyout; then its events, saves and deliveries |
-| `recording.rs`, `trimming.rs`, `transport.rs` | The recording view: `layout -> RecordingRects`, drawing and pointer; edits and export; the playback clock |
+| `recording.rs` | The recording view: `layout -> RecordingRects`, its command bar, stage, pointer, keys and accessibility nodes. `Laid` is the view as drawn and hit |
+| `timeline.rs` | The panel under a recording: `timeline(panel, length, short, sound) -> Lanes` (`x_of`, `t_of`), `transport`, and `Timeline`, which is all that is drawn |
+| `trimming.rs`, `transport.rs`, `export.rs` | Edits, what export will write (`settle_written`), results and errors; the playback clock; the export |
+| `sound.rs`, `strip.rs` | The sound of a preview and its waveform (`outline`, made once a recording on its own thread, eight kept); the frame tiles |
 | `library_view.rs`, `library.rs` | The Library view: `layout -> LibraryRects`, a plain grid for now; the snapshot, the thumbnail batches and their decode gate |
 | `settings.rs` | The state of the settings: drafts, saving, workers, what Windows says about the keys. It draws nothing |
 | `settings/rows.rs` | The pages in the left list and their rows. A row for a feature that is not offered yet has its place here |
@@ -41,6 +44,8 @@ A view is added or rebuilt in five places, all reading one rectangle struct:
 `Shell::search_changed` is called with every edit of the search field and does nothing yet. `History::next_batch(range)` makes the thumbnails of whatever part of the entries a view shows; `Shell::shown_captures` says which part.
 
 Under wine, set `Managed` and `Decorated` to `N` in `HKCU\Software\Wine\X11 Driver`, or the title row is cut off the picture.
+
+`cargo test -p mdcap-app specimen_of_the_recording_view -- --ignored` draws the whole recording view into PNGs. `MDCAP_SPECIMEN` is the folder for them, `MDCAP_SAMPLES` one with `frame*.png`, and `MDCAP_ONLY` picks by name. Opening a recording ends the app under wine at `RoOriginateErrorW`, which wine lacks; with a stub for it video and sound play.
 
 ## Review fixes
 

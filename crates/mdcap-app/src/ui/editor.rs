@@ -593,6 +593,8 @@ impl Shell {
             Hit::Dock(DockKey::Custom) => self.open_picker(cx),
             Hit::Strip(captures::Hit::Library) => self.open_library(cx),
             Hit::Strip(captures::Hit::Capture(id)) => self.select(cx, id),
+            Hit::Time(recording::Spot::Control(control)) => self.control(cx, control),
+            Hit::Time(_) => {}
         }
         cx.request_redraw_all();
     }
@@ -634,6 +636,9 @@ impl Shell {
 
     /// The menu key: the selected object's menu, or the picture's.
     pub(super) fn editor_menu_key(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.view() == View::Recording {
+            return self.recording_menu_key(cx);
+        }
         let Some(at) = self.desk.laid.as_ref().map(|laid| laid.at) else {
             return;
         };
@@ -1053,7 +1058,7 @@ impl Shell {
         let window = Rect::new(0., 0., w, h);
         let look = self.look;
         let view = self.view();
-        if view == View::Editor {
+        if view.of_capture() {
             self.draw_over_editor(p);
         }
         // Over the dock, or over the foot of a view that has none.
@@ -1075,9 +1080,9 @@ impl Shell {
         {
             let side = match tip.key {
                 Hit::Strip(_) => Side::Right,
-                Hit::Dock(_) | Hit::Do(Command::ZoomIn | Command::ZoomOut | Command::Fit) => {
-                    Side::Above
-                }
+                Hit::Dock(_)
+                | Hit::Time(_)
+                | Hit::Do(Command::ZoomIn | Command::ZoomOut | Command::Fit) => Side::Above,
                 Hit::Do(_) => Side::Below,
             };
             let gap = if side == Side::Right { S3 } else { 6. };
@@ -1126,6 +1131,16 @@ impl Shell {
                 },
             ));
         }
+        if let Some(clip) = self.state.clip() {
+            let facts = &clip.facts;
+            all.push(("Length", timeline::clock(clip.duration)));
+            let rate = facts.rate.map(|rate| format!("{rate} fps"));
+            let hdr = facts.hdr.then(|| "HDR".to_owned());
+            let codec = Some(facts.codec.to_owned()).filter(|codec| !codec.is_empty());
+            let known: Vec<String> = codec.into_iter().chain(rate).chain(hdr).collect();
+            all.push(("Format", known.join(bar::DOT)));
+            all.push(("File", timeline::size(facts.bytes)));
+        }
         let copy = capture.copied_to.clone();
         all.push(("Copy", copy.unwrap_or_else(|| "Only in the library".into())));
         all.retain(|(_, value)| !value.is_empty());
@@ -1135,9 +1150,8 @@ impl Shell {
     /// Where the Details card is, under the More button that opened it.
     fn details_rect(&self) -> Option<Rect> {
         const W: f32 = 372.;
-        let laid = self.desk.laid.as_ref()?;
-        let more = laid.bar.part(Command::More)?;
-        let stage = laid.at.stage;
+        let (bar, stage) = self.capture_bar()?;
+        let more = bar.part(Command::More)?;
         let w = W.min(stage.w - 2. * S2);
         let h = self.details().len() as f32 * 24. + 52.;
         let x = more.right() - w;

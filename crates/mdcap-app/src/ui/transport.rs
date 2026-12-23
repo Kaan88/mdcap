@@ -18,6 +18,7 @@ pub(super) enum EditPlayback {
     Schedule,
 }
 
+#[derive(Default)]
 pub(super) struct Transport {
     pub(super) worker: Option<Worker>,
     pub(super) displayed: Option<Frame>,
@@ -37,8 +38,8 @@ pub(super) struct Transport {
     pub(super) bounds: (u32, u32),
     pub(super) seek_bounds: (u32, u32),
     pub(super) error: Option<String>,
-    pub(super) slider: slider::Slider,
-    pub(super) play_pressed: bool,
+    /// The pointer holds the playhead.
+    pub(super) scrubbing: bool,
     /// The recording's sound, when it has a track the preview can play.
     pub(super) sound: Option<Sound>,
     pub(super) sound_error: Option<String>,
@@ -52,41 +53,6 @@ pub(super) struct Transport {
     /// The mapping and refresh last given to the picture worker.
     pub(super) sent: Option<(PreviewClock, Duration)>,
     pub(super) trim: Trim,
-}
-
-impl Default for Transport {
-    fn default() -> Self {
-        Self {
-            worker: None,
-            displayed: None,
-            queue: VecDeque::new(),
-            play: false,
-            seeking: false,
-            rebuilding_video: false,
-            skipped_span: None,
-            pending_seek: None,
-            outstanding: 0,
-            ended: false,
-            duration: 0,
-            position: 0,
-            clock: None,
-            cadence: None,
-            next_tick: None,
-            bounds: (0, 0),
-            seek_bounds: (0, 0),
-            error: None,
-            slider: slider::Slider::new(0., 1., 0.),
-            play_pressed: false,
-            sound: None,
-            sound_error: None,
-            last_device: None,
-            waiting_for_sound: false,
-            lead: None,
-            presenting: None,
-            sent: None,
-            trim: Trim::default(),
-        }
-    }
 }
 
 /// The vertical blanks of the monitor the editor is on, as the compositor reports them.
@@ -280,11 +246,6 @@ impl Transport {
         }
     }
 
-    pub(super) fn seek_thumb(&mut self, cx: &mut Cx<'_, Msg>) {
-        let target = (f64::from(self.slider.fraction()) * self.duration as f64).round() as i64;
-        self.seek_latest(cx, target);
-    }
-
     /// A seek that follows a drag or a key held down: it does not cancel the seek in
     /// flight, which still shows its picture, and only the latest target goes out once that
     /// has answered.
@@ -357,10 +318,6 @@ impl Transport {
     pub(super) fn show(&mut self, frame: Frame) {
         if let Some(span) = frame.skipped_span {
             self.skipped_span = Some(span);
-        }
-        if !self.slider.dragging() && self.duration > 0 {
-            self.slider
-                .set((frame.pts as f64 / self.duration as f64) as f32);
         }
         self.displayed = Some(frame);
     }
@@ -580,7 +537,7 @@ impl Transport {
     }
 
     pub(super) fn start_clock(&mut self, cx: &mut Cx<'_, Msg>) {
-        if !self.play || self.seeking || self.slider.dragging() || self.displayed.is_none() {
+        if !self.play || self.seeking || self.scrubbing || self.displayed.is_none() {
             return;
         }
         if self.clock.is_none() {
