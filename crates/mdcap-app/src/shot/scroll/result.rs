@@ -25,7 +25,11 @@ const SIDE: f32 = 32.;
 const OVER: f32 = 20. + TAG_H;
 const UNDER: f32 = ROW + 28.;
 const GAP: f32 = 12.;
-const BAR_W: f32 = 520.;
+const BAR_W: f32 = 590.;
+/// The longest note the bar has room for beside its buttons. A longer one, as the reader of the
+/// text can give, is on a plate over the bar.
+const NOTE: usize = 40;
+const STORED: &str = "In the library";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
@@ -189,7 +193,7 @@ pub(super) fn choose(
             request.log(format!("Scrolling capture: {error}"));
             "The end is missing: disk full"
         }
-        None => "In the library",
+        None => STORED,
     }
     .to_owned();
     let mut pointer = Pt::new(i32::MIN, i32::MIN);
@@ -197,19 +201,26 @@ pub(super) fn choose(
     let mut reading: Option<TextMode> = None;
     let nothing = Document::default();
     loop {
-        let strip = items(bar, dpi, &note, reading.is_some());
+        let long = note.chars().count() > NOTE;
+        let strip = items(
+            bar,
+            dpi,
+            if long { STORED } else { &note },
+            reading.is_some(),
+        );
         let hover = hit(bar, dpi, &strip, pointer);
         let row = draw.panel_row(area, bar, dpi, |p, pal, _| {
             strip.draw(p, pal, hover, pressed);
         });
-        let tip = hover
-            .and_then(|key| strip.item(key))
-            .and_then(|(item, at)| {
-                let scale = dpi as f32 / 96.;
-                let x = bar.x + (at.x * scale).round() as i32;
-                let y = bar.y - px(display, mdcap_draw::TIP_H) - 4;
-                draw.tip(area, x, y, &item.tip, dpi)
-            });
+        let over = bar.y - px(display, mdcap_draw::TIP_H) - 4;
+        let tip = match hover.and_then(|key| strip.item(key)) {
+            Some((item, at)) => {
+                let x = bar.x + (at.x * dpi as f32 / 96.).round() as i32;
+                draw.tip(area, x, over, &item.tip, dpi)
+            }
+            None if long => draw.tip(area, bar.x, over, &note, dpi),
+            None => None,
+        };
         let tiles: Vec<Tile<'_>> = std::iter::once(&picture)
             .chain(&frame)
             .chain(&tag)
@@ -309,4 +320,56 @@ fn sprite(rect: Rect, picture: &mdshared_text::image::Image) -> Sprite {
         }
     }
     Sprite { rect, bgra }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_longest_note_leaves_the_buttons_their_words() {
+        let bar = Rect::new(0, 0, BAR_W as i32, ROW as i32);
+        let long = "Nothing was found here, so try it again.";
+        assert_eq!(long.len(), NOTE);
+        let (short, long) = (items(bar, 96, "", false), items(bar, 96, long, false));
+        for key in [Choice::Edit, Choice::Copy, Choice::Close] {
+            assert_eq!(short.item(key).unwrap().1.w, long.item(key).unwrap().1.w);
+        }
+    }
+
+    #[test]
+    fn a_page_is_shown_between_the_plate_and_the_bar() {
+        let display = Display {
+            rect: Rect::new(-1920, 0, 1920, 1080),
+            dpi: 144,
+            id: 0,
+        };
+        let (w, h) = room(display);
+        assert!(w < 1920 && h < 1080 - 144);
+        assert!(space(display).x >= -1920 + 48);
+    }
+
+    #[test]
+    fn enter_and_the_keys_of_the_overlay_choose_and_others_do_nothing() {
+        let key = |key| meant(Event::Key(key), false);
+        assert_eq!(key(Key::Enter), Some(Ok(Action::Copy)));
+        assert_eq!(meant(Event::Key(Key::Enter), true), Some(Ok(Action::Edit)));
+        assert_eq!(key(Key::Escape), Some(Ok(Action::Keep)));
+        assert_eq!(key(Key::Discard), Some(Ok(Action::Discard)));
+        assert_eq!(
+            key(Key::Unavailable("Recognise text")),
+            Some(Err(Choice::Text))
+        );
+        assert_eq!(key(Key::Full), None);
+        assert_eq!(meant(Event::Wake, false), None);
+    }
+
+    #[test]
+    fn the_small_page_is_opaque_and_keeps_its_colours() {
+        let picture = mdshared_text::image::Image::new(2, 1, vec![1, 2, 3, 0, 4, 5, 6, 255]);
+        let sprite = sprite(Rect::new(5, 5, 3, 2), &picture.unwrap());
+        assert_eq!(sprite.bgra.len(), 24);
+        assert_eq!(sprite.bgra[..4], [3, 2, 1, 255]);
+        assert_eq!(sprite.bgra[20..], [6, 5, 4, 255]);
+    }
 }
