@@ -52,7 +52,10 @@ impl Fixture {
         let root = scratch.0.join("test library");
         let settings = mdcap_settings::Store::new(user.join("mdcap"));
         settings
-            .update(|settings| settings.retention = Limits::new(2, 0, 0, DAY_MS))
+            .update(|settings| {
+                settings.library_cleanup = true;
+                settings.retention = Limits::new(2, 0, 0, DAY_MS);
+            })
             .unwrap();
         let taken = now_ms() - 10 * DAY_MS;
         let mut text = journal::header();
@@ -149,20 +152,22 @@ fn dir_is(path: &Path) -> bool {
 }
 
 #[test]
-#[ignore = "the clean role is unavailable in the first release; see DESIGN.md Release scope"]
 fn settings_that_leave_any_doubt_delete_nothing() {
     let fixture = Fixture::new("settings");
     fixture.trust_clock();
     for doubtful in [
-        "version=9\nretention_days=1\n",
-        "version=1\nretention_days=%GG\n",
-        "version=1\nretention_days=1\nretention_days=2\n",
-        // A misspelt limit would otherwise silently become the default.
-        "version=1\nretention_dayz=3650\n",
-        "version=1\nretention_days=3650\nsomething_new=1\n",
-        "version=1\nretention_days=3650\ntheme=purple\n",
+        "retention_days=%GG\n",
+        "retention_days=1\nretention_days=2\n",
+        // A misspelt or missing limit would otherwise silently become the default.
+        "retention_dayz=3650\n",
+        "",
+        "retention_days=2\nsomething_new=1\n",
+        "retention_days=2\ntheme=purple\n",
     ] {
-        fs::write(fixture.settings.path(), doubtful).unwrap();
+        let text = format!(
+            "version=1\nlibrary_cleanup=true\nretention_bytes=0\nretention_unused_days=0\n{doubtful}"
+        );
+        fs::write(fixture.settings.path(), text).unwrap();
         let output = fixture.clean();
         assert!(!output.status.success(), "{doubtful:?}: {output:?}");
         assert!(said(&output, "settings need repair"), "{output:?}");
@@ -171,7 +176,6 @@ fn settings_that_leave_any_doubt_delete_nothing() {
 }
 
 #[test]
-#[ignore = "the clean role is unavailable in the first release; see DESIGN.md Release scope"]
 fn the_first_pass_waits_without_failing_and_a_trusted_clock_lets_the_next_one_work() {
     let fixture = Fixture::new("clock");
     // Expected states succeed: the first pass, and a baseline that has not held yet.
@@ -199,7 +203,6 @@ fn the_first_pass_waits_without_failing_and_a_trusted_clock_lets_the_next_one_wo
 }
 
 #[test]
-#[ignore = "the clean role is unavailable in the first release; see DESIGN.md Release scope"]
 fn a_wrong_clock_fails_visibly_and_confirm_clock_is_the_way_out() {
     let fixture = Fixture::new("confirm");
     // The last cleanup trusted a time a year from now: the clock is behind it.
@@ -244,7 +247,6 @@ fn a_wrong_clock_fails_visibly_and_confirm_clock_is_the_way_out() {
 }
 
 #[test]
-#[ignore = "the clean role is unavailable in the first release; see DESIGN.md Release scope"]
 fn the_cleaner_yields_to_a_real_foreground_role_and_to_an_announced_one() {
     let fixture = Fixture::new("yield");
     fixture.trust_clock();
@@ -282,7 +284,6 @@ fn the_cleaner_yields_to_a_real_foreground_role_and_to_an_announced_one() {
 }
 
 #[test]
-#[ignore = "the clean role is unavailable in the first release; see DESIGN.md Release scope"]
 fn the_cleaner_neither_waits_for_nor_takes_the_settings_lock() {
     let fixture = Fixture::new("settings-lock");
     fixture.trust_clock();
@@ -312,22 +313,103 @@ fn the_cleaner_neither_waits_for_nor_takes_the_settings_lock() {
     });
 }
 
-#[test]
-fn the_clean_role_is_unavailable_and_leaves_an_old_library_untouched() {
-    let fixture = Fixture::new("unavailable");
-    fixture.trust_clock();
-    for args in [&["clean"][..], &["clean", "--confirm-clock"]] {
-        let mut command = fixture.role(args);
-        let output = command
-            .arg("--library")
-            .arg(&fixture.root)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(mdcap_proto::exit::FAILED));
-        assert!(
-            String::from_utf8_lossy(&output.stderr)
-                .contains("cleanup is not available in this version")
-        );
+/// Every file under `root`, with its bytes.
+fn contents(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut open = vec![root.to_owned()];
+    while let Some(directory) = open.pop() {
+        for entry in fs::read_dir(directory).unwrap().map(Result::unwrap) {
+            let path = entry.path();
+            if path.is_dir() {
+                open.push(path);
+            } else {
+                found.insert(path.clone(), fs::read(path).unwrap());
+            }
+        }
     }
+    found
+}
+
+/// An upgrade decides nothing: whatever an earlier version left in the settings file, no pass
+/// runs, and the library, clock and all, is byte for byte what it was.
+#[test]
+fn without_the_users_own_decision_no_pass_runs_and_nothing_is_written() {
+    let fixture = Fixture::new("undecided");
+    // With a trusted clock and captures far over every limit, only the decision is missing.
+    fixture.trust_clock();
+    let before = contents(&fixture.root);
+    let old = "version=1\nfolder_copy=all\nwindows_key_takeover=true\nstart_with_windows=true\n";
+    let limits = "retention_days=2\nretention_bytes=1\nretention_unused_days=1\n";
+    for (settings, reason) in [
+        // 0.5.0's file, with and without limits the user never saw, and no file at all.
+        (Some(old.to_owned()), "not decided"),
+        (Some(format!("{old}{limits}")), "not decided"),
+        (Some("version=1\n".to_owned()), "not decided"),
+        (None, "not decided"),
+        // A record that is not one.
+        (
+            Some(format!("version=1\nlibrary_cleanup=maybe\n{limits}")),
+            "not decided",
+        ),
+        (
+            Some(format!(
+                "version=1\nlibrary_cleanup=true\nlibrary_cleanup=true\n{limits}"
+            )),
+            "not decided",
+        ),
+        (
+            Some(format!("version=9\nlibrary_cleanup=true\n{limits}")),
+            "not decided",
+        ),
+        // Turned off after it was on.
+        (
+            Some(format!("version=1\nlibrary_cleanup=false\n{limits}")),
+            "cleanup is off",
+        ),
+    ] {
+        match &settings {
+            Some(text) => fs::write(fixture.settings.path(), text).unwrap(),
+            None => fs::remove_file(fixture.settings.path()).unwrap(),
+        }
+        let output = fixture.clean();
+        assert_eq!(
+            output.status.code(),
+            Some(mdcap_proto::exit::FAILED),
+            "{settings:?}: {output:?}"
+        );
+        assert!(said(&output, "deleted nothing"), "{settings:?}: {output:?}");
+        assert!(said(&output, reason), "{settings:?}: {output:?}");
+        assert_eq!(contents(&fixture.root), before, "{settings:?}");
+    }
+    // A named run asks its own library's settings, which decide nothing either.
+    let output = fixture
+        .role(&["clean", "--instance", "named", "--library"])
+        .arg(&fixture.root)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(mdcap_proto::exit::FAILED));
+    assert!(said(&output, "not decided"), "{output:?}");
+    assert_eq!(contents(&fixture.root), before);
+}
+
+#[test]
+fn deciding_on_deletes_by_the_rules_and_off_stops_it_again() {
+    let fixture = Fixture::new("decided");
+    fixture.trust_clock();
+    let output = fixture.clean();
+    assert!(output.status.success(), "{output:?}");
+    assert!(said(&output, "removed 1 captures"), "{output:?}");
+    assert!(!dir_is(&fixture.folders[0]));
+    // Five newer captures are over the age limit too, and always stay.
+    assert!(fixture.folders[1..].iter().all(|folder| dir_is(folder)));
+
+    let fixture = Fixture::new("decided-off");
+    fixture.trust_clock();
+    fixture
+        .settings
+        .update(|settings| settings.library_cleanup = false)
+        .unwrap();
+    let output = fixture.clean();
+    assert!(said(&output, "cleanup is off in Settings"), "{output:?}");
     assert!(fixture.untouched());
 }
