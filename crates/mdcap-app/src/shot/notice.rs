@@ -249,18 +249,10 @@ impl Card {
         let quick = laid.card.actions(QUICK.len());
         draw.own(screen, laid.card.bounds(), |p, _| {
             laid.card.draw(p, |p, r, radius| {
-                let (w, h) = (picture.width as f32, picture.height as f32);
-                // As small as its place, and what is far from its shape is cut in the middle.
-                let k = (r.w / w).max(r.h / h).min(1.);
-                let at = mdshared_ui::gfx::Rect::new(
-                    r.cx() - w * k / 2.,
-                    r.cy() - h * k / 2.,
-                    w * k,
-                    h * k,
-                );
                 p.rbox(r, radius, PLATE);
-                p.image(&picture.rgba, picture.width, picture.height, at, 0., 1.);
-                p.round_off(r, radius, [255; 3]);
+                let (cut, at) = covering(picture, r);
+                let radius = if at == r { radius } else { 0. };
+                p.image(&cut.rgba, cut.width, cut.height, at, radius, 1.);
             });
             laid.tag.draw(p);
             if self.under_pointer && !self.deleting {
@@ -285,6 +277,40 @@ impl Card {
         let (x, y) = screen.point(at);
         self.deleting && laid.tag.action().is_some_and(|r| r.contains(x, y))
     }
+}
+
+/// The middle of a picture that fills `r`, and where it goes: all of `r`, or the picture's own
+/// size in the middle of it when it is smaller.
+fn covering(
+    picture: &Image,
+    r: mdshared_ui::gfx::Rect,
+) -> (std::borrow::Cow<'_, Image>, mdshared_ui::gfx::Rect) {
+    use std::borrow::Cow;
+    let (w, h) = (picture.width, picture.height);
+    let k = (r.w / w as f32).max(r.h / h as f32).min(1.);
+    let part = |all: u32, room: f32| ((room / k).round() as u32).clamp(1, all);
+    let (cw, ch) = (part(w, r.w), part(h, r.h));
+    let (x, y) = ((w - cw) / 2, (h - ch) / 2);
+    let cut = if (cw, ch) == (w, h) {
+        Cow::Borrowed(picture)
+    } else {
+        let row = |y: u32| {
+            let from = (y as usize * w as usize + x as usize) * 4;
+            &picture.rgba[from..from + cw as usize * 4]
+        };
+        let rgba: Vec<u8> = (y..y + ch).flat_map(row).copied().collect();
+        Image::new(cw, ch, rgba).map_or(Cow::Borrowed(picture), Cow::Owned)
+    };
+    let (dw, dh) = (
+        (w as f32 * k).min(r.w).max(1.),
+        (h as f32 * k).min(r.h).max(1.),
+    );
+    let at = if dw + 1. >= r.w && dh + 1. >= r.h {
+        r
+    } else {
+        mdshared_ui::gfx::Rect::new(r.cx() - dw / 2., r.cy() - dh / 2., dw, dh)
+    };
+    (cut, at)
 }
 
 /// What the card came to.
@@ -353,7 +379,9 @@ pub(super) fn card(
         if left == 0 && !card.under_pointer {
             break;
         }
-        let wait = if risen { left.clamp(1, 32) } else { 16 };
+        // Under the pointer its time does not run, so only the pointer's leaving is looked for.
+        let least = if card.under_pointer { 32 } else { 1 };
+        let wait = if risen { left.clamp(least, 32) } else { 16 };
         let event = next_event(Some(wait))?;
         if super::event_closed(event) {
             break;
@@ -510,5 +538,24 @@ mod tests {
         assert_eq!(card.at(&screen, &laid, edit), None);
         let undo = on(laid.tag.action().unwrap());
         assert!(card.undo(&screen, &laid, undo) && picture.contains(undo));
+    }
+
+    #[test]
+    fn a_picture_fills_its_card_and_a_small_one_keeps_its_size() {
+        let picture = |w: u32, h: u32| Image::new(w, h, vec![9; (w * h * 4) as usize]).unwrap();
+        let r = mdshared_ui::gfx::Rect::new(10., 20., 232., 130.);
+        for (w, h, cw, ch) in [
+            (464, 260, 464, 260),
+            (928, 260, 464, 260),
+            (232, 900, 232, 130),
+        ] {
+            let wide = picture(w, h);
+            let (cut, at) = covering(&wide, r);
+            assert_eq!(((cut.width, cut.height), at), ((cw, ch), r));
+        }
+        let tiny = picture(20, 10);
+        let (cut, at) = covering(&tiny, r);
+        assert_eq!((cut.width, cut.height), (20, 10));
+        assert_eq!((at.w, at.h, at.cx(), at.cy()), (20., 10., r.cx(), r.cy()));
     }
 }

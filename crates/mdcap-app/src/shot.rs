@@ -2627,10 +2627,17 @@ fn show_notice(
     scripted: bool,
     confirmed: Instant,
 ) -> ResultBox<Option<LiveNotice>> {
-    let Some(screen) = aim.screen_at(aim.pointer) else {
+    // Where the pointer is by now: a whole screen is taken without the overlay ever hearing of
+    // it, and a card can have been used in between.
+    let at = Some(())
+        .filter(|()| !scripted)
+        .and_then(|()| mdcap_capture::pointer_position())
+        .filter(|&at| aim.screen_at(at).is_some())
+        .unwrap_or(aim.pointer);
+    let Some(screen) = aim.screen_at(at) else {
         return Ok(None);
     };
-    let live = LiveNotice::show(draw, &screen, aim.pointer, words, !scripted)?;
+    let live = LiveNotice::show(draw, &screen, at, words, !scripted)?;
     if scripted && live.is_some() {
         eprintln!("notice_ready_ms={}", confirmed.elapsed().as_millis());
     }
