@@ -779,6 +779,12 @@ impl<K: Copy + PartialEq> Dock<K> {
         })
     }
 
+    /// The panel alone, which stays while what is on it changes: all of it, without a flyout.
+    pub fn draw_ground(&self, p: &mut Painter, pal: &Palette, high_contrast: bool) {
+        let hc = look::high_contrast(pal, high_contrast);
+        look::panel(p, pal, self.rect, R_DOCK, self.ground, hc);
+    }
+
     /// Draws the dock and its flyout.
     pub fn draw(&self, p: &mut Painter, pal: &Palette, state: &State<K>) {
         let grown = if state.grown.is_finite() {
@@ -801,6 +807,23 @@ impl<K: Copy + PartialEq> Dock<K> {
             None => self.rect,
         };
         look::panel(p, pal, panel, R_DOCK, self.ground, hc);
+        self.draw_content(p, pal, state, panel, grown);
+    }
+
+    /// Everything on the panel, for one that [`Dock::draw_ground`] drew.
+    pub fn draw_on_ground(&self, p: &mut Painter, pal: &Palette, state: &State<K>) {
+        self.draw_content(p, pal, state, self.rect, 1.);
+    }
+
+    fn draw_content(
+        &self,
+        p: &mut Painter,
+        pal: &Palette,
+        state: &State<K>,
+        panel: Rect,
+        grown: f32,
+    ) {
+        let hc = look::high_contrast(pal, state.high_contrast);
         if let Some(row) = self.options.filter(|_| grown > 0.) {
             // The row is uncovered as the panel grows, and fades in with it.
             let old = p.clip(panel);
@@ -949,4 +972,4 @@ fn draw_swatch(p: &mut Painter, pal: &Palette, r: Rect, colour: Rgb, on: bool) {
 
 #[cfg(test)]
 #[path = "dock_tests.rs"]
-mod tests;
+pub(crate) mod tests;

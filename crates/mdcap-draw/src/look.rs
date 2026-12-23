@@ -4,8 +4,14 @@
 //! (`pal.accent`, `pal.popup`, `pal.hover`).
 
 use mdshared_ui::gfx::{Painter, Path, Rect, Rgb, Shade, mix, rgb, soft_bounds};
-use mdshared_ui::theme::Palette;
-use mdshared_ui::tokens::{HIGH_CONTRAST_DARK, HIGH_CONTRAST_LIGHT};
+use mdshared_ui::platform;
+use mdshared_ui::theme::{DARK, LIGHT, Palette};
+use mdshared_ui::tokens::{self, HIGH_CONTRAST_DARK, HIGH_CONTRAST_LIGHT, Tokens};
+
+/// The accent is the logo's teal, a step deeper on light so that it reads as text there, and the
+/// same hue lifted on dark. Both pass [`tokens::accented`] unchanged.
+pub const ACCENT_LIGHT: Rgb = rgb(0x136F84);
+pub const ACCENT_DARK: Rgb = FRAME;
 
 /// Recording, and the default annotation colour.
 pub const RED: Rgb = rgb(0xE5484D);
@@ -25,6 +31,25 @@ pub const R_OPTION: f32 = 6.;
 pub const R_CELL: f32 = 7.;
 pub const R_CARD: f32 = 8.;
 pub const R_DOCK: f32 = 10.;
+
+/// The toolkit's light or dark palette with mdcap's accent.
+pub fn palette(dark: bool) -> Palette {
+    if dark {
+        tokens::accented(&DARK, ACCENT_DARK)
+    } else {
+        tokens::accented(&LIGHT, ACCENT_LIGHT)
+    }
+}
+
+/// The palette for the system's state: under high contrast the contrast theme's own colours,
+/// accent included.
+pub fn system_palette(dark: bool, high_contrast: bool) -> Palette {
+    if !high_contrast {
+        return palette(dark);
+    }
+    let colors = platform::system_contrast_colors();
+    Tokens::high_contrast_with(colors.as_ref(), dark).palette
+}
 
 /// Whether `pal` is a high-contrast one: `flag` for the system's own theme, or one of the
 /// toolkit's two.

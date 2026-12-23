@@ -12,7 +12,7 @@ use std::{
 };
 
 use mdcap_capture::{Clock, Event, Key, Notice, Tile, Wake, next_event, work_area};
-use mdcap_draw::Draw;
+use mdcap_draw::{Draw, scene::Screen};
 use mdcap_model::{
     delay,
     geom::Pt,
@@ -21,9 +21,6 @@ use mdcap_model::{
 use mdcap_proto::ToChild;
 
 use super::ResultBox;
-
-/// What the pill says beside the number.
-const NOTE: &str = "Esc cancels";
 
 /// The capture to take now that no countdown is running.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,7 +80,7 @@ pub(super) fn run(
             lines.as_ref(),
             |seconds, moved| {
                 if let Some(pill) = &mut pill {
-                    pill.show(seconds, moved);
+                    pill.show(seconds, total, moved);
                 }
             },
         )?;
@@ -184,33 +181,40 @@ fn read_lines(input: impl BufRead, send: &mpsc::Sender<ToChild>, wake: impl Fn()
 struct Pill {
     draw: Draw,
     window: Option<Notice>,
-    corner: Option<(mdcap_model::geom::Rect, u32)>,
+    corner: Option<Screen>,
 }
 
 impl Pill {
     fn new(light: bool) -> Self {
         Self {
-            draw: Draw::new(!light),
+            draw: Draw::system(
+                !light && mdshared_ui::platform::system_is_dark(),
+                mdshared_ui::platform::system_high_contrast(),
+            ),
             window: None,
             corner: None,
         }
     }
 
-    fn show(&mut self, seconds: u32, moved: bool) {
+    /// Shows the pill with the seconds left of `total` ms. The ring steps with the seconds, so
+    /// nothing is drawn between them.
+    fn show(&mut self, seconds: u32, total: u64, moved: bool) {
         if moved {
             self.corner = None;
         }
-        let Some((area, dpi)) = self.corner.or_else(corner) else {
+        let Some(screen) = self.corner.or_else(corner) else {
             eprintln!("countdown: no display for the pill");
             return;
         };
-        self.corner = Some((area, dpi));
-        let Some(sprite) = self.draw.delay_pill(area, dpi, &delay::text(seconds), NOTE) else {
+        self.corner = Some(screen);
+        let left = f64::from(seconds) * 1000. / total.max(1) as f64;
+        let Some(sprite) = self.draw.delay_pill(&screen, seconds, left as f32) else {
             return;
         };
         let tile = Tile {
             rect: sprite.rect,
             bgra: &sprite.bgra,
+            serial: sprite.serial,
         };
         let result = match &self.window {
             Some(window) => window.opacity(&tile, 255),
@@ -230,15 +234,19 @@ impl Pill {
     }
 }
 
-/// The work area and scale of the display under the pointer.
-fn corner() -> Option<(mdcap_model::geom::Rect, u32)> {
+/// The display under the pointer.
+fn corner() -> Option<Screen> {
     let displays = mdcap_capture::displays().ok()?;
     let at = mdcap_capture::pointer_position().unwrap_or(Pt::new(0, 0));
     let display = displays
         .iter()
         .find(|display| display.rect.contains(at))
         .or_else(|| displays.first())?;
-    Some((work_area(display.rect), display.dpi))
+    Some(Screen {
+        rect: display.rect,
+        work: work_area(display.rect),
+        dpi: display.dpi,
+    })
 }
 
 #[cfg(test)]

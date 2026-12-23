@@ -1353,6 +1353,27 @@ impl Session {
         }
     }
 
+    /// The dock on the overlay, before what it adds of its own: no Crop, whose place the
+    /// selection has, and no colour pick.
+    pub(crate) fn overlay_dock(&self, open: Option<DockKey>) -> dock::Spec<DockKey> {
+        let mut spec = self.dock(true, open);
+        let elsewhere = |item: &Item<DockKey>| {
+            !matches!(
+                item.key,
+                Some(DockKey::Do(Command::Tool(Tool::Crop | Tool::Eyedropper)))
+            )
+        };
+        for group in spec.tools.iter_mut().chain([&mut spec.more.items]) {
+            group.retain(elsewhere);
+        }
+        if self.reading {
+            for item in spec.tools.iter_mut().flatten() {
+                item.on = false;
+            }
+        }
+        spec
+    }
+
     /// The options row of the dock, from the same groups the toolbar shows.
     fn dock_options(&self, open: Option<DockKey>) -> Option<dock::Options<DockKey>> {
         let shown = self.shown_tool()?;
@@ -1404,18 +1425,6 @@ impl Session {
             Item::icon(Command::Backward, icons::BACKWARD, back).enabled(on),
             Item::icon(Command::Forward, icons::FORWARD, front).enabled(on),
             Item::icon(Command::Delete, glyph::DELETE, "Delete · Del").enabled(on),
-        ])
-    }
-
-    /// Copy as a file and drag the file out.
-    pub(crate) fn file_group() -> Group<Command> {
-        Group::new(vec![
-            Item::icon(
-                Command::File,
-                icons::COPY_FILE,
-                "Copy as a file · Ctrl+Shift+C",
-            ),
-            Item::icon(Command::Drag, icons::DRAG, "Drag the file into another app"),
         ])
     }
 }

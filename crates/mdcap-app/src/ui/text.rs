@@ -1670,7 +1670,7 @@ pub(super) fn draw_marks(
     let ring = if look.high_contrast {
         pal.accent
     } else {
-        ACCENT_LIGHT
+        mdcap_draw::look::ACCENT_LIGHT
     };
     for code in &found.codes {
         let Some(quad) = code.quad else {

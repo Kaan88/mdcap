@@ -422,3 +422,11 @@ fn specimen_of_the_marks() {
         bmp.write_png(&path).unwrap();
     }
 }
+
+#[test]
+fn the_loupes_shadow_stays_in_the_room_kept_for_it() {
+    let loupe = Loupe::place(300., 300., Rect::new(0., 0., 1440., 810.)).unwrap();
+    let (b, room) = (loupe.bounds(), loupe.plate.inset(-LOUPE_ROOM));
+    assert!(b.x >= room.x && b.y >= room.y);
+    assert!(b.right() <= room.right() && b.bottom() <= room.bottom());
+}

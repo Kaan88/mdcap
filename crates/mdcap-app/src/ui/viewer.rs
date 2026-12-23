@@ -682,7 +682,7 @@ impl Viewer {
         }
         for point in self.edit.handles() {
             let (x, y) = self.on_stage(at, point);
-            marks::object_handle(p, x, y, ACCENT_LIGHT);
+            marks::object_handle(p, x, y, mdcap_draw::look::ACCENT_LIGHT);
         }
     }
 }

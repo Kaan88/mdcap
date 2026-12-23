@@ -6,11 +6,11 @@ use mdshared_text::image::Image;
 
 use super::{
     super::{Edit, Snapshot},
-    Text, Woken,
+    Text, TextView, Woken,
 };
 use crate::{
     annotation::{Command, Tool},
-    recognise::{TextCommand, TextMode, tests::sample},
+    recognise::{TextMode, tests::sample},
 };
 
 const SELECTION: Rect = Rect {
@@ -59,7 +59,9 @@ fn the_words_are_drawn_over_the_frozen_selection_and_go_with_the_mode() {
     assert_eq!(edit.layer().unwrap().rect, SELECTION);
     let (paper, plain) = (pixel(&edit, 150, 90), pixel(&edit, 65, 15));
     assert_eq!(paper, [250, 250, 250, 255]);
-    assert_ne!(plain, paper);
+    // What was only read has nothing on it; what looks sensitive has.
+    assert_eq!(plain, paper);
+    assert_ne!(pixel(&edit, 65, 45), paper);
     edit.text
         .as_mut()
         .unwrap()
@@ -241,26 +243,35 @@ fn the_overlay_closes_for_an_opened_link_and_stays_for_a_failed_one() {
 }
 
 #[test]
-fn the_options_row_is_the_modes_while_it_is_on() {
+fn the_bar_is_the_modes_while_it_is_on() {
     let mut edit = reading();
-    let keys: Vec<_> = edit
-        .text_row()
-        .unwrap()
-        .left
-        .into_iter()
-        .flat_map(|group| group.items)
-        .filter_map(|item| item.key)
-        .collect();
+    let view = edit.text_view().unwrap();
+    assert!(view.has_text && !view.reading);
+    assert_eq!(view.sensitive, 1);
     assert_eq!(
-        keys,
-        [
-            Command::Text(TextCommand::Copy),
-            Command::Text(TextCommand::RedactAll),
-            Command::Text(TextCommand::Code(1)),
-        ]
+        view.codes.iter().map(|code| code.0).collect::<Vec<_>>(),
+        [1]
     );
+    assert!(view.about.starts_with("3 words"), "{}", view.about);
+    // One installed language is no choice, and it is not named when it is not known.
+    assert!(view.languages.len() < 2);
     edit.leave_text(false);
-    assert!(edit.text_row().is_none());
+    assert!(edit.text_view().is_none());
+}
+
+/// Every installed language is offered, and the one that was read is ticked.
+#[test]
+fn the_bar_offers_the_installed_languages() {
+    let mut found = sample();
+    if let Ok(text) = &mut found.text {
+        text.language = Some("en-US".into());
+        text.available = ["tr-TR", "en-US", "de-DE", "fr-FR", "it-IT"]
+            .map(Into::into)
+            .into();
+    }
+    let mode = TextMode::shown(found, (300, 100), &Document::default());
+    let used: Vec<bool> = TextView::of(&mode).languages.iter().map(|l| l.1).collect();
+    assert_eq!(used, [false, true, false, false, false]);
 }
 
 /// The real overlay over one display with a page of ours on it, the real helper process and
@@ -316,6 +327,7 @@ fn live_overlay_reads_copies_and_redacts_without_taking_focus() {
     aim.selection.set_rect(Some(selection));
     let mut edit = Edit::new();
     let mut draw = Draw::new(true);
+    let mut chrome = super::super::super::Chrome::default();
     let view = live::LiveAim::default();
     let activations = activation_count();
     let mut send = |edit: &mut Edit, overlay: &mut Overlay<'_>, event: Event| {
@@ -324,7 +336,15 @@ fn live_overlay_reads_copies_and_redacts_without_taking_focus() {
             .unwrap()
             .expect("the text mode has the event");
         assert_eq!(action, None);
-        paint(overlay, &mut aim, &mut draw, false, None, (&view, edit)).unwrap();
+        paint(
+            overlay,
+            &mut aim,
+            &mut draw,
+            false,
+            &mut chrome,
+            (&view, edit),
+        )
+        .unwrap();
     };
     let key = |label| Event::Key(Key::Unavailable(label));
     send(&mut edit, &mut overlay, key("Recognise text"));

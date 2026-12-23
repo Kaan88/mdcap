@@ -9,8 +9,8 @@ use mdcap_recognize::{
 use mdshared_ui::gfx::{Face, Gfx, Painter, Rect};
 
 use super::{
-    COLUMN, CardAsk, CardCommand, CardView, Finished, OPEN_AFTER, Overlaid, State, TextCommand,
-    TextMode, helper::Pending,
+    COLUMN, CardAsk, CardCommand, CardView, Finished, OPEN_AFTER, Overlaid, State, TextMode,
+    helper::Pending,
 };
 use crate::annotation::{Command, Session};
 
@@ -112,7 +112,7 @@ fn a_result_is_taken_once_and_only_for_the_picture_that_was_read() {
     let document = Document::default();
     let mut mode = reading(Ok(sample()), &document);
     assert_eq!(mode.selected(), Err("The text is still being read."));
-    assert_eq!(mode.groups().0.len(), 1);
+    assert!(mode.reader().is_none());
     match mode.poll(&document).unwrap() {
         Finished::Shown(note) => assert_eq!(note, "Found 2 lines, 2 codes, 1 sensitive item."),
         ended => panic!("{ended:?}"),
@@ -232,61 +232,35 @@ fn redact_all_is_one_undo_step_of_ordinary_solid_objects() {
     assert!(!Session::new(Document::default()).redact_all(&[]));
 }
 
-/// The options row says what cannot be done and why.
+/// How many places Redact covers, or why there are none.
 #[test]
-fn the_row_offers_what_the_result_allows() {
-    let item = |mode: &TextMode, command: TextCommand| {
-        mode.groups()
-            .0
-            .into_iter()
-            .flat_map(|group| group.items)
-            .find(|item| item.key == Some(Command::Text(command)))
+fn what_cannot_be_redacted_is_said() {
+    let tip = |sensitive| {
+        let mut found = sample();
+        found.sensitive = sensitive;
+        let mode = TextMode::shown(found, (300, 100), &Document::default());
+        mode.redact_tip(mode.reader().unwrap())
     };
-    let mode = mode();
-    let redact = item(&mode, TextCommand::RedactAll).unwrap();
-    assert!(redact.enabled);
-    assert!(format!("{:?}", redact.art).contains("Redact all (1)"));
-    // Only the code that has no outline to press gets an item.
-    assert!(item(&mode, TextCommand::Code(1)).is_some());
-    assert!(item(&mode, TextCommand::Code(0)).is_none());
-    let mut found = sample();
-    found.sensitive = Err(mdcap_recognize::SensitiveError::MatchLimit);
-    let mode = TextMode::shown(found, (300, 100), &Document::default());
-    let redact = item(&mode, TextCommand::RedactAll).unwrap();
-    assert!(!redact.enabled && redact.tip.contains("too many"));
-    let mut found = sample();
-    found.sensitive = Ok(SensitiveReport::default());
-    let mode = TextMode::shown(found, (300, 100), &Document::default());
-    let redact = item(&mode, TextCommand::RedactAll).unwrap();
-    assert!(!redact.enabled && redact.tip.contains("were found"));
+    assert_eq!(tip(sample().sensitive).0, 1);
+    let (none, why) = tip(Err(mdcap_recognize::SensitiveError::MatchLimit));
+    assert!(none == 0 && why.contains("too many"), "{why}");
+    let (none, why) = tip(Ok(SensitiveReport::default()));
+    assert!(none == 0 && why.contains("were found"), "{why}");
 }
 
 /// The pick is one for the whole process, so the tests that make one take turns.
 static LANGUAGE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// With one language installed there is nothing to choose. A pick is for a different one.
+/// A pick is for a language that is installed and is not the one that was read.
 #[test]
-fn the_row_offers_the_other_installed_languages() {
-    let read_as = |mode: &TextMode| {
-        mode.groups()
-            .0
-            .into_iter()
-            .flat_map(|group| group.items)
-            .filter(|item| matches!(item.key, Some(Command::Text(TextCommand::Language(_)))))
-            .map(|item| item.on)
-            .collect::<Vec<_>>()
-    };
-    assert!(read_as(&mode()).is_empty());
+fn a_language_is_picked_from_the_other_installed_ones() {
     let mut found = sample();
     if let Ok(text) = &mut found.text {
         text.language = Some("en-US".into());
-        text.available = ["tr-TR", "en-US", "de-DE", "fr-FR", "it-IT"]
-            .map(Into::into)
-            .into();
+        text.available = ["tr-TR", "en-US", "de-DE"].map(Into::into).into();
     }
     let _alone = LANGUAGE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let mode = TextMode::shown(found, (300, 100), &Document::default());
-    assert_eq!(read_as(&mode), [false, true, false, false]);
     assert!(!mode.pick_language(1) && !mode.pick_language(9));
     assert!(mode.pick_language(0));
     assert_eq!(
@@ -400,8 +374,9 @@ fn a_link_opens_only_from_its_card_and_never_with_the_click_that_showed_it() {
     assert_eq!(view.title, "QR code");
     assert_eq!(view.rows.concat(), "https://example.test/a?b=1");
     assert_eq!(view.host, ["Goes to example.test"]);
-    // The card is below its code, not under the pointer.
-    assert!(view.rect.y >= 60. && view.rect.bottom() <= ROOM.h);
+    // The card is beside its code, not under the pointer.
+    assert!(view.rect.x >= 240. && view.rect.right() <= ROOM.w);
+    assert!(view.rect.bottom() <= ROOM.h);
     let press =
         |mode: &mut TextMode, command, after| mode.card_press(&view, command, shown + after);
     assert!(matches!(
@@ -530,7 +505,8 @@ fn the_overlays_boxes_blend_over_the_picture_and_repaint_only_what_changed() {
     assert_eq!(row(&new, 1, 0, 40), [255; 160]);
     let whole = row(&new, 5, 0, 40);
     assert_eq!(whole[..8], [255; 8]);
-    assert_ne!(whole[8..12], [255; 4]);
+    // A line that was only read has nothing on it.
+    assert_eq!(whole[8..12], [255; 4]);
     assert_eq!(row(&new, 5, 6, 10), whole[24..64]);
     assert!(whole[4 * 6 + 2] < whole[4 * 20 + 2]);
 
@@ -538,9 +514,10 @@ fn the_overlays_boxes_blend_over_the_picture_and_repaint_only_what_changed() {
     let codes = Overlaid::new(&[], &[quad]);
     let middle = row(&codes, 20, 0, 40);
     let green = |x: usize| middle[4 * x + 1] > middle[4 * x + 2];
-    assert!(green(10) && green(29) && !green(20) && !green(3));
+    // The outline stands 3 pixels off the code.
+    assert!(green(7) && green(32) && !green(10) && !green(20) && !green(3));
     assert_eq!(
         Overlaid::changed(None, Some(&codes)),
-        Some(rect(8, 8, 24, 24))
+        Some(rect(5, 5, 30, 30))
     );
 }

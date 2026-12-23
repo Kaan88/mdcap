@@ -760,7 +760,19 @@ function Wait-ProductBar($Driver, [int]$RecorderId, [string]$Step, [int]$Timeout
     } 200
 }
 
+# A whole display's bar rests as a small pill a few seconds into the take and offers nothing
+# until the pointer is on it. (20, 10) is inside the pill at every scale.
+function Open-ProductBar($Bar, [string]$Step) {
+    if ([LiveBatchInput]::Property($Bar, 'mdcap.control.stop') -gt 0) { return }
+    if ([LiveBatchInput]::Property($Bar, 'mdcap.control.keep') -gt 0) { return }
+    $virtual = [LiveBatchInput]::VirtualScreen()
+    $pill = [LiveBatchInput]::ToScreen($Bar, 20, 10)
+    Send-ProductInputs @((Get-ProductMoveStep $pill.X $pill.Y $virtual)) "$Step`: pointer to the resting pill"
+    [void](Wait-ProductStep "$Step`: the pill to open" 5000 { [LiveBatchInput]::Property($Bar, 'mdcap.control.stop') -gt 0 })
+}
+
 function Invoke-ProductBarControl($Bar, [uint32]$RecorderId, [string]$Control, [string]$Step) {
+    Open-ProductBar $Bar $Step
     $point = ConvertFrom-ProductControlPoint ([LiveBatchInput]::Property($Bar, "mdcap.control.$Control"))
     if (!$point) { throw "$Step`: the recording controls do not offer '$Control' (title: $([LiveBatchInput]::Title($Bar)))." }
     $screen = [LiveBatchInput]::ToScreen($Bar, $point.X, $point.Y)

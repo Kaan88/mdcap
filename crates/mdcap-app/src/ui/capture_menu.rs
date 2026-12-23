@@ -108,7 +108,7 @@ const ANSWER_MS: u32 = 2_000;
 
 /// Asks the resident of `instance` for a capture. The error is what the user is told. It waits
 /// for the resident's answer, so it runs off the window thread.
-pub(super) fn request(instance: Option<&str>, mode: Mode) -> Result<(), String> {
+pub(crate) fn request(instance: Option<&str>, mode: Mode) -> Result<(), String> {
     let (_, title) = names(instance);
     let Some(window) = single::find(&title, 0) else {
         return Err("mdcap is not running in the tray. Start mdcap and try again.".into());
