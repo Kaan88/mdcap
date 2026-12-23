@@ -11,9 +11,10 @@
 //! [`menu`] (the tray menu as data), [`logline`] (log lines and rotation), [`takeover`] (the
 //! Windows keys' registry values and backup file), [`pe`] (the import check), [`icon`] (the tray
 //! picture), [`args`] (the command line and the requests between instances) and [`status`] (the
-//! `--status` file). [`sys`] is the thin system edge that carries them out.
+//! `--status` file), [`cleanup`] (when a cleanup pass is owed). [`sys`] is the thin system edge that carries them out.
 
 pub mod args;
+pub mod cleanup;
 pub mod icon;
 pub mod keys;
 pub mod logline;
