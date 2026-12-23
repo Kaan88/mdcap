@@ -501,7 +501,7 @@ impl Resident {
             ending: None,
             recovery_due: false,
             cleanup,
-            update: super::update::UpdateCheck::default(),
+            update: super::update::UpdateCheck::new(!prior_state),
             balloons: Balloons::default(),
             version_noticed: false,
             editor_block_noticed: false,
@@ -907,7 +907,7 @@ impl App {
             Err(error) => {
                 self.log.line(&format!("settings reload: {error}"));
                 self.cleanup.due.decide(false);
-                self.update.once.decide(None);
+                self.update.once.unread();
                 self.settings_warning = true;
                 self.tray(false);
                 return;
@@ -919,7 +919,9 @@ impl App {
             .decide(matches!(loaded.cleanup(), mdcap_settings::Cleanup::On(_)));
         // Only the user's own resident looks for a newer release, and only when told to.
         if self.profile_settings {
-            self.update.once.decide(loaded.check_updates_at_start());
+            self.update
+                .once
+                .decide(loaded.check_updates_at_start(), loaded.present());
         }
         if !loaded.present() && self.settings_present {
             self.log
@@ -3716,7 +3718,7 @@ mod tests {
         app.app = PathBuf::from("mdcap-nonexistent-update-fixture.exe");
         app.step_update();
         assert!(!app.update.running(), "nobody decided");
-        app.update.once.decide(Some(true));
+        app.update.once.decide(Some(true), true);
         assert!(app.update_can_start());
         let recovery = sleeping_child(&app.job);
         app.recovery.track_test_worker(recovery);
@@ -3734,7 +3736,7 @@ mod tests {
             assert!(now_ms() < deadline);
             app.step_update();
         }
-        app.update.once.decide(Some(true));
+        app.update.once.decide(Some(true), true);
         assert!(!app.update_can_start());
     }
 

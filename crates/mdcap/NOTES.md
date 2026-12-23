@@ -195,7 +195,8 @@ were not visually or interactively exercised in this worktree.
 
 `sys/update.rs` is one slot for `mdcap-app update --check`, beside the cleaner's and made like it:
 launched on a thread, read through the pipe, no timer. `update::Once` settles when: the first
-reading of the settings that decides. A "no" is final for that run, and nothing decided keeps the
-question open, because a new installation's file is written a moment after the first reading. Only
+reading of the settings. A "no" and "not decided" are final for that run, so that turning it on in
+Settings waits for the next start; only a new installation without a file keeps the question open,
+because its file is written a moment after the first reading. Only
 the resident that follows the user's own settings asks. A quit ends the child, as it ends a cleanup
 pass; Setup waits for it by name otherwise.

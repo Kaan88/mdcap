@@ -32,6 +32,14 @@ pub struct Heard {
 }
 
 impl UpdateCheck {
+    /// `new` as for [`Once::new`].
+    pub fn new(new: bool) -> Self {
+        Self {
+            once: Once::new(new),
+            ..Self::default()
+        }
+    }
+
     pub fn running(&self) -> bool {
         self.launch.is_some() || self.worker.is_some()
     }
@@ -162,7 +170,7 @@ mod tests {
         let job = Arc::new(Job::new().unwrap());
         let mut check = UpdateCheck::default();
         assert_eq!(check.wait_handles().count(), 0);
-        check.once.decide(Some(true));
+        check.once.decide(Some(true), true);
         check
             .start(Path::new("mdcap-nonexistent-update-fixture.exe"), &job)
             .unwrap();
