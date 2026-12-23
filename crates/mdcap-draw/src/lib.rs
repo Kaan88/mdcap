@@ -3,7 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod dock;
 pub mod icons;
+pub mod look;
+pub mod marks;
 pub mod toolbar;
 
 use mdcap_model::{
@@ -720,6 +723,28 @@ impl Draw {
             p.text(Face::Ui, 12., r.x + 8., r.cy(), text, pal.text, r.w - 12.);
         });
         out.pop()
+    }
+
+    /// Paints anything onto a see-through sprite over `rect`, in device pixels, cut to `bounds`.
+    /// `paint` gets the rectangle in its own logical pixels and is called more than once. For the
+    /// [`dock`] and the [`marks`], whose shadows need the room their `bounds` ask for.
+    pub fn sprite(
+        &mut self,
+        bounds: Rect,
+        rect: Rect,
+        dpi: u32,
+        paint: impl Fn(&mut Painter<'_>, &Palette, BoxRect),
+    ) -> Option<Sprite> {
+        let mut out = Vec::new();
+        self.paint_piece(&mut out, bounds, rect, dpi, paint);
+        out.pop()
+    }
+
+    /// The width of some words, in logical pixels: what the layouts of [`dock`] and [`marks`]
+    /// ask for.
+    pub fn measure(&mut self, dpi: u32, face: Face, size: f32, words: &str) -> f32 {
+        let mut probe = Bitmap::new(1, 1);
+        Painter::new(&mut probe, &mut self.gfx, scale(dpi)).measure(face, size, words)
     }
 
     fn piece(&mut self, out: &mut Vec<Sprite>, bounds: Rect, rect: Rect, dpi: u32, art: Art<'_>) {
