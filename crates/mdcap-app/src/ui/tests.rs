@@ -4,11 +4,12 @@ use super::*;
 use super::{
     editor::guarded_output,
     load::{CancelReader, Clip, load, read_movie},
-    recording::{guarded_export, paint_picture, previous_playable_frame},
+    recording::paint_picture,
     repair::{capture_line, keep_deleted_question, repair_with_consent},
     transport::{
         Cadence, DEFAULT_REFRESH, HOLD, MAX_LEAD, composition_grid, measure_lead, next_tick,
     },
+    trimming::{guarded_export, previous_playable_frame},
 };
 use mdshared_ui::theme::{DARK, LIGHT};
 

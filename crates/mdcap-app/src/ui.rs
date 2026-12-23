@@ -43,6 +43,8 @@ pub(crate) mod tests;
 mod transport;
 #[path = "ui/trim.rs"]
 mod trim;
+#[path = "ui/trimming.rs"]
+mod trimming;
 #[path = "ui/viewer.rs"]
 mod viewer;
 
