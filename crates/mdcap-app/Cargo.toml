@@ -21,6 +21,7 @@ mdcap-library = { path = "../mdcap-library" }
 mdcap-media = { path = "../mdcap-media" }
 mdcap-mux = { path = "../mdcap-mux" }
 mdcap-recognize = { path = "../mdcap-recognize" }
+mdcap-update = { path = "../mdcap-update" }
 mdshared-text.workspace = true
 mdshared-ui = { workspace = true, features = ["host", "a11y"] }
 mdshared-app.workspace = true

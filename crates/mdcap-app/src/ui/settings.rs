@@ -55,7 +55,10 @@ use mdcap::{
     sys::{Profile, SetReport, Which},
 };
 
-use super::Msg;
+use super::{
+    Msg,
+    updates::{self, Updates},
+};
 
 const TAKEOVER: u32 = 1;
 const RESTORE: u32 = 2;
@@ -191,6 +194,8 @@ pub(super) struct PageState {
     windows_slow: bool,
     cleanup: Cleanup,
     stuck: Stuck,
+    /// The updater: its page, and the bar the window can show.
+    pub(super) updates: Updates,
     /// "Choose folder" was pressed: the window asks for a folder (it owns the dialog's
     /// parent) and hands it to [`PageState::copy_stuck`].
     pub(super) choose_folder: bool,
@@ -208,7 +213,7 @@ const UNAVAILABLE: &str = "Not yet available";
 
 // Release scope (DESIGN.md, "Release scope"): what is built but not offered stays in the code and
 // only its rows are left off the page, so nothing on it says "Not yet available".
-/// Rows for settings this release does not act on yet (save format, pins, updates).
+/// Rows for settings this release does not act on yet (save format, pins).
 const OFFER_UNBUILT: bool = false;
 /// The recorder refuses a constant frame rate (`Options::supported_by_v1`): it keeps every
 /// picture at the time the compositor made it.
@@ -226,7 +231,7 @@ fn unavailable(id: u32, label: &str, value: &str) -> Item {
 }
 
 /// The row that says a safety setting is not decided, with the button that decides "off".
-fn keep_off(id: u32, what: &str, why: &str) -> Item {
+pub(super) fn keep_off(id: u32, what: &str, why: &str) -> Item {
     Item::new(Row::action(
         id,
         format!("{NOT_DECIDED}: {what} ({why}). Nothing happens until you choose."),
@@ -528,6 +533,7 @@ struct View<'a> {
     profile: bool,
     cleanup: &'a Cleanup,
     stuck: &'a Stuck,
+    updates: &'a Updates,
     /// Where "Copy now" copies, or why it can't.
     copy_folder: Result<PathBuf, String>,
 }
@@ -854,25 +860,11 @@ fn pages(view: &View<'_>) -> Vec<Page> {
         recording.push(unavailable(108, "Recording quality", "High"));
     }
 
-    let mut about = vec![item(Row::action(
+    let about = vec![item(Row::action(
         OPEN_FILE,
         format!("mdcap {}", env!("CARGO_PKG_VERSION")),
         "Open settings file",
     ))];
-    if OFFER_UNBUILT {
-        about.extend([
-            unavailable(
-                114,
-                "Check for updates at startup",
-                if s.check_updates_at_start {
-                    "On"
-                } else {
-                    "Off"
-                },
-            ),
-            Item::new(Row::action(302, "Updates", "Check now")).disabled(UNAVAILABLE),
-        ]);
-    }
 
     vec![
         Page::new("Keys", keys).help_under(),
@@ -880,6 +872,7 @@ fn pages(view: &View<'_>) -> Vec<Page> {
         Page::new("Recording", recording).help_under(),
         Page::new("Library", library).help_under(),
         Page::new("Appearance", appearance),
+        view.updates.page(),
         Page::new("About", about),
     ]
 }
@@ -913,6 +906,7 @@ impl PageState {
             windows_slow: false,
             cleanup: Cleanup::default(),
             stuck: Stuck::default(),
+            updates: Updates::new(),
             choose_folder: false,
             status_bounds: Rect::new(0., 0., 0., 0.),
             shown: false,
@@ -935,6 +929,7 @@ impl PageState {
         self.request_windows_state();
         self.request_cleanup_status(false);
         self.request_stuck_copies();
+        self.updates.start(cx.proxy(), instance.is_none());
         match Store::for_run(root, instance) {
             Ok(store) => {
                 match Watch::start(store.clone(), cx.proxy()) {
@@ -985,6 +980,26 @@ impl PageState {
         self.request_cleanup_status(true);
         self.count_cleanup();
         self.request_stuck_copies();
+        self.updates.look();
+    }
+
+    /// The button of the window's bar for a newer release ([`Updates::bar`]) was pressed.
+    #[allow(dead_code)] // For the main window's bar, which comes with the window's design.
+    pub(super) fn press_update(&mut self) {
+        self.updates.press();
+        self.refresh_form();
+    }
+
+    /// Show the Updates page, now or when Settings is opened.
+    pub(super) fn show_updates(&mut self) {
+        if let Some(index) = self
+            .form
+            .page_names()
+            .into_iter()
+            .position(|name| name == updates::TITLE)
+        {
+            self.form.show_page(index);
+        }
     }
 
     fn request_stuck_copies(&self) {
@@ -1098,6 +1113,12 @@ impl PageState {
             self.cleanup.decision.clone(),
             self.cleanup.limits.clone(),
         );
+        // A file that has gone decides nothing about updates either.
+        if let Ok(loaded) = &result
+            && self.updates.loaded(loaded)
+        {
+            self.refresh_form();
+        }
         match result {
             Ok(loaded) if self.present && !loaded.present() => {
                 // The baseline stays the one of the file that was there: an edit made now
@@ -1195,6 +1216,13 @@ impl PageState {
                     },
                     Err(error) => format!("{}: {error}", which.name()),
                 };
+            }
+            Note::Updates(note) => {
+                if let updates::Note::Page(why) = &note {
+                    self.status = why.clone();
+                }
+                self.updates.note(note);
+                self.refresh_form();
             }
             Note::Stuck(list) => {
                 self.stuck.list = Some(list);
@@ -1463,6 +1491,7 @@ impl PageState {
             profile: self.profile,
             cleanup: &self.cleanup,
             stuck: &self.stuck,
+            updates: &self.updates,
             copy_folder: self.copy_target().map(|(folder, _)| folder),
         });
         self.form.set_pages(pages);
@@ -1642,6 +1671,13 @@ impl PageState {
                 base,
                 Some((Which::Startup, false)),
             ),
+            Outcome::Action(updates::KEEP_OFF) => {
+                self.change(updates::AT_START, Value::Bool(false), base, None)
+            }
+            Outcome::Action(id) if self.updates.action(id) => {
+                self.refresh_form();
+                return true;
+            }
             // The user's own answers: saved as the decision, then carried out as one.
             Outcome::Action(RESTORE | KEYS_KEEP_WINDOWS) => self.change(
                 TAKEOVER,
@@ -2157,6 +2193,7 @@ fn apply(settings: &mut Settings, id: u32, value: Value) -> io::Result<()> {
     match (id, value) {
         (TAKEOVER, Value::Bool(on)) => settings.windows_key_takeover = on,
         (STARTUP, Value::Bool(on)) => settings.start_with_windows = on,
+        (updates::AT_START, Value::Bool(on)) => settings.check_updates_at_start = on,
         (AFTER, Value::Choice(index)) => {
             settings.screenshot_after = [
                 ScreenshotAfter::Annotate,
@@ -2305,6 +2342,7 @@ fn edited_fields(id: u32) -> &'static [&'static str] {
     match id {
         TAKEOVER => &["windows_key_takeover"],
         STARTUP => &["start_with_windows"],
+        updates::AT_START => &["check_updates_at_start"],
         AFTER => &["screenshot_after"],
         COPY => &["folder_copy"],
         SCREENSHOTS => &["screenshots_folder"],
@@ -2352,6 +2390,7 @@ pub(super) enum Note {
     /// "Copy now" ended, with what it said.
     StuckDone(String),
     Cleanup(CleanupNote),
+    Updates(updates::Note),
 }
 
 pub(super) enum CleanupNote {
@@ -2936,8 +2975,6 @@ mod tests {
             108,
             112,
             113,
-            114,
-            302,
         ] {
             assert!(!ids.contains(&hidden), "row {hidden} is offered");
         }
@@ -2953,9 +2990,38 @@ mod tests {
             RETENTION_UNUSED,
             CLEANUP_FORECAST,
             CLEAN_NOW,
+            updates::AT_START,
             OPEN_FILE,
         ] {
             assert!(ids.contains(&offered), "row {offered} is left off");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_updates_page_is_shown_when_it_is_asked_for() {
+        let mut page = PageState::new();
+        assert_eq!(page.form.page(), 0);
+        page.show_updates();
+        assert_eq!(page.form.page_names()[page.form.page()], updates::TITLE);
+        // Its rows change under it without moving the page.
+        page.refresh_form();
+        assert_eq!(page.form.page_names()[page.form.page()], updates::TITLE);
+    }
+
+    /// "Keep off" and the switch write the record that decides about the check at start.
+    #[test]
+    fn the_check_at_start_is_decided_by_its_own_record() {
+        let (store, dir) = scratch("update-check");
+        std::fs::write(store.path(), "version=1\n").unwrap();
+        for on in [false, true, false] {
+            let base = store.load().unwrap().baseline();
+            store
+                .edit(&base, edited_fields(updates::AT_START), |settings| {
+                    apply(settings, updates::AT_START, Value::Bool(on))
+                })
+                .unwrap();
+            assert_eq!(store.load().unwrap().check_updates_at_start(), Some(on));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

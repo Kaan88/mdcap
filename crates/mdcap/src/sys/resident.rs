@@ -335,6 +335,8 @@ struct App {
     recovery_due: bool,
     /// The library cleaner's slot, and whether a pass is owed.
     cleanup: super::cleanup::Cleanup,
+    /// The one look for a newer release, and its child while it runs.
+    update: super::update::UpdateCheck,
     balloons: Balloons,
     /// Whether the restart notice for a role of another build was already shown.
     version_noticed: bool,
@@ -499,6 +501,7 @@ impl Resident {
             ending: None,
             recovery_due: false,
             cleanup,
+            update: super::update::UpdateCheck::default(),
             balloons: Balloons::default(),
             version_noticed: false,
             editor_block_noticed: false,
@@ -676,6 +679,7 @@ fn service() {
         a.tick_recording(now_ms());
         a.wake_ready_editors();
         a.step_cleanup();
+        a.step_update();
         a.log.flush();
     });
     // Outside the borrow: the answer to a tray command is a message box.
@@ -783,6 +787,7 @@ impl App {
             .flat_map(|child| child.wait_handles().into_iter().map(|(handle, _)| handle))
             .chain(self.recovery.wait_handles())
             .chain(self.cleanup.wait_handles())
+            .chain(self.update.wait_handles())
             .chain(self.log.wait_handle())
             .chain(self.settings_sub.handles())
             .chain(self.windows.as_ref().map(super::settings::Worker::handle))
@@ -902,6 +907,7 @@ impl App {
             Err(error) => {
                 self.log.line(&format!("settings reload: {error}"));
                 self.cleanup.due.decide(false);
+                self.update.once.decide(None);
                 self.settings_warning = true;
                 self.tray(false);
                 return;
@@ -911,6 +917,10 @@ impl App {
         self.cleanup
             .due
             .decide(matches!(loaded.cleanup(), mdcap_settings::Cleanup::On(_)));
+        // Only the user's own resident looks for a newer release, and only when told to.
+        if self.profile_settings {
+            self.update.once.decide(loaded.check_updates_at_start());
+        }
         if !loaded.present() && self.settings_present {
             self.log
                 .line("Settings file disappeared. Keeping the last good preferences.");
@@ -1052,6 +1062,44 @@ impl App {
             && let Err(error) = self.cleanup.start(&self.app, &self.job)
         {
             self.log.line(&format!("cleanup: could not start: {error}"));
+        }
+    }
+
+    /// Whether the look for a newer release can start now: the standby child is there, and no
+    /// capture, picker or recovery wants the disk or the processor.
+    fn update_can_start(&self) -> bool {
+        let current = self.standby.current();
+        self.update.once.wanted()
+            && !QUITTING.get()
+            && current.is_some()
+            && !self.standby.capture_pending()
+            && self.children.iter().all(|(id, _)| Some(*id) == current)
+            && !self.recovery.running()
+    }
+
+    /// Take in what the look for a newer release found, and start it once after the start.
+    fn step_update(&mut self) {
+        let heard = self.update.poll();
+        for line in &heard.log {
+            self.log.line(line);
+        }
+        if let Some(version) = heard.newer {
+            // It yields to any other notice: nothing about it is urgent.
+            self.balloons.notify_behind(
+                Balloon {
+                    text: format!("mdcap {version} is ready. Click to see it in Settings."),
+                    warning: false,
+                    open: Some(Open::Updates),
+                },
+                now_ms(),
+            );
+            self.present_balloon();
+        }
+        if self.update_can_start()
+            && let Err(error) = self.update.start(&self.app, &self.job)
+        {
+            self.log
+                .line(&format!("update check: could not start: {error}"));
         }
     }
 
@@ -1899,6 +1947,7 @@ impl App {
             match self.balloons.click() {
                 Some(Open::Recovered(id)) => self.open_recovered(id),
                 Some(Open::Settings) => self.start_role(Role::Settings),
+                Some(Open::Updates) => self.start_role(Role::Updates),
                 None => {}
             }
             // A notice held back for the clicked balloon can be shown now.
@@ -2119,6 +2168,7 @@ impl App {
         for line in self.cleanup.stop() {
             self.log.line(&line);
         }
+        self.update.stop();
         // Check before touching the standby pipe. A recorder can inherit the job
         // despite breakaway, so tracked children alone cannot establish that it is safe.
         let standby_pid = current.and_then(|id| self.child(id).map(|child| child.pid));
@@ -3223,6 +3273,7 @@ mod tests {
             ending: None,
             recovery_due: false,
             cleanup: super::super::cleanup::Cleanup::new(None, None),
+            update: super::super::update::UpdateCheck::default(),
             balloons: Balloons::default(),
             version_noticed: false,
             editor_block_noticed: false,
@@ -3655,6 +3706,36 @@ mod tests {
         // A quit does not wait for the pass.
         assert!(app.prepare_quit());
         assert!(!app.cleanup.running());
+    }
+
+    /// The look for a newer release: once, after a yes, and never beside a capture, a picker or
+    /// the recovery at start.
+    #[test]
+    fn the_update_check_waits_its_turn_and_runs_once() {
+        let mut app = ready_standby();
+        app.app = PathBuf::from("mdcap-nonexistent-update-fixture.exe");
+        app.step_update();
+        assert!(!app.update.running(), "nobody decided");
+        app.update.once.decide(Some(true));
+        assert!(app.update_can_start());
+        let recovery = sleeping_child(&app.job);
+        app.recovery.track_test_worker(recovery);
+        assert!(!app.update_can_start());
+        app.recovery = StartupRecovery::new(Some("quit-test".into()), None);
+        assert!(app.update_can_start());
+        let picker = sleeping_child(&app.job);
+        app.children.push((7, picker));
+        assert!(!app.update_can_start());
+        app.children.retain(|(id, _)| *id != 7);
+        app.step_update();
+        assert!(app.update.running());
+        let deadline = now_ms() + 20_000;
+        while app.update.running() {
+            assert!(now_ms() < deadline);
+            app.step_update();
+        }
+        app.update.once.decide(Some(true));
+        assert!(!app.update_can_start());
     }
 
     #[test]

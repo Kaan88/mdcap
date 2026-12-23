@@ -28,8 +28,19 @@ mod selftest;
 mod shot;
 #[cfg(windows)]
 mod ui;
+#[cfg(windows)]
+mod update;
 
 fn main() {
+    // The updater's runner is a copy of this program elsewhere: it must not hold the gate that
+    // Setup takes for itself.
+    #[cfg(windows)]
+    {
+        let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+        if update::is_runner(&args) {
+            std::process::exit(update::runner(&args));
+        }
+    }
     #[cfg(windows)]
     let _launch = match mdcap::sys::maintenance::launch() {
         Ok(lock) => lock,
@@ -42,7 +53,8 @@ fn main() {
     };
     let mut args = std::env::args_os().skip(1);
     let role = args.next().and_then(|role| role.into_string().ok());
-    // Every role but the cleaner is foreground work the cleaner yields to. Held until exit.
+    // Every role but the cleaner and the update check is foreground work the cleaner yields to.
+    // Held until exit.
     #[cfg(windows)]
     if announces_at_start(role.as_deref()) {
         mdcap_library::presence::announce_process();
@@ -73,7 +85,9 @@ fn main() {
             experiments::warm(args.next().and_then(|a| a.into_string().ok()).as_deref())
         }
         #[cfg(windows)]
-        Some(mdcap_proto::args::UI) => ui::exit(ui::run(args.collect())),
+        Some(mdcap_proto::args::UI) => ui::exit(update::after_window(ui::run(args.collect()))),
+        #[cfg(windows)]
+        Some(mdcap_proto::args::UPDATE) => update::run(args),
         Some(mdcap_proto::args::PIN) => pin_role(),
         #[cfg(not(windows))]
         Some(mdcap_proto::args::RECORD) => {
@@ -114,12 +128,13 @@ fn pin_role() -> i32 {
 /// Whether a role announces itself as foreground work the moment its process starts.
 ///
 /// The cleaner never does. The screenshot role announces in `shot::run` instead, because a
-/// standby child sits idle for hours and is foreground work only from its capture line on.
+/// standby child sits idle for hours and is foreground work only from its capture line on. The
+/// update check waits on the network and touches no library.
 #[cfg(windows)]
 fn announces_at_start(role: Option<&str>) -> bool {
     !matches!(
         role,
-        Some(mdcap_proto::args::CLEAN | mdcap_proto::args::SHOT)
+        Some(mdcap_proto::args::CLEAN | mdcap_proto::args::SHOT | mdcap_proto::args::UPDATE)
     )
 }
 
@@ -137,7 +152,7 @@ mod tests {
     use mdcap_proto::args;
 
     #[test]
-    fn every_role_but_the_cleaner_and_the_standby_capable_shot_announces_at_start() {
+    fn every_role_of_foreground_work_announces_at_start() {
         for role in [
             args::UI,
             args::RECORD,
@@ -153,5 +168,6 @@ mod tests {
         assert!(announces_at_start(None));
         assert!(!announces_at_start(Some(args::CLEAN)));
         assert!(!announces_at_start(Some(args::SHOT)));
+        assert!(!announces_at_start(Some(args::UPDATE)));
     }
 }

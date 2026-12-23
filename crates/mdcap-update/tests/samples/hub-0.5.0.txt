@@ -1,0 +1,16 @@
+hub: 1
+app: mdcap
+version: 0.5.0
+date: 2026-12-16
+notes: A Settings page, click-to-capture for buttons and panels, and new toolbars in the overlay and the editor.
+notes.file: release-notes-0.5.0.md
+windows-x86_64.kind: setup
+windows-x86_64.exe: mdcap.exe
+windows-x86_64.uninstall: {F4461865-8F2D-44DD-9603-B7F0EB28112D}_is1
+windows-x86_64.wait: mdcap.exe, mdcap-app.exe
+windows-x86_64.setup: mdcap-Setup-0.5.0.exe
+windows-x86_64.setup.url: https://github.com/Kaan88/mdcap/releases/download/v0.5.0/mdcap-Setup-0.5.0.exe
+windows-x86_64.setup.sha256: bae12f4720d5316feaad5af945958d3e047a48d8ddebe5c4cfb60802e2a63626
+windows-x86_64.setup.size: 9913923
+windows-x86_64.setup.silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+windows-x86_64.setup.scope: user

@@ -60,6 +60,7 @@ macro_rules! frame {
 pub mod codec;
 pub mod recording;
 pub mod recovery;
+pub mod update;
 
 /// The version token that starts every line: wire revision, package version and build id.
 ///
@@ -410,6 +411,8 @@ pub mod args {
     pub const CLEAN: &str = "clean";
     /// The on-demand encoder child.
     pub const CODEC: &str = "codec";
+    /// The one-shot look for a newer release, and the copy of the program that runs its Setup.
+    pub const UPDATE: &str = "update";
     /// The process that holds the pins.
     pub const PIN: &str = "pin";
     /// The flag that starts `shot` asleep, waiting for a line instead of taking a capture.

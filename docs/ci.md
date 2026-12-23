@@ -56,6 +56,10 @@ The runner's desktop is interactive, so the strict list really captures the scre
   copies a dragged range, covers the address and checks that no window of ours was activated.
   They are `#[ignore]` for PCs without that language and fail here if it ever goes missing.
 
+- The updater asks GitHub for the newest release twice, once through the library and once through
+  `mdcap-app update --check` in a profile of its own (`mdcap-update` `http::tests`,
+  `mdcap-app --test update`). They need the network and a published release that carries `hub.txt`.
+
 Columns of `runner-tests.csv` are those of `scripts/live-batch-tests.csv`. Add a row
 only for a test that passes on the runner without printing `SKIP`.
 
@@ -115,9 +119,36 @@ Later on 2026-12-23, with the recording options, cleanup and the capture modes m
 `mdcap.exe` 1.72 MB and `mdcap-app.exe` 30.24 MB, 31.96 MB together. The resident used 0 ms and
 the standby child 15.6 ms; private memory went from 1852 to 1848 KiB and from 2828 to 2964 KiB.
 
+With the updater (2026-12-23): `mdcap.exe` 1.74 MB and `mdcap-app.exe` 30.47 MB, 32.21 MB together.
+Resident and standby child both used 0 ms; private memory went from 1788 to 1844 KiB and from 2800
+to 2824 KiB.
+
 `-MaxTotalBytes` and `-MaxIdleProcessorMs` turn a number into a failure, and `-Strict`
 also fails on a missing standby child or a process that starts or exits while idle.
 Without them the script only reports, and it fails only when it cannot measure.
+
+## The updater
+
+Every push runs the updater's tests: the manifest and the state without a system, the download and
+its checks with a fake transport, WinHTTP against a server on the runner's own address (redirects,
+sizes, a silent server, no server), a Setup's stand-in (`cmd.exe`) run with the manifest's
+arguments, and the check of the real newest release named above.
+
+The real Setup was tried once, on 2026-12-23, by a temporary workflow that is not kept (run
+51337556006, script `.github/ci/updater-e2e.ps1` at commit 95b9111). It built the release
+executables, made Setup as 0.5.0 and as 99.0.0 from them, installed the first, and:
+
+- the resident of a new installation looked for updates by itself and logged "nothing newer";
+- with the main window open, Setup answered busy: nothing was installed, the tray, which Setup had
+  asked to quit, was running again, and the open window went to Updates and said why;
+- with the window closed, Setup installed 99.0.0 silently, the tray was back, and Settings ▸ Updates
+  opened and said so;
+- a Setup changed after its download was not run, and the page said that too;
+- "Restart to update", pressed through UI Automation, asked GitHub for the 99.0.0 Setup and told
+  that it is not there; "Check now" then said "This is the newest version" and withdrew the offer.
+
+Not shown by any of it: a download of a real newer release from a press to the new version, the
+tray's notice on screen, a proxy, and a network with a sign-in page.
 
 ## Flaky tests, fixed on 2026-12-16
 

@@ -41,7 +41,10 @@ user can reach fails or says "Not built yet":
 - Settings page (0.5.0): the rows for what this release does not act on are left off the page
   (`OFFER_UNBUILT`, `OFFER_CONSTANT_RATE`, `OFFER_QUALITY` in `ui/settings.rs`): save format,
   image encoding, picture quality, frame rate mode (the recorder only writes
-  variable rate), recording quality (there is one), the two pin rows and updates.
+  variable rate), recording quality (there is one) and the two pin rows.
+- Updates (after 0.5.0): Settings ▸ Updates looks for a newer release, and installs it when
+  its button is pressed. mdcap looks by itself once at its start only where the user decided
+  so; an upgrade from 0.5.0 decides nothing. See [Updating](#updating).
 - The library cleanup deletes nothing until the user has turned it on in Settings ▸ Library,
   also after an upgrade and in a new installation: see "Only an explicit record decides" under
   [Settings that reach outside the library](#settings-that-reach-outside-the-library).
@@ -1424,16 +1427,17 @@ and location and never falls back to a default folder.
 Three settings let mdcap act outside its library: `folder_copy` (files in other folders),
 `windows_key_takeover` (two registry values of the user's account) and `start_with_windows`
 (the `Run` entry). A fourth, `library_cleanup`, stays inside the library but deletes from it for
-good, so it is held to the same rule. One rule governs them: **when anything is uncertain, keep the last good
+good, and a fifth, `check_updates_at_start`, uses the network, so they are held to the same rule.
+One rule governs them: **when anything is uncertain, keep the last good
 values, do nothing outside the library, and change nothing in Windows.**
 
-- **Only an explicit record decides.** For each of the four, the settings file either holds
+- **Only an explicit record decides.** For each of the five, the settings file either holds
   a valid record or the setting is *not decided*. A missing file, an omitted or misspelt
   name, a damaged or repeated value, a file without a readable version: none of them is a
-  decision. The typed default of each is the value that does nothing (`off`, `false`,
-  `false`, `false`), so code that forgets to ask still does nothing, and the code that acts asks
-  `Loaded::folder_copy`, `takeover`, `start_with_windows` and `cleanup`, which answer only from
-  the record. Cleanup asks for more: each limit has to be stated too, and any doubt about the
+  decision. The typed default of each is the value that does nothing (`off`, and
+  `false` for the others), so code that forgets to ask still does nothing, and the code that acts asks
+  `Loaded::folder_copy`, `takeover`, `start_with_windows`, `check_updates_at_start` and
+  `cleanup`, which answer only from the record. Cleanup asks for more: each limit has to be stated too, and any doubt about the
   file suspends it, because a last good value is no reason to delete. A folder the file does not state is the system's default only while the file holds
   no unknown name (which might be the folder's, misspelt).
 - **Not decided means hands off:** no folder copy, no registry write, no `Run` entry created
@@ -1445,8 +1449,8 @@ values, do nothing outside the library, and change nothing in Windows.**
   the name; going back to one of them leaves the record in the file as an unknown name, which
   they treat as a doubt about the folders the file does not state.
 - **A new installation gets its other defaults as records, once.** The choices of a new
-  installation (folder copy for every capture, the keys taken, start at sign-in, the last as
-  answered in the installer) are written into a new settings file by the installer's
+  installation (folder copy for every capture, the keys taken, a look for updates at the start,
+  and start at sign-in as answered in the installer) are written into a new settings file by the installer's
   `--configure-startup` or by the resident's first start (which writes start at sign-in off:
   without the installer it is the portable build, which does not add itself to sign-in), and
   only when the profile shows no
@@ -1797,8 +1801,8 @@ for the page and its tests:
 ### Programs
 
 Two executables. Decision of 2026-12-04, from S1, which the owner can overturn; it replaces
-draft 2's "one executable in three roles". The cost: two files to ship, and the updater swaps two
-files instead of one.
+draft 2's "one executable in three roles". The cost: two files to ship, always replaced together,
+which is why an update runs Setup instead of swapping files (see [Updating](#updating)).
 
 **The resident, `mdcap.exe`,** is small on purpose: raw Win32 only, with no DXGI or Direct3D
 imports, no toolkit, no fonts and no painter. The reason is measured, not taste: in S1 round
@@ -1819,6 +1823,7 @@ about 2.5 MiB private with the icon registered, and 0 ms of processor time over 
 | `mdcap-app ui` | Only while the main window is open | The main window: library, editor, trim, settings |
 | `mdcap-app record` | For one recording | Capture session, encoder, sound, muxer. Separate so that the interface dying cannot end a recording, and a driver fault in the encoder cannot take the resident program with it |
 | `mdcap-app codec` | On demand, exits after each job | WebP, lossy AVIF and JPEG XL encoders, animated WebP (`--worker`); text, codes and sensitive text of one picture (`--recognise`), later a recognition model |
+| `mdcap-app update` | `--check`: some seconds, once after the resident's start. `--setup`: while Setup runs, as a copy named `mdcap-update.exe` | Asks GitHub for the newest release; runs the downloaded Setup once the window has closed |
 
 Codec jobs process the user's captures. The helper boundary provides crash and resource isolation.
 The helper runs with the calling user's access to files, environment and network. PNG and JPEG
@@ -1896,6 +1901,63 @@ then would cover a question the user has not answered, so it waits until the box
 does no I/O; it is tested against a simulated recorder whose snapshots and picker lines arrive
 late, reordered across the two channels, or never.
 
+### Updating
+
+Built on 2026-12-23. mdcap replaces itself with its own Setup, because both executables have to be
+replaced together, under the launch gate, with the resident stopped and started again, and Setup
+already does all of that ([RELEASE.md](docs/RELEASE.md)).
+
+**What is asked.** One file, `hub.txt`, at the address GitHub resolves to the newest release that
+is neither a draft nor a prerelease. Every release carries it for Hub, so there is no second
+manifest, and the toolkit's `updater`, which reads another format and swaps files, is not used.
+It is read as strictly as Hub reads it (16 KiB, one wrong line refuses all of it), and more
+narrowly: the Setup has to be `v<version>/<name>` of this repository's own releases, for one user,
+under mdcap's own uninstall key. A version that is not newer, or is a prerelease, is not offered.
+The request holds the address and the user agent `mdcap`: no version, no identifier, no cookie.
+WinHTTP does it (`mdcap-update`, `http.rs`), over `https`, to `github.com` and
+`*.githubusercontent.com` only; each redirect is checked before it is followed, so a network's
+sign-in page is noticed and named as such. No crate is added. Windows loads `winhttp.dll` only
+when the updater runs (delay load), so the standby child does not carry it.
+
+**When.** Once after the resident's start, and when "Check now" is pressed. The look at the start is
+a child process below normal priority, started when the standby child is there and no capture,
+picker or recovery runs; it is not started again in that run of the resident, there is no timer,
+and nothing stays behind. If the network is not up yet it tries once more after 30 seconds. What
+fails there is a line in the log. A newer version gets one tray notice, once for each version,
+which yields to every other notice; clicking it opens Settings at Updates. What was found is kept
+(`%LOCALAPPDATA%\mdcap\update\found.txt`), so the window can say so without asking again.
+`check_updates_at_start` is one of the settings that only an explicit record decides
+([below](#settings-that-reach-outside-the-library)): undecided after an upgrade, on in a new
+installation, portable copies included. "Check now" works whatever it says.
+
+**Installing** happens only on the press of "Restart to update". The Setup is downloaded to
+`update\setup`, and its size and SHA-256 are checked before anything runs. Then the window closes in
+its ordinary way, with its questions about unsaved work; if it stays open, the page says that the
+version installs when it closes, and "Stop" takes that back. Setup waits for every `mdcap.exe` and
+`mdcap-app.exe` to end, so neither can wait for Setup: a copy of the program under another name
+does (`mdcap-update.exe`). It opens the Setup so that nobody can write, replace or delete it, checks
+it again through that handle, holds it while it runs with the manifest's silent arguments, starts
+the tray again if a failed Setup left it stopped, and opens Settings ▸ Updates with what came of
+it. Exit code 7 is "mdcap was busy. Finish the capture or recording, close the editor, then try
+again": Setup asks the resident to quit, and the resident refuses while a capture, recording or
+recovery runs. A press during one is refused at once. No process is ended from here, and a Setup
+that takes longer than 20 minutes is left alone.
+
+**A portable copy** (its folder is not the one the uninstall entry names) is offered the release
+page instead: Setup would put a second mdcap beside it. **Under Hub**, while
+`%LOCALAPPDATA%\Hub\managed\mdcap` exists, nothing is checked and Settings says "Updates come
+through Hub". Hub does not write that marker yet. **A named instance** updates nothing.
+
+**Not built:** installing without a press. The interface design lists "Update automatically"; the
+owner's design asks for a press. The bar in the main window ("mdcap 0.5.1 is ready", with the
+button) comes with the main window's own design work, from `Updates::bar` in `ui/updates.rs`.
+
+**What was tried.** On the CI runner the real Setup was run by the updater, busy, successful and
+tampered with, and the real window said the right thing each time: see
+[ci.md](docs/ci.md#the-updater). A press that ends in a real newer release, and the tray's notice on
+screen, wait for a release to be newer than an installed one; they are in the
+[live batch](docs/live-batch.md#updater-hand-checks).
+
 ### Crates
 
 ```
@@ -1913,6 +1975,8 @@ mdcap/
     mdcap-recognize  on-demand Windows OCR, code decoding, link inspection and sensitive-text regions
     mdcap-codec      the helper's side: the third-party encoders, each behind a feature
     mdcap-proto      frames of the pipes
+    mdcap-update     the updater: hub.txt, what is offered and said, the download's folder, running
+                     Setup, and GET over WinHTTP
     mdcap-clip       the clipboard formats' bytes, built without the system
     mdcap-mux        the fragmented MP4 writer, its recovery scan and the rewrite on finish
     mdcap            the resident: raw Win32 tray, hotkeys, notifications, starting the roles
@@ -2170,7 +2234,8 @@ for it:
   messages for resume from sleep, session unlock and the taskbar being created again.
 - The settings directory uses a Windows change notification in the resident wait set. The
   library has no watcher and is cleaned at start-up and after a capture.
-- The update check runs once at start-up and otherwise only when asked.
+- The update check runs once at start-up, if the user decided so, and otherwise only when asked:
+  a child of a few seconds, never the resident itself ([Updating](#updating)).
 - No capture session, no audio session and no encoder exists while idle, so the compositor and
   the audio service do no work for us either.
 
@@ -2247,7 +2312,7 @@ GPU is not needed.
 | Idle: memory | under 10 MB private memory; no GPU device, no window bitmap, no fonts held | about 2.5 MiB resident with icon, about 1.5 MiB standby child without a GPU device (S1). With the held device and duplication (owner's decision of 2026-12-05) the standby child is 52.4 to 54.3 MiB private; with the standby-start copy 91.2 to 93.3 MiB private (about 95 MiB with the resident) and about +79 MiB local graphics memory per 3440 x 1440 HDR output (release, one output, 170 standbys). The copy's cost awaits the owner's acceptance |
 | Recording at 3440 x 1440, 143 frames a second | no dropped frames; under 5 % of one core outside the encoder | one minute: AV1 and H.264 no drops, HEVC 360 dropped; 5.44 % and 5.47 % (S4); ten minutes not measured |
 | Start at sign-in to hotkeys live | under 300 ms | not measured |
-| Executables | under 6 MB together without the helper's encoders | 31.96 MB together with the encoders, text recognition, the recording options, cleanup and the capture modes: `mdcap.exe` 1.72 MB, `mdcap-app.exe` 30.24 MB (release, CI budgets job, 2026-12-23; 24.48 MB together on 2026-12-16). Text recognition is 4.22 MB of it, measured alone on its branch. The size without the encoders not measured |
+| Executables | under 6 MB together without the helper's encoders | 32.21 MB together with the encoders, text recognition, the recording options, cleanup, the capture modes and the updater: `mdcap.exe` 1.74 MB, `mdcap-app.exe` 30.47 MB (release, CI budgets job, 2026-12-23; 24.48 MB together on 2026-12-16). Text recognition is 4.22 MB of it, measured alone on its branch. The size without the encoders not measured |
 
 Held-GPU durability experiment (10 December 2026, owner PC, HDR, debug build, scripted real
 standby captures). A fullscreen fixture was attempted, but later verification showed that it
@@ -2404,6 +2469,8 @@ private for resident and child together. This cost awaits the owner's acceptance
 | The encoder fails in mid-recording | The file is closed at the last whole piece; the notice says how much was kept |
 | Free space on the recording's disk falls to about 1 GB | The recording stops by itself, the file is finished and kept, and a notice says why (no length or size cap otherwise) |
 | The chosen AV1 or HEVC encoder cannot start | Records in H.264 SDR and shows the fallback reason on the bar. If H.264 cannot start either, recording reports the error. |
+| A look for updates fails | At the start: a line in the log. After "Check now": one line that says whether GitHub could not be reached, something else answered, or the release's information is damaged. What was known to be newer stays on offer |
+| An update cannot be installed | The version in place stays. A download that is not the release's file is not run. When mdcap was busy, Setup changes nothing; the tray is started again if it had stopped, and Settings says why |
 | mdcap crashes | The toolkit's crash report; at the next start the journal is replayed, unfinished recordings are offered, hotkeys are taken again |
 | mdcap is not running when the key is pressed | Windows' own tool answers if its binding was left on; otherwise nothing. A scheduled task restarts mdcap after a crash (open question 9) |
 | Element scan cannot read a window's whole tree, cannot verify a control, cannot start, or hits its 100 ms window or 450 ms overall deadline | The window remains pickable whole, and the log says why it offers no parts. Each eligible window is visited once. |
@@ -2494,8 +2561,9 @@ Numbered so answers can refer to them. Each has the answer the design assumes un
 8. **Name template and folders.** Assumed as written under "The folder copy".
 9. **Starting and staying up.** Assumed: starts at sign-in (a Run key, switchable), one instance,
    and a scheduled task that restarts it if it dies.
-10. **Installer.** Assumed: a per-user installer and a portable zip, the toolkit's updater against
-    GitHub releases.
+10. **Installer.** Built as assumed: a per-user installer and a portable zip, and an updater
+    against GitHub releases. The updater runs the installer instead of using the toolkit's, which
+    swaps files ([Updating](#updating)).
 11. **Snipping Tool itself.** Assumed: left installed, its keys taken; an option restores them.
 12. **Sound in a region recording with "one application".** Decided: the owner of the window
     under the region's centre when recording starts, shown on the bar (rule under "What is

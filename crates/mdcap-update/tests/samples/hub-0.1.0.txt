@@ -1,0 +1,16 @@
+hub: 1
+app: mdcap
+version: 0.1.0
+date: 2026-12-10
+notes: First Windows 11 beta with frozen screenshots, system-audio recording and a recording editor.
+notes.file: release-notes-0.1.0.md
+windows-x86_64.kind: setup
+windows-x86_64.exe: mdcap.exe
+windows-x86_64.uninstall: {F4461865-8F2D-44DD-9603-B7F0EB28112D}_is1
+windows-x86_64.wait: mdcap.exe, mdcap-app.exe
+windows-x86_64.setup: mdcap-Setup-0.1.0.exe
+windows-x86_64.setup.url: https://github.com/Kaan88/mdcap/releases/download/v0.1.0/mdcap-Setup-0.1.0.exe
+windows-x86_64.setup.sha256: ea7edafb53a32bcd83343811351e19fc54bd1bdf979bcffac769fa02e1a18c58
+windows-x86_64.setup.size: 4867517
+windows-x86_64.setup.silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+windows-x86_64.setup.scope: user

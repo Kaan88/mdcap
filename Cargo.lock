@@ -2103,6 +2103,7 @@ dependencies = [
  "mdcap-proto",
  "mdcap-recognize",
  "mdcap-settings",
+ "mdcap-update",
  "mdshared-app",
  "mdshared-text",
  "mdshared-ui",
@@ -2242,6 +2243,14 @@ name = "mdcap-settings"
 version = "0.5.0"
 dependencies = [
  "mdcap-model",
+ "windows",
+]
+
+[[package]]
+name = "mdcap-update"
+version = "0.5.0"
+dependencies = [
+ "mdshared-app",
  "windows",
 ]
 

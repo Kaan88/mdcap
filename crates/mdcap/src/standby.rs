@@ -89,6 +89,8 @@ pub enum Role {
     /// The main window without an explicit selection.
     Main,
     Settings,
+    /// Settings, at its Updates page.
+    Updates,
     /// The main window, opened on this capture id: `mdcap-app ui --open <id>`.
     Editor(String),
     /// Opens a recovered recording from an isolated resident's library.
@@ -106,6 +108,11 @@ impl Role {
                 mdcap_proto::args::UI.into(),
                 "--page".into(),
                 "settings".into(),
+            ],
+            Role::Updates => vec![
+                mdcap_proto::args::UI.into(),
+                "--page".into(),
+                "updates".into(),
             ],
             Role::Editor(id) => vec![
                 String::from(mdcap_proto::args::UI),

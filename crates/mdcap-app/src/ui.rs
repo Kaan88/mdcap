@@ -22,6 +22,8 @@ mod sound;
 mod strip;
 #[path = "ui/trim.rs"]
 mod trim;
+#[path = "ui/updates.rs"]
+mod updates;
 
 use mdcap_media::preview_timing::composition_timing;
 use mdcap_model::{ids::CaptureId, journal::CaptureKind};
@@ -2847,6 +2849,10 @@ impl Shell {
             match route {
                 reuse::Route::Main => {}
                 reuse::Route::Settings => page = Some(true),
+                reuse::Route::Updates => {
+                    self.settings.show_updates();
+                    page = Some(true);
+                }
                 reuse::Route::Capture(id) => {
                     capture = Some(id);
                     page = Some(false);
@@ -3366,6 +3372,9 @@ impl App for Shell {
         let state = match msg {
             Msg::Settings(note) => {
                 self.settings.note(note);
+                if self.settings.updates.take_close() {
+                    self.request_close(cx);
+                }
                 self.schedule_hotkey_status(cx);
                 self.apply_appearance(cx, platform::system_is_dark());
                 cx.accessibility_changed();
@@ -4331,7 +4340,9 @@ pub fn run(args: Vec<OsString>) -> i32 {
             std::fs::create_dir_all(&root)?;
             root.canonicalize()
         });
-    let route = if open.settings {
+    let route = if open.updates {
+        reuse::Route::Updates
+    } else if open.settings {
         reuse::Route::Settings
     } else {
         open.id.into()
@@ -4351,6 +4362,9 @@ pub fn run(args: Vec<OsString>) -> i32 {
     let mut shell = Shell::new(open.id, root, if dark { DARK } else { LIGHT });
     shell.instance = open.instance.map(str::to_owned);
     shell.settings.shown = open.settings;
+    if open.updates {
+        shell.settings.show_updates();
+    }
     if let Some(reuse::Launch::Host { name, .. }) = &launch {
         shell.endpoint_name = Some(name.clone());
         shell.selection_status = shell

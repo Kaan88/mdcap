@@ -40,7 +40,7 @@ const WRITE_WAIT_MS: u32 = 3_000;
 /// that value is the one that does nothing, and the typed view alone never says whether the
 /// user chose it. Code that copies files out of the library, changes Windows or deletes
 /// captures asks [`Loaded::takeover`], [`Loaded::start_with_windows`],
-/// [`Loaded::folder_copy`] or [`Loaded::cleanup`], which answer only from an explicit, valid record in a file that leaves no doubt.
+/// [`Loaded::folder_copy`], [`Loaded::check_updates_at_start`] or [`Loaded::cleanup`], which answer only from an explicit, valid record in a file that leaves no doubt.
 #[derive(Debug)]
 pub struct Loaded {
     pub settings: Settings,
@@ -188,6 +188,12 @@ impl Loaded {
     pub fn start_with_windows(&self) -> Option<bool> {
         self.decided("start_with_windows")
             .then_some(self.settings.start_with_windows)
+    }
+
+    /// Whether mdcap looks for a newer release when it starts; `None` keeps off the network.
+    pub fn check_updates_at_start(&self) -> Option<bool> {
+        self.decided("check_updates_at_start")
+            .then_some(self.settings.check_updates_at_start)
     }
 
     /// The user's decision about the library cleanup, the only thing that lets a capture be
@@ -2141,7 +2147,7 @@ mod tests {
                 s.theme = Theme::Dark;
                 s.backdrop = Backdrop::Mica;
                 s.start_with_windows = true;
-                s.check_updates_at_start = false;
+                s.check_updates_at_start = true;
                 s.keys
                     .add(Row::new(Key::new(KeyCode::F1), Mode::Window, After::Quiet));
             })
@@ -3104,12 +3110,14 @@ mod tests {
         let loaded = store.load().unwrap();
         assert_eq!(loaded.takeover(), Some(true));
         assert_eq!(loaded.start_with_windows(), Some(false));
+        assert_eq!(loaded.check_updates_at_start(), Some(true));
         assert_eq!(loaded.folder_copy(true).unwrap().mode, FolderCopyMode::All);
         let text = fs::read_to_string(store.path()).unwrap();
         for record in [
             "folder_copy=all\n",
             "windows_key_takeover=true\n",
             "start_with_windows=false\n",
+            "check_updates_at_start=true\n",
         ] {
             assert!(text.contains(record), "{text}");
         }
@@ -3125,6 +3133,39 @@ mod tests {
             (None, None)
         );
         assert!(edited.folder_copy(false).is_err());
+    }
+
+    /// What 0.5.0 left behind: no version of it wrote the record, so none looks for updates.
+    #[test]
+    fn an_upgrade_does_not_look_for_updates_until_the_user_decides() {
+        let f = Fixture::new();
+        let store = f.store();
+        fs::write(
+            store.path(),
+            "version=1\nfolder_copy=all\nwindows_key_takeover=true\nstart_with_windows=true\n",
+        )
+        .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.check_updates_at_start(), None);
+        assert!(loaded.undecided_reason("check_updates_at_start").is_some());
+        for (value, decided) in [("true", Some(true)), ("false", Some(false)), ("yes", None)] {
+            fs::write(
+                store.path(),
+                format!("version=1\ncheck_updates_at_start={value}\n"),
+            )
+            .unwrap();
+            assert_eq!(store.load().unwrap().check_updates_at_start(), decided);
+        }
+        // "Off" is written although it is what the page showed already.
+        fs::write(store.path(), "version=1\n").unwrap();
+        let base = store.load().unwrap().baseline();
+        store
+            .edit(&base, &["check_updates_at_start"], |s| {
+                s.check_updates_at_start = false;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.load().unwrap().check_updates_at_start(), Some(false));
     }
 
     #[test]

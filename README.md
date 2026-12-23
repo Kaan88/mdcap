@@ -14,6 +14,11 @@ The Windows 11 x64 build includes its Visual C++ runtime. The capture library
 and local state are in `%LOCALAPPDATA%\mdcap`. The optional hotkey table is
 `%APPDATA%\mdcap\keys.txt`. Uninstall preserves those files and exports.
 
+Settings ▸ Updates looks for a newer release on GitHub and installs it when you
+press its button. mdcap looks by itself when it starts only if you say so there;
+a new installation starts with that on. While Hub manages mdcap, updates come
+through Hub.
+
 See the [beta release notes](docs/release-notes/0.1.0.md) and the
 [release guide](docs/RELEASE.md).
 

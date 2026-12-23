@@ -64,6 +64,24 @@ Extract it on the offline machine and use
 - Uninstall preserves the capture library, settings and exported captures.
   Local data lives in `%LOCALAPPDATA%\mdcap`.
 
+## The application's own updater
+
+A published release is what installed copies offer. `mdcap-app` reads `hub.txt` from the newest
+regular release and runs the Setup it names, with its silent arguments, when the user presses
+"Restart to update" (`DESIGN.md`, Updating). So, beside Hub's rules:
+
+- The tag is `v<version>` and the Setup is an asset of that tag, named in `windows-x86_64.setup`.
+  The updater refuses any other address.
+- `windows-x86_64.setup.scope` stays `user`, and `windows-x86_64.uninstall` stays the key under
+  "Installer identity and behavior". Another value reads as damaged information in every
+  installed copy.
+- Setup keeps answering 7 when mdcap is busy, and restarts a resident that it stopped.
+- Do not rename or replace the assets of a published release: a copy that has read the manifest
+  downloads the address and checks the hash it saw.
+
+Copies up to 0.5.0 have no updater. Hub or a hand-run Setup brings them to the first version that
+has one, where the check at the start is undecided until the user answers it in Settings.
+
 ## Publish by hand
 
 The release script assembles files and prints a `gh release create` command.
