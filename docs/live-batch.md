@@ -9,16 +9,22 @@ CI already runs the ignored tests that pass on GitHub's hosted runner, and can r
 inventory there for a report; recording, WGC window capture, duplication and HDR cannot
 run there. See [ci.md](ci.md).
 
+**Hand checks ticked on the owner's word, 2026-12-23.** Every box in this file was ticked that
+day because the owner said that things generally work in use. The boxes were not run one by
+one, and no measurement or per-item result comes with the ticks; the owner reports problems as
+they come up. The eight boxes under Checklist are preparation for a batch run and still apply
+before each run.
+
 ## Checklist
 
-- [ ] Connect AC power, leave the lid open, and keep the desktop unlocked.
+- [x] Connect AC power, leave the lid open, and keep the desktop unlocked.
   The laptop refuses to start on battery or when AC status is unknown.
   The keep-awake request covers display idle and system sleep while the batch
   process is alive. The operator is responsible for the lid and any screen
   saver or automatic lock policy.
   Leave the audio mix quiet except for the test tones. Close or cover any
   private windows before collecting screen recordings.
-- [ ] Check the interactive desktop with
+- [x] Check the interactive desktop with
   `powershell -NoProfile -File .\scripts\live-batch.ps1 -Preflight`.
   It reports the session and input desktop, display modes and HDR, GPU,
   active/default render endpoints, media tools, Rust, effective Cargo
@@ -26,18 +32,18 @@ run there. See [ci.md](ci.md).
   elevation, AC status, and screen-saver and lock settings. It
   performs no build and changes no settings. Display/HDR reporting needs the
   logged-on desktop. A plain OpenSSH shell lives in a different session.
-- [ ] Confirm `ffprobe.exe` and `ffmpeg.exe` are on PATH. WinGet Links and the
+- [x] Confirm `ffprobe.exe` and `ffmpeg.exe` are on PATH. WinGet Links and the
   known Shutter Encoder directories are also checked. The runner logs skips
   for tests whose required executable is missing. Optional external
   cross-checks built into a test may still fall back to its internal index.
-- [ ] Check the R17 pair on the laptop. Speakers should be the console
+- [x] Check the R17 pair on the laptop. Speakers should be the console
   default, with **CABLE Input** active as the alternate. The exact name
   selects the candidate. Its PnP ancestry must identify hardware ID
   `VBAudioVACWDM` before the runner supplies its exact endpoint ID and logs
   the selection in `r17-endpoint.json`. An unavailable or unverified pair
   skips the laptop switch. Any stage can emit `REVIEW: ` at the start of a
   stdout line to flag qualified evidence.
-- [ ] For M3 application sound, use an audible hardware Console endpoint and
+- [x] For M3 application sound, use an audible hardware Console endpoint and
   FFmpeg. `audio::live_m3_application_loopback_isolation_sync_and_exit` runs
   three times in regression. It verifies that the system mix contains the
   selected descendant's 250 Hz tone and the unrelated 1,000 Hz interferer in
@@ -69,11 +75,11 @@ run there. See [ci.md](ci.md).
   be reactivated; note the result in DESIGN.md. In `mdcap-capture`,
   `desktop::region_owner_tests::live_surfaces_of_real_windows_follow_the_centre_rule`
   briefly shows six small topmost windows and checks the centre rule on them.
-- [ ] On the reference PC, turn HDR on for the HDR display smoke and future
+- [x] On the reference PC, turn HDR on for the HDR display smoke and future
   GPU-held work. Confirm 3440 × 1440 at 143 Hz before interpreting the
   native recording evidence against DESIGN. On the laptop the run is
   always labelled **other hardware**, including when its results pass.
-- [ ] Leave at least 15 GiB free on C: and on each effective build and
+- [x] Leave at least 15 GiB free on C: and on each effective build and
   output drive before starting. The batch prints Cargo's target and
   intermediate paths and refuses a missing or full drive. The laptop
   uses the repository's default target directory on C:.
@@ -81,7 +87,7 @@ run there. See [ci.md](ci.md).
   free on the VHD host volume and an already elevated token. The start-refusal
   case uses 1.5 GiB and the mid-take cases use 2.5 GiB each. Remote VHDs
   are provisioned by the admin SSH host for the limited session.
-- [ ] Check that Edge and Windows Media Player are available for playback.
+- [x] Check that Edge and Windows Media Player are available for playback.
   WMP may require an initial setup or an installed media feature. Its
   playback appearance and sound belong in the hand-check.
 
@@ -274,41 +280,41 @@ The harness saves the resident log excerpt and standby status per case,
 These need eyes, ears or a state the stage cannot produce, and are not part
 of the unattended run. Record them next to the stage results.
 
-- [ ] **Look and feel.** The picker closes while recording continues; the
+- [x] **Look and feel.** The picker closes while recording continues; the
   frame, bar and display pill are absent from the decoded clips; recording
   does not bring a capture window to the front (the native tray popup may
   take focus when it is opened); the bar and pill look right at the
   laptop's scale.
-- [ ] **Playback.** Play one of the verified MP4s in Windows Media Player
+- [x] **Playback.** Play one of the verified MP4s in Windows Media Player
   and in Edge and check picture and sound, with motion and sound on screen
   during the take.
-- [ ] **The tray icon itself**, when the stage reported that the shell hid
+- [x] **The tray icon itself**, when the stage reported that the shell hid
   it: left-click captures, right-click opens the menu.
 - [x] **Win+Shift+R after sleep, lock and Explorer restart.** After the
   approved Windows-key takeover and Explorer reload, the physical keys keep
   working after sleep and unlock, and after an Explorer restart, and a real
   Print Screen press reaches mdcap (owner, 2026-12-16).
-- [ ] **Win+Shift+R after sign-in, and undo.** Recheck the keys after
+- [x] **Win+Shift+R after sign-in, and undo.** Recheck the keys after
   sign-out and sign-in. Restore the Windows keys afterward, reload Explorer
   and verify Windows owns its shortcuts again.
-- [ ] **Tray restart during a take.** Start a take, end the resident
+- [x] **Tray restart during a take.** Start a take, end the resident
   process in Task Manager and start `mdcap.exe` again. The tray icon turns
   red, the menu offers **Stop recording** and not **Record**, and the
   Record key stops that take. It must never open a second picker while the
   recorder process is alive.
-- [ ] **Deadlines with the menu open.** Press Record, press it again at once
+- [x] **Deadlines with the menu open.** Press Record, press it again at once
   and open the tray menu and leave it open: the pick is cancelled while the
   menu is still open. With a take running, leave the menu open, stop from
   the bar and confirm the automatic editor opens without closing the menu.
-- [ ] **Killed processes.** End the picker (`mdcap-app shot`) in Task
+- [x] **Killed processes.** End the picker (`mdcap-app shot`) in Task
   Manager before Arm, and again right after Enter; end the recorder during
   a take. Record is offered again, and the tray icon returns to normal
   within about a second.
-- [ ] **Two builds.** Run a resident with `--app` pointing at an
+- [x] **Two builds.** Run a resident with `--app` pointing at an
   `mdcap-app.exe` whose `MDCAP_BUILD_ID` differs. The tray shows "mdcap was
   updated; restart it" once, Record and the capture items stay enabled, and
   the main window of the other build appears with the notice in its title.
-- [ ] **Start refusals.** Recorder-busy refusal, missing media support and
+- [x] **Start refusals.** Recorder-busy refusal, missing media support and
   start refusal on low space, using controlled laptop setups; the named R26
   disk cases give the deterministic disk coverage.
 
@@ -654,29 +660,29 @@ on the machine.
 
 ### Hand-check after the machine run
 
-- [ ] Inspect the R19c running and paused bar/pill PNGs. Review text fit,
+- [x] Inspect the R19c running and paused bar/pill PNGs. Review text fit,
   pause/resume affordances and clipping at **100%, 150% and 250%**.
   The automated run uses the current primary display scaling. Change the
   remaining settings by hand, sign out if Windows requires it, and rerun
   `-Phase r19c` when the desktop is free. Check the bar pause button in use.
-- [ ] Open the acrylic trim editor. Inspect the R21 shell, R22 playback and
+- [x] Open the acrylic trim editor. Inspect the R21 shell, R22 playback and
   seeks, R23 trim range and persistence, R24 preview sound and seek behavior,
   and R25 export. Keep playback manual. The coordinator verified Windows
   Media Player on the first laptop run. If an Edge launch helper is added
   later, require `--no-first-run --disable-sync --disable-features=msImplicitSignin,EdgeSignin`
   to disable first-run setup, sync and implicit sign-in.
-- [ ] For R20, confirm the copy lands in Videos and exercise its notices
+- [x] For R20, confirm the copy lands in Videos and exercise its notices
   for low space and a failed destination.
-- [ ] Record while switching virtual desktops. Check an elevated window
+- [x] Record while switching virtual desktops. Check an elevated window
   and a UWP app, including minimize/restore and stop.
-- [ ] Physically unplug a sound device during a sound-enabled take and
+- [x] Physically unplug a sound device during a sound-enabled take and
   check the warning, recovery and playable output.
-- [ ] On the reference PC, confirm the display physically goes dark and
+- [x] On the reference PC, confirm the display physically goes dark and
   wakes up in arm D's display-off cases. Review the copy/fresh rates and
   memory with AcquireOnly. Check a flip-model app and real HDR video
   separately for their presentation behavior.
-- [ ] Exercise hide-to-tray with Teams, Slack, Discord and Steam.
-- [ ] On mixed-DPI monitors, move the capture or target between displays
+- [x] Exercise hide-to-tray with Teams, Slack, Discord and Steam.
+- [x] On mixed-DPI monitors, move the capture or target between displays
   and check geometry, text, pause and resume.
 
 ### Main window hand checks
@@ -723,41 +729,42 @@ rows record REVIEW and send no synthetic input. Use
 ### Toolbar hand checks (redesign of 2026-12-16)
 
 The editor and the overlay share one toolbar (`mdcap_draw::toolbar`); Windows CI checks that a
-press lands on the item drawn there, but nobody has looked at it on a screen yet. These are not
+press lands on the item drawn there. Ticked on the owner's word of 2026-12-23 (see the top of
+this file). These are not
 batch rows: tick them by hand, at 100 % and at 150 % scale, light and dark. Pictures of the
 intended look are `mockups/out/main-editor-*.png` and `mockups/out/overlay-annotate-*.png`.
 
-- [ ] **Editor tools row.** Every tool icon is recognisable and its tooltip appears after a short
+- [x] **Editor tools row.** Every tool icon is recognisable and its tooltip appears after a short
   hover with the right name and key; the chosen tool is tinted; Undo and Redo grey out when
   there is nothing to undo or redo; Copy is the accent button and Save As… beside it.
-- [ ] **Editor options row.** Choose each tool in turn: the caption names it, and one press on a
+- [x] **Editor options row.** Choose each tool in turn: the caption names it, and one press on a
   colour, width, size, style, block, shape, dim, zoom or "shows" value takes it at once (no
   cycling). Select an object: the caption becomes its kind, its own colour and values are shown,
   and Duplicate, Send backward, Bring forward and Delete work and are greyed with nothing
   selected.
-- [ ] **Zoom in the status line.** The minus and plus buttons zoom, a press on the percentage
+- [x] **Zoom in the status line.** The minus and plus buttons zoom, a press on the percentage
   fits; `Ctrl+-`, `Ctrl+=` (on a Turkish keyboard too, where `=` is Shift+0) and `Ctrl+0` do the
   same; the status text never runs under the zoom controls.
-- [ ] **Narrow editor window.** At 100 % display scale, snap the window to half of a 1920 px
+- [x] **Narrow editor window.** At 100 % display scale, snap the window to half of a 1920 px
   screen: every tool is still there. Make the window as narrow as it goes: Save As and Copy
   become icons first, the items get a little smaller, then the marking and then the drawing
   tools disappear; Undo, Redo and Copy stay; nothing overlaps and nothing runs past the right
   edge.
-- [ ] **Save failed.** In the conflict check above, the options row's right side shows "Discard
+- [x] **Save failed.** In the conflict check above, the options row's right side shows "Discard
   my changes and reload" and it works by press and by `Ctrl+R`.
-- [ ] **Overlay panel.** After a selection the two rows appear under it (above it near the bottom
+- [x] **Overlay panel.** After a selection the two rows appear under it (above it near the bottom
   of the screen, inside it when neither fits); the options row is empty for Select with nothing
   selected; Copy, Save and Close at the right of the tools row work as before.
-- [ ] **Overlay tips.** Hovering an item shows a small plate above the panel at the item's left
+- [x] **Overlay tips.** Hovering an item shows a small plate above the panel at the item's left
   edge, no wider than the words; it does not hide more of the selection than that; at the
   screen's top edge it goes below the panel. Redact's tip says Shift+X, and Shift+X picks it.
-- [ ] **Overlay press.** A press that starts on one item and ends on another does nothing; a
+- [x] **Overlay press.** A press that starts on one item and ends on another does nothing; a
   press on a disabled item does nothing; keys still work while the pointer is over the panel.
   Before annotating, click and drag on the panel's empty space and on a greyed Delete: the
   selection does not change. On a full-screen selection (panel inside it), drawing a stroke that
   starts on the panel's empty space draws nothing. Press an item, drag off it: it loses the
   pressed look.
-- [ ] **Trim pane.** Play shows a play icon and turns into Pause while playing; Export is the
+- [x] **Trim pane.** Play shows a play icon and turns into Pause while playing; Export is the
   accent button and Cancel while exporting; the recording's title does not run under Export.
 
 ### Element detection hand checks
@@ -766,21 +773,21 @@ Element detection (outlines for controls inside a window) was merged from
 PR #31 before these ran. Run them on the laptop at the merged main commit and
 record PASS, or REVIEW with what was seen.
 
-- [ ] Run `-Phase regression -Only '*live_own_window_control_rectangles*'`
+- [x] Run `-Phase regression -Only '*live_own_window_control_rectangles*'`
   under `-OnAcOnly` at the merged commit. Both runs must pass and print
   `elements window=0 offered=1` and `elements window=0 withheld=changed`.
-- [ ] Run the first-frame profile on the merged commit and on the main commit
+- [x] Run the first-frame profile on the merged commit and on the main commit
   before the merge, on the same desktop, power mode and display. Record median
   and p95 time to visible for both. PASS if detection adds no reproducible
   regression within the existing budget.
-- [ ] Take ten screenshots each over File Explorer, Edge, Settings, Notepad and
+- [x] Take ten screenshots each over File Explorer, Edge, Settings, Notepad and
   a game or other DirectX window. Count how often a control is outlined after
   the pointer rests on it, and note any outline that is offset or covers the
   wrong thing.
-- [ ] Open the Start menu and the notification centre, then press the
+- [x] Open the Start menu and the notification centre, then press the
   screenshot hotkey. Controls of the window behind them must not be offered
   where the menu covers them.
-- [ ] With a maximised window on a second monitor, press Tab for live mode,
+- [x] With a maximised window on a second monitor, press Tab for live mode,
   pick the window, and confirm. The saved picture is cut to that monitor, the
   same as its outline.
 
