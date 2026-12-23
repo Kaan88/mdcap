@@ -494,3 +494,19 @@ module of `shot/annotate.rs`, because it works on the frozen selection and its l
 - On the overlay the wake for a finished reading comes through `Event::Wake`, as every worker's
   does. `Woken::Close` becomes the user's own close key.
 - `MDCAP_TEXT_MODE_OUT=<file.png>` makes the editor's toolbar test write what it drew.
+
+# Scrolling captures
+
+- `shot/scroll.rs` runs on the overlay's thread. `watch.rs` is the thread that copies and joins,
+  `view.rs` the small windows, `finish.rs` runs on the library's thread inside `write_shot`,
+  `result.rs` shows the finished page.
+- `interact` and `write_shot` know it by one branch each. After the page is committed the pick has
+  no rectangle (`page_pick`), so `write_shot` skips the ordinary selection and only the page's
+  delivery runs. When the overlay's side dies after the commit, the page stays.
+- The interface reads `Seen` under a lock the watcher holds only to update it. The joiner is the
+  watcher's alone.
+- The state's words are in `mdcap_model::scroll`, with the rules of the automatic mode and the
+  layout. All of it takes the time as an argument.
+- `join.rs` in the model has the method and its limits in its module comment. `many_pages` and
+  `speed` are ignored tests for changes to it: run them with `--release`, and `SEEDS=1500` for the
+  first. On a loaded 2.1 GHz virtual machine a 3440 x 1440 picture took 45 ms (median).

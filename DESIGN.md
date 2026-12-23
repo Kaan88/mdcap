@@ -54,8 +54,9 @@ the toolbar with icon buttons for copy, save and close, `Shift+Esc` discard, las
 `L` and `Ctrl+Shift+PrtSc`, the quiet thumbnail, live mode on `Tab`, the library and its
 journal, the clipboard, the folder copy, the notice), with the durability order, the GPU step
 and the picture rebuild described below. Delayed capture, size and aspect presets, freeform and
-the pointer layer came after 0.5.0. Later milestones cover scrolling, "window alone", additional
-Save As formats and pins.
+the pointer layer came after 0.5.0. Scrolling capture is built (2026-12-23) and has not been used
+by hand, see [Scrolling](#scrolling). Later milestones cover "window alone", additional Save As
+formats and pins.
 Text recognition is built (2026-12-23): the text mode of the overlay and the editor reads with
 Windows' engine in the helper process, see
 [Text, codes and sensitive text](#text-codes-and-sensitive-text).
@@ -449,7 +450,7 @@ live mode is cut from the live frame by the window's outline at that moment.
 | Freeform | `O` (outline), then draw. The result is the outline's bounding box with the outside transparent |
 | Last region, presets | `L` on the overlay, or `Ctrl+Shift+PrtSc` with no overlay (quiet), repeats the newest used screenshot selection from the journal. It is kept as one piece per display, each with the display's id, origin and DPI, and each piece is moved and scaled onto its display now and clipped to it; the picture is the box round the pieces, with the gaps between them transparent. When no earlier region falls on any display now, `Ctrl+Shift+PrtSc` opens the normal aiming overlay with a notice. A repeated freeform selection gives its rectangle, without the outline. `1` to `9` for sizes and aspect ratios kept in Settings; a preset is placed by moving it and clicking (see [Presets](#presets)) |
 | Delay | From the tray menu or a key: a countdown pill in a corner (click-through, never active), then the capture as above (see [Delay](#delay)) |
-| Scrolling | `S` on a selection: the user scrolls the content (wheel, keys, dragging the bar) while mdcap watches the region and joins the frames where they overlap; a strip at the side shows the picture growing. `Enter` ends it. Fixed headers and footers are detected and kept once. An automatic mode that sends wheel turns itself is offered, but the user-driven one is the default, because it works with every kind of content |
+| Scrolling | `S` on a selection: the user scrolls the content (wheel, keys, dragging the bar) while mdcap watches the region and joins the pictures where they overlap; a strip at the side shows the page growing. `Enter` ends it. Headers and footers that stay in place are kept once. `A` lets mdcap turn the wheel itself; the user's own scrolling is the default, because it works with every kind of content (see [Scrolling](#scrolling)) |
 
 #### Delay
 
@@ -508,6 +509,78 @@ live mode is cut from the live frame by the window's outline at that moment.
   refuses the capture on the first of the two instead of showing what was cut away. When the
   outline is missing, damaged or of a later version, the capture is view-only and shows the whole
   rectangle. `original.png` is never cut.
+
+#### Scrolling
+
+What happens:
+
+- `S` on a finished selection hides the overlay and gives its keys and its wheel hook back, so the
+  desktop is the user's again. Small windows show the state: the frame's four lines round the
+  region, a plate with the size so far, a strip beside it with the page growing and the place now
+  in view outlined, and a bar with what to do next, **Auto**, **Done** and Close. None of them ever
+  becomes active, only the bar takes the mouse, and all are left out of screen copies.
+- Three keys are taken while it lasts: `Enter` ends it, `Esc` cancels it, `A` turns the automatic
+  mode on and off. Everything else reaches the program that is scrolled.
+- `Esc` brings back the frozen selection as it was, and what was joined is dropped.
+- `Enter` takes one last picture and stores the page: it is the capture's picture on disk and in
+  the journal before it is shown or goes anywhere. Then it is shown whole over the dimmed desktop
+  with Edit, Copy the text, Save, **Copy** and Close. Closing keeps it in the library, `Shift+Esc`
+  discards the capture. Marking up is for the main window's editor, because a page several screens
+  high cannot be drawn on in one. When nothing was scrolled the page is the region as it is now.
+
+What is joined:
+
+- The region is copied about thirty times a second, and half as often once it has rested for a
+  second. The copy is GDI's `BitBlt`, as for the frozen picture: it needs no GPU device, leaves
+  mdcap's windows out, and has neither the pointer nor a border in it. Windows.Graphics.Capture was
+  the alternative; it draws its border unless Windows allows leaving it off, which it is not
+  expected to do for an unpackaged program ([Capture](#capture)). The cost is the one the frozen
+  picture has: windows that present in HDR come out wrong, and here nothing rebuilds them.
+- Each picture is looked for in the page joined so far, so scrolling back up loses nothing and a
+  picture that was missed is no gap as long as the next one still overlaps the page. Rows are added
+  below the last one only. What lies above the place where it began is not taken, so the capture
+  begins at the top of what is wanted.
+- The newest picture wins from a third of its height downward. That is how a footer, a floating
+  button or an image that loads late is painted over by the page itself, while a header stays once
+  at the top. Parts that change while the page rests (a caret, a video) are left out of the
+  comparison.
+- When a picture fits nowhere, nothing is added: the frame turns to the warning colour and the bar
+  says to scroll back up a little, which joins again. The same when it fits in several places,
+  as in a table of equal rows. Wrong joins are worse than a missing end. What remains: cards that
+  all look alike and fill the region after a jump cannot be told apart, and may be joined at the
+  wrong one (8 of 1,500 generated runs of the most hostile kind, none for text, code, logs or
+  tables).
+- A page holds at most 32,000 rows and 50 million pixels, which every reader of the library opens.
+  At the limit the bar says so and the page is kept as it is.
+
+The automatic mode turns the wheel one notch at a time and waits for the page to come to rest. A
+turn is a message posted to one window, the one under the middle of the region when the mode was
+started, and it is posted only while that window is still the one there. It is never input to the
+system, so it can reach nothing else. The mode ends when nothing moves any more, when the mouse is
+moved, when the place is lost, when another window comes in front, or on `A`. Some programs read
+only real pointer input and ignore such messages; for those, and for programs that run with more
+rights, which refuse them, the bar says to scroll by hand.
+
+Decisions where the plan left it open:
+
+- **Elevated windows.** They can be scrolled by hand and are copied as any other window. Only the
+  automatic mode does not work on them.
+- **Two displays.** A selection over two displays works, because the copy is of the desktop. One
+  that reaches past the displays, or a repeated region in several pieces, is refused with a hint.
+- **Displays that change meanwhile.** What was joined is stored and kept in the library, without
+  being shown. When nothing was scrolled yet the overlay closes as it does otherwise.
+- **Where it is not offered.** On a selection that has marks or is in the text mode (the hint says
+  to undo or leave them first), on the live desktop (freeze it with `Tab`), and for quiet keys.
+- **Corners.** The page is a rectangle, also when the selection was a window with round corners.
+- **Copy the text** reads the page with the engine of the text mode. A page larger than the engine
+  takes is read reduced, so small print on a very long page may be missed.
+
+In the library the page is `exact.png`, recorded as a confirmed picture with the page's size as its
+selection. A reader that knows nothing of scrolling shows it like any other confirmed picture,
+0.5.0 included. The line `scrolled=v1;x,y,w,h` holds the region, and "last region" repeats the
+region, not the page's height. While it is joined, finished rows wait in a file with a write
+temporary's name (`.mdcap-<pid>-<n>.tmp`) in the capture's folder. After a crash the capture is its
+ordinary original, and the sweep that removes such files takes the rows.
 
 ### After the selection
 
@@ -1903,11 +1976,11 @@ mdcap/
   crates/
     mdcap-model      no system calls: selection geometry, snapping, annotation objects and their
                      text format, undo, the library's journal, limits, name templates, key table,
-                     frame joining for scrolling
+                     frame joining for scrolling and the rules of its automatic mode
     mdcap-draw       objects, overlay controls, strip, timeline drawn with the toolkit's Painter;
                      pixel tests as the toolkit does them
     mdcap-capture    the system's edge: GDI screen copy, DXGI duplication, Windows.Graphics.Capture, pointer,
-                     window and element rectangles, HDR conversion
+                     window and element rectangles, HDR conversion, wheel turns for one window
     mdcap-media      the system's edge: Media Foundation encoders and decoder, WASAPI loopback,
                      the fragmented MP4 muxer (the muxer itself is pure and tested without a GPU)
     mdcap-recognize  on-demand Windows OCR, code decoding, link inspection and sensitive-text regions
@@ -1941,7 +2014,7 @@ Three system interfaces, each used for what it is best at:
 
 | | GDI screen copy (`BitBlt`) | DXGI desktop duplication | Windows.Graphics.Capture |
 |---|---|---|---|
-| Used for | The frozen picture on the hotkey, kept as `original.png`; the second copy the rebuild compares it with | The rebuilt picture and the HDR original, taken behind the overlay once the original is durable | Recording; live mode; "window alone"; following a window |
+| Used for | The frozen picture on the hotkey, kept as `original.png`; the second copy the rebuild compares it with; the pictures a scrolling capture joins | The rebuilt picture and the HDR original, taken behind the overlay once the original is durable | Recording; live mode; "window alone"; following a window |
 | Why | Needs no GPU device, so it is fast from a cold process: pixels held 31.5 ms, visible 55 ms after the key (medians of twenty, measured in M1; S1: 29 and 54) | Gives the whole composed desktop in floating point, and the pointer separately | Per-window capture, excludes our own windows, steady frame delivery |
 | HDR | 8 bits; exact for SDR content on the HDR display (98,304 of 98,304 channels, measured); windows that present in HDR come out multiplied by SDR white / 80 nits and clipped | Floating-point output | Floating-point output |
 
@@ -2065,7 +2138,8 @@ it closes. This:
 Modifiers held during a drag (`Shift`, `Ctrl`) are read with the mouse events; `Space` is
 registered like the other keys, so it does not type into the application underneath, and whether
 it is held is read when the mouse moves. Every key the overlay assigns is registered while it is
-up; any other key still goes to the application underneath. If a key
+up; any other key still goes to the application underneath. During a scrolling capture only
+`Enter`, `Esc` and `A` are registered. If a key
 cannot be registered because another program holds it, the overlay's tooltip for that action
 shows the next free alternative.
 
@@ -2396,6 +2470,9 @@ private for resident and child together. This cost awaits the owner's acceptance
 | No standby child is ready when the key is pressed | A child is started at once (66 ms median to visible, measured) |
 | The AV1 or HEVC Video Extensions are missing | Recording in that codec still works. The trim editor says which extension playback needs; trimming and exporting without re-encoding still work. |
 | The `shot` child crashes | The resident starts the next standby child; whatever the child had written to the library stays |
+| A scrolling capture loses its place, or the region looks alike everywhere | Nothing is added; the bar says to scroll back up a little, and the page goes on from there |
+| The disk is full while a page is joined | Joining stops, and the bar says so. `Enter` keeps the page up to there if it can be stored; otherwise the capture is its original, and the overlay says so |
+| mdcap crashes while a page is joined | The capture is its original; the rows on disk are swept |
 | The clipboard is held by another program | Retries for a second, then a notice names the holder with "Try again"; the capture is in the library regardless |
 | The folder cannot be written (full, removed, no permission) | The library still has it; a notice gives the reason and "Choose another folder" |
 | The library's disk is low (under 1.5 GiB free) or full | With cleanup turned on and a size limit set, the next pass while mdcap is idle deletes the oldest captures it may, also in a library under the limit, until 1.5 GiB is free, and none if that cannot be reached. Nothing is cleaned before a capture. A recording does not start, and one in progress stops at about 1 GB (below). A screenshot is stored before anything else, so one that cannot be written fails: nothing goes to the clipboard, and the resident's log has the reason |

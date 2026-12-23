@@ -240,3 +240,13 @@ transparency. A pixel that is darker over white than over black inverts the scre
 where the picture was clear, in a picture one pixel larger on each side with the hot spot moved
 along. A test draws such a cursor made with `CreateCursor`; the caret of a real cursor scheme has
 not been looked at by hand.
+
+## Scrolling captures
+
+`scroll.rs` holds the system's side: `RegionCopy` (one GDI section, reused), `WheelTarget` and the
+test window. `BitBlt` is called without `CAPTUREBLT`, because with it Windows hides and shows the
+pointer for every copy. `WheelTarget` posts `WM_MOUSEWHEEL` to a handle and looks before each turn
+whether that window is still at the point. `SendInput` would go to whatever is under the pointer.
+`Overlay::suspend` hides the windows and drops the early keys, the keys and the wheel hook;
+`resume` brings back what was there. Wine cannot run any of this: it has no
+`WDA_EXCLUDEFROMCAPTURE`, and mdcap makes no window without it.

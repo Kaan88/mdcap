@@ -275,7 +275,11 @@ fn follow(region: Rect, rows: Rows, view: &mut View<'_>, input: Input<'_>) -> Re
             };
             if let Some(why) = stopped {
                 auto = None;
-                note = Some(why.words());
+                // A window that never moved is one that does not read such messages.
+                note = Some(match why {
+                    Stopped::End if moved == 0 => Stopped::Refused.words(),
+                    why => why.words(),
+                });
                 continue;
             }
         }

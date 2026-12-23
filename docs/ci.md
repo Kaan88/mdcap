@@ -56,6 +56,15 @@ The runner's desktop is interactive, so the strict list really captures the scre
   copies a dragged range, covers the address and checks that no window of ours was activated.
   They are `#[ignore]` for PCs without that language and fail here if it ever goes missing.
 
+- Scrolling capture: `shot::scroll::tests::live_scrolling_joins_the_screen_without_taking_focus`
+  opens the real overlay over a window of the test's own, starts the capture, scrolls that window
+  and joins what the screen shows, once by hand and once with the automatic mode's wheel messages.
+  The stored page must equal the window's page in every pixel, with the bar lying over the region
+  in the second run, so it also proves that mdcap's windows are left out of the copies. It checks
+  that `Esc` leaves nothing behind, that the page is in the library before it is copied, and that
+  no window of ours was activated. `mdcap-app --test capture_modes` presses `S` in the program
+  itself. Keys, the system clipboard, other programs' windows and smooth scrolling are not covered.
+
 Columns of `runner-tests.csv` are those of `scripts/live-batch-tests.csv`. Add a row
 only for a test that passes on the runner without printing `SKIP`.
 

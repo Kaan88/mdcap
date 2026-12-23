@@ -38,7 +38,7 @@ keys), and it is listed here under Keys.
 - [x] Full screen
 - [x] Delay timer (built: tray item for 5 seconds, `delay:N` for 1 to 600)
 - [x] Element detection (parts inside a window)
-- [x] Scrolling capture
+- [x] Scrolling capture (built: `S` on a selection, `A` for the automatic mode)
 - [x] Repeat the last region
 - [x] Size and aspect presets (built: up to nine, kept in Settings)
 - [x] Freeform (built)

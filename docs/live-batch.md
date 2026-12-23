@@ -826,6 +826,31 @@ link, other languages, HDR and real pages have not been tried, and nobody has us
   are still there and can be moved.
 - [ ] **HDR display.** `Ctrl+T` on an HDR window reads the picture that is shown.
 
+### Scrolling capture hand checks
+
+CI joins generated pages, and on Windows Server scrolls a window of the test's own through the
+real overlay, screen copy, library and result (see [CI](ci.md)). Real programs, real keys, the
+clipboard, HDR and more than one display have not been tried, and nobody has used it by hand.
+
+- [ ] **A long web page.** Select its content in a browser, press `S`, turn the wheel to the end at
+  an ordinary pace and press `Enter`. No row is missing or doubled, a fixed header is there once,
+  and the browser stays the active window all the time.
+- [ ] **By keyboard and scroll bar.** `Page Down`, `Space` and dragging the bar reach the program.
+  A jump larger than the region turns the frame to the warning colour; scrolling back joins again.
+- [ ] **Other programs.** The same in Explorer, a code editor, a PDF reader, a terminal and a chat.
+- [ ] **Automatic mode.** `A` scrolls the browser to its end and stops there. Moving the mouse
+  stops it. In an elevated window (Task Manager) the bar says to scroll by hand, and that works.
+- [ ] **The end.** The finished page is shown whole. Copy pastes into Paint at full size, Save
+  puts it in the folder, Edit opens it in the main window, and Close leaves it in the library.
+- [ ] **Cancel.** `Esc` during the scrolling brings the frozen selection back, and its own keys
+  work again.
+- [ ] **Two displays and scales.** On a display at another scale the strip, bar and plate are
+  sharp and beside the region. A selection over both displays is joined.
+- [ ] **HDR display.** Ordinary windows look right in the page. A video in HDR is expected to be
+  wrong, as in the frozen picture.
+- [ ] **Speed.** On a full-height region of the 3440 x 1440 display the strip follows without
+  trailing far behind, and the program scrolls as smoothly as without mdcap.
+
 ### Element detection hand checks
 
 Element detection (outlines for controls inside a window) was merged from

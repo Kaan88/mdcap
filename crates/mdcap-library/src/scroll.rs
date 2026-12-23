@@ -191,7 +191,7 @@ mod tests {
 
     fn picture(width: u32, height: u32) -> (Vec<u32>, Image) {
         let pixels: Vec<u32> = (0..width * height)
-            .map(|i| (i * 0x01_0305) & 0xff_ffff)
+            .map(|i| i.wrapping_mul(0x01_0305) & 0xff_ffff)
             .collect();
         let rgba = pixels
             .iter()
@@ -283,6 +283,22 @@ mod tests {
         let meta = fs::read_to_string(stored.directory.join(crate::owned::META)).unwrap();
         assert!(meta.contains("scrolled=v1;-2,1,6,4\n"));
         assert!(meta.contains("outcome=confirmed-live\n"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The joiner's limits and the reader's are in two crates, and a page that is stored must
+    /// be one that can be shown.
+    #[test]
+    fn the_longest_page_can_be_read_back() {
+        let (root, stored) = capture("scroll-longest");
+        let limits = mdcap_model::join::Limits::PRODUCT;
+        let width = 64;
+        let (_, page) = picture(width, limits.rows as u32);
+        let region = Rect::new(-4, 0, width as i32, 6);
+        commit(&root, &stored, region, &[], &page, false).unwrap();
+        let (shown, source) = crate::load_stored_screenshot(&root, &stored).unwrap();
+        assert_eq!(shown.rgba, page.rgba);
+        crate::verify_screenshot_output(&root, &source).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
