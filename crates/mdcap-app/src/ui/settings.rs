@@ -1113,6 +1113,12 @@ impl PageState {
             self.cleanup.decision.clone(),
             self.cleanup.limits.clone(),
         );
+        // A file that has gone decides nothing about updates either.
+        if let Ok(loaded) = &result
+            && self.updates.loaded(loaded)
+        {
+            self.refresh_form();
+        }
         match result {
             Ok(loaded) if self.present && !loaded.present() => {
                 // The baseline stays the one of the file that was there: an edit made now
@@ -1133,9 +1139,6 @@ impl PageState {
                 self.recording_copy = Err("the settings file is missing".into());
             }
             Ok(loaded) => {
-                if self.updates.loaded(&loaded) {
-                    self.refresh_form();
-                }
                 self.present |= loaded.present();
                 self.warnings = loaded.warnings.join(" \u{2022} ");
                 for warning in &loaded.warnings {

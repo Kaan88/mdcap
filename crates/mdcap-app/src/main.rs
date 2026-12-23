@@ -53,7 +53,8 @@ fn main() {
     };
     let mut args = std::env::args_os().skip(1);
     let role = args.next().and_then(|role| role.into_string().ok());
-    // Every role but the cleaner and the update check is foreground work the cleaner yields to. Held until exit.
+    // Every role but the cleaner and the update check is foreground work the cleaner yields to.
+    // Held until exit.
     #[cfg(windows)]
     if announces_at_start(role.as_deref()) {
         mdcap_library::presence::announce_process();
