@@ -4,12 +4,12 @@ use super::*;
 use super::{
     editor::guarded_output,
     load::{CancelReader, Clip, load, read_movie},
-    recording::{draw_preview, paint_picture},
+    recording::{Shown, draw_stage, paint_picture},
     repair::{capture_line, keep_deleted_question, repair_with_consent},
     transport::{
         Cadence, DEFAULT_REFRESH, HOLD, MAX_LEAD, composition_grid, measure_lead, next_tick,
     },
-    trimming::{guarded_export, previous_playable_frame},
+    trimming::{Exported, guarded_export, previous_playable_frame},
 };
 
 #[test]
@@ -175,11 +175,12 @@ fn editor_playing_sound(now: Instant) -> Shell {
     transport.trim = Trim::new(transport.duration, None);
     transport.play = true;
     transport.next_tick = Some(now);
-    transport.play_pressed = true;
     let sound = Sound::detached();
     sound.play(heard, transport.kept());
     sound.publish_current(heard);
     transport.sound = Some(sound);
+    let play = recording::Spot::Control(timeline::Control::Play);
+    shell.held = Some((viewer::Hit::Time(play), (0., 0.)));
     shell
 }
 
@@ -189,7 +190,7 @@ fn requesting_close_pauses_sound_immediately_and_keeps_the_heard_position() {
     let mut shell = editor_playing_sound(now);
     shell.pause_for_close(now, false);
     assert!(shell.closing.requested);
-    assert!(!shell.transport.play && !shell.transport.play_pressed);
+    assert!(!shell.transport.play && shell.held.is_none());
     assert_eq!(shell.transport.position, 450_000);
     assert!(shell.transport.clock.is_none() && shell.transport.next_tick.is_none());
     let sound = shell.transport.sound.as_ref().unwrap();
@@ -209,8 +210,10 @@ fn external_close_during_export_shows_feedback_without_cancelling() {
     assert!(!shell.allows_close());
     assert!(!shell.closing.requested);
     assert!(!cancel.load(Ordering::Relaxed));
-    assert!(shell.footer_status().unwrap().contains("before closing"));
+    let said = |shell: &Shell| shell.recording_notices();
+    assert_eq!(said(&shell)[0].title, "Still exporting");
     shell.exporting = None;
+    assert!(said(&shell).is_empty());
     assert!(shell.allows_close());
 }
 
@@ -285,28 +288,59 @@ fn close_waits_for_both_latest_trim_and_export() {
 }
 
 #[test]
-fn export_feedback_clears_with_trim_and_save_errors_win() {
+fn export_feedback_clears_with_the_trim_and_hides_no_other_trouble() {
     let mut shell = Shell::new(CaptureId::new(0, 0), Ok(PathBuf::new()), Look::new(false));
-    shell.export_folder = Some(PathBuf::from("folder"));
-    shell.export_note = Some("Exported".into());
+    let topics = |shell: &Shell| -> Vec<Topic> {
+        let all = shell.recording_notices();
+        all.iter().map(|notice| notice.topic).collect()
+    };
+    shell.exported = Some(Exported::Done(PathBuf::from("folder").join("clip.mp4")));
     shell.export_range = Some(Range { start: 0, end: 10 });
-    assert_eq!(shell.footer_status().as_deref(), Some("Exported"));
-    shell.save_error = Some("save error".into());
-    shell.note = Some("note".into());
-    shell.exporting = Some(Arc::new(AtomicBool::new(false)));
-    assert_eq!(shell.footer_status().as_deref(), Some("save error"));
-    shell.clear_export_result();
-    assert!(
-        shell.export_note.is_none()
-            && shell.export_folder.is_none()
-            && shell.export_range.is_none()
+    let done = shell.recording_notices().remove(0);
+    assert_eq!(
+        (done.title.as_str(), done.text.as_str()),
+        ("Exported", "clip.mp4")
     );
-    shell.save_error = None;
-    shell.note = None;
-    shell.exporting = None;
-    shell.export_note = Some("No decodable frames".into());
+    assert_eq!(done.acts, [Act::ShowExport]);
+    shell.save_error = Some("The disk is full.".into());
+    shell.save.status = SaveStatus::Failed;
+    shell.note = Some("note".into());
+    shell.transport.sound_error = Some("no device".into());
+    let all = [Topic::Trim, Topic::Export, Topic::Cuts, Topic::Sound];
+    assert_eq!(topics(&shell), all);
+    let trim = shell.recording_notices().remove(0);
+    assert_eq!(trim.acts, [Act::SaveTrim]);
+    assert!(trim.text.contains("Ctrl+Shift+W"));
+    // A save that another window got in the way of cannot be tried again.
+    shell.save.status = SaveStatus::Conflict;
+    assert!(shell.recording_notices()[0].acts.is_empty());
     shell.clear_export_result();
-    assert_eq!(shell.footer_status(), None);
+    assert!(shell.exported.is_none() && shell.export_range.is_none());
+    assert_eq!(topics(&shell), [Topic::Trim, Topic::Cuts, Topic::Sound]);
+    shell.exported = Some(Exported::Failed("disk full".into()));
+    let failed = shell.recording_notices();
+    assert_eq!(failed[1].severity, Severity::Error);
+    assert!(failed[1].acts.is_empty());
+}
+
+#[test]
+fn the_state_words_say_what_the_recording_waits_for() {
+    let mut shell = Shell::new(CaptureId::new(0, 0), Ok(PathBuf::new()), Look::new(false));
+    assert_eq!(shell.recording_state(), "Opening\u{2026}");
+    shell.state = State::Unfinished;
+    assert_eq!(shell.recording_state(), "");
+    assert_eq!(shell.recording_notices()[0].topic, Topic::Open);
+    assert!(!shell.recording_notices()[0].closable);
+    shell.save.status = SaveStatus::Saving;
+    assert_eq!(shell.recording_state(), "");
+    shell.closing.requested = true;
+    assert_eq!(shell.recording_state(), "Saving\u{2026}");
+    let cancel = Arc::new(AtomicBool::new(false));
+    shell.exporting = Some(Arc::clone(&cancel));
+    shell.export_progress = 62;
+    assert_eq!(shell.recording_state(), "Exporting\u{2026} 62 %");
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(shell.recording_state(), "Cancelling\u{2026}");
 }
 #[test]
 fn export_panic_becomes_completion_error() {
@@ -2215,44 +2249,26 @@ fn unverified_clip_with_part_waits_for_recovery() {
     ));
 }
 #[test]
-fn errors_render_in_both_palettes() {
-    let fixture = Fixture::new();
-    let id = CaptureId::new(42, 0);
-    fixture.add(
-        id,
-        include_bytes!("../../../mdcap-mux/tests/fixtures/no-pause-56930bc.progressive.mp4"),
-    );
+fn a_capture_that_cannot_be_shown_leaves_words_on_the_stage_in_both_palettes() {
     for look in [Look::new(false), Look::new(true)] {
-        let State::Ready(clip) = load(&fixture.0, id, Arc::new(AtomicBool::new(false))) else {
-            panic!("fixture did not open");
-        };
-        for state in [
-            State::Error("Recording not found".into()),
-            State::Error("Unreadable clip".into()),
-            State::DecoderMissing(clip, "Decoder unavailable".into()),
-        ] {
-            let mut bitmap = Bitmap::new(640, 400);
-            bitmap.clear(look.stage());
-            let mut gfx = Gfx::new();
-            let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
-            draw_preview(
-                &mut painter,
-                &look,
-                Rect::new(0., 0., 640., 400.),
-                &state,
-                None,
-            );
-            let [r, g, b] = look.stage();
-            let bgra = [b, g, r, 255];
-            assert!(
-                bitmap
-                    .pixels
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .any(|pixel| *pixel != bgra)
-            );
-        }
+        let s = shell::shell(1120., 740., View::Recording, Words::default());
+        let at = recording::layout(&s, 0., None);
+        let mut bitmap = Bitmap::new(1120, 740);
+        bitmap.clear(look.stage());
+        let mut gfx = Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let shown = Shown::Nothing(glyph::WARN, "Nothing to show");
+        draw_stage(&mut painter, &look, &at, shown);
+        let [r, g, b] = look.stage();
+        let bgra = [b, g, r, 255];
+        assert!(
+            bitmap
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| *pixel != bgra)
+        );
     }
 }
 #[test]
@@ -2710,13 +2726,13 @@ fn everything_the_title_row_used_to_say_has_an_info_bar_and_none_hides_another()
     ];
     assert_eq!(topics(&shell), all);
     let history = |shell: &Shell| shell.wanted_notices().pop().unwrap();
-    assert_eq!(history(&shell).act, Some(Act::Repair));
+    assert_eq!(history(&shell).acts, [Act::Repair]);
     assert!(!history(&shell).closable, "the library is empty");
     shell.state = State::Loading { slow: false };
     assert!(history(&shell).closable, "over a capture");
     // While the repair runs it cannot be asked for again.
     shell.repairing = true;
-    assert_eq!(history(&shell).act, None);
+    assert!(history(&shell).acts.is_empty());
     shell.settings.shown = true;
     assert_eq!(topics(&shell), all);
 }
@@ -2728,6 +2744,11 @@ fn every_view_draws_at_every_size_and_keeps_to_the_card() {
         let id = CaptureId::new(n, 0);
         let mut entry = history_entry(id, true);
         entry.capture.title = format!("Capture {n}");
+        if n == 3 {
+            // The open one: a recording, whose timeline is laid out while it opens.
+            entry.capture.kind = CaptureKind::Recording;
+            entry.capture.finished = Some(mdcap_model::journal::Finished::new(41_000, 1000));
+        }
         library.push(entry);
     }
     for look in [Look::new(false), Look::new(true)] {
@@ -2745,7 +2766,8 @@ fn every_view_draws_at_every_size_and_keeps_to_the_card() {
                 if in_library {
                     shell.draw_library(&mut p, &s);
                 } else {
-                    shell.draw_recording(&mut p, &s);
+                    shell.lay_recording(&s, &mut |face, size, words| p.measure(face, size, words));
+                    shell.draw_recording(&mut p, None);
                 }
                 shell::draw_controls(&mut p, &look, &s, &Default::default());
                 // The card's rounded corner and the column beside it are still the chrome's.

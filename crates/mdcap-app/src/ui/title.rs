@@ -183,7 +183,7 @@ impl Shell {
                     && self.grab.is_none()
                     && !self.drawing() =>
             {
-                if !self.editor_steps_back(cx) {
+                if !self.editor_steps_back(cx) && !self.recording_steps_back(cx) {
                     self.open_library(cx);
                 }
             }
@@ -338,13 +338,15 @@ impl Shell {
             Act::Retry => self.run(cx, commands::Command::Retry),
             Act::Discard => self.run(cx, commands::Command::Discard),
             Act::ShowCopy => self.run(cx, commands::Command::ShowInFolder),
+            Act::ShowExport => self.show_export(cx),
+            Act::SaveTrim => self.save_trim(cx),
         }
     }
 
     /// Whether the pointer holds something of the open capture.
     pub(super) fn dragging(&self) -> bool {
         self.grab.is_some()
-            || self.transport.slider.dragging()
+            || self.transport.scrubbing
             || self.screenshot_strip_drag.is_some()
             || self.held.is_some()
             || matches!(&self.state, State::Screenshot(viewer) if viewer.held())

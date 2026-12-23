@@ -35,6 +35,18 @@ pub(super) enum Topic {
     Cleanup,
     /// Recordings that still owe a copy to the user's folder.
     FolderCopies,
+    /// The open capture cannot be shown or played.
+    Open,
+    /// The recording's trim was not saved.
+    Trim,
+    /// How the last export ended.
+    Export,
+    /// The saved trim could not be read.
+    Cuts,
+    Playback,
+    Sound,
+    /// The recording's file is cut short.
+    Damage,
 }
 
 /// What a bar's button does.
@@ -47,15 +59,21 @@ pub(super) enum Act {
     Discard,
     /// Show the copy of the capture in the user's own folder.
     ShowCopy,
+    /// Show the file an export wrote.
+    ShowExport,
+    /// Save the trim again.
+    SaveTrim,
 }
 
 impl Act {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::Repair,
         Self::Settings,
         Self::Retry,
         Self::Discard,
         Self::ShowCopy,
+        Self::ShowExport,
+        Self::SaveTrim,
     ];
 
     pub fn label(self) -> &'static str {
@@ -65,6 +83,8 @@ impl Act {
             Self::Retry => Command::Retry.face().label,
             Self::Discard => Command::Discard.face().label,
             Self::ShowCopy => "Show the copy",
+            Self::ShowExport => Command::ShowInFolder.face().label,
+            Self::SaveTrim => Command::Retry.face().label,
         }
     }
 

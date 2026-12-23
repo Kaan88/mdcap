@@ -110,9 +110,6 @@ impl Shell {
             return;
         }
         self.release_handle(cx);
-        if self.exporting.is_some() {
-            self.export_note = Some("Switching captures after export finishes.".into());
-        }
         if self.save.status == SaveStatus::Failed {
             self.save_trim(cx);
         }
@@ -188,6 +185,9 @@ impl Shell {
 
     pub(super) fn reload(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
         self.publish_selection(None);
+        self.outline = None;
+        self.outline_begun = false;
+        self.written = None;
         self.cancel.store(true, Ordering::Relaxed);
         self.generation += 1;
         self.cancel = Arc::new(AtomicBool::new(false));

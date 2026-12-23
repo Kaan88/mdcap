@@ -1,7 +1,27 @@
-//! The recording view: the preview, the strip of frames and what the pointer does on them.
+//! The recording view: the preview on its stage, the timeline under it and what the pointer, the
+//! keyboard and a screen reader do on them.
 
-use super::*;
-use super::{look::*, parts, trimming::frames_of};
+use super::{
+    look::*,
+    parts,
+    timeline::{self, Control, Lanes, Timeline, TransportRects},
+    trimming::frames_of,
+    *,
+};
+use mdshared_text::image::Image;
+use mdshared_ui::{
+    a11y::{
+        self,
+        accesskit::{Action as Ask, ActionData, ActionRequest, Node, NodeId, Role},
+    },
+    cursor::Cursor,
+    menu::{Item, MarkedItem},
+    tooltip::Over,
+};
+
+use bar::{About, Bar};
+use commands::{Command, Pick, Place};
+use viewer::Hit;
 
 #[derive(Clone, Copy)]
 pub(super) struct HandleGrab {
@@ -18,67 +38,208 @@ impl HandleGrab {
     }
 }
 
-/// How close to a handle a press takes it, in logical pixels.
-pub(super) const HANDLE_GRAB: f32 = 8.;
-pub(super) const HANDLE_W: f32 = 10.;
+/// What the timeline needs to be laid out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Shape {
+    /// How long the recording is, in 100 ns units.
+    pub length: i64,
+    /// Whether it has sound to show.
+    pub sound: bool,
+    pub words: timeline::Words,
+}
+
+/// Where the timeline panel and its parts are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Panel {
+    pub rect: Rect,
+    pub lanes: Lanes,
+    pub transport: TransportRects,
+}
+
 /// Where the recording view's parts are on the card.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct RecordingRects {
-    /// The recording's name, in the command bar's place.
-    pub title: Rect,
-    pub export: Rect,
     /// Everything under the bar down to the card's bottom: the info bars and the view.
     pub content: Rect,
     /// The well the preview lies in.
     pub stage: Rect,
     /// The box the picture is made to fit; the decoder is given its size.
     pub preview: Rect,
-    /// The frames. Its ends are where the scrubber's thumb is at the start and at the end, so
-    /// both read the same time at an x.
-    pub frames: Rect,
-    pub play: Rect,
-    pub timeline: Rect,
-    pub time: Rect,
+    /// `None` for a capture that cannot be played or trimmed.
+    pub panel: Option<Panel>,
 }
 
-/// The room at the card's bottom for the frames, the transport row and the line of hints.
-const PANEL_H: f32 = 146.;
-
 /// Lays the recording view out on the card, with `notices` of the content's top taken by info
-/// bars. The picture is fitted under them.
-pub(super) fn layout(s: &shell::ShellRects, notices: f32) -> RecordingRects {
+/// bars. The picture is fitted under them. Without a `shape` there is no timeline.
+pub(super) fn layout(s: &shell::ShellRects, notices: f32, shape: Option<Shape>) -> RecordingRects {
     let card = s.card;
-    let bar = shell::bar(card);
-    let content = shell::under(card, bar);
-    let (x, right) = (card.x + S6, card.right() - S6);
-    let export = Rect::new(right - 96., bar.cy() - 16., 96., 32.);
-    let title_x = s.bar_x();
-    let bottom = (card.bottom() - PANEL_H).max(content.y);
-    let top = (content.y + notices).min(bottom);
-    let preview = Rect::new(
-        x,
-        top + S6,
-        (right - x).max(0.),
-        (bottom - top - 2. * S6).max(0.),
-    );
-    let y = card.bottom() - 63.;
-    let timeline = Rect::new(card.x + 123., y, (card.w - 304.).max(0.), 34.);
-    let inset = slider::THUMB / 2.;
+    let content = shell::under(card, shell::bar(card));
+    let panel = shape.map(|shape| {
+        // The card goes down to the window's edge.
+        let short = card.bottom() < shell::TALL;
+        let h = timeline::panel_h(short, shape.sound).min(content.h);
+        let rect = Rect::new(content.x, content.bottom() - h, content.w, h);
+        let lanes = timeline::timeline(rect, shape.length, short, shape.sound);
+        Panel {
+            rect,
+            lanes,
+            transport: timeline::transport(&lanes, shape.words),
+        }
+    });
+    let bottom = panel.map_or(content.bottom(), |panel| panel.rect.y);
+    let stage = Rect::new(content.x, content.y, content.w, bottom - content.y);
+    let free = stage.h - notices.min(stage.h);
+    // A low stage gives the picture the room its margin would take.
+    let pad = if free < 200. { S3 } else { S6 };
     RecordingRects {
-        title: Rect::new(title_x, bar.y, (export.x - S3 - title_x).max(0.), bar.h),
-        export,
         content,
-        stage: Rect::new(content.x, content.y, content.w, bottom - content.y),
-        preview,
-        frames: Rect::new(
-            timeline.x + inset,
-            y - 8. - strip::STRIP_H,
-            (timeline.w - 2. * inset).max(0.),
-            strip::STRIP_H,
+        stage,
+        preview: Rect::new(
+            stage.x + pad,
+            stage.bottom() - free + pad,
+            (stage.w - 2. * pad).max(0.),
+            (free - 2. * pad).max(0.),
         ),
-        play: Rect::new(x, y, 84., 34.),
-        timeline,
-        time: Rect::new(card.right() - 168., y, 144., 34.),
+        panel,
+    }
+}
+
+/// Something in the view the pointer can be on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Spot {
+    Control(Control),
+    Handle(Handle),
+    /// The summary, whose tooltip says why the file can be longer than what is kept.
+    Result,
+}
+
+impl Control {
+    /// Its name and its key.
+    fn face(self, playing: bool) -> (&'static str, &'static str) {
+        match self {
+            Self::Previous => ("Previous frame", "Left"),
+            Self::Play if playing => ("Pause", "Space"),
+            Self::Play => ("Play", "Space"),
+            Self::Next => ("Next frame", "Right"),
+            Self::Cut => ("Cut out", "X"),
+            Self::Restore => ("Put back", "Shift+X"),
+            Self::MarkFrom => ("Mark from here", "Shift+I"),
+            Self::MarkTo => ("Mark to here", "Shift+O"),
+        }
+    }
+
+    /// Its row in the timeline's menu.
+    fn row(self) -> Item<Pick> {
+        let (label, key) = self.face(false);
+        let icon = if self == Self::Cut { glyph::CUT } else { "" };
+        Item::new(Pick::Time(self), label).hint(key).icon(icon)
+    }
+}
+
+const RESULT_TIP: &str =
+    "A piece starts at the key frame before it, so the file can have a little more than is kept";
+
+impl Panel {
+    /// What is at a point, with the words of its tooltip.
+    fn over(&self, x: f32, y: f32, kept: Range, playing: bool) -> Option<Over<Spot>> {
+        let named = |name: &str, key: &str| format!("{name}{}{key}", bar::DOT);
+        let (key, text, anchor) = if let Some(control) = self.transport.hit(x, y) {
+            let controls = self.transport.controls();
+            let (_, r) = controls.into_iter().find(|(c, _)| *c == control)?;
+            let (name, key) = control.face(playing);
+            (Spot::Control(control), named(name, key), r)
+        } else if let Some(handle) = self.lanes.handle_at(x, y, kept) {
+            let text = match handle {
+                Handle::Start => named("Start here", "I"),
+                Handle::End => named("End here", "O"),
+            };
+            (Spot::Handle(handle), text, self.lanes.handle(handle, kept))
+        } else if self.lanes.summary.contains(x, y) {
+            (Spot::Result, RESULT_TIP.into(), self.lanes.summary)
+        } else {
+            return None;
+        };
+        Some(Over { key, text, anchor })
+    }
+}
+
+/// The view laid out: what drawing, hit tests, tooltips and the accessibility tree read.
+pub(super) struct Laid {
+    pub at: RecordingRects,
+    pub bar: Bar<Command>,
+}
+
+/// What the bar says and offers over a recording.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Offer {
+    pub starred: bool,
+    /// It has a file that can be dragged out.
+    pub drag: bool,
+    /// It can be exported, now or once it is open.
+    pub export: bool,
+    /// It is not open yet.
+    pub opening: bool,
+    /// An export runs: its button is the way out, and nothing on the screen is primary.
+    pub exporting: bool,
+    pub more_open: bool,
+}
+
+/// The card's width from which the bar says everything it knows of a recording.
+const ABOUT_WIDE: f32 = 860.;
+
+/// The bar's second line: "Reel \u{b7} Today 11:15 \u{b7} 1920 \u{d7} 1080 \u{b7} 60 fps \u{b7}
+/// H.264 \u{b7} HDR \u{b7} 48.2 MB", or on a narrow card "Reel \u{b7} 11:15 \u{b7} 48.2 MB".
+fn meta(about: &About, facts: &load::Facts, wide: bool) -> String {
+    let rate = facts
+        .rate
+        .map_or_else(String::new, |rate| format!("{rate} fps"));
+    let hdr = if facts.hdr { "HDR" } else { "" };
+    let mut all = vec![rate.as_str(), facts.codec, hdr];
+    all.retain(|fact| !fact.is_empty());
+    let mut words = about.meta(wide, &all);
+    if facts.bytes > 0 {
+        words.push_str(bar::DOT);
+        words.push_str(&timeline::size(facts.bytes));
+    }
+    words
+}
+
+/// What the bar holds. `state` takes the second line's place.
+pub(super) fn bar_content(
+    about: &About,
+    facts: &load::Facts,
+    state: String,
+    wide: bool,
+    offer: Offer,
+) -> bar::Content<Command> {
+    use bar::{Art, Part};
+    let mut star = Command::Star.part();
+    if offer.starred {
+        star.art = Art::Star(true);
+        star.name = "Remove the star".into();
+    }
+    let mut parts = vec![star, Command::DragOut.part().enabled(offer.drag).line()];
+    if offer.exporting {
+        let art = Art::Button {
+            icon: "",
+            kind: button::Kind::Secondary,
+            folds: false,
+        };
+        parts.push(Part::new(Command::Export, art, "Cancel", ""));
+    } else if offer.export {
+        let export = Command::Export.button(button::Kind::Primary, false);
+        parts.push(export.enabled(!offer.opening));
+    }
+    parts.push(Command::More.part().open(offer.more_open));
+    bar::Content {
+        title: about.title.clone(),
+        meta: if state.is_empty() {
+            meta(about, facts, wide)
+        } else {
+            String::new()
+        },
+        state,
+        parts,
     }
 }
 
@@ -212,7 +373,7 @@ impl Shell {
             self.thumbs.cancel();
             return;
         }
-        if self.transport.seeking || self.transport.slider.dragging() || self.grab.is_some() {
+        if self.transport.seeking || self.transport.scrubbing || self.grab.is_some() {
             self.thumbs.suspend();
             return;
         }
@@ -222,7 +383,10 @@ impl Shell {
         if self.transport.displayed.is_none() {
             return;
         }
-        let frames = self.recording_rects(cx).frames;
+        let Some(panel) = self.recording_rects(cx).panel else {
+            return;
+        };
+        let frames = panel.lanes.frames;
         let track = clip.movie.video();
         let aspect = track
             .filter(|track| track.height > 0)
@@ -230,7 +394,7 @@ impl Shell {
         let proxy = self.item_sender(cx);
         let stopped = self.item_sender(cx);
         self.thumbs.advance(
-            (frames.w, aspect, cx.scale()),
+            ((frames.w, frames.h), aspect, cx.scale()),
             clip.duration,
             &clip.keys,
             || {
@@ -249,31 +413,12 @@ impl Shell {
         );
     }
 
-    /// A press on the strip: a handle is taken, or the play position jumps there.
-    pub(super) fn press_strip(
-        &mut self,
-        cx: &mut Cx<'_, Msg>,
-        strip: Rect,
-        timeline: Rect,
-        x: f32,
-        y: f32,
-    ) {
+    /// A press on the timeline: a handle is taken, or the playhead goes there.
+    fn press_timeline(&mut self, cx: &mut Cx<'_, Msg>, lanes: &Lanes, x: f32, y: f32) {
         let kept = self.transport.trim.range();
-        let at = |t: i64| strip.x + strip.w * (t as f64 / self.transport.duration as f64) as f32;
-        let (start, end) = (at(kept.start), at(kept.end));
-        let near = |hx: f32| {
-            (x - hx).abs() <= HANDLE_GRAB && y >= strip.y - 6. && y <= strip.bottom() + 6.
-        };
-        let handle = match (near(start), near(end)) {
-            (true, true) => Some(if x <= start {
-                Handle::Start
-            } else {
-                Handle::End
-            }),
-            (true, false) => Some(Handle::Start),
-            (false, true) => Some(Handle::End),
-            _ => None,
-        };
+        let handle = lanes
+            .handle_at(x, y, kept)
+            .filter(|_| self.trim_gestures_allowed());
         if let Some(handle) = handle {
             if self.transport.play {
                 self.transport.toggle(cx);
@@ -288,21 +433,21 @@ impl Shell {
                 pointer: x,
                 edge,
             });
-        } else if strip.contains(x, y) {
-            self.transport.slider.press(timeline, x, timeline.cy());
-            self.transport.seek_thumb(cx);
+        } else if lanes.seeks(x, y) {
+            self.transport.scrubbing = true;
+            self.transport.seek_latest(cx, lanes.t_of(x));
         }
     }
 
     /// The handle follows the pointer, snapped to a picture, and the preview shows the
     /// picture it would keep.
-    pub(super) fn drag_handle(&mut self, cx: &mut Cx<'_, Msg>, strip: Rect, x: f32) {
+    pub(super) fn drag_handle(&mut self, cx: &mut Cx<'_, Msg>, lanes: &Lanes, x: f32) {
         let Some(grab) = self.grab else { return };
         let Some(frames) = frames_of(&self.state) else {
             return;
         };
         let handle = grab.handle;
-        let t = grab.target(x, strip.w, self.transport.duration);
+        let t = grab.target(x, lanes.frames.w, self.transport.duration);
         let range = self.transport.trim.range();
         // The range keeps at least one picture, and the handle previews the picture it ends
         // up on, not the one under the pointer when it is held back.
@@ -342,201 +487,14 @@ impl Shell {
     }
 }
 
-impl Shell {
-    pub(super) fn draw_strip(&self, p: &mut Painter, strip: Rect, h: f32) {
-        let pal = self.look.pal;
-        let transport = &self.transport;
-        if transport.duration <= 0 || strip.w <= 0. {
-            self.draw_footer(p, strip, h, String::new);
-            return;
-        }
-        let at = |t: i64| strip.x + strip.w * (t as f64 / transport.duration as f64) as f32;
-        p.fill(strip, self.look.stage());
-        let tiles = self.thumbs.tiles();
-        let clip = p.clip(strip);
-        if !tiles.is_empty() {
-            let cell = strip.w / tiles.len() as f32;
-            for (i, tile) in tiles.iter().enumerate() {
-                let (Some(picture), cell) = (
-                    tile,
-                    Rect::new(strip.x + i as f32 * cell, strip.y, cell, strip.h),
-                ) else {
-                    continue;
-                };
-                let (x, y, right, bottom) = p.dev_rect(cell);
-                let (pw, ph) = (picture.width as i32, picture.height as i32);
-                let inner = p.clip(cell);
-                p.blit(
-                    picture,
-                    0,
-                    ph,
-                    x + (right - x - pw) / 2,
-                    y + (bottom - y - ph) / 2,
-                );
-                p.restore(inner);
-            }
-        }
-        let kept = transport.kept();
-        let (start, end) = (at(kept.start), at(kept.end));
-        let pieces = transport.trim.kept();
-        // What export writes: each kept piece from its preceding keyframe.
-        let actual: Option<Vec<(i64, i64)>> = if transport.trim.is_full() {
-            Some(vec![(0, transport.duration)])
-        } else {
-            let wanted: Vec<(i64, i64)> = pieces.iter().map(|r| (r.start, r.end)).collect();
-            self.state.clip().and_then(|c| {
-                c.boundaries
-                    .resolve(&wanted)
-                    .ok()
-                    .map(|runs| runs.iter().map(|&(_, _, a, b)| (a, b)).collect())
-            })
-        };
-        // What is trimmed away is dimmed: before the first piece, between pieces and after
-        // the last.
-        let shown: Vec<(f32, f32)> = match &actual {
-            Some(runs) => runs.iter().map(|&(a, b)| (at(a), at(b))).collect(),
-            None => pieces.iter().map(|r| (at(r.start), at(r.end))).collect(),
-        };
-        let mut from = strip.x;
-        for &(a, b) in &shown {
-            let cut = Rect::new(from, strip.y, a - from, strip.h);
-            if cut.w > 0. {
-                p.fill_a(cut, self.look.card(), 0.78);
-            }
-            from = from.max(b);
-        }
-        let tail = Rect::new(from, strip.y, strip.right() - from, strip.h);
-        if tail.w > 0. {
-            p.fill_a(tail, self.look.card(), 0.78);
-        }
-        p.restore(clip);
-        for r in pieces {
-            let (a, b) = (at(r.start), at(r.end));
-            p.fill(Rect::new(a, strip.y - 2., (b - a).max(0.), 2.), pal.accent);
-            p.fill(
-                Rect::new(a, strip.bottom(), (b - a).max(0.), 2.),
-                pal.accent,
-            );
-        }
-        for x in [start, end] {
-            let handle = Rect::new(x - HANDLE_W / 2., strip.y - 4., HANDLE_W, strip.h + 8.);
-            p.rbox(handle, 3., pal.accent);
-            p.rbox(
-                Rect::new(handle.cx() - 1., handle.cy() - 8., 2., 16.),
-                1.,
-                pal.on_accent,
-            );
-        }
-        if let Some(runs) = &actual {
-            for &(snapped, _) in runs {
-                p.fill(
-                    Rect::new(at(snapped) - 1., strip.y - 4., 2., strip.h + 8.),
-                    pal.warn,
-                );
-            }
-        }
-        // The marks of a piece about to be cut, as brackets under the strip.
-        let marks = transport.trim.marks();
-        for (mark, inward) in [(marks.0, 1.), (marks.1, -1.)] {
-            let Some(t) = mark else { continue };
-            let x = at(t);
-            p.fill(Rect::new(x - 1., strip.bottom() + 2., 2., 6.), pal.warn);
-            let (lo, hi) = if inward > 0. {
-                (x, x + 6.)
-            } else {
-                (x - 6., x)
-            };
-            p.fill(Rect::new(lo, strip.bottom() + 6., hi - lo, 2.), pal.warn);
-        }
-        if let Some(piece) = transport.trim.marked() {
-            let (a, b) = (at(piece.start), at(piece.end));
-            p.fill(
-                Rect::new(a, strip.bottom() + 6., (b - a).max(0.), 2.),
-                pal.warn,
-            );
-        }
-        let head = transport
-            .displayed
-            .as_ref()
-            .map_or(transport.position, |frame| frame.pts);
-        p.fill(
-            Rect::new(at(head) - 1., strip.y - 6., 2., strip.h + 12.),
-            pal.text,
-        );
-        self.draw_footer(p, strip, h, || match actual.as_deref() {
-            None | Some([]) => "No decodable frames in this range".into(),
-            Some([(a, b)]) => format!(
-                "Export: {:.3} to {:.3} s (preceding keyframe; audio uses whole packets)",
-                *a as f64 / TICKS_PER_SECOND,
-                *b as f64 / TICKS_PER_SECOND
-            ),
-            Some(runs) => {
-                let total: i64 = runs.iter().map(|(a, b)| b - a).sum();
-                format!(
-                    "Export: {} pieces, {:.3} s (each from its preceding keyframe; audio uses whole packets)",
-                    runs.len(),
-                    total as f64 / TICKS_PER_SECOND
-                )
-            }
-        });
-    }
-
-    pub(super) fn footer_status(&self) -> Option<String> {
-        if let Some(error) = &self.save_error {
-            Some(error.clone())
-        } else if self.next_item.is_some() && self.save.status == SaveStatus::Saving {
-            Some("Saving trim before switching…".into())
-        } else if self.closing.waiting_for_save(&self.save) {
-            Some("Saving trim before closing…".into())
-        } else if let Some(cancel) = &self.exporting {
-            let status = if cancel.load(Ordering::Relaxed) {
-                "Cancelling export…".into()
-            } else if let Some(note) = &self.export_note {
-                note.clone()
-            } else {
-                format!("Exporting {}% — press Cancel to stop", self.export_progress)
-            };
-            Some(status)
-        } else {
-            self.note.clone().or_else(|| self.export_note.clone())
-        }
-    }
-
-    pub(super) fn draw_footer(
-        &self,
-        p: &mut Painter,
-        strip: Rect,
-        h: f32,
-        idle: impl FnOnce() -> String,
-    ) {
-        let pal = self.look.pal;
-        let status = self.footer_status();
-        let warn = status.is_some();
-        let line = status.unwrap_or_else(idle);
-        let offer_force = self.save_error.is_some()
-            && self.save.status != SaveStatus::Saved
-            && !self.closing.force_trim;
-        p.text(
-            Face::Ui,
-            12.,
-            strip.x - slider::THUMB / 2.,
-            h - if offer_force { 25. } else { 14. },
-            &line,
-            if warn { pal.warn } else { pal.muted },
-            (strip.w + slider::THUMB).max(0.),
-        );
-        if offer_force {
-            p.text(
-                Face::Ui,
-                12.,
-                strip.x - slider::THUMB / 2.,
-                h - 11.,
-                "Ctrl+Shift+W closes without waiting for the trim to save.",
-                pal.warn,
-                (strip.w + slider::THUMB).max(0.),
-            );
-        }
-    }
+/// The box itself, `w` by `h` pixels fitted into `room` and centred, on whole logical pixels.
+/// Never over 100 %.
+fn fitted(room: Rect, (w, h): (u32, u32), scale: f32) -> Rect {
+    let (w, h) = (w.max(1) as f32 / scale, h.max(1) as f32 / scale);
+    let k = (room.w / w).min(room.h / h).clamp(0., 1.);
+    let (w, h) = ((w * k).round(), (h * k).round());
+    let x = (room.cx() - w / 2.).round();
+    Rect::new(x, (room.cy() - h / 2.).round(), w, h)
 }
 
 pub(super) fn device_bounds(rect: Rect, scale: f32) -> (u32, u32) {
@@ -546,118 +504,265 @@ pub(super) fn device_bounds(rect: Rect, scale: f32) -> (u32, u32) {
     )
 }
 
-pub(super) fn draw_preview(
-    p: &mut Painter,
-    look: &Look,
-    preview: Rect,
-    state: &State,
-    frame: Option<&Frame>,
-) {
-    if let Some(frame) = frame {
-        paint_picture(p, look, preview, &frame.picture);
-        return;
-    }
-    let pal = &look.pal;
-    let (message, detail) = match state {
-        State::Loading { slow: false } => ("Opening capture".to_string(), String::new()),
-        State::Loading { slow: true } => ("Still opening capture…".to_string(), String::new()),
-        State::Unfinished => (
-            "Recording unavailable".to_string(),
-            "This recording is still being recorded or waiting for recovery.".to_string(),
-        ),
-        State::Empty => (
-            "No captures yet".to_string(),
-            "Take a screenshot to start your library.".into(),
-        ),
-        State::Screenshot(_) => return,
-        State::Error(e) => ("Capture unavailable".to_string(), e.clone()),
-        State::DecoderMissing(_, e) => ("Playback unavailable".to_string(), e.clone()),
-        State::Ready(_) => ("Loading preview".to_string(), String::new()),
-    };
-    p.text_center(
-        Face::Semibold,
-        16.,
-        Rect::new(preview.x, preview.cy() - 24., preview.w, 24.),
-        &message,
-        pal.text,
-    );
-    p.text_center(
-        Face::Ui,
-        13.,
-        Rect::new(
-            preview.x + 12.,
-            preview.cy() + 4.,
-            (preview.w - 24.).max(0.),
-            30.,
-        ),
-        &detail,
-        pal.muted,
-    );
+/// What lies on the stage.
+#[derive(Clone, Copy)]
+pub(super) enum Shown<'a> {
+    /// The picture at the playhead, made for the preview's size.
+    Frame(&'a Bitmap),
+    /// The library's small picture in its place, at the size the picture will have.
+    Small(&'a Image, (u32, u32)),
+    /// Neither: what kind of capture it is, and why there is nothing to see.
+    Nothing(&'static str, &'a str),
 }
 
-pub(super) fn paint_picture(
-    p: &mut Painter,
-    look: &Look,
-    preview: Rect,
-    picture: &mdshared_text::bitmap::Bitmap,
-) {
-    p.fill(preview, look.stage());
+/// Draws a picture that was made for `preview` in its middle, lifted off the stage.
+pub(super) fn paint_picture(p: &mut Painter, look: &Look, preview: Rect, picture: &Bitmap) {
+    // Whole device pixels, so the picture is shown as it was made.
     let (x, y, right, bottom) = p.dev_rect(preview);
     let (w, h) = (picture.width as i32, picture.height as i32);
-    let clip = p.clip(preview);
-    p.blit(
-        picture,
-        0,
-        h,
-        x + (right - x - w) / 2,
-        y + (bottom - y - h) / 2,
-    );
-    p.restore(clip);
+    let (x, y) = (x + (right - x - w) / 2, y + (bottom - y - h) / 2);
+    let scale = p.scale;
+    let logical = |v: i32| v as f32 / scale;
+    let r = Rect::new(logical(x), logical(y), logical(w), logical(h));
+    parts::lift(p, look, r);
+    p.blit(picture, 0, h, x, y);
+}
+
+/// Draws the stage and what lies on it.
+pub(super) fn draw_stage(p: &mut Painter, look: &Look, at: &RecordingRects, shown: Shown<'_>) {
+    let pal = &look.pal;
+    p.fill(at.stage, look.stage());
+    let old = p.clip(at.stage);
+    match shown {
+        Shown::Frame(picture) => {
+            paint_picture(p, look, at.preview, picture);
+        }
+        Shown::Small(image, size) => {
+            let r = fitted(at.preview, size, p.scale);
+            if r.w >= 1. && r.h >= 1. {
+                parts::lift(p, look, r);
+                p.image(&image.rgba, image.width, image.height, r, 0., 1.);
+            }
+        }
+        Shown::Nothing(icon, words) => {
+            let r = at.preview;
+            let y = r.cy() - 24.;
+            p.icon(icon, 32., r.cx(), y, pal.muted);
+            let line = Rect::new(r.x, y + 28., r.w, 20.);
+            p.text_center(Face::Ui, T_BODY, line, words, pal.muted);
+        }
+    }
+    p.restore(old);
+}
+
+/// Draws the timeline panel on the card.
+pub(super) fn draw_panel(p: &mut Painter, look: &Look, panel: &Panel, t: &Timeline<'_>) {
+    let r = panel.rect;
+    parts::hline(p, look.pal.line, r.x, r.y, r.w);
+    timeline::draw(p, look, &panel.lanes, &panel.transport, t);
 }
 
 impl Shell {
+    /// What the timeline is laid out for: the open recording, or the one that is opening as far
+    /// as the library knows it, so that nothing jumps when it is open.
+    pub(super) fn recording_shape(&self) -> Option<Shape> {
+        let (length, sound) = match &self.state {
+            State::Ready(clip) => (clip.duration, clip.facts.sound),
+            State::Loading { .. } => {
+                let capture = &self.current_entry()?.capture;
+                if capture.kind != CaptureKind::Recording {
+                    return None;
+                }
+                (capture.finished?.duration_ms as i64 * 10_000, true)
+            }
+            _ => return None,
+        };
+        Some(Shape {
+            length,
+            sound,
+            words: self.timeline_words,
+        })
+    }
+
     /// The recording view's rectangles in the window as it is.
     pub(super) fn recording_rects(&self, cx: &Cx<'_, Msg>) -> RecordingRects {
         let (w, h) = cx.size();
         let shell = shell::shell(w, h, View::Recording, self.words);
-        layout(&shell, self.notices.room())
+        layout(&shell, self.notices.room(), self.recording_shape())
+    }
+
+    /// Lays the view out for the window as it is. `measure` answers the width of some words.
+    pub(super) fn lay_recording(
+        &mut self,
+        s: &shell::ShellRects,
+        measure: &mut dyn FnMut(Face, f32, &str) -> f32,
+    ) {
+        if self.view() != View::Recording {
+            self.film = None;
+            return;
+        }
+        let facts = self.state.clip().map(|clip| clip.facts).unwrap_or_default();
+        let entry = self.current_entry().or(self.shown_from.as_ref());
+        let about = entry.map_or_else(About::default, |entry| {
+            let (known, file) = (captures::size(entry), facts.size);
+            let size = if file.0 > 0 { file } else { known };
+            About::of(entry, bar::today()).sized(size)
+        });
+        let from = self.menu.as_ref().and_then(|menu| menu.from);
+        let can = self.can();
+        let offer = Offer {
+            starred: can.starred,
+            drag: can.deliver,
+            export: matches!(self.state, State::Ready(_) | State::Loading { .. }),
+            opening: matches!(self.state, State::Loading { .. }),
+            exporting: self.exporting.is_some(),
+            more_open: from == Some(Hit::Do(Command::More)) || self.desk.details,
+        };
+        let wide = s.card.w >= ABOUT_WIDE;
+        let content = bar_content(&about, &facts, self.recording_state(), wide, offer);
+        self.film = Some(Laid {
+            at: layout(s, self.notices.room(), self.recording_shape()),
+            bar: Bar::layout(s.card, s.bar_x(), content, measure),
+        });
+    }
+
+    /// The bar of the open view of one capture, and the stage under it.
+    pub(super) fn capture_bar(&self) -> Option<(&Bar<Command>, Rect)> {
+        let film = self.film.as_ref().map(|film| (&film.bar, film.at.stage));
+        let desk = self.desk.laid.as_ref();
+        film.or_else(|| desk.map(|laid| (&laid.bar, laid.at.stage)))
+    }
+
+    /// What the keyboard can be on in the view: the bar's buttons, then the transport's.
+    pub(super) fn recording_items(&self) -> Vec<Hit> {
+        let Some(film) = &self.film else {
+            return Vec::new();
+        };
+        let bar = film.bar.parts().iter().filter(|(part, _)| part.enabled);
+        let mut all: Vec<Hit> = bar.map(|(part, _)| Hit::Do(part.key)).collect();
+        let shown = self.timeline();
+        let controls = film.at.panel.map(|panel| panel.transport.controls());
+        let controls = controls.into_iter().flatten().map(|(control, _)| control);
+        let usable = controls.filter(|control| shown.enabled(*control));
+        all.extend(usable.map(|control| Hit::Time(Spot::Control(control))));
+        all
+    }
+
+    /// What the timeline shows now.
+    fn timeline(&self) -> Timeline<'_> {
+        let transport = &self.transport;
+        let ready = matches!(self.state, State::Ready(_));
+        let control = |hit: Option<Hit>| match hit {
+            Some(Hit::Time(Spot::Control(control))) => Some(control),
+            _ => None,
+        };
+        Timeline {
+            head: transport
+                .displayed
+                .as_ref()
+                .map_or(transport.position, |frame| frame.pts),
+            kept: transport.trim.kept(),
+            written: self.written.as_ref().map(|(_, written)| written),
+            marks: transport.trim.marks(),
+            tiles: self.thumbs.tiles(),
+            peaks: self.outline.as_deref(),
+            playing: transport.play,
+            locked: !ready || self.closing.requested,
+            hot: control(self.lit),
+            held: control(self.held.map(|(hit, _)| hit)),
+            ring: control(self.ring),
+            hint: self.hint.as_deref(),
+        }
     }
 
     /// Gives an event to the recording view. The shell, the info bars and the strip had it
-    /// first. A capture that is opening or could not be opened has no controls here.
+    /// first. A capture that is opening or could not be opened has its bar and no timeline.
     pub(super) fn recording_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) {
-        if !matches!(self.state, State::Ready(_)) {
+        let Some(film) = self.film.take() else {
             return;
+        };
+        self.film_event(cx, event, &film);
+        // Laid out anew when the event is over, unless it opened another view.
+        if self.film.is_none() && self.view() == View::Recording {
+            self.film = Some(film);
         }
-        let at = self.recording_rects(cx);
+    }
+
+    fn film_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event, film: &Laid) {
+        let ready = matches!(self.state, State::Ready(_));
+        let panel = film.at.panel.filter(|_| ready);
         match event {
             Event::PointerMove { x, y } => {
+                let lanes = panel.as_ref().map(|panel| &panel.lanes);
                 if self.grab.is_some() {
-                    self.drag_handle(cx, at.frames, *x);
-                } else if self.transport.slider.drag(at.timeline, *x, *y) {
-                    self.transport.seek_thumb(cx);
+                    cx.set_cursor(Cursor::ResizeEw);
+                    if let Some(lanes) = lanes {
+                        self.drag_handle(cx, lanes, *x);
+                    }
+                } else if self.transport.scrubbing {
+                    if let Some(lanes) = lanes {
+                        self.transport.seek_latest(cx, lanes.t_of(*x));
+                    }
+                } else {
+                    self.point_at(cx, film, panel.as_ref(), (*x, *y));
                 }
             }
+            Event::PointerLeave => self.unlight(cx),
             Event::Press {
                 x,
                 y,
                 button: Button::Left,
                 ..
-            } if !self.closing.requested => self.press_recording(cx, &at, *x, *y),
+            } if !self.closing.requested => {
+                self.ring = None;
+                let hit = self.film_hit(film, *x, *y);
+                self.tip.press(hit);
+                match hit {
+                    Some(Hit::Do(Command::More)) => {
+                        // Opened from the bar as it is laid out.
+                        self.film = Some(Laid {
+                            at: film.at,
+                            bar: film.bar.clone(),
+                        });
+                        self.run(cx, Command::More);
+                    }
+                    Some(hit @ (Hit::Do(_) | Hit::Time(Spot::Control(_)))) => {
+                        self.held = Some((hit, (*x, *y)));
+                    }
+                    _ => {
+                        if let Some(panel) = panel.filter(|_| self.transport.duration > 0) {
+                            self.press_timeline(cx, &panel.lanes, *x, *y);
+                        }
+                    }
+                }
+                cx.request_redraw_all();
+            }
+            Event::Press {
+                x,
+                y,
+                button: Button::Right,
+                ..
+            } if !self.closing.requested => {
+                if let Some(panel) = panel.filter(|panel| panel.lanes.seeks(*x, *y)) {
+                    // "Here" is where the pointer is.
+                    self.transport.seek_latest(cx, panel.lanes.t_of(*x));
+                    self.timeline_menu(cx, (*x, *y));
+                }
+            }
             Event::Release {
                 x,
                 y,
                 button: Button::Left,
             } => {
-                if std::mem::take(&mut self.transport.play_pressed) {
-                    if at.play.contains(*x, *y) {
-                        self.transport.toggle(cx);
+                if let Some((hit, _)) = self.held.take() {
+                    if self.film_hit(film, *x, *y) == Some(hit) {
+                        self.activate(cx, hit);
                     }
                     cx.request_redraw_all();
                 } else if self.grab.is_some() {
                     self.release_handle(cx);
                     self.switch_if_saved(cx);
-                } else if self.transport.slider.release() {
+                } else if std::mem::take(&mut self.transport.scrubbing) {
                     if let Some(target) = self.transport.pending_seek.take() {
                         self.transport.seek(cx, target);
                     } else {
@@ -671,39 +776,115 @@ impl Shell {
             } => {
                 self.release_handle(cx);
                 self.switch_if_saved(cx);
-                self.transport.play_pressed = false;
-                if self.transport.slider.release() {
+                self.held = None;
+                if std::mem::take(&mut self.transport.scrubbing) {
                     self.transport.start_clock(cx);
                 }
                 cx.request_redraw_all();
             }
-            Event::Key(k) if !self.closing.requested => self.recording_key(cx, k),
+            Event::Key(k) if ready && !self.closing.requested => self.recording_key(cx, k),
             _ => {}
         }
     }
 
-    fn press_recording(&mut self, cx: &mut Cx<'_, Msg>, at: &RecordingRects, x: f32, y: f32) {
-        if at.export.contains(x, y) {
-            self.export(cx);
-        } else if let Some(folder) = self.export_folder.clone()
-            && self.save_error.is_none()
-            && self.note.is_none()
-            && self.exporting.is_none()
-            && y >= at.content.bottom() - 30.
+    /// What of the view is at a point.
+    fn film_hit(&self, film: &Laid, x: f32, y: f32) -> Option<Hit> {
+        if let Some(command) = film.bar.hit(x, y) {
+            return Some(Hit::Do(command));
+        }
+        let kept = self.transport.trim.range();
+        let spot = film.at.panel?.over(x, y, kept, self.transport.play)?.key;
+        match spot {
+            Spot::Control(control) if !self.timeline().enabled(control) => None,
+            spot => Some(Hit::Time(spot)),
+        }
+    }
+
+    /// The pointer is at a point of the view and holds nothing but perhaps a button.
+    fn point_at(
+        &mut self,
+        cx: &mut Cx<'_, Msg>,
+        film: &Laid,
+        panel: Option<&Panel>,
+        at: (f32, f32),
+    ) {
+        const DRAG_FROM: f32 = 6.;
+        let (x, y) = at;
+        if let Some((Hit::Do(Command::DragOut), from)) = self.held
+            && (x - from.0).hypot(y - from.1) >= DRAG_FROM
         {
-            std::thread::spawn(move || {
-                let _ = std::process::Command::new("explorer.exe")
-                    .arg(folder)
-                    .spawn();
-            });
-        } else if at.play.contains(x, y) {
-            self.transport.play_pressed = true;
-            cx.request_redraw_all();
-        } else if self.transport.duration > 0 && at.timeline.contains(x, y) {
-            self.transport.slider.press(at.timeline, x, y);
-            self.transport.seek_thumb(cx);
-        } else if self.transport.duration > 0 && self.trim_gestures_allowed() {
-            self.press_strip(cx, at.frames, at.timeline, x, y);
+            self.held = None;
+            self.run(cx, Command::DragOut);
+        }
+        let kept = self.transport.trim.range();
+        let playing = self.transport.play;
+        let over = film.bar.over(x, y).map(|over| Over {
+            key: Hit::Do(over.key),
+            text: over.text,
+            anchor: over.anchor,
+        });
+        let over = over.or_else(|| {
+            let over = panel?.over(x, y, kept, playing)?;
+            Some(Over {
+                key: Hit::Time(over.key),
+                text: over.text,
+                anchor: over.anchor,
+            })
+        });
+        let lit = self.film_hit(film, x, y);
+        self.hover(cx, lit, over, at);
+        match lit {
+            Some(Hit::Time(Spot::Handle(_))) => cx.set_cursor(Cursor::ResizeEw),
+            Some(Hit::Do(Command::DragOut)) => cx.set_cursor(Cursor::Grab),
+            _ => {}
+        }
+    }
+
+    /// The timeline's menu, for the place the playhead is at.
+    fn timeline_menu(&mut self, cx: &mut Cx<'_, Msg>, (x, y): (f32, f32)) {
+        let trims = self.may_trim();
+        let trim = &self.transport.trim;
+        let in_cut = trim.resume_at(self.transport.current_pts()).is_some();
+        let rows: Vec<MarkedItem<Pick>> = vec![
+            Control::MarkFrom.row().enabled(trims).into(),
+            Control::MarkTo.row().enabled(trims).into(),
+            Control::Cut
+                .row()
+                .enabled(trims && trim.marked().is_some())
+                .sep()
+                .into(),
+            Control::Restore.row().enabled(trims && in_cut).into(),
+        ];
+        self.show_menu(cx, rows, Place::At(x, y), None);
+    }
+
+    /// The menu key: the timeline's menu at the playhead.
+    pub(super) fn recording_menu_key(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !matches!(self.state, State::Ready(_)) {
+            return;
+        }
+        let panel = self.film.as_ref().and_then(|film| film.at.panel);
+        if let Some(panel) = panel {
+            let x = panel.lanes.x_of(self.transport.current_pts());
+            self.timeline_menu(cx, (x, panel.lanes.frames.cy()));
+        }
+    }
+
+    /// Does what a control of the timeline is for.
+    pub(super) fn control(&mut self, cx: &mut Cx<'_, Msg>, control: Control) {
+        if self.timeline().locked {
+            return;
+        }
+        let trims = self.may_trim();
+        match control {
+            Control::Play => self.transport.toggle(cx),
+            Control::Previous => self.step(cx, false),
+            Control::Next => self.step(cx, true),
+            Control::Cut if trims => self.cut_marked(cx),
+            Control::Restore if trims => self.restore_cut(cx),
+            Control::MarkFrom if trims => self.mark_cut(cx, Handle::Start),
+            Control::MarkTo if trims => self.mark_cut(cx, Handle::End),
+            _ => {}
         }
     }
 
@@ -711,6 +892,12 @@ impl Shell {
         if k.name == Some(KeyName::Space) && !k.mods.ctrl && !k.mods.alt {
             if !k.repeat {
                 self.transport.toggle(cx);
+            }
+            return;
+        }
+        if k.name == Some(KeyName::Char('c')) && k.mods.ctrl && k.mods.shift && !k.mods.alt {
+            if !k.repeat {
+                self.run(cx, Command::CopyFile);
             }
             return;
         }
@@ -738,114 +925,230 @@ impl Shell {
         }
     }
 
-    /// Draws the recording view on the card, and what stands in for a capture that is opening
-    /// or could not be opened.
-    pub(super) fn draw_recording(&self, p: &mut Painter, s: &shell::ShellRects) {
-        let look = &self.look;
-        let pal = &look.pal;
-        let at = layout(s, self.notices.room());
-        let bar = shell::bar(s.card);
-        parts::hline(p, pal.line, at.content.x, bar.bottom(), at.content.w);
-        let Some(clip) = self.state.clip() else {
-            p.fill(at.content, look.stage());
-            let room = self.notices.room();
-            let free = Rect::new(
-                at.content.x,
-                at.content.y + room,
-                at.content.w,
-                (at.content.h - room).max(0.),
-            );
-            draw_preview(p, look, free.inset(S3), &self.state, None);
-            if self.closing.requested || self.save_error.is_some() {
-                self.draw_footer(p, at.frames, at.content.bottom(), String::new);
-            }
-            return;
-        };
-        p.text(
-            Face::Semibold,
-            T_STRONG,
-            at.title.x,
-            at.title.cy(),
-            &clip.title,
-            pal.text,
-            at.title.w,
-        );
-        p.fill(at.stage, look.stage());
-        parts::hline(p, pal.line, at.stage.x, at.stage.bottom(), at.stage.w);
-        let ready = matches!(self.state, State::Ready(_));
-        if ready {
-            // Export leads the view; while it runs the same place cancels it.
-            let (icon, label, kind) = if self.exporting.is_some() {
-                (glyph::CLOSE, "Cancel", button::Kind::Secondary)
-            } else {
-                (glyph::DOWNLOAD, "Export", button::Kind::Primary)
-            };
-            let look = button::Look::default();
-            button::draw_with_icon(p, pal, at.export, Some(icon), label, kind, look);
+    /// Esc in the recording view: forgets the marks of a piece to cut and what was said about
+    /// them. False when there was neither, so the key goes on to the window.
+    pub(super) fn recording_steps_back(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        if !matches!(self.state, State::Ready(_)) {
+            return false;
         }
-        let shown = self.transport.displayed.as_ref();
-        draw_preview(p, look, at.preview, &self.state, shown);
-        let warning = clip.fragmented.as_ref().and_then(FragmentInfo::warning);
-        if let Some(error) = self
-            .transport
-            .error
-            .as_deref()
-            .or(self.transport.sound_error.as_deref())
-            .or(warning.as_deref())
-        {
-            p.text(
-                Face::Ui,
-                T_META,
-                at.preview.x,
-                at.preview.bottom() + 12.,
-                error,
-                pal.text,
-                at.preview.w,
-            );
+        let marked = self.transport.trim.marks() != (None, None);
+        self.transport.trim.clear_marks();
+        let said = self.hint.take().is_some();
+        if marked || said {
+            cx.request_redraw_all();
         }
-        if ready {
-            self.draw_transport(p, &at);
-        } else if self.closing.requested || self.save_error.is_some() {
-            self.draw_footer(p, at.frames, at.content.bottom(), String::new);
-        }
+        marked || said
     }
 
-    fn draw_transport(&self, p: &mut Painter, at: &RecordingRects) {
-        let pal = &self.look.pal;
-        let (icon, label) = if self.transport.play {
-            (glyph::PAUSE, "Pause")
+    /// Draws the recording view on the card, and what stands in for a capture that is opening
+    /// or could not be opened.
+    pub(super) fn draw_recording(&self, p: &mut Painter, opening: Option<bar::Progress>) {
+        let Some(Laid { at, bar }) = &self.film else {
+            return;
+        };
+        let look = &self.look;
+        let entry = self.current_entry();
+        let small = self.id.and_then(|id| self.history.picture(id));
+        let size = self.state.clip().map_or_else(
+            || entry.map(|e| (e.capture.width, e.capture.height)),
+            |clip| Some(clip.facts.size),
+        );
+        let shown = if let Some(frame) = &self.transport.displayed {
+            Shown::Frame(&frame.picture)
+        } else if let (Some(image), Some(size)) = (small, size) {
+            Shown::Small(image, size)
         } else {
-            (glyph::PLAY, "Play")
+            let words = match &self.state {
+                State::Loading { .. } | State::Ready(_) => "",
+                _ => "Nothing to show",
+            };
+            Shown::Nothing(parts::icons::VIDEO, words)
         };
-        let look = button::Look {
-            pressed: self.transport.play_pressed,
-            ..Default::default()
+        draw_stage(p, look, at, shown);
+        if let Some(panel) = &at.panel {
+            draw_panel(p, look, panel, &self.timeline());
+        }
+        let command = |hit: Option<Hit>| match hit {
+            Some(Hit::Do(command)) => Some(command),
+            _ => None,
         };
-        let kind = button::Kind::Secondary;
-        button::draw_with_icon(p, pal, at.play, Some(icon), label, kind, look);
-        let look = slider::Look {
-            pressed: self.transport.slider.dragging(),
-            disabled: self.transport.duration == 0,
-            ..Default::default()
+        let exporting = self.exporting.as_ref();
+        let done = exporting.map(|_| bar::Progress::Done(f32::from(self.export_progress) / 100.));
+        let state = bar::State {
+            hover: command(self.lit),
+            pressed: command(self.held.map(|(hit, _)| hit)),
+            focus: command(self.ring),
+            picture: small,
+            progress: done.or(opening),
         };
-        slider::draw(p, pal, at.timeline, &self.transport.slider, look);
-        self.draw_strip(p, at.frames, at.content.bottom());
-        let position = self.transport.displayed.as_ref().map_or(0, |f| f.pts);
-        let timecode = format!(
-            "{:.3} / {:.3} s",
-            position as f64 / TICKS_PER_SECOND,
-            self.transport.duration as f64 / TICKS_PER_SECOND
-        );
-        let time = at.time;
-        p.text(
-            Face::Ui,
-            T_META,
-            time.x,
-            time.cy(),
-            &timecode,
-            pal.muted,
-            time.w,
-        );
+        bar.draw(p, look, &state);
+    }
+}
+
+const PLAYHEAD: &str = "playhead";
+const RESULT: &str = "trim-result";
+const BAR: &str = "recording";
+const EXPORT: &str = "export-progress";
+
+fn command_name(command: Command) -> String {
+    format!("bar-{command:?}")
+}
+
+fn control_name(control: Control) -> String {
+    format!("transport-{control:?}")
+}
+
+fn handle_name(handle: Handle) -> String {
+    format!("trim-{handle:?}")
+}
+
+/// A time on the timeline as a slider, in seconds.
+fn time_slider(label: &str, author: &str, r: Rect, t: i64, length: i64) -> Node {
+    let mut node = Node::new(Role::Slider);
+    node.set_label(label);
+    node.set_author_id(author);
+    node.set_bounds(a11y::bounds(r));
+    node.set_min_numeric_value(0.);
+    node.set_max_numeric_value(length as f64 / TICKS_PER_SECOND);
+    node.set_numeric_value(t as f64 / TICKS_PER_SECOND);
+    node.set_value(timeline::clock(t));
+    for action in [Ask::SetValue, Ask::Increment, Ask::Decrement] {
+        node.add_action(action);
+    }
+    node
+}
+
+impl Shell {
+    /// The view's part of the accessibility tree, from the rectangles it is drawn in.
+    pub(super) fn recording_nodes(&self, tree: &mut a11y::Tree) -> Vec<NodeId> {
+        let Some(film) = &self.film else {
+            return Vec::new();
+        };
+        let mut children = Vec::new();
+        let mut add = |tree: &mut a11y::Tree, author: &str, node| {
+            let id = a11y::id(author);
+            tree.add(id, node);
+            children.push(id);
+        };
+        let words = a11y::live_text(&film.bar.words(), BAR, film.bar.words_rect());
+        add(tree, BAR, words);
+        for (part, r) in film.bar.parts() {
+            let author = command_name(part.key);
+            let node = if part.key == Command::More {
+                a11y::menu_button(&part.name, &author, *r, part.open, !part.enabled)
+            } else {
+                a11y::button(&part.name, &author, *r, !part.enabled)
+            };
+            add(tree, &author, node);
+        }
+        if let Some(exporting) = &self.exporting {
+            let share = f32::from(self.export_progress) / 100.;
+            let live = !exporting.load(Ordering::Relaxed);
+            let node = a11y::progress("Export", EXPORT, film.bar.rect(), live.then_some(share));
+            add(tree, EXPORT, node);
+        }
+        let Some(panel) = film.at.panel else {
+            return children;
+        };
+        let shown = self.timeline();
+        for (control, r) in panel.transport.controls() {
+            let author = control_name(control);
+            let (name, _) = control.face(shown.playing);
+            let off = !shown.enabled(control);
+            add(tree, &author, a11y::button(name, &author, r, off));
+        }
+        if shown.locked {
+            return children;
+        }
+        let (lanes, kept) = (&panel.lanes, self.transport.trim.range());
+        let length = lanes.length;
+        let head = time_slider("Playhead", PLAYHEAD, lanes.ruler, shown.head, length);
+        add(tree, PLAYHEAD, head);
+        for (handle, name, t) in [
+            (Handle::Start, "Start of the trim", kept.start),
+            (Handle::End, "End of the trim", kept.end),
+        ] {
+            let author = handle_name(handle);
+            let r = lanes.handle(handle, kept);
+            add(tree, &author, time_slider(name, &author, r, t, length));
+        }
+        let words = timeline::summary_words(&shown, length);
+        add(tree, RESULT, a11y::live_text(&words, RESULT, lanes.summary));
+        children
+    }
+
+    /// A screen reader acted on a node of the timeline. Returns whether it was one.
+    pub(super) fn recording_action(
+        &mut self,
+        cx: &mut Cx<'_, Msg>,
+        request: &ActionRequest,
+    ) -> bool {
+        let target = request.target_node;
+        let Some(film) = &self.film else {
+            return false;
+        };
+        let mut parts = film.bar.parts().iter();
+        let part = parts.find(|(part, _)| target == a11y::id(&command_name(part.key)));
+        if let Some((part, _)) = part {
+            let (key, enabled) = (part.key, part.enabled);
+            if request.action == Ask::Click && enabled && !self.closing.requested {
+                self.run(cx, key);
+            }
+            return true;
+        }
+        if !matches!(self.state, State::Ready(_)) {
+            return false;
+        }
+        let handles = [Handle::Start, Handle::End];
+        let handle = handles
+            .into_iter()
+            .find(|handle| target == a11y::id(&handle_name(*handle)));
+        let control = [
+            Control::Previous,
+            Control::Play,
+            Control::Next,
+            Control::Cut,
+            Control::Restore,
+        ]
+        .into_iter()
+        .find(|control| target == a11y::id(&control_name(*control)));
+        if handle.is_none() && control.is_none() && target != a11y::id(PLAYHEAD) {
+            return false;
+        }
+        if self.closing.requested {
+            return true;
+        }
+        if let Some(control) = control {
+            if request.action == Ask::Click && self.timeline().enabled(control) {
+                self.control(cx, control);
+            }
+            return true;
+        }
+        let to = match (request.action, &request.data) {
+            (Ask::SetValue, Some(ActionData::NumericValue(seconds))) => {
+                Some((seconds * TICKS_PER_SECOND) as i64)
+            }
+            _ => None,
+        };
+        let forward = match request.action {
+            Ask::Increment => Some(true),
+            Ask::Decrement => Some(false),
+            _ => None,
+        };
+        match (handle, to, forward) {
+            (None, Some(t), _) => self.transport.seek_latest(cx, t),
+            (None, None, Some(forward)) => self.step(cx, forward),
+            (Some(handle), Some(t), _) if self.may_trim() => self.mark_at(cx, handle, t),
+            (Some(handle), None, Some(forward)) if self.may_trim() => {
+                self.step_handle(cx, handle, forward);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn may_trim(&self) -> bool {
+        self.trim_gestures_allowed() && self.grab.is_none()
     }
 }
 
@@ -854,28 +1157,381 @@ mod tests {
     use super::*;
     use shell::Words;
 
+    const SIZES: [(f32, f32); 6] = [
+        (560., 360.),
+        (640., 520.),
+        (720., 599.),
+        (720., 600.),
+        (1120., 740.),
+        (1720., 960.),
+    ];
+
+    fn shape(sound: bool) -> Option<Shape> {
+        Some(Shape {
+            length: 410_000_000,
+            sound,
+            words: timeline::Words::default(),
+        })
+    }
+
     #[test]
-    fn the_views_parts_stay_on_the_card_and_apart_at_every_width() {
-        for (w, h) in [(560., 360.), (720., 520.), (1120., 740.), (1720., 960.)] {
+    fn the_views_parts_stay_on_the_card_and_apart_at_every_size() {
+        for (w, h) in SIZES {
             for notices in [0., 80., 2000.] {
-                let s = shell::shell(w, h, View::Recording, Words::default());
-                let at = layout(&s, notices);
-                for r in [at.export, at.frames, at.play, at.timeline, at.time] {
-                    assert!(r.x >= s.card.x && r.right() <= w, "{w}: {r:?}");
-                    assert!(r.y >= s.card.y && r.bottom() <= h, "{w}: {r:?}");
+                for shape in [shape(true), shape(false), None] {
+                    let s = shell::shell(w, h, View::Recording, Words::default());
+                    let at = layout(&s, notices, shape);
+                    assert_eq!(at.content.bottom(), h);
+                    assert_eq!(at.stage.y, at.content.y);
+                    assert!(at.preview.w >= 0. && at.preview.h >= 0.);
+                    let Some(panel) = at.panel else {
+                        assert_eq!(at.stage, at.content);
+                        continue;
+                    };
+                    assert_eq!(panel.rect.y, at.stage.bottom());
+                    assert_eq!(panel.rect.bottom(), h);
+                    assert_eq!(
+                        panel.lanes.sound.is_some(),
+                        h >= 600. && shape.unwrap().sound
+                    );
+                    if notices == 0. {
+                        assert!(at.preview.h >= 80., "{w} {h}: {:?}", at.preview);
+                        assert!(at.preview.y >= at.stage.y + S3);
+                        assert!(at.preview.bottom() <= at.stage.bottom() - S3);
+                    }
                 }
-                assert!(at.title.x >= s.bar_x() && at.title.right() < at.export.x);
-                assert!(at.preview.w >= 0. && at.preview.h >= 0.);
-                assert!(at.stage.bottom() <= at.frames.y);
-                assert!(at.play.right() < at.timeline.x && at.timeline.right() < at.time.x);
-                // The frames read the same time at an x as the scrubber under them.
-                let ends = (at.timeline.x, at.timeline.right());
-                let inset = slider::THUMB / 2.;
-                assert_eq!(at.frames.x, ends.0 + inset);
-                assert!((at.frames.right() - (ends.1 - inset)).abs() < 0.01);
             }
         }
         let s = shell::shell(1120., 740., View::Recording, Words::default());
-        assert_eq!(layout(&s, 80.).preview.y, layout(&s, 0.).preview.y + 80.);
+        let (under, plain) = (layout(&s, 80., None), layout(&s, 0., None));
+        assert_eq!(under.preview.y, plain.preview.y + 80.);
+        assert_eq!(under.preview.bottom(), plain.preview.bottom());
+    }
+
+    #[test]
+    fn every_part_of_the_timeline_says_what_it_is_and_its_key() {
+        let s = shell::shell(1120., 740., View::Recording, Words::default());
+        let at = layout(&s, 0., shape(true));
+        let panel = at.panel.unwrap();
+        let kept = Range {
+            start: 26_000_000,
+            end: 378_000_000,
+        };
+        let text = |r: Rect, playing| panel.over(r.cx(), r.cy(), kept, playing).unwrap().text;
+        for (control, r) in panel.transport.controls() {
+            for playing in [false, true] {
+                let (name, key) = control.face(playing);
+                assert_eq!(text(r, playing), format!("{name} \u{b7} {key}"));
+            }
+        }
+        assert_eq!(text(panel.transport.play, true), "Pause \u{b7} Space");
+        let end = panel.lanes.handle(Handle::End, kept);
+        assert_eq!(text(end, false), "End here \u{b7} O");
+        assert!(text(panel.lanes.summary, false).contains("key frame"));
+        let lane = panel.lanes.frames;
+        assert_eq!(panel.over(lane.cx(), lane.cy(), kept, false), None);
+    }
+
+    #[test]
+    fn a_picture_is_fitted_whole_and_never_enlarged() {
+        let room = Rect::new(150., 100., 800., 400.);
+        let wide = fitted(room, (1920, 1080), 1.);
+        assert_eq!((wide.h, wide.w), (400., 711.));
+        assert!((wide.cx() - room.cx()).abs() <= 1.);
+        assert_eq!(fitted(room, (320, 200), 1.).w, 320.);
+        assert_eq!(fitted(room, (320, 200), 2.).w, 160.);
+        assert_eq!(fitted(Rect::new(0., 0., 0., 0.), (320, 200), 1.).w, 0.);
+    }
+
+    fn harbour() -> (About, load::Facts) {
+        let facts = load::Facts {
+            size: (1920, 1080),
+            rate: Some(60),
+            codec: "H.264",
+            hdr: true,
+            bytes: 50_541_363,
+            sound: true,
+        };
+        let about = About {
+            title: "Harbour walk.mp4".into(),
+            program: "Reel".into(),
+            day: "Today".into(),
+            clock: "11:15".into(),
+            size: Some(facts.size),
+        };
+        (about, facts)
+    }
+
+    #[test]
+    fn the_bar_says_what_the_recording_is_and_ends_in_one_way_out() {
+        let (about, facts) = harbour();
+        let ready = Offer {
+            drag: true,
+            export: true,
+            ..Default::default()
+        };
+        let content =
+            |state: &str, wide, offer| bar_content(&about, &facts, state.to_owned(), wide, offer);
+        let long = "Reel \u{b7} Today 11:15 \u{b7} 1920 \u{d7} 1080 \u{b7} 60 fps \u{b7} H.264 \u{b7} HDR \u{b7} 48.2 MB";
+        assert_eq!(content("", true, ready).meta, long);
+        assert_eq!(
+            content("", false, ready).meta,
+            "Reel \u{b7} 11:15 \u{b7} 48.2 MB"
+        );
+        let primary = |offer| {
+            let parts = content("", true, offer).parts.into_iter();
+            let art = |part: bar::Part<Command>| (part.name, part.art, part.enabled);
+            let mut buttons = parts.map(art).filter_map(|(name, art, enabled)| match art {
+                bar::Art::Button { kind, .. } => Some((name, kind, enabled)),
+                _ => None,
+            });
+            let button = buttons.next();
+            assert_eq!(buttons.next(), None);
+            button
+        };
+        use button::Kind::{Primary, Secondary};
+        assert_eq!(primary(ready), Some(("Export".into(), Primary, true)));
+        let opening = Offer {
+            opening: true,
+            ..ready
+        };
+        assert_eq!(primary(opening), Some(("Export".into(), Primary, false)));
+        let exporting = Offer {
+            exporting: true,
+            ..ready
+        };
+        assert_eq!(primary(exporting), Some(("Cancel".into(), Secondary, true)));
+        assert_eq!(primary(Offer::default()), None);
+        let busy = content("Exporting\u{2026} 62 %", true, exporting);
+        assert_eq!(
+            (busy.meta.as_str(), busy.state.as_str()),
+            ("", "Exporting\u{2026} 62 %")
+        );
+    }
+
+    /// Reads a sample picture as the decoder would give it for `size`; a plain ramp without one.
+    fn sample(name: &str, (w, h): (u32, u32)) -> Bitmap {
+        let dir = std::env::var("MDCAP_SAMPLES").unwrap_or_default();
+        let picture = std::fs::read(Path::new(&dir).join(name))
+            .ok()
+            .and_then(|png| mdshared_text::decode_png_rgba(&png))
+            .and_then(|(rgba, width, height)| {
+                let image = Image::new(width, height, rgba)?;
+                // To the size itself: a pixel of the ratio's rounding does not matter here.
+                image.scaled(w.min(width), h.min(height))
+            });
+        let mut bitmap = Bitmap::new(w, h);
+        if let Some(image) = picture {
+            bitmap = Bitmap::new(image.width, image.height);
+            let from = image.rgba.as_chunks::<4>().0;
+            let to = bitmap.pixels.as_chunks_mut::<4>().0;
+            for (to, from) in to.iter_mut().zip(from) {
+                *to = [from[2], from[1], from[0], 255];
+            }
+        } else {
+            for (i, pixel) in bitmap.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let shade = (i as u32 % w * 160 / w) as u8;
+                *pixel = [90, 60 + shade / 2, 40 + shade, 255];
+            }
+        }
+        bitmap
+    }
+
+    /// Sound that looks like speech: syllables that die away, a pause now and then, a quiet
+    /// stretch.
+    fn speech() -> Peaks {
+        let mut seed = 0x2545_f491_u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) as f32 / 16_777_216.
+        };
+        let mut builder = mdshared_ui::waveform::PeakBuilder::new(1);
+        let (mut loud, mut next, mut pause) = (0_f32, 0, 0);
+        for i in 0..8200 {
+            if i >= next {
+                let quiet = if (3280..4350).contains(&i) { 0.22 } else { 1. };
+                if i >= pause {
+                    loud = loud.max((0.22 + 0.78 * random() * random().sqrt()) * quiet);
+                }
+                next = i + 17 + (random() * 80.) as usize;
+                if random() < 0.07 {
+                    pause = i + 80 + (random() * 200.) as usize;
+                }
+            }
+            loud *= 0.982;
+            let s = (loud + 0.025) * (0.55 + 0.45 * random());
+            builder.push_interleaved(&[-s, s * (0.8 + 0.2 * random())], 2);
+        }
+        builder.finish()
+    }
+
+    /// Draws the whole view, which no machine without a decoder can show, for a person to look
+    /// at: `MDCAP_SPECIMEN=dir MDCAP_SAMPLES=dir cargo test -p mdcap-app specimen -- --ignored`.
+    #[test]
+    #[ignore = "writes pictures for a person to look at"]
+    fn specimen_of_the_recording_view() {
+        let out = std::env::var("MDCAP_SPECIMEN").unwrap_or_else(|_| "specimen".into());
+        std::fs::create_dir_all(&out).unwrap();
+        let at = |s: f64| (s * TICKS_PER_SECOND) as i64;
+        let range = |start, end| Range {
+            start: at(start),
+            end: at(end),
+        };
+        let length = at(41.);
+        let whole = [range(0., 41.)];
+        let trimmed = [range(2.6, 17.5), range(21.3, 37.8)];
+        let written = |runs: &[Range], bytes| timeline::Written {
+            runs: runs.iter().map(|r| (r.start, r.end)).collect(),
+            bytes,
+        };
+        let peaks = speech();
+        let (about, facts) = harbour();
+        let small = {
+            let picture = sample("frame065.png", (248, 144));
+            let mut rgba = picture.pixels.clone();
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            Image::new(picture.width, picture.height, rgba).unwrap()
+        };
+        // Only the pictures whose names hold MDCAP_ONLY, when it is set.
+        let only = std::env::var("MDCAP_ONLY").unwrap_or_default();
+        let mut made: std::collections::HashMap<(usize, (u32, u32)), Bitmap> = Default::default();
+        for (theme, dark) in [("light", false), ("dark", true)] {
+            for (w, h) in [(1120., 740.), (1720., 960.), (640., 520.), (560., 360.)] {
+                let look = Look::new(dark);
+                for state in [
+                    "trimmed",
+                    "exporting",
+                    "whole",
+                    "early",
+                    "marking",
+                    "opening",
+                    "silent",
+                    "missing",
+                ] {
+                    let name = format!("{state}-{w}x{h}-{theme}.png");
+                    if !name.contains(&only) {
+                        continue;
+                    }
+                    let mut gfx = Gfx::new();
+                    let mut bitmap = Bitmap::new(w as u32, h as u32);
+                    let mut p = Painter::new(&mut bitmap, &mut gfx, 1.);
+                    let s = shell::shell(w, h, View::Recording, shell::Words::measure(&mut p));
+                    let opening = state == "opening";
+                    let shape = (state != "missing").then(|| Shape {
+                        length,
+                        sound: state != "silent",
+                        words: timeline::Words::measure(&mut p),
+                    });
+                    let mut notices = Notices::default();
+                    let mut wanted = Vec::new();
+                    if state == "missing" {
+                        let mut shell = Shell::new(None, Ok(PathBuf::new()), look);
+                        shell.state = State::Unfinished;
+                        wanted = shell.recording_notices();
+                    } else if state == "early" {
+                        let mut shell = Shell::new(None, Ok(PathBuf::new()), look);
+                        shell.exported = Some(trimming::Exported::Done(PathBuf::from(
+                            "Harbour walk (trimmed).mp4",
+                        )));
+                        shell.state = State::Empty;
+                        wanted = shell.recording_notices();
+                    }
+                    let content = layout(&s, 0., shape).content;
+                    notices.place(wanted, content, 1., |lay| lay(&mut p));
+                    let at_ = layout(&s, notices.room(), shape);
+                    p.fill(Rect::new(0., 0., w, h), look.chrome());
+                    shell::draw_card(&mut p, &look, &s);
+                    if let Some(left) = s.left {
+                        shell::draw_library_row(&mut p, &look, left, 214, false);
+                    }
+                    let fit = fitted(at_.preview, facts.size, 1.);
+                    let bounds = device_bounds(fit, 1.);
+                    let frame = sample("frame065.png", bounds);
+                    let size = facts.size;
+                    let shown = match state {
+                        "opening" => Shown::Small(&small, size),
+                        "missing" => Shown::Nothing(parts::icons::VIDEO, "Nothing to show"),
+                        _ => Shown::Frame(&frame),
+                    };
+                    draw_stage(&mut p, &look, &at_, shown);
+                    if let Some(panel) = &at_.panel {
+                        let r = panel.lanes.frames;
+                        let (count, size) = strip::tile_layout((r.w, r.h), 16. / 9., 1.);
+                        let tiles: Vec<Option<Bitmap>> = (0..count)
+                            .map(|i| {
+                                let n = 30 + 60 * i / count;
+                                let picture = made.entry((n, size));
+                                let make = || sample(&format!("frame{n:03}.png"), size);
+                                Some(picture.or_insert_with(make).clone())
+                            })
+                            .collect();
+                        let kept: &[Range] = match state {
+                            "whole" | "opening" | "silent" => &whole,
+                            _ => &trimmed,
+                        };
+                        let early = [range(1.2, 17.5), range(20., 37.8)];
+                        let written = match state {
+                            "early" => written(&early, 40_600_000),
+                            _ => written(kept, 38_797_312),
+                        };
+                        let marks = match state {
+                            "marking" => (Some(at(27.)), None),
+                            "trimmed" | "exporting" => (Some(at(27.)), Some(at(30.2))),
+                            _ => (None, None),
+                        };
+                        let view = Timeline {
+                            head: at(if state == "early" { 19. } else { 14.2 }),
+                            kept,
+                            written: Some(&written),
+                            marks,
+                            tiles: if opening { &[] } else { &tiles },
+                            peaks: (!opening).then_some(&peaks),
+                            playing: state == "whole",
+                            locked: opening,
+                            hot: None,
+                            held: None,
+                            ring: None,
+                            hint: (state == "marking").then_some("Now mark its end: Shift+O"),
+                        };
+                        draw_panel(&mut p, &look, panel, &view);
+                    }
+                    let words = match state {
+                        "exporting" => "Exporting\u{2026} 62 %",
+                        "opening" => "Opening\u{2026}",
+                        _ => "",
+                    };
+                    let wide = s.card.w >= ABOUT_WIDE;
+                    let offer = Offer {
+                        drag: state != "missing",
+                        export: state != "missing",
+                        opening,
+                        exporting: state == "exporting",
+                        ..Default::default()
+                    };
+                    let content = bar_content(&about, &facts, words.into(), wide, offer);
+                    let bar = bar::Bar::layout(s.card, s.bar_x(), content, |face, size, words| {
+                        p.measure(face, size, words)
+                    });
+                    let progress = match state {
+                        "exporting" => Some(bar::Progress::Done(0.62)),
+                        "opening" => Some(bar::Progress::Running(Some(0.55))),
+                        _ => None,
+                    };
+                    let bar_state = bar::State {
+                        picture: Some(&small),
+                        progress,
+                        ..Default::default()
+                    };
+                    bar.draw(&mut p, &look, &bar_state);
+                    notices.draw(&mut p, &look);
+                    shell::draw_controls(&mut p, &look, &s, &Default::default());
+                    bitmap.write_png(&Path::new(&out).join(name)).unwrap();
+                }
+            }
+        }
     }
 }

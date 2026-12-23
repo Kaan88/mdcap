@@ -26,6 +26,8 @@ pub(super) enum Command {
     DragOut,
     SaveAs,
     Copy,
+    /// Writes what is kept of a recording to a file; while it does, gives that up.
+    Export,
     CopyFile,
     CopyPath,
     CopyLink,
@@ -56,11 +58,12 @@ pub(super) struct Face {
 
 impl Command {
     #[cfg(test)]
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::Star,
         Self::DragOut,
         Self::SaveAs,
         Self::Copy,
+        Self::Export,
         Self::CopyFile,
         Self::CopyPath,
         Self::CopyLink,
@@ -82,6 +85,7 @@ impl Command {
             Self::DragOut => ("Drag out", "", tools::GRIP),
             Self::SaveAs => ("Save as\u{2026}", "Ctrl+S", glyph::SAVE_AS),
             Self::Copy => ("Copy", "Ctrl+C", glyph::COPY),
+            Self::Export => ("Export", "", glyph::DOWNLOAD),
             Self::CopyFile => ("Copy as a file", "Ctrl+Shift+C", tools::COPY_FILE),
             Self::CopyPath => ("Copy path", "", ""),
             Self::CopyLink => ("Copy Markdown link", "", ""),
@@ -147,6 +151,8 @@ impl Command {
 pub(super) enum Pick {
     Do(Command),
     Edit(Edit),
+    /// A row of the timeline's menu.
+    Time(timeline::Control),
 }
 
 /// What a capture allows now.
@@ -387,6 +393,7 @@ impl Shell {
         match pick {
             Pick::Do(command) => self.run(cx, command),
             Pick::Edit(command) => self.edit(cx, command, false),
+            Pick::Time(control) => self.control(cx, control),
         }
     }
 
@@ -433,8 +440,8 @@ impl Shell {
             }
             Command::Details => self.desk.details = !self.desk.details,
             Command::More => {
-                let laid = self.desk.laid.as_ref();
-                if let Some(r) = laid.and_then(|laid| laid.bar.part(Command::More)) {
+                let bar = self.capture_bar().map(|(bar, _)| bar);
+                if let Some(r) = bar.and_then(|bar| bar.part(Command::More)) {
                     let rows = more_rows(self.can());
                     self.desk.details = false;
                     self.show_menu(cx, rows, Place::Under(r), Some(Hit::Do(Command::More)));
@@ -443,7 +450,10 @@ impl Shell {
             Command::CopyPath | Command::CopyLink | Command::ShowInFolder => {
                 self.point_at_file(cx, command);
             }
-            Command::CopyFile if self.can().recording => self.point_at_file(cx, command),
+            Command::CopyFile | Command::DragOut if self.can().recording => {
+                self.point_at_file(cx, command);
+            }
+            Command::Export => self.export(cx),
             command => self.screenshot_command(cx, command),
         }
         cx.request_redraw_all();
@@ -476,7 +486,11 @@ impl Shell {
             let result = match command {
                 Command::CopyPath => text(&path.display().to_string(), "Copied the path"),
                 Command::CopyLink => text(&markdown_link(&title, &path), "Copied the link"),
-                Command::CopyFile if !path.is_file() => Err(missing()),
+                Command::CopyFile | Command::DragOut if !path.is_file() => Err(missing()),
+                // The program it was dropped on shows it.
+                Command::DragOut => mdcap_capture::drag_file(&path)
+                    .map(|()| String::new())
+                    .map_err(|error| format!("Drag failed: {error}")),
                 Command::CopyFile => crate::annotation::copy_file(&path)
                     .map(|()| "Copied as a file".into())
                     .map_err(|error| format!("Copy failed: {error}")),
@@ -739,6 +753,11 @@ impl Shell {
                 bar.push(hit);
             }
         }
+        // Over a recording the transport stands in the dock's place.
+        let film = self.recording_items().into_iter();
+        let (time, over): (Vec<_>, Vec<_>) = film.partition(|hit| matches!(hit, Hit::Time(_)));
+        bar.extend(over);
+        dock.extend(time);
         vec![strip, bar, dock]
     }
 

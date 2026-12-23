@@ -33,7 +33,7 @@ pub(super) enum Art {
     Star(bool),
     /// The drag-out chip with the capture's small picture.
     Drag,
-    /// A button with an icon and a word. One that folds is its icon alone on a narrow card.
+    /// A button with an icon, which may be empty, and a word. One that folds is its icon alone on a narrow card.
     Button {
         icon: &'static str,
         kind: Kind,
@@ -199,7 +199,7 @@ fn day(date: Date, today: Date) -> String {
 }
 
 /// What a bar says of a capture.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct About {
     pub title: String,
     /// The program, when the title is not already its name.
@@ -288,14 +288,18 @@ impl<K: Copy + PartialEq> Bar<K> {
         for part in content.parts.into_iter().rev() {
             let w = match &part.art {
                 Art::Drag => parts::DRAG_W,
-                Art::Button { kind, .. } if part.worded(folded) => {
+                Art::Button { kind, icon, .. } if part.worded(folded) => {
                     let face = if *kind == Kind::Primary {
                         Face::Semibold
                     } else {
                         Face::Ui
                     };
                     let word = measure(face, button::TEXT, &part.name);
-                    (word + 2. * button::PAD).round() + button::LEADING_ICON + button::LEADING_GAP
+                    let lead = match icon.is_empty() {
+                        true => 0.,
+                        false => button::LEADING_ICON + button::LEADING_GAP,
+                    };
+                    (word + 2. * button::PAD).round() + lead
                 }
                 _ => ICON,
             };
@@ -468,7 +472,8 @@ impl<K: Copy + PartialEq> Bar<K> {
             Art::Button { icon, kind, .. } => {
                 if part.worded(self.folded) {
                     let pal = &look.pal;
-                    button::draw_with_icon(p, pal, r, Some(icon), &part.name, *kind, pose);
+                    let icon = (!icon.is_empty()).then_some(*icon);
+                    button::draw_with_icon(p, pal, r, icon, &part.name, *kind, pose);
                 } else {
                     parts::icon_btn(p, look, r, icon, pose);
                 }
