@@ -182,8 +182,15 @@ const UNAVAILABLE: &str = "Not yet available";
 // only its rows are left off the page, so nothing on it says "Not yet available".
 /// Rows for settings this release does not act on yet (save format, presets, pins, updates).
 const OFFER_UNBUILT: bool = false;
-/// The AV1/HEVC codec choice and Keep HDR: this release records H.264 without HDR only.
-const OFFER_CODECS: bool = false;
+/// The recorder refuses a constant frame rate (`Options::supported_by_v1`): it keeps every
+/// picture at the time the compositor made it.
+const OFFER_CONSTANT_RATE: bool = false;
+/// There is one recording quality.
+const OFFER_QUALITY: bool = false;
+/// What the codecs differ in, without a promise about this PC: the recorder finds out.
+const CODEC_HELP: &str =
+    "H.264 plays anywhere. AV1 and HEVC may need a Windows video extension to play.";
+const HDR_HELP: &str = "For a display in HDR mode. A followed window is recorded in SDR.";
 /// The cleanup limits and "Clean now": this release deletes no capture.
 const OFFER_CLEANUP: bool = false;
 const NOT_DECIDED: &str = "Not decided yet";
@@ -737,8 +744,8 @@ fn pages(view: &View<'_>) -> Vec<Page> {
             s.silent_recording_stop,
         )),
     ];
-    if OFFER_CODECS {
-        recording.push(item(Row::choice(
+    recording.push(item(
+        Row::choice(
             CODEC,
             "Video codec",
             &["H.264", "AV1", "HEVC"],
@@ -747,19 +754,16 @@ fn pages(view: &View<'_>) -> Vec<Page> {
                 Codec::Av1 => 1,
                 Codec::Hevc => 2,
             },
-        )));
-    }
-    if OFFER_UNBUILT {
+        )
+        .help(CODEC_HELP),
+    ));
+    recording.push(item(
+        Row::toggle(KEEP_HDR, "Keep HDR (AV1 or HEVC)", s.recording.keep_hdr).help(HDR_HELP),
+    ));
+    if OFFER_CONSTANT_RATE {
         recording.push(unavailable(106, "Frame rate mode", "Variable"));
     }
-    if OFFER_CODECS {
-        recording.push(item(Row::toggle(
-            KEEP_HDR,
-            "Keep HDR (AV1 or HEVC)",
-            s.recording.keep_hdr,
-        )));
-    }
-    if OFFER_UNBUILT {
+    if OFFER_QUALITY {
         recording.push(unavailable(108, "Recording quality", "High"));
     }
 
@@ -786,7 +790,7 @@ fn pages(view: &View<'_>) -> Vec<Page> {
     vec![
         Page::new("Keys", keys).help_under(),
         Page::new("Screenshots", screenshots),
-        Page::new("Recording", recording),
+        Page::new("Recording", recording).help_under(),
         Page::new("Library", library).help_under(),
         Page::new("Appearance", appearance),
         Page::new("About", about),
@@ -2577,7 +2581,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Release scope: no codec or HDR choice, no cleanup, nothing "Not yet available".
+    /// Release scope: no cleanup, nothing "Not yet available".
     #[test]
     fn the_page_offers_nothing_outside_the_release_scope() {
         let (store, dir) = scratch("release-scope");
@@ -2591,8 +2595,6 @@ mod tests {
             .filter_map(|item| item.row().id())
             .collect();
         for hidden in [
-            CODEC,
-            KEEP_HDR,
             RETENTION_AGE,
             RETENTION_SIZE,
             RETENTION_UNUSED,
@@ -2613,7 +2615,9 @@ mod tests {
         ] {
             assert!(!ids.contains(&hidden), "row {hidden} is offered");
         }
-        assert!(ids.contains(&RATE) && ids.contains(&COPY) && ids.contains(&OPEN_FILE));
+        for offered in [RATE, CODEC, KEEP_HDR, COPY, OPEN_FILE] {
+            assert!(ids.contains(&offered), "row {offered} is left off");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

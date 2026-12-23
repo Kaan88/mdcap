@@ -74,6 +74,8 @@ pub(super) fn parse(text: &str) -> Result<Script, String> {
                 "r" => Key::Unavailable(mdcap_capture::HINT_RATE),
                 "p" => Key::Unavailable(mdcap_capture::HINT_POINTER),
                 "t" => Key::Unavailable(mdcap_capture::HINT_COUNTDOWN),
+                "v" => Key::Unavailable(mdcap_capture::HINT_CODEC),
+                "h" => Key::Unavailable(mdcap_capture::HINT_HDR),
                 "backspace" => Key::Backspace,
                 single
                     if single.len() == 1

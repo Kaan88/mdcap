@@ -853,11 +853,9 @@ impl<'line> Fields<'_, 'line> {
                 _ => return Ok(None),
             },
         };
-        // This release records H.264 without HDR only. Any sender (the picker never asks for
-        // more) gets the same answer as for a request this build does not know: `unsupported`.
-        // It is refused rather than downgraded, so nobody gets a file other than the one asked
-        // for. The AV1, HEVC and HDR10 code stays below this point for later releases.
-        Ok(options.is_release_format().then_some(options))
+        // Combinations nothing can record (Keep HDR with H.264 or for a followed window) pass
+        // here: the recorder knows the target and answers with the reason, not `unsupported`.
+        Ok(Some(options))
     }
 
     fn status(&mut self) -> Result<Status, ProtoError> {

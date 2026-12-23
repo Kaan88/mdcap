@@ -1377,12 +1377,14 @@ unsafe fn present_canvas(hwnd: HWND, canvas: &Canvas, alpha: u8, dirty: Rect) ->
     Ok(())
 }
 
-/// The labels of the keys the recording picker reads as its own (S, P, R, T): the screenshot
+/// The labels of the keys the recording picker reads as its own (S, P, R, T, V, H): the screenshot
 /// overlay swallows these keys and does nothing with them, and the picker matches the same labels.
 pub const HINT_SOUND: &str = "Scrolling";
 pub const HINT_POINTER: &str = "Pointer layer";
 pub const HINT_RATE: &str = "Rectangle annotation";
 pub const HINT_COUNTDOWN: &str = "Text annotation";
+pub const HINT_CODEC: &str = "Select annotation";
+pub const HINT_HDR: &str = "Highlighter";
 
 const BINDINGS: &[(u16, u32, Key)] = &[
     (VK_ESCAPE.0, 0, Key::Escape),
@@ -1441,7 +1443,7 @@ const BINDINGS: &[(u16, u32, Key)] = &[
     (VK_R.0, 0, Key::Unavailable(HINT_RATE)),
     (VK_E.0, 0, Key::Unavailable("Ellipse")),
     (VK_D.0, 0, Key::Unavailable("Pen")),
-    (VK_H.0, 0, Key::Unavailable("Highlighter")),
+    (VK_H.0, 0, Key::Unavailable(HINT_HDR)),
     (VK_T.0, 0, Key::Unavailable(HINT_COUNTDOWN)),
     (VK_N.0, 0, Key::Unavailable("Step marker")),
     (VK_B.0, 0, Key::Unavailable("Callout")),
@@ -1463,7 +1465,7 @@ const BINDINGS: &[(u16, u32, Key)] = &[
     (VK_Z.0, MOD_CONTROL.0, Key::Unavailable("Undo")),
     (VK_Y.0, MOD_CONTROL.0, Key::Unavailable("Redo")),
     (VK_A.0, MOD_SHIFT.0, Key::Unavailable("Line")),
-    (VK_V.0, 0, Key::Unavailable("Select annotation")),
+    (VK_V.0, 0, Key::Unavailable(HINT_CODEC)),
     (
         VK_Z.0,
         MOD_CONTROL.0 | MOD_SHIFT.0,
@@ -1543,6 +1545,8 @@ mod tests {
             (VK_P.0, HINT_POINTER),
             (VK_R.0, HINT_RATE),
             (VK_T.0, HINT_COUNTDOWN),
+            (VK_V.0, HINT_CODEC),
+            (VK_H.0, HINT_HDR),
         ] {
             assert!(BINDINGS.contains(&(vk, 0, Key::Unavailable(label))));
         }

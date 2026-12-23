@@ -10,19 +10,20 @@ use super::{
     script,
 };
 use mdcap_capture::{
-    Capture, Clock, EarlyKeys, Event, HINT_COUNTDOWN, HINT_POINTER, HINT_RATE, HINT_SOUND, Key,
-    Overlay, Snapshot, Tile, Wake, display_bounds, next_event, window_process_created,
+    Capture, Clock, EarlyKeys, Event, HINT_CODEC, HINT_COUNTDOWN, HINT_HDR, HINT_POINTER,
+    HINT_RATE, HINT_SOUND, Key, Overlay, Snapshot, Tile, Wake, display_bounds, next_event,
+    window_process_created,
 };
 use mdcap_draw::{Cell, Draw, Look, RecordBar};
 use mdcap_model::{
-    geom::Pt,
+    geom::{Pt, Rect},
     keytable::Mode,
     overlay::RegionDisplay,
     picker::{
         Decision, Picked, Reject, arm_monitor, countdown_digit, countdown_wait_ms, decide,
-        next_frame_rate, toggle_sound,
+        hdr_offered, next_codec, next_frame_rate, toggle_sound,
     },
-    recording::{Options, ProcessIdentity, Sound, Target},
+    recording::{Codec, Options, ProcessIdentity, Sound, Target},
     select::parse_size,
 };
 use mdcap_proto::FromChild;
@@ -109,7 +110,10 @@ enum Phase {
 pub(super) type Probe<'a> = &'a dyn Fn(usize, u32) -> Option<u64>;
 
 pub(super) struct Session {
+    /// The choices as chosen and saved. What a pick records is [`Session::effective`].
     pub options: Options,
+    /// The displays in HDR mode, once the lookup has answered.
+    hdr: Option<Vec<Rect>>,
     phase: Phase,
     pressed: Option<Cell>,
     sent: Option<Target>,
@@ -129,6 +133,7 @@ impl Session {
     pub fn new(options: Options) -> Self {
         Self {
             options,
+            hdr: None,
             phase: Phase::Choosing,
             pressed: None,
             sent: None,
@@ -139,6 +144,59 @@ impl Session {
     /// Whether a timer-driven change (not an event) needs a repaint; reading clears it.
     pub fn take_dirty(&mut self) -> bool {
         std::mem::take(&mut self.dirty)
+    }
+
+    /// The displays in HDR mode are known. Returns whether the bar changes.
+    pub fn set_hdr_displays(&mut self, displays: Vec<Rect>) -> bool {
+        let changed = self.hdr.as_ref() != Some(&displays);
+        self.hdr = Some(displays);
+        changed && !self.counting()
+    }
+
+    /// Whether the display the selection lies on is in HDR mode, if that is known.
+    fn hdr_display(&self, aim: &Aim<'_>) -> Option<bool> {
+        let displays = self.hdr.as_ref()?;
+        let display = aim.control_display(aim.selection.rect()?)?;
+        Some(displays.contains(&display.rect))
+    }
+
+    /// Whether Keep HDR can be chosen for the present pick.
+    pub fn hdr_offered(&self, aim: &Aim<'_>) -> bool {
+        hdr_offered(
+            self.options.codec,
+            aim.window.is_some(),
+            self.hdr_display(aim),
+        )
+    }
+
+    /// The choices that apply to the present pick: a saved Keep HDR rests while the pick
+    /// cannot keep it, as the bar shows, and stays saved.
+    pub fn effective(&self, aim: &Aim<'_>) -> Options {
+        Options {
+            keep_hdr: self.options.keep_hdr && self.hdr_offered(aim),
+            ..self.options
+        }
+    }
+
+    /// The codec in the bar, and off with Keep HDR where the new one cannot hold it: the two
+    /// are never saved as a pair nothing can record.
+    fn take_next_codec(&mut self) {
+        self.options.codec = next_codec(self.options.codec);
+        self.options.keep_hdr &= self.options.codec != Codec::H264;
+    }
+
+    fn toggle_hdr(&mut self, aim: &mut Aim<'_>) {
+        if self.hdr_offered(aim) {
+            self.options.keep_hdr = !self.options.keep_hdr;
+            return;
+        }
+        aim.hint = Some(if self.options.codec == Codec::H264 {
+            Reject::HdrNeedsCodec.hint()
+        } else if aim.window.is_some() {
+            Reject::HdrNeedsDisplay.hint()
+        } else {
+            HDR_OFF
+        });
     }
 
     pub fn counting(&self) -> bool {
@@ -219,7 +277,7 @@ impl Session {
         link: &mut dyn RecorderLink,
     ) -> Option<Outcome> {
         let decided = Self::pick(aim, probe).and_then(|picked| {
-            let mut options = self.options;
+            let mut options = self.effective(aim);
             if let (
                 mdcap_model::recording::Sound::RegionApplication,
                 Picked::Window { process, .. },
@@ -262,6 +320,8 @@ impl Session {
             Cell::Rate(rate) => self.options.frame_rate = rate,
             Cell::Pointer => self.options.cursor = !self.options.cursor,
             Cell::Countdown => self.options.countdown = !self.options.countdown,
+            Cell::Codec => self.take_next_codec(),
+            Cell::Hdr => self.toggle_hdr(aim),
             Cell::Record => return self.try_accept(aim, now_ms, probe, link),
         }
         None
@@ -308,7 +368,7 @@ impl Session {
                 }
             }
             // Keys the screenshot table reserves for other features carry the recording choices
-            // here: S sound, R rate, P pointer, T countdown.
+            // here: S sound, R rate, P pointer, T countdown, V video codec, H Keep HDR.
             Event::Key(Key::Unavailable(HINT_SOUND)) => {
                 self.options.sound = toggle_sound(self.options.sound);
                 None
@@ -323,6 +383,14 @@ impl Session {
             }
             Event::Key(Key::Unavailable(HINT_COUNTDOWN)) => {
                 self.options.countdown = !self.options.countdown;
+                None
+            }
+            Event::Key(Key::Unavailable(HINT_CODEC)) => {
+                self.take_next_codec();
+                None
+            }
+            Event::Key(Key::Unavailable(HINT_HDR)) => {
+                self.toggle_hdr(aim);
                 None
             }
             _ => {
@@ -357,7 +425,7 @@ impl Session {
             return;
         }
         let target = Self::pick(aim, probe)
-            .and_then(|p| decide(p, &regions(aim), self.options))
+            .and_then(|p| decide(p, &regions(aim), self.effective(aim)))
             .ok()
             .map(|d| d.target);
         if target != self.sent {
@@ -465,11 +533,9 @@ fn load_choices(store: &mdcap_settings::Store, root: &Path) -> Options {
         });
     let application = recording.sound == RecordingSound::Application;
     let mut recording = recording;
-    // Release scope: H.264 without HDR. A settings file that asks for AV1, HEVC or Keep HDR
-    // (written by hand or by a later version) loads as H.264 / off instead of making every
-    // pick end in `Reject::Options`.
-    recording.codec = mdcap_model::recording::Codec::H264;
-    recording.keep_hdr = false;
+    // The settings page never saves this pair, but a file edited by hand can hold it, and it
+    // would make every pick end in a refusal.
+    recording.keep_hdr &= recording.codec != Codec::H264;
     if application {
         recording.sound = RecordingSound::Off;
     }
@@ -498,6 +564,13 @@ fn save_choices(store: &mdcap_settings::Store, initial: Options, options: &Optio
     if initial.sound != options.sound {
         fields.push("record_sound");
     }
+    if initial.codec != options.codec {
+        fields.push("record_codec");
+    }
+    // With the codec too: a file edited by hand may hold Keep HDR beside H.264.
+    if initial.keep_hdr != options.keep_hdr || initial.codec != options.codec {
+        fields.push("record_hdr");
+    }
     if fields.is_empty() {
         return;
     }
@@ -514,6 +587,12 @@ fn save_choices(store: &mdcap_settings::Store, initial: Options, options: &Optio
         }
         if initial.sound != options.sound {
             recording.sound = chosen.sound;
+        }
+        if initial.codec != options.codec {
+            recording.codec = chosen.codec;
+        }
+        if initial.keep_hdr != options.keep_hdr || initial.codec != options.codec {
+            recording.keep_hdr = chosen.keep_hdr;
         }
     }) {
         eprintln!("Recording choices: {error}");
@@ -601,6 +680,18 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
             std::thread::spawn(move || {
                 let _ =
                     history_tx.send(mdcap_library::last_region(&history_root, &history_displays));
+                wake.post();
+            });
+            // Which displays are in HDR mode decides whether the bar offers Keep HDR. DXGI can
+            // stall in a driver, so it is asked on a thread of its own and the picker does not
+            // wait; no answer leaves the choice open and the recorder looks for itself.
+            let wake = Wake::current();
+            let (hdr_tx, hdr_displays) = mpsc::channel();
+            std::thread::spawn(move || {
+                match mdcap_capture::Warm::hdr_outputs() {
+                    Ok(displays) => drop(hdr_tx.send(displays)),
+                    Err(error) => eprintln!("record picker: HDR displays: {error}"),
+                }
                 wake.post();
             });
             let cancel_asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -691,6 +782,9 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
                     repaint |=
                         apply_history(&mut aim, &mut session, result.unwrap_or(None), &probe, link);
                 }
+                if let Ok(displays) = hdr_displays.try_recv() {
+                    repaint |= session.set_hdr_displays(displays);
+                }
                 if let Some(out) = session.tick(&mut aim, now, &probe, link) {
                     (pending, pending_since) = begin_pending(out, || overlay.hide());
                     continue;
@@ -772,11 +866,14 @@ pub(super) fn run(options: RunOptions, link: &mut dyn RecorderLink) -> ResultBox
     )
 }
 
-/// The hints the picker shows as they are: its own two and every reason a pick is refused
+/// Keep HDR on a display that is not in HDR mode.
+const HDR_OFF: &str = "HDR is off on this display";
+
+/// The hints the picker shows as they are: its own three and every reason a pick is refused
 /// ([`Reject::ALL`], so a reason added later is shown too). Any other hint from the shared
 /// aiming state shows nothing.
 fn shown_hint(hint: &'static str) -> Option<&'static str> {
-    const OWN: [&str; 2] = ["No previous region", "Not for recording"];
+    const OWN: [&str; 3] = ["No previous region", "Not for recording", HDR_OFF];
     (OWN.contains(&hint) || Reject::ALL.iter().any(|reject| reject.hint() == hint)).then_some(hint)
 }
 
@@ -847,7 +944,7 @@ fn paint(
     };
     let pieces = aim.repeat.as_ref().map(|r| r.pieces.as_slice());
     overlay.selection_pieces(pieces.unwrap_or(selected.or(proposed).as_slice()), rounded)?;
-    let bar = bar_for(aim, !counting);
+    let bar = bar_for(aim, !counting).map(|bar| bar.with_hdr(session.hdr_offered(aim)));
     let hover = bar.as_ref().and_then(|b| b.hit(aim.pointer));
     let owner = selected.or(proposed).and_then(|r| aim.control_display(r));
     // Over the bar the crosshair would sit on the controls; park it off screen.
@@ -905,7 +1002,7 @@ fn paint(
                     d.rect,
                     d.dpi,
                     bar,
-                    &session.options,
+                    &session.effective(aim),
                     hover,
                     session.pressed(),
                 ));
@@ -1133,6 +1230,21 @@ mod tests {
         key(&mut s, &mut aim, HINT_COUNTDOWN);
         assert!(!s.options.countdown);
         assert_eq!(s.options.codec, Codec::H264);
+        // H does nothing for H.264 but say why, and V reaches every codec.
+        key(&mut s, &mut aim, HINT_HDR);
+        assert!(!s.options.keep_hdr);
+        assert_eq!(aim.hint, Some("Keep HDR needs AV1 or HEVC"));
+        key(&mut s, &mut aim, HINT_CODEC);
+        assert_eq!(s.options.codec, Codec::Hevc);
+        assert_eq!(aim.hint, None);
+        key(&mut s, &mut aim, HINT_HDR);
+        assert!(s.options.keep_hdr);
+        key(&mut s, &mut aim, HINT_CODEC);
+        assert_eq!((s.options.codec, s.options.keep_hdr), (Codec::Av1, true));
+        assert!(s.options.supported_by_v1());
+        // H.264 cannot keep HDR, so it does not take the choice along.
+        key(&mut s, &mut aim, HINT_CODEC);
+        assert_eq!((s.options.codec, s.options.keep_hdr), (Codec::H264, false));
         assert!(s.options.supported_by_v1());
         let _ = &mut link;
     }
@@ -1627,26 +1739,163 @@ mod tests {
 }
 
 #[cfg(test)]
-mod release_scope_tests {
+mod codec_tests {
     use super::*;
+    use mdcap_capture::{Display, Window};
+    use mdcap_model::recording::FrameRate;
+
+    const DISPLAY: Rect = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1080,
+    };
+
+    struct Accepted(Option<Decision>);
+    impl RecorderLink for Accepted {
+        fn arm(&mut self, _: u64) {}
+        fn retarget(&mut self, _: Target) {}
+        fn accept(&mut self, decision: &Decision) {
+            self.0 = Some(*decision);
+        }
+        fn cancel(&mut self) {}
+    }
+
+    fn hdr_hevc() -> Options {
+        Options {
+            codec: Codec::Hevc,
+            keep_hdr: true,
+            countdown: false,
+            ..Options::default()
+        }
+    }
+
+    /// The options the recorder is handed for `mode` on a display that is in HDR mode or not.
+    fn recorded(session: &mut Session, window: bool) -> (Options, Vec<bool>) {
+        let displays = [Display {
+            rect: DISPLAY,
+            dpi: 96,
+            id: 4,
+        }];
+        let windows = [Window {
+            identity: (77, 5),
+            rect: Rect::new(200, 200, 600, 400),
+            rounded: None,
+            pass_through: None,
+        }];
+        let mut aim = Aim::new(
+            DISPLAY,
+            Pt::new(300, 300),
+            &windows,
+            &displays,
+            &Mode::Record,
+        );
+        let mut link = Accepted(None);
+        let probe = |_: usize, pid: u32| Some(u64::from(pid));
+        let mut key = |session: &mut Session, aim: &mut Aim<'_>, key| {
+            session.event(aim, Event::Key(key), 0, &probe, &mut link);
+        };
+        if window {
+            aim.pick_window();
+        } else {
+            key(session, &mut aim, Key::Full);
+        }
+        let offered = vec![session.hdr_offered(&aim)];
+        key(session, &mut aim, Key::Enter);
+        (link.0.expect("accepted").options, offered)
+    }
 
     #[test]
-    fn a_settings_file_asking_for_hevc_and_hdr_loads_as_h264_without_hdr() {
-        let dir =
-            std::env::temp_dir().join(format!("mdcap-pick-release-scope-{}", std::process::id()));
+    fn keep_hdr_is_asked_of_the_recorder_only_where_the_display_has_it() {
+        for (displays, window, expected) in [
+            (Some(vec![DISPLAY]), false, true),
+            (Some(vec![]), false, false),
+            // Another display's HDR mode says nothing about this one.
+            (Some(vec![Rect::new(1920, 0, 1920, 1080)]), false, false),
+            // Not known yet: the recorder reads the display and warns if it is SDR.
+            (None, false, true),
+            (Some(vec![DISPLAY]), true, false),
+            (None, true, false),
+        ] {
+            let mut session = Session::new(hdr_hevc());
+            if let Some(displays) = displays.clone() {
+                session.set_hdr_displays(displays);
+            }
+            let (options, offered) = recorded(&mut session, window);
+            let context = format!("{displays:?} window {window}");
+            assert_eq!(offered, [expected], "{context}");
+            assert_eq!(options.codec, Codec::Hevc, "{context}");
+            assert_eq!(options.keep_hdr, expected, "{context}");
+            // The saved choice is not changed by a pick that cannot use it.
+            assert!(session.options.keep_hdr, "{context}");
+        }
+    }
+
+    #[test]
+    fn a_late_answer_about_the_displays_repaints_once_and_not_in_the_countdown() {
+        let mut session = Session::new(Options::default());
+        assert!(session.set_hdr_displays(vec![DISPLAY]));
+        assert!(!session.set_hdr_displays(vec![DISPLAY]));
+        session.phase = Phase::Counting {
+            began_ms: 0,
+            decision: Decision {
+                target: Target::Display(4),
+                options: Options::default(),
+            },
+        };
+        assert!(!session.set_hdr_displays(vec![]));
+    }
+
+    #[test]
+    fn a_saved_codec_and_keep_hdr_load_and_a_change_is_saved() {
+        let dir = std::env::temp_dir().join(format!("mdcap-pick-codec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = mdcap_settings::Store::new(&dir);
+        // Nothing chosen: H.264 without HDR.
+        assert_eq!(load_choices(&store, &dir), Options::default());
         store
             .update(|s| {
-                s.recording.codec = mdcap_model::recording::Codec::Hevc;
+                s.recording.codec = Codec::Hevc;
                 s.recording.keep_hdr = true;
             })
             .unwrap();
-        let options = load_choices(&store, &dir);
+        let loaded = load_choices(&store, &dir);
+        assert_eq!((loaded.codec, loaded.keep_hdr), (Codec::Hevc, true));
+        // Another choice changed on the bar leaves the codec's records as they are.
+        let mut changed = Options {
+            frame_rate: FrameRate::Fps120,
+            ..loaded
+        };
+        save_choices(&store, loaded, &changed);
+        assert_eq!(load_choices(&store, &dir), changed);
+        // Back to H.264, which takes Keep HDR off with it.
+        let before = changed;
+        changed.codec = Codec::H264;
+        changed.keep_hdr = false;
+        save_choices(&store, before, &changed);
+        assert_eq!(load_choices(&store, &dir), changed);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(options.codec, mdcap_model::recording::Codec::H264);
-        assert!(!options.keep_hdr);
-        assert!(options.is_release_format());
+    }
+
+    #[test]
+    fn a_hand_edited_h264_with_keep_hdr_still_records() {
+        let dir = std::env::temp_dir().join(format!("mdcap-pick-pair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.txt"),
+            "version=1\nrecord_codec=h264\nrecord_hdr=true\n",
+        )
+        .unwrap();
+        let store = mdcap_settings::Store::new(&dir);
+        let loaded = load_choices(&store, &dir);
+        assert_eq!((loaded.codec, loaded.keep_hdr), (Codec::H264, false));
+        let mut hevc = loaded;
+        hevc.codec = Codec::Hevc;
+        save_choices(&store, loaded, &hevc);
+        // Choosing HEVC on the bar must not bring back a Keep HDR the bar showed as off.
+        assert_eq!(load_choices(&store, &dir), hevc);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
