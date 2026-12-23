@@ -425,6 +425,8 @@ impl Shell {
         }
         match &self.state {
             State::Empty => View::Library,
+            // Nothing is open: the library itself has a word to say.
+            State::Error(_) if self.id.is_none() => View::Library,
             State::Screenshot(_) => View::Editor,
             State::Ready(_) | State::DecoderMissing(..) => View::Recording,
             _ => match self.current_entry() {
@@ -981,10 +983,7 @@ impl Shell {
                         self.measure_captures(cx);
                         self.visible_thumbnails(cx);
                     }
-                    Err(error) if self.id.is_none() => {
-                        self.state = State::Error(format!("Cannot read the library: {error}"))
-                    }
-                    Err(error) => self.history.error = Some(format!("Cannot refresh: {error}")),
+                    Err(error) => self.history_unreadable(&error),
                 }
                 cx.request_redraw_all();
                 return;

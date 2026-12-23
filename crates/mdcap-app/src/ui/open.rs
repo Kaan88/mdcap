@@ -28,6 +28,21 @@ impl Shell {
         }));
     }
 
+    /// The library could not be read. What was listed before stays, with a word about it; without
+    /// that the Library page says so and offers to try again. The reason goes to the log.
+    pub(super) fn history_unreadable(&mut self, error: &io::Error) {
+        eprintln!("Cannot read the library: {error}");
+        if self.history.has_snapshot {
+            self.history.error = Some(
+                "The library could not be read again, so what is listed may be out of date.".into(),
+            );
+        }
+        self.library.page.set_unreadable(true);
+        if self.id.is_none() {
+            self.state = State::Error("The library can\u{2019}t be read.".into());
+        }
+    }
+
     /// Asks for the thumbnails the open view shows, and starts what makes them.
     pub(super) fn visible_thumbnails(&mut self, cx: &Cx<'_, Msg>) {
         let wants = if self.view() == View::Library {

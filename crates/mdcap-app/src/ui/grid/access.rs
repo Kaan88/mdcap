@@ -7,7 +7,7 @@ use mdshared_ui::a11y::{self, Tree, accesskit::NodeId};
 use mdshared_ui::gfx::Rect;
 
 use super::commands::{self, Command};
-use super::{AHEAD, Page, Part, filter_label, sort_label};
+use super::{AHEAD, CLEAR_SEARCH, Page, Part, RETRY, UNREADABLE, filter_label, sort_label};
 
 /// The tiles' list, by its author id.
 const TILES: &str = "library-captures";
@@ -38,6 +38,13 @@ impl Page {
                 _ => a11y::button(&label, &author, r, false),
             };
             tree.add(id, node);
+            out.push(id);
+        }
+        if self.unreadable {
+            let r = Rect::new(self.body.x, self.middle(), self.body.w, 48.0);
+            let id = a11y::id("library-unreadable");
+            let words = UNREADABLE.join(". ");
+            tree.add(id, a11y::live_text(&words, "library-unreadable", r));
             out.push(id);
         }
         if !self.listing.ids.is_empty() {
@@ -184,6 +191,10 @@ impl Page {
     fn name(&self, part: Part) -> Option<(String, String)> {
         let plain = |label: &str, author: &str| Some((label.to_owned(), author.to_owned()));
         match part {
+            Part::Kind(kind) if self.reading => plain(
+                filter_label(kind),
+                &format!("library-kind-{}", kind_name(kind)),
+            ),
             Part::Kind(kind) => Some((
                 format!("{}, {}", filter_label(kind), self.counts.of(kind)),
                 format!("library-kind-{}", kind_name(kind)),
@@ -213,7 +224,8 @@ impl Page {
             Part::Copy => plain("Copy", "library-copy"),
             Part::More => plain("More", "library-more"),
             Part::Repair => plain("Repair library", "library-repair"),
-            Part::ClearSearch => plain("Clear search", "library-clear-search"),
+            Part::ClearSearch => plain(CLEAR_SEARCH, "library-clear-search"),
+            Part::Retry => plain(RETRY, "library-retry"),
             Part::NewScreenshot => plain("New screenshot", "library-new-screenshot"),
             Part::Record => plain("Record", "library-record"),
             _ => None,

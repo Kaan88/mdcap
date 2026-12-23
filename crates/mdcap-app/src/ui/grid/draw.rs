@@ -23,8 +23,8 @@ use super::super::shell::{self, HEAD_CY, HEAD_H, LIST_W, Lead, ListRow};
 use super::commands::{self, Command};
 use super::parts::{ring, size_text};
 use super::{
-    AHEAD, CAPTION_H, Menu, Page, Part, Press, SCROLL, Thumb, Want, filter_label, quick_actions,
-    sort_label, tick_rect, want,
+    AHEAD, CAPTION_H, CLEAR_SEARCH, Menu, Page, Part, Press, RETRY, SCROLL, Thumb, UNREADABLE,
+    Want, filter_label, quick_actions, sort_label, tick_rect, want,
 };
 
 /// The header and the selection bar change places in this time.
@@ -86,7 +86,9 @@ impl Page {
             return;
         }
         let old = p.clip(self.body);
-        if self.reading {
+        if self.unreadable {
+            self.draw_nothing(p, look);
+        } else if self.reading {
             self.draw_skeleton(p, look);
         } else if self.listing.ids.is_empty() {
             self.waiting = false;
@@ -284,7 +286,7 @@ impl Page {
         } else {
             bars(self, p, chosen, thumbs);
         }
-        if self.reading || self.waiting {
+        if self.reading && !self.unreadable || self.waiting {
             let line = Rect::new(card.x + 1.0, card.y + HEAD_H - 2.0, card.w - 1.0, 2.0);
             draw_progress_indeterminate(p, pal, anim, "library-loading", line);
         }
@@ -695,12 +697,15 @@ impl Page {
         }
     }
 
-    /// A search or a filter with nothing in it.
+    /// A search or a filter with nothing in it, or a library that cannot be read.
     fn draw_nothing(&self, p: &mut Painter, look: &Look) {
         let pal = &look.pal;
         let card = self.frame.card;
         let y = self.middle();
-        let (icon, title, line) = if self.searching() {
+        let (icon, title, line) = if self.unreadable {
+            let [title, line] = UNREADABLE;
+            (glyph::WARN, title.to_owned(), line)
+        } else if self.searching() {
             (
                 glyph::SEARCH,
                 format!("No capture matches “{}”", self.typed),
@@ -732,10 +737,13 @@ impl Page {
         let title = p.elide(Face::Semibold, 16.0, &title, room);
         let at = |y: f32, h: f32| Rect::new(card.x, y, card.w, h);
         p.text_center(Face::Semibold, 16.0, at(y, 24.0), &title, pal.text);
-        p.text_center(Face::Ui, T_BODY, at(y + 28.0, 20.0), line, pal.muted);
-        if let Some(r) = self.rect(Part::ClearSearch) {
-            let stand = self.stand(Part::ClearSearch);
-            button::draw(p, pal, r, "Clear search", button::Kind::Secondary, stand);
+        let line = p.elide(Face::Ui, T_BODY, line, room);
+        p.text_center(Face::Ui, T_BODY, at(y + 28.0, 20.0), &line, pal.muted);
+        for (part, label) in [(Part::Retry, RETRY), (Part::ClearSearch, CLEAR_SEARCH)] {
+            if let Some(r) = self.rect(part) {
+                let stand = self.stand(part);
+                button::draw(p, pal, r, label, button::Kind::Secondary, stand);
+            }
         }
     }
 

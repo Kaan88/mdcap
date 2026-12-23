@@ -535,6 +535,12 @@ impl Shell {
             Action::ClearSearch => {
                 self.end_search(cx);
             }
+            Action::Retry => {
+                self.library.page.set_unreadable(false);
+                self.refresh_history(cx);
+                cx.accessibility_changed();
+                cx.request_redraw_all();
+            }
             Action::StorageSettings => self.open_settings(cx),
             Action::NewScreenshot => self.ask_capture(cx, Ask::Region),
             Action::Record => self.ask_capture(cx, Ask::Record),

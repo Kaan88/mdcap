@@ -318,6 +318,7 @@ impl Page {
             Part::Drag => self.command(Command::CopyFile, self.selection()),
             Part::Repair => Some(Action::Repair),
             Part::ClearSearch => Some(Action::ClearSearch),
+            Part::Retry => Some(Action::Retry),
             Part::NewScreenshot => Some(Action::NewScreenshot),
             Part::Record => Some(Action::Record),
             Part::Scrollbar => None,
@@ -569,6 +570,7 @@ pub(super) fn region_of(part: Part) -> Region {
         | Part::Repair
         // The buttons of a page without tiles.
         | Part::ClearSearch
+        | Part::Retry
         | Part::NewScreenshot
         | Part::Record => Region::Header,
         _ => Region::Tiles,

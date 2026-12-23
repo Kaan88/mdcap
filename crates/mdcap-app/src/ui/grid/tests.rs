@@ -3,6 +3,7 @@ use super::input::Reply;
 use super::*;
 use mdcap_model::search::Moment;
 use mdshared_text::bitmap::Bitmap;
+use mdshared_ui::a11y;
 use mdshared_ui::anim::{Animator, Policy};
 use mdshared_ui::gfx::Gfx;
 use mdshared_ui::keys::{KeyName, Mods};
@@ -573,6 +574,45 @@ fn a_waiting_thumbnail_keeps_the_progress_line_and_a_rested_page_asks_for_no_fra
     );
     assert!(bench.page.waiting);
     assert!(bench.anim.end_frame().is_some());
+}
+
+/// Not the page of a library that is being read: nothing moves, and it can be tried again.
+#[test]
+fn a_library_that_cannot_be_read_says_so_and_rests() {
+    let mut bench = Bench::new(library(8, 8), (1120.0, 740.0));
+    // Once there are captures, a failure is the window's to tell.
+    bench.page.set_unreadable(true);
+    bench.draw();
+    assert!(bench.page.rect(Part::Retry).is_none() && !bench.page.listing.ids.is_empty());
+
+    bench.page = Page::new(today());
+    bench.anim = Animator::new();
+    bench.anim.set_policy(Policy::Always);
+    let frame = |bench: &mut Bench| {
+        bench.anim.begin_frame(std::time::Instant::now());
+        bench.draw();
+        bench.anim.end_frame().is_some()
+    };
+    assert!(frame(&mut bench), "it is being read");
+    for (w, h) in SIZES {
+        bench.size = (w, h);
+        bench.page.set_unreadable(true);
+        assert!(!frame(&mut bench), "it moves at {w}x{h}");
+        let r = bench.page.rect(Part::Retry).unwrap();
+        assert!(r.x > 0.0 && r.right() < w && r.bottom() < h, "{r:?}");
+    }
+    let mut tree = a11y::Tree::new(a11y::id("window"));
+    let told = bench.page.accessible(&mut tree);
+    for author in ["library-unreadable", "library-retry"] {
+        assert!(told.contains(&a11y::id(author)), "{author}");
+    }
+    assert_eq!(bench.page.act(Part::Retry), Some(Action::Retry));
+    // Tried again, it is being read again, and then the captures are there.
+    bench.page.set_unreadable(false);
+    assert!(frame(&mut bench));
+    bench.page.set_items(library(3, 1), HashSet::new(), today());
+    bench.draw();
+    assert!(bench.page.rect(Part::Retry).is_none() && !bench.page.unreadable);
 }
 
 #[test]

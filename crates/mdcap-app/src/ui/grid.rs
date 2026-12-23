@@ -93,6 +93,8 @@ pub(super) enum Action {
     /// Put the keyboard into the search field.
     FocusSearch,
     ClearSearch,
+    /// Read the library again: it could not be read.
+    Retry,
     /// Settings › Library.
     StorageSettings,
     NewScreenshot,
@@ -179,6 +181,7 @@ pub(super) enum Part {
     More,
     Repair,
     ClearSearch,
+    Retry,
     NewScreenshot,
     Record,
     Scrollbar,
@@ -318,6 +321,8 @@ pub(super) struct Page {
     today: Day,
     /// The library has not been read yet.
     reading: bool,
+    /// It was tried and failed: the page says so in place of the captures.
+    unreadable: bool,
     damaged: bool,
     /// The height the window's own info bars take under the header.
     room: f32,
@@ -377,6 +382,14 @@ pub(super) struct Page {
 /// The name of the page's scroll offset in the window's animator.
 const SCROLL: &str = "library-scroll";
 
+const CLEAR_SEARCH: &str = "Clear search";
+const RETRY: &str = "Try again";
+/// What the page says when the library cannot be read, in two lines.
+const UNREADABLE: [&str; 2] = [
+    "The library can\u{2019}t be read",
+    "Nothing in it was changed. Its folder may be in use or out of reach.",
+];
+
 /// How far beyond the view thumbnails are asked for.
 const AHEAD: f32 = TILE_MAX + CAPTION_H;
 
@@ -387,6 +400,7 @@ impl Page {
             hdr: HashSet::new(),
             today,
             reading: true,
+            unreadable: false,
             damaged: false,
             room: 0.0,
             high_contrast: false,
@@ -432,6 +446,7 @@ impl Page {
     /// The selection and the place scrolled to stay with the captures they were on.
     pub fn set_items(&mut self, items: Vec<Item>, hdr: HashSet<CaptureId>, today: Day) {
         self.reading = false;
+        self.unreadable = false;
         self.today = today;
         self.hdr = hdr;
         self.index.refresh(items);
@@ -450,6 +465,12 @@ impl Page {
 
     fn is_empty(&self) -> bool {
         self.counts.of(Filter::All) == 0
+    }
+
+    /// The first reading of the library failed, or is tried again. A later one that fails leaves
+    /// what is listed, and the window says so.
+    pub fn set_unreadable(&mut self, unreadable: bool) {
+        self.unreadable = unreadable && self.reading;
     }
 
     /// The journal has lines that could not be read: the page says so and offers the repair.
@@ -798,10 +819,17 @@ impl Page {
             self.lay_empty(p);
         } else {
             self.lay_header(p);
-            if self.searching() && self.listing.ids.is_empty() {
-                let w = button::width(p, "Clear search", button::Kind::Secondary);
+            let button = if self.unreadable {
+                Some((Part::Retry, RETRY))
+            } else if self.searching() && !self.reading && self.listing.ids.is_empty() {
+                Some((Part::ClearSearch, CLEAR_SEARCH))
+            } else {
+                None
+            };
+            if let Some((part, label)) = button {
+                let w = button::width(p, label, button::Kind::Secondary);
                 let r = Rect::new(card.cx() - w / 2.0, self.middle() + 64.0, w, button::HEIGHT);
-                self.controls.push((Part::ClearSearch, r));
+                self.controls.push((part, r));
             }
         }
         if let Some((track, _)) = self.scrollbar() {
