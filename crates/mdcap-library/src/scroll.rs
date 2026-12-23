@@ -191,7 +191,7 @@ mod tests {
 
     fn picture(width: u32, height: u32) -> (Vec<u32>, Image) {
         let pixels: Vec<u32> = (0..width * height)
-            .map(|i| i * 0x01_0305 & 0xff_ffff)
+            .map(|i| (i * 0x01_0305) & 0xff_ffff)
             .collect();
         let rgba = pixels
             .iter()
