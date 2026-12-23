@@ -6,7 +6,7 @@ use super::{
     bar::{About, Content, Progress, today},
     commands::{Can, Command, Place},
     look::*,
-    viewer::{Hit, Laid, Pose, Shown},
+    viewer::{Foot, Hit, Laid, Pose, Shown},
 };
 use crate::annotation::{Command as Edit, DockKey, Tool};
 use mdcap_library::{Output, ViewOnly};
@@ -181,6 +181,17 @@ impl Shell {
         matches!(&self.state, State::Screenshot(viewer) if viewer.can_edit())
     }
 
+    /// What stands at the stage's foot now.
+    pub(super) fn foot(&self) -> Foot {
+        match &self.state {
+            State::Screenshot(viewer) if viewer.can_edit() && viewer.text.is_some() => Foot::Text,
+            State::Screenshot(viewer) if viewer.can_edit() => Foot::Dock,
+            // An opening capture keeps the room of the dock it is about to get.
+            State::Loading { .. } => Foot::Dock,
+            _ => Foot::Bare,
+        }
+    }
+
     /// Lays the editor out for what it shows now, on the shell `s` of the window. Called after
     /// everything that happens and before every frame, so what is hit is what is drawn. `px` is
     /// a device pixel in logical px.
@@ -206,23 +217,20 @@ impl Shell {
             let from = self.menu.as_ref().and_then(|menu| menu.from);
             (from == Some(Hit::Dock(DockKey::MoreTools))).then_some(DockKey::MoreTools)
         };
-        let spec = match &self.state {
-            State::Screenshot(viewer) if viewer.can_edit() => Some(match &viewer.text {
-                Some(text) => crate::annotation::text_dock(text, open),
-                None => viewer.edit.dock(tall || self.desk.options, open),
-            }),
-            _ => None,
+        let foot = self.foot();
+        let content = self.bar_content(s);
+        let room = self.notices.room();
+        let (spec, text) = match &mut self.state {
+            State::Screenshot(viewer) if viewer.can_edit() => match &mut viewer.text {
+                Some(text) => (None, Some(&mut text.panel)),
+                None => (
+                    Some(viewer.edit.dock(tall || self.desk.options, open)),
+                    None,
+                ),
+            },
+            _ => (None, None),
         };
-        // An opening capture keeps the room of the dock it is about to get.
-        let docked = spec.is_some() || matches!(self.state, State::Loading { .. });
-        let mut laid = Laid::new(
-            s,
-            self.notices.room(),
-            self.bar_content(s),
-            spec,
-            docked,
-            measure,
-        );
+        let mut laid = Laid::new(s, room, content, spec, foot, text, measure);
         if !matches!(self.state, State::Screenshot(_)) {
             laid.zoom = None;
         }
@@ -258,7 +266,7 @@ impl Shell {
             },
         );
         let deliver = self.docked();
-        let reading = matches!(&self.state, State::Screenshot(viewer) if viewer.text.is_some());
+        let reading = self.in_text();
         let there = entry.is_some();
         let starred = entry.is_some_and(|entry| entry.capture.starred);
         let more = self.menu.as_ref().and_then(|menu| menu.from) == Some(Hit::Do(Command::More));
@@ -336,6 +344,11 @@ impl Shell {
                 notice = notice.act(act);
             }
             all.push(notice);
+        }
+        if let Some(why) = self.text_failure() {
+            let title = "Could not read this capture";
+            let notice = Notice::new(Topic::Text, Severity::Error, title, why);
+            all.push(notice.act(Act::ReadAgain));
         }
         if !viewer.note.is_empty() {
             let notice = Notice::new(Topic::Edit, Severity::Warning, "", viewer.note.clone());
@@ -527,8 +540,16 @@ impl Shell {
         if viewer.panning() {
             return Cursor::Grabbing;
         }
-        if viewer.text.is_some() && laid.on_stage(x, y) && viewer.picture(&laid.at).contains(x, y) {
-            return Cursor::Text;
+        if viewer.text.is_some() {
+            if self.lit == Some(Hit::Text(text::Spot::Words)) {
+                return Cursor::Text;
+            }
+            let picture = laid.on_stage(x, y) && viewer.picture(&laid.at).contains(x, y);
+            return match self.text_under(laid, (x, y)).filter(|_| picture) {
+                Some(recognise::Under::Word) => Cursor::Text,
+                Some(recognise::Under::Code) => Cursor::Hand,
+                None => Cursor::Default,
+            };
         }
         let draws = viewer.can_edit() && viewer.edit.tool != Tool::Select;
         if draws && laid.on_stage(x, y) && viewer.picture(&laid.at).contains(x, y) {
@@ -544,7 +565,9 @@ impl Shell {
     /// acts when it is let go.
     fn press(&mut self, cx: &mut Cx<'_, Msg>, hit: Hit, at: (f32, f32)) {
         match hit {
-            Hit::Dock(_) | Hit::Do(Command::More) => self.activate(cx, hit),
+            Hit::Dock(_) | Hit::Do(Command::More) | Hit::Text(text::Spot::Language) => {
+                self.activate(cx, hit);
+            }
             _ => self.held = Some((hit, at)),
         }
     }
@@ -577,6 +600,7 @@ impl Shell {
                 self.tip.hide();
             }
             Hit::Dock(DockKey::Custom) => self.open_picker(cx),
+            Hit::Text(spot) => self.text_press(cx, spot),
             Hit::Strip(captures::Hit::Library) => self.open_library(cx),
             Hit::Strip(captures::Hit::Capture(id)) => self.select(cx, id),
             Hit::Time(recording::Spot::Control(control)) => self.control(cx, control),
@@ -610,9 +634,8 @@ impl Shell {
         }
         let point = viewer.point(&laid.at, at, false);
         let tolerance = viewer.tolerance(&laid.at);
-        let object = viewer.can_edit()
-            && viewer.text.is_none()
-            && point.is_some_and(|point| viewer.edit.select_at(point, tolerance));
+        let object =
+            viewer.can_edit() && point.is_some_and(|point| viewer.edit.select_at(point, tolerance));
         let rows = if object {
             commands::object_rows()
         } else {
@@ -704,7 +727,19 @@ impl Shell {
         viewer.note.clear();
         match command {
             Edit::Recognise => return self.toggle_text(cx),
-            Edit::Text(command) => return self.text_command(cx, command),
+            // The text mode's own are `text_press`.
+            Edit::Text(_) => return,
+            Edit::Undo | Edit::Redo if viewer.text.is_some() => {
+                viewer.edit.command(command);
+                if !self.text_follows()
+                    && let State::Screenshot(viewer) = &mut self.state
+                {
+                    viewer.leave_text();
+                }
+                self.persist_annotations(cx);
+                cx.accessibility_changed();
+                return;
+            }
             _ => viewer.leave_text(),
         }
         if command == Edit::Pointer {
@@ -759,8 +794,10 @@ impl Shell {
     /// How the view is drawn just now.
     pub(super) fn editor_pose(&self, cx: &mut Cx<'_, Msg>) -> (Option<Progress>, f32) {
         let opening = matches!(self.state, State::Loading { .. });
+        let reading = matches!(&self.state, State::Screenshot(viewer)
+            if viewer.text.as_ref().is_some_and(|text| text.mode.reading()));
         let anim = cx.anim();
-        let progress = opening.then(|| {
+        let progress = (opening || reading).then(|| {
             let moves = anim.animates();
             Progress::Running(moves.then(|| anim.cycle("opening", slider::PROGRESS_RUN)))
         });
@@ -804,6 +841,7 @@ impl Shell {
             thumbnail,
             progress,
             grown,
+            languages: self.menu_from_language(),
         };
         viewer::draw(p, &self.look, laid, &shown, &pose);
     }
@@ -1035,9 +1073,6 @@ impl Shell {
                 pose,
             );
         }
-        if let (State::Screenshot(viewer), Some(laid)) = (&self.state, &self.desk.laid) {
-            viewer.draw_text_card(p, &look, &laid.at, self.pointer);
-        }
         if self.desk.details {
             self.draw_details(p);
         }
@@ -1077,6 +1112,7 @@ impl Shell {
             let side = match tip.key {
                 Hit::Strip(_) => Side::Right,
                 Hit::Dock(_)
+                | Hit::Text(_)
                 | Hit::Time(_)
                 | Hit::Do(Command::ZoomIn | Command::ZoomOut | Command::Fit) => Side::Above,
                 Hit::Do(_) | Hit::Page(_) => Side::Below,

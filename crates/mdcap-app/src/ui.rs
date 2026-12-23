@@ -63,6 +63,8 @@ mod strip;
 #[cfg(test)]
 #[path = "ui/tests.rs"]
 pub(crate) mod tests;
+#[path = "ui/text.rs"]
+mod text;
 #[path = "ui/thumbnails.rs"]
 mod thumbnails;
 #[path = "ui/timeline.rs"]
@@ -436,7 +438,7 @@ impl Shell {
         match (self.view(), &self.state) {
             (View::Settings, _) => settings::content(s),
             (View::Library, _) => shell::under(s.card, shell::head(s.card)),
-            (View::Editor, _) => viewer::layout(s, 0., true).stage,
+            (View::Editor, _) => viewer::stage(s, self.foot()),
             _ => recording::layout(s, 0., None).content,
         }
     }
@@ -497,7 +499,7 @@ impl Shell {
             }
         }
         // A thing that is gone cannot keep the keyboard.
-        if let (Some(viewer::Hit::Do(_) | viewer::Hit::Dock(_)), Some(laid)) =
+        if let (Some(viewer::Hit::Do(_) | viewer::Hit::Dock(_) | viewer::Hit::Text(_)), Some(laid)) =
             (self.ring, &self.desk.laid)
             && !laid.items().iter().any(|(hit, ..)| Some(*hit) == self.ring)
         {
@@ -1049,7 +1051,7 @@ impl Shell {
                 return;
             }
             Msg::TextRead => {
-                self.text_read(cx);
+                self.text_read();
                 cx.request_redraw_all();
                 return;
             }
@@ -1412,11 +1414,13 @@ impl App for Shell {
             }
             (View::Editor, _) => {
                 let px = p.px();
+                self.frame_text(cx.anim(), px);
                 self.lay_editor(&s, px, &mut |face, size, words| {
                     p.measure(face, size, words)
                 });
                 let pose = self.editor_pose(cx);
                 self.draw_editor(p, pose);
+                self.draw_review_bar(p, cx.anim());
             }
             _ => {
                 self.lay_recording(&s, &mut |face, size, words| p.measure(face, size, words));

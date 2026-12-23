@@ -49,7 +49,86 @@ fn bar_nodes(bar: &bar::Bar<commands::Command>, tree: &mut Tree) -> Vec<NodeId> 
     all
 }
 
+/// The text mode: what the reading came to, said when it changes, then the bar and the review,
+/// each with its ticks, buttons and words.
+fn text_nodes(
+    laid: &text::Laid,
+    reading: &recognise::Reading,
+    open: bool,
+    tree: &mut Tree,
+) -> Vec<NodeId> {
+    let panel = &reading.panel;
+    let found = &panel.found;
+    let area = laid.bar.unwrap_or(laid.panel);
+    let mut all = vec![add(
+        tree,
+        "text-status",
+        a11y::live_text(&found.summary(), "text-status", area),
+    )];
+    // What is scrolled out of view has no place of its own.
+    let placed = |mut node: Node, r: Rect, scrolls: bool| {
+        if scrolls {
+            match a11y::clip(r, laid.view) {
+                Some(r) => node.set_bounds(a11y::bounds(r)),
+                None => node.clear_bounds(),
+            }
+        }
+        node
+    };
+    let (mut bar, mut review, mut tabs) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, (said, r)) in laid.said(panel).into_iter().enumerate() {
+        let author = format!("text-said-{i}");
+        let node = placed(a11y::text(&said, &author, r), r, true);
+        review.push(add(tree, &author, node));
+    }
+    for (spot, r) in laid.items() {
+        let author = author(Hit::Text(spot));
+        let name = laid.name(panel, spot);
+        let node = match spot {
+            text::Spot::Piece(i) => a11y::check_box(&name, &author, r, Some(panel.ticks[i]), false),
+            text::Spot::Language => a11y::menu_button(&name, &author, r, open, false),
+            text::Spot::Tab(tab) => {
+                let at = tabs.len();
+                let id = add(
+                    tree,
+                    &author,
+                    a11y::tab(&name, &author, r, panel.tab == tab, at),
+                );
+                tabs.push(id);
+                continue;
+            }
+            text::Spot::Words => {
+                let words = reading.mode.reader().and_then(|reader| reader.copy_all());
+                a11y::text_area(&name, &author, r, &words.unwrap_or_default(), true)
+            }
+            _ => a11y::button(&name, &author, r, false),
+        };
+        let id = add(tree, &author, placed(node, r, laid.scrolls(spot)));
+        if spot.on_bar() {
+            bar.push(id);
+        } else {
+            review.push(id);
+        }
+    }
+    if !tabs.is_empty() {
+        let row = a11y::tab_list("What was found", "text-tabs", laid.panel, tabs);
+        review.insert(0, add(tree, "text-tabs", row));
+    }
+    let mut node = a11y::group("Text", "text-bar", area, bar);
+    node.set_role(Role::Toolbar);
+    all.push(add(tree, "text-bar", node));
+    let node = a11y::group("What was found", "text-review", laid.panel, review);
+    all.push(add(tree, "text-review", node));
+    all
+}
+
 impl Shell {
+    /// Whether the text mode's language menu is open.
+    pub(super) fn menu_from_language(&self) -> bool {
+        let from = self.menu.as_ref().and_then(|menu| menu.from);
+        from == Some(Hit::Text(text::Spot::Language))
+    }
+
     /// The node of what the keyboard is on.
     pub(super) fn ring_node(&self) -> Option<NodeId> {
         self.ring.map(node)
@@ -100,6 +179,11 @@ impl Shell {
             let mut bar = a11y::group("Tools", "tools", dock.rect(), tools);
             bar.set_role(Role::Toolbar);
             all.push(add(tree, "tools", bar));
+        }
+        if let (Some(laid), State::Screenshot(viewer)) = (&laid.text, &self.state)
+            && let Some(reading) = &viewer.text
+        {
+            all.extend(text_nodes(laid, reading, self.menu_from_language(), tree));
         }
         for (command, r) in laid.zoom.iter().flatten() {
             let author = author(Hit::Do(*command));

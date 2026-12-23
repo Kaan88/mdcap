@@ -13,6 +13,7 @@ use super::{
     look::*,
     parts,
     shell::{self, ShellRects, TALL},
+    text,
 };
 use crate::annotation::DockKey;
 use mdcap_draw::{
@@ -25,7 +26,7 @@ use mdshared_ui::{
     gfx::{Face, Painter, Rect},
     tooltip::Over,
 };
-use std::io;
+use std::{io, time::Instant};
 
 /// Where the stage is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,24 +40,54 @@ pub(super) struct EditorRects {
     pub room: Rect,
 }
 
+/// What stands at the stage's foot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Foot {
+    /// The zoom control alone.
+    Bare,
+    Dock,
+    /// The text mode's bar, or its sheet, with its panel beside the stage.
+    Text,
+}
+
 /// How much of the stage's bottom is kept free of a fitted picture: for the dock and its
-/// options, for the dock alone in a low window, or for the zoom control alone.
-fn foot(tall: bool, docked: bool) -> f32 {
-    match (docked, tall) {
-        (false, _) => 56.,
-        (true, true) => 116.,
-        (true, false) => 72.,
+/// options, for the dock alone in a low window, for the text mode's bar, or for the zoom
+/// control alone.
+fn room_under(tall: bool, foot: Foot) -> f32 {
+    match (foot, tall) {
+        (Foot::Bare, _) => 56.,
+        (Foot::Dock, true) => 116.,
+        (Foot::Dock, false) => 72.,
+        (Foot::Text, true) => 76.,
+        (Foot::Text, false) => 72.,
     }
 }
 
-/// Lays the stage out on the card, with `notices` of its top taken by info bars. `docked` says
-/// whether the dock is there.
-pub(super) fn layout(s: &ShellRects, notices: f32, docked: bool) -> EditorRects {
+/// The stage of the card, which the text mode shares with its review.
+pub(super) fn stage(s: &ShellRects, foot: Foot) -> Rect {
     let stage = shell::under(s.card, shell::bar(s.card));
+    match foot {
+        Foot::Text => text::split(stage).stage,
+        _ => stage,
+    }
+}
+
+/// Lays the stage out on the card, with `notices` of its top taken by info bars.
+pub(super) fn layout(s: &ShellRects, notices: f32, foot: Foot) -> EditorRects {
+    let whole = stage(s, Foot::Bare);
+    let stage = stage(s, foot);
+    // Over the text mode's sheet nothing floats. A low stage has no air to give away.
+    let sheet = foot == Foot::Text && !text::split(whole).side;
+    let edge = if sheet && stage.h < 160. { S3 } else { S6 };
     // An info bar has its own air above it, so the picture comes a little closer to it.
-    let top = if notices > 0. { notices + S4 } else { S6 };
+    let top = if notices > 0. { notices + S4 } else { edge };
     let y = stage.y + top.min(stage.h);
-    let bottom = stage.bottom() - foot(s.card.bottom() >= TALL, docked);
+    let under = if sheet {
+        edge
+    } else {
+        room_under(s.card.bottom() >= TALL, foot)
+    };
+    let bottom = stage.bottom() - under;
     EditorRects {
         stage,
         room: Rect::new(
@@ -123,6 +154,8 @@ pub(super) enum Hit {
     Dock(DockKey),
     /// The strip at the left.
     Strip(captures::Hit),
+    /// Something of the text mode.
+    Text(text::Spot),
     /// Something of a recording's timeline.
     Time(super::recording::Spot),
     /// Something of the Library page.
@@ -136,6 +169,8 @@ pub(super) struct Laid {
     pub bar: Bar<Command>,
     /// None while there is nothing to draw on.
     pub dock: Option<Dock<DockKey>>,
+    /// The text mode's bar and review, while it is on.
+    pub text: Option<text::Laid>,
     pub zoom: Option<[(Command, Rect); 3]>,
 }
 
@@ -145,18 +180,26 @@ impl Laid {
         notices: f32,
         content: bar::Content<Command>,
         dock: Option<Spec<DockKey>>,
-        docked: bool,
+        foot: Foot,
+        text: Option<&mut text::Panel>,
         measure: &mut dyn FnMut(Face, f32, &str) -> f32,
     ) -> Self {
-        let at = layout(s, notices, docked);
+        let at = layout(s, notices, foot);
         let bar = Bar::layout(s.card, s.bar_x(), content, &mut *measure);
         let dock = dock.map(|spec| Dock::layout(spec, Place::Stage(at.stage), &mut *measure));
-        let zoom = zoom_rects(at.stage, dock.as_ref().map(Dock::rect));
+        let text = text.map(|panel| {
+            let split = text::split(stage(s, Foot::Bare));
+            text::Laid::new(split, panel, Instant::now(), &mut *measure)
+        });
+        let over = dock.as_ref().map(Dock::rect);
+        let over = over.or(text.as_ref().and_then(|text| text.bar));
+        let zoom = zoom_rects(at.stage, over);
         Self {
             at,
             bar,
             dock,
-            zoom,
+            zoom: zoom.filter(|_| text.as_ref().is_none_or(|text| text.side)),
+            text,
         }
     }
 
@@ -164,6 +207,9 @@ impl Laid {
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         if let Some(dock) = self.dock.as_ref().filter(|dock| dock.contains(x, y)) {
             return dock.hit(x, y).map(Hit::Dock);
+        }
+        if let Some(text) = self.text.as_ref().filter(|text| text.contains(x, y)) {
+            return text.hit(x, y).map(Hit::Text);
         }
         let zoom = self.zoom.iter().flatten();
         zoom.copied()
@@ -177,6 +223,7 @@ impl Laid {
     pub fn on_stage(&self, x: f32, y: f32) -> bool {
         self.at.stage.contains(x, y)
             && !self.dock.as_ref().is_some_and(|dock| dock.contains(x, y))
+            && !self.text.as_ref().is_some_and(|text| text.contains(x, y))
             && self.hit(x, y).is_none()
     }
 
@@ -188,6 +235,14 @@ impl Laid {
                 key: Hit::Dock(key),
                 text: tip.text.into(),
                 anchor: tip.anchor,
+            });
+        }
+        let text = self.text.as_ref();
+        if let Some((spot, text, anchor)) = text.and_then(|text| text.over(x, y)) {
+            return Some(Over {
+                key: Hit::Text(spot),
+                text: text.into(),
+                anchor,
             });
         }
         let zoom = self.zoom.iter().flatten();
@@ -222,6 +277,10 @@ impl Laid {
         for (command, r) in self.zoom.iter().flatten() {
             let name = command.face().label;
             all.push((Hit::Do(*command), name.into(), *r));
+        }
+        // Their names say what was read, which the panel has: `text::Laid::name`.
+        for (spot, r) in self.text.iter().flat_map(text::Laid::items) {
+            all.push((Hit::Text(spot), String::new(), r));
         }
         all
     }
@@ -295,7 +354,7 @@ pub(super) struct Viewer {
     pub hdr: bool,
     preview: mdcap_library::annotations::PreviewCache,
     /// The text mode, while it is on.
-    pub text: Option<crate::recognise::TextMode>,
+    pub text: Option<super::recognise::Reading>,
     /// The lines Redact all did not cover for certain, marked until the user has covered them.
     pub leftover: Option<crate::recognise::Leftover>,
 }
@@ -610,11 +669,11 @@ impl Viewer {
     }
 
     /// Draws the picture on the stage with the selected object's handles.
-    fn draw(&self, p: &mut Painter, look: &Look, at: &EditorRects) {
+    fn draw(&self, p: &mut Painter, look: &Look, at: &EditorRects, lit: Option<usize>) {
         let placed = self.picture(at);
         parts::lift(p, look, placed);
         paint_image(p, at.stage, placed, self.rendered(), look.stage());
-        self.draw_text_marks(p, at);
+        self.draw_text_marks(p, look, at, lit);
         if let Some((low, high)) = self.edit.outline() {
             let (x, y) = self.on_stage(at, low);
             let (right, bottom) = self.on_stage(at, high);
@@ -652,6 +711,8 @@ pub(super) struct Pose<'a> {
     pub progress: Option<bar::Progress>,
     /// How far the dock's options have grown out, 0 to 1.
     pub grown: f32,
+    /// The text mode's language menu is open.
+    pub languages: bool,
 }
 
 impl Default for Pose<'_> {
@@ -663,6 +724,23 @@ impl Default for Pose<'_> {
             thumbnail: None,
             progress: None,
             grown: 1.,
+            languages: false,
+        }
+    }
+}
+
+impl Pose<'_> {
+    /// How it stands on the text mode.
+    fn text(&self) -> text::Pose {
+        let spot = |hit: Option<Hit>| match hit {
+            Some(Hit::Text(spot)) => Some(spot),
+            _ => None,
+        };
+        text::Pose {
+            hover: spot(self.hover),
+            pressed: spot(self.pressed),
+            focus: spot(self.focus),
+            menu: self.languages,
         }
     }
 }
@@ -675,7 +753,11 @@ pub(super) fn draw(p: &mut Painter, look: &Look, laid: &Laid, shown: &Shown<'_>,
     p.fill(at.stage, look.stage());
     let clip = p.clip(at.stage);
     match shown {
-        Shown::Capture(viewer) => viewer.draw(p, look, at),
+        Shown::Capture(viewer) => {
+            let text = viewer.text.as_ref();
+            let lit = text.and_then(|text| pose.text().lit(&text.panel));
+            viewer.draw(p, look, at, lit);
+        }
         Shown::Opening(thumbnail, size) => {
             let r = fit(at.room, *size, p.px());
             parts::lift(p, look, r);
@@ -731,6 +813,11 @@ pub(super) fn draw(p: &mut Painter, look: &Look, laid: &Laid, shown: &Shown<'_>,
             high_contrast: look.high_contrast,
         };
         dock.draw(p, pal, &state);
+    }
+    if let (Some(laid), Shown::Capture(viewer)) = (&laid.text, shown)
+        && let Some(text) = &viewer.text
+    {
+        super::recognise::draw_review(p, look, laid, text, &pose.text());
     }
 }
 
@@ -1136,7 +1223,7 @@ pub(super) mod tests {
             parts: vec![Command::Star.part(), Command::More.part()],
         };
         let dock = Some(session.dock(h >= TALL, None));
-        Laid::new(&s, notices, content, dock, true, &mut words)
+        Laid::new(&s, notices, content, dock, Foot::Dock, None, &mut words)
     }
 
     #[test]

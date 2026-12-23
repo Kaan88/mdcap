@@ -309,6 +309,12 @@ impl Reader {
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
+    /// Whether a press at the point picks a word.
+    pub fn on_word(&self, at: Point, tolerance: f32) -> bool {
+        self.nearest(at)
+            .is_some_and(|(_, distance)| distance <= tolerance)
+    }
+
     /// The code whose outline holds the point.
     pub fn code_at(&self, at: Point) -> Option<usize> {
         self.codes()

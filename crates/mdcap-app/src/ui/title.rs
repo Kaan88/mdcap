@@ -349,6 +349,7 @@ impl Shell {
             Act::SettingsFile => self.settings.open_file(),
             Act::ShowExport => self.show_export(cx),
             Act::SaveTrim => self.save_trim(cx),
+            Act::ReadAgain => self.start_text(cx),
         }
     }
 

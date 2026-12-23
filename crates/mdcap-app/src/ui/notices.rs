@@ -22,6 +22,8 @@ pub(super) enum Topic {
     Delivery,
     /// An edit that was refused.
     Edit,
+    /// The picture's text could not be read.
+    Text,
     /// A capture asked for from the Capture menu that could not be started.
     Capture,
     /// Captures that could not be deleted.
@@ -66,10 +68,12 @@ pub(super) enum Act {
     ShowExport,
     /// Save the trim again.
     SaveTrim,
+    /// Read the picture's text again.
+    ReadAgain,
 }
 
 impl Act {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Repair,
         Self::Settings,
         Self::Retry,
@@ -78,6 +82,7 @@ impl Act {
         Self::SettingsFile,
         Self::ShowExport,
         Self::SaveTrim,
+        Self::ReadAgain,
     ];
 
     pub fn label(self) -> &'static str {
@@ -89,7 +94,7 @@ impl Act {
             Self::ShowCopy => "Show the copy",
             Self::SettingsFile => "Open the file",
             Self::ShowExport => Command::ShowInFolder.face().label,
-            Self::SaveTrim => Command::Retry.face().label,
+            Self::SaveTrim | Self::ReadAgain => Command::Retry.face().label,
         }
     }
 

@@ -236,6 +236,17 @@ impl Shell {
     /// Where the toasts stand: the card, over the dock or the timeline of a capture.
     pub(super) fn toast_area(&self, s: &ShellRects) -> Rect {
         let card = s.card;
+        if let Some((laid, text)) = self
+            .desk
+            .laid
+            .as_ref()
+            .and_then(|laid| Some((laid, laid.text.as_ref()?)))
+        {
+            let stage = laid.at.stage;
+            let foot = text.bar.map_or(stage.bottom(), |bar| bar.y);
+            let h = (foot - card.y).max(80.).min(card.h);
+            return Rect::new(stage.x, card.y, stage.w, h);
+        }
         let dock = self.desk.laid.as_ref().and_then(|laid| laid.dock.as_ref());
         let panel = self.film.as_ref().and_then(|film| film.at.panel);
         let foot = dock

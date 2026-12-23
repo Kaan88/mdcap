@@ -639,6 +639,18 @@ impl Session {
         !boxes.is_empty() && self.document.objects.len() == count
     }
 
+    /// Takes objects away again, in one undo step. Answers whether there was one of them.
+    pub(crate) fn take_away(&mut self, objects: &[Object]) -> bool {
+        self.rest();
+        let old = self.document.clone();
+        self.document
+            .objects
+            .retain(|object| !objects.contains(object));
+        let gone = old.objects.len() != self.document.objects.len();
+        self.record(old);
+        gone
+    }
+
     fn record(&mut self, previous: Document) {
         if previous == self.document {
             return;
@@ -1405,26 +1417,6 @@ impl Session {
             ),
             Item::icon(Command::Drag, icons::DRAG, "Drag the file into another app"),
         ])
-    }
-}
-
-/// The dock while the text mode is on: what to do with the text, then the way out.
-pub(crate) fn text_dock(
-    text: &crate::recognise::TextMode,
-    open: Option<DockKey>,
-) -> dock::Spec<DockKey> {
-    let (left, right) = text.groups();
-    let row = |groups: Vec<Group<Command>>| groups.into_iter().map(|group| docked(group.items));
-    dock::Spec {
-        tools: row(left).collect(),
-        more: dock::More {
-            key: DockKey::MoreTools,
-            items: Vec::new(),
-            open: open == Some(DockKey::MoreTools),
-        },
-        history: row(right).flatten().collect(),
-        options: None,
-        deliver: None,
     }
 }
 

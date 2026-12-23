@@ -1,13 +1,13 @@
 //! What is drawn over the picture: lines that were read, the selection, sensitive items,
-//! code outlines, and a code's card. The editor draws the boxes with its painter; the overlay
-//! blends them into its annotation layer, because each of its controls is a window.
+//! code outlines, and a code's card. The overlay blends the boxes into its annotation layer,
+//! because each of its controls is a window; the editor has its own in `ui/text.rs`.
 
 use std::collections::HashSet;
 
 use mdcap_model::geom::Rect as Pixels;
 use mdcap_recognize::{Mark, MarkKind, Point};
 use mdshared_ui::{
-    gfx::{Face, Painter, Rect},
+    gfx::{Face, Painter},
     theme::Palette,
 };
 
@@ -148,57 +148,6 @@ fn distance(p: Point, a: Point, b: Point) -> f32 {
         0.
     };
     (p.x - a.x - dx * along).hypot(p.y - a.y - dy * along)
-}
-
-/// Draws the marks and outlines in the editor. `place` turns picture pixels into the
-/// window's. The caller clips to the canvas.
-pub(crate) fn draw_marks(
-    p: &mut Painter,
-    marks: &[Mark],
-    codes: &[[Point; 4]],
-    place: impl Fn(Point) -> (f32, f32),
-) {
-    for mark in marks {
-        let (colour, alpha, edged) = look(mark.kind);
-        let (x, y) = place(Point {
-            x: mark.bounds.left,
-            y: mark.bounds.top,
-        });
-        let (right, bottom) = place(Point {
-            x: mark.bounds.right,
-            y: mark.bounds.bottom,
-        });
-        let rect = Rect::new(x, y, right - x, bottom - y);
-        p.fill_a(rect, colour, alpha);
-        if edged {
-            p.outline(rect.inset(-1.), 1., colour);
-        }
-    }
-    for quad in codes {
-        let points = quad.map(&place);
-        for i in 0..4 {
-            segment(p, points[i], points[(i + 1) % 4]);
-        }
-    }
-}
-
-/// One side of a code's outline, as a thin four-cornered shape.
-fn segment(p: &mut Painter, a: (f32, f32), b: (f32, f32)) {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let length = dx.hypot(dy);
-    if length <= 0. {
-        return;
-    }
-    let (nx, ny) = (-dy / length, dx / length);
-    p.polygon(
-        &[
-            (a.0 + nx, a.1 + ny),
-            (b.0 + nx, b.1 + ny),
-            (b.0 - nx, b.1 - ny),
-            (a.0 - nx, a.1 - ny),
-        ],
-        CODE,
-    );
 }
 
 /// Draws a row that is `wide` at size 12 in `w`, in smaller letters where it needs them.

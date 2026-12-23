@@ -9,7 +9,7 @@
 
 use super::{look::S1, parts::icons, *};
 use crate::annotation::Command as Edit;
-use mdcap_draw::{icons as tools, toolbar::Art};
+use mdcap_draw::icons as tools;
 use mdshared_ui::{
     a11y::{self, accesskit::NodeId},
     menu::{Item, MarkedItem},
@@ -172,6 +172,10 @@ pub(super) enum Pick {
     Edit(Edit),
     /// A row of the timeline's menu.
     Time(timeline::Control),
+    /// A row over recognised text.
+    Text(text::Spot),
+    /// The installed language at this place, to read the text in.
+    Language(usize),
 }
 
 /// What a capture allows now.
@@ -245,9 +249,12 @@ pub(super) fn capture_rows<T>(
 
 /// The menu of the picture, with nothing selected on it.
 pub(super) fn picture_rows(can: Can) -> Vec<MarkedItem<Pick>> {
+    let mut text = Command::Text.row().enabled(can.deliver);
+    text.label = "Copy text".into();
     vec![
         Command::Copy.row().enabled(can.deliver).into(),
         Command::SaveAs.row().enabled(can.deliver).into(),
+        text.into(),
         Command::Fit.row().sep().into(),
         Command::ActualSize.row().into(),
     ]
@@ -279,12 +286,7 @@ pub(super) fn tool_rows(
                 return None;
             };
             let Edit::Tool(tool) = command else {
-                // The text mode's: a word with nothing to look up.
-                let (Art::Text(label) | Art::Button { label, .. }) = &item.art else {
-                    return None;
-                };
-                let row = Item::new(Pick::Edit(command), label.clone()).enabled(item.enabled);
-                return Some(row.radio(item.on));
+                return None;
             };
             let (icon, tip) = tool.face();
             let (label, key) = tip.split_once(bar::DOT).unwrap_or((tip, ""));
@@ -433,6 +435,8 @@ impl Shell {
             Pick::Do(command) => self.run(cx, command),
             Pick::Edit(command) => self.edit(cx, command, false),
             Pick::Time(control) => self.control(cx, control),
+            Pick::Text(spot) => self.text_press(cx, spot),
+            Pick::Language(index) => self.text_language(cx, index),
         }
     }
 
@@ -514,6 +518,9 @@ impl Shell {
             _ => return false,
         };
         self.hide_tip(cx);
+        if self.text_key(cx, k) {
+            return true;
+        }
         let plain = !k.mods.ctrl && !k.mods.alt && !k.mods.shift;
         let alt = k.mods.alt && !k.mods.ctrl && !k.mods.shift;
         match k.name {
@@ -551,8 +558,8 @@ impl Shell {
 
     // ---- The keyboard's place --------------------------------------------------------------
 
-    /// What the keyboard can be on in the open view, by region: the strip, the bar and the
-    /// dock.
+    /// What the keyboard can be on in the open view, by region: the strip, the bar, the dock and
+    /// the text mode's review.
     fn regions(&self, cx: &Cx<'_, Msg>) -> Vec<Vec<Hit>> {
         // A narrow window has no strip.
         let open = self.id.filter(|_| self.rects(cx).left.is_some());
@@ -560,12 +567,13 @@ impl Shell {
             let library = Hit::Strip(captures::Hit::Library);
             vec![library, Hit::Strip(captures::Hit::Capture(id))]
         });
-        let (mut bar, mut dock) = (Vec::new(), Vec::new());
+        let (mut bar, mut dock, mut review) = (Vec::new(), Vec::new(), Vec::new());
         for (hit, ..) in self.desk.laid.iter().flat_map(|laid| laid.items()) {
-            if matches!(hit, Hit::Dock(_)) {
-                dock.push(hit);
-            } else {
-                bar.push(hit);
+            match hit {
+                Hit::Dock(_) => dock.push(hit),
+                Hit::Text(spot) if spot.on_bar() => dock.push(hit),
+                Hit::Text(_) => review.push(hit),
+                _ => bar.push(hit),
             }
         }
         // Over a recording the transport stands in the dock's place.
@@ -573,11 +581,11 @@ impl Shell {
         let (time, over): (Vec<_>, Vec<_>) = film.partition(|hit| matches!(hit, Hit::Time(_)));
         bar.extend(over);
         dock.extend(time);
-        vec![strip, bar, dock]
+        vec![strip, bar, dock, review]
     }
 
     /// `F6`: the search field, the strip, the bar, the picture (where the keys are the tools')
-    /// and the dock, in turn.
+    /// the dock and the text mode's review, in turn.
     pub(super) fn next_region(&mut self, cx: &mut Cx<'_, Msg>, back: bool) {
         let regions = self.regions(cx);
         const PICTURE: usize = 3;
@@ -588,18 +596,19 @@ impl Shell {
                 None => PICTURE,
                 Some(ring) => {
                     let place = regions.iter().position(|region| region.contains(&ring));
-                    [1, 2, 4][place.unwrap_or(1)]
+                    [1, 2, 4, 5][place.unwrap_or(1)]
                 }
             }
         };
         let mut to = at;
         loop {
-            to = if back { (to + 4) % 5 } else { (to + 1) % 5 };
+            to = if back { (to + 5) % 6 } else { (to + 1) % 6 };
             let first = match to {
                 0 | PICTURE => None,
                 1 => regions[0].last(),
                 2 => regions[1].first(),
-                _ => regions[2].first(),
+                4 => regions[2].first(),
+                _ => regions[3].first(),
             };
             if first.is_some() || to == 0 || to == PICTURE {
                 self.focus_search(cx, to == 0);
@@ -607,12 +616,13 @@ impl Shell {
                 break;
             }
         }
+        self.show_ring();
         cx.accessibility_changed();
         cx.request_redraw_all();
     }
 
     /// `Tab` goes round the region the keyboard is in; from the picture it goes to the bar.
-    fn tab(&mut self, cx: &mut Cx<'_, Msg>, back: bool) {
+    pub(super) fn tab(&mut self, cx: &mut Cx<'_, Msg>, back: bool) {
         let regions = self.regions(cx);
         let here = self.ring.and_then(|ring| {
             let region = regions.iter().find(|region| region.contains(&ring))?;
@@ -623,8 +633,18 @@ impl Shell {
         let ends = &regions[1];
         let start = if back { ends.last() } else { ends.first() };
         self.ring = here.or(start.copied());
+        self.show_ring();
         cx.accessibility_changed();
         cx.request_redraw_all();
+    }
+
+    /// Scrolls what the keyboard is on into view, where it is of the text mode's review.
+    fn show_ring(&mut self) {
+        if let (Some(Hit::Text(spot)), State::Screenshot(viewer)) = (self.ring, &mut self.state)
+            && let Some(reading) = &mut viewer.text
+        {
+            reading.panel.wanted = Some(text::Wanted::Spot(spot));
+        }
     }
 }
 
@@ -706,7 +726,10 @@ mod tests {
                 let expected = !command.delivers() && !points;
                 assert!(
                     enabled == expected
-                        || matches!(command, Command::ShowInFolder | Command::Pointer),
+                        || matches!(
+                            command,
+                            Command::ShowInFolder | Command::Pointer | Command::Text
+                        ),
                     "{command:?}"
                 );
             }

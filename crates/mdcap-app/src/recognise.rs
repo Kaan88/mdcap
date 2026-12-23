@@ -12,10 +12,13 @@ mod draw;
 mod helper;
 #[path = "recognise/open.rs"]
 mod open;
+#[path = "recognise/review.rs"]
+mod review;
 
-pub(crate) use draw::{Overlaid, draw_card, draw_marks};
+pub(crate) use draw::{Overlaid, draw_card};
 pub(crate) use helper::{MODE, run_worker};
 pub(crate) use open::{finish as finish_opening, launch};
+pub(crate) use review::{CodeWords, Read, language_name};
 
 use std::{
     sync::{Arc, Mutex},
@@ -78,6 +81,8 @@ static LANGUAGE: Mutex<Option<String>> = Mutex::new(None);
 enum State {
     Reading(helper::Pending),
     Shown(Box<Reader>),
+    /// Nothing could be read, and why. Only the editor stays on for it.
+    Failed(String),
 }
 
 struct Shown {
@@ -181,17 +186,17 @@ impl TextMode {
         self.document == *document
     }
 
-    fn reader(&self) -> Option<&Reader> {
+    pub(crate) fn reader(&self) -> Option<&Reader> {
         match &self.state {
             State::Shown(reader) => Some(reader),
-            State::Reading(_) => None,
+            State::Reading(_) | State::Failed(_) => None,
         }
     }
 
-    fn reader_mut(&mut self) -> Option<&mut Reader> {
+    pub(crate) fn reader_mut(&mut self) -> Option<&mut Reader> {
         match &mut self.state {
             State::Shown(reader) => Some(reader),
-            State::Reading(_) => None,
+            State::Reading(_) | State::Failed(_) => None,
         }
     }
 
@@ -262,7 +267,7 @@ impl TextMode {
             .unwrap_or_default()
     }
 
-    /// The options row while the mode is on: what to do with the text, then the way out.
+    /// The options row of the overlay while the mode is on: what to do with the text, then the way out.
     pub(crate) fn groups(&self) -> (Vec<Group<Command>>, Vec<Group<Command>>) {
         let text = |command| Command::Text(command);
         let mut left = vec![Group::new(vec![Item::caption(
@@ -401,11 +406,21 @@ impl TextMode {
         document: &Document,
         [x, y]: DocumentPoint,
     ) -> Option<Covering> {
+        self.redactions_of(document, [x, y], |_| true)
+    }
+
+    /// The same for the pieces the user picked, by their places in [`Reader::pieces`].
+    pub(crate) fn redactions_of(
+        &self,
+        document: &Document,
+        [x, y]: DocumentPoint,
+        picked: impl Fn(usize) -> bool,
+    ) -> Option<Covering> {
         if !self.reads(document) {
             return None;
         }
         let reader = self.reader()?;
-        let plan = reader.redactions(self.size)?;
+        let plan = reader.redactions_of(self.size, picked)?;
         (!plan.boxes.is_empty()).then(|| Covering {
             leftover: Leftover::new(&reader.marks(), document.crop),
             boxes: plan
