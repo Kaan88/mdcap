@@ -19,7 +19,10 @@ The shot role serves one capture. In standby it prints Ready and waits on stdin 
 | `viewer.rs`, `editor.rs` | The open screenshot: `layout -> EditorRects`, its bars and picture; its events, saves and deliveries |
 | `recording.rs`, `trimming.rs`, `transport.rs` | The recording view: `layout -> RecordingRects`, drawing and pointer; edits and export; the playback clock |
 | `library_view.rs`, `library.rs` | The Library view: `layout -> LibraryRects`, a plain grid for now; the snapshot, the thumbnail batches and their decode gate |
-| `settings.rs` | The settings page. It takes one rectangle (`Shell::settings_area`) |
+| `settings.rs` | The state of the settings: drafts, saving, workers, what Windows says about the keys. It draws nothing |
+| `settings/rows.rs` | The pages in the left list and their rows. A row for a feature that is not offered yet has its place here |
+| `settings/keys.rs` | The key table: rows, lists, row menu, recording or typing a key |
+| `settings/page.rs` | The page on the screen: layout, drawing, mouse, keyboard and the accessible tree, all from the same rectangles |
 | `open.rs`, `load.rs`, `closing.rs`, `repair.rs`, `deliver.rs` | Choosing and loading a capture, closing the window, repairing the journal, copying and saving out with the system's dialogs |
 
 A view is added or rebuilt in five places, all reading one rectangle struct:
