@@ -11,12 +11,21 @@
 //!
 //! - **What stays where it is** while the rest moves (a header, a footer, a side column) is
 //!   told by comparing with the last picture placed. Such tiles say nothing about the place.
-//! - **What changes by itself** (a caret, a clock) is learned while the region does not move,
-//!   and is not looked at. A small spot that was not learned is let pass, and so is something
-//!   that came where nothing was, as a picture that loads late does. Anything more, and the
-//!   picture is not placed: it may as well be another row of the same table.
+//! - **What changes by itself** (a caret, a clock, a moving picture) is learned while the region
+//!   does not move, and is not looked at. Only a small spot, or one piece of the region that
+//!   goes on changing, counts as that: the numbers and titles by which look-alike rows are told
+//!   apart also change where they stand when the user jumps by whole rows. A small spot that was
+//!   not learned is let pass, and so is something that came where nothing was, as a picture that
+//!   loads late does. Anything more, and the picture is not placed: it may as well be another
+//!   row of the same table.
 //! - **What repeats** (table rows, lines of dashes, empty paper) fits in more than one place.
-//!   A second place that fits about as well makes the picture [`Step::Unsure`].
+//!   A second place that fits about as well makes the picture [`Step::Unsure`], and so does a
+//!   part shared with the page that is found again elsewhere.
+//!
+//! [`Step::Still`] and [`Step::Back`] say that what the region shows is in the page, so they
+//! take as much proof as adding to it. Where that is missing the answer is [`Step::Unsure`] or
+//! [`Step::Lost`], and the user is told to scroll back: a stretch that is missing is never
+//! passed over in silence.
 //!
 //! The page's rows are taken again from each picture that extends it, from a third of the way
 //! down. A row therefore ends up as it looked in the middle of the region, not at its lower
@@ -36,7 +45,7 @@ mod place;
 #[cfg(test)]
 mod tests;
 
-pub use mini::Mini;
+pub use mini::{Mini, Part};
 
 use place::{Frame, Restless, Shape, Stillness};
 use std::ops::Range;
@@ -46,6 +55,11 @@ use std::ops::Range;
 pub const MIN_WIDTH: usize = 64;
 /// See [`MIN_WIDTH`].
 pub const MIN_HEIGHT: usize = 64;
+
+/// How often a region must change where it stands before that is a part of it that moves by
+/// itself, and how many pictures may pass from one change to the next.
+const STIRS: u8 = 4;
+const STIRS_WITHIN: u8 = 8;
 
 /// How large a page may get. It ends there and says so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,9 +121,18 @@ pub struct Joiner {
     seen: Option<Vec<u8>>,
     /// The page's row at the top of the region now, as far as it is known.
     place: i64,
+    /// How many rows of the region a header takes, as far as it is known.
+    head: usize,
+    /// The most rows a header ever took. The page's first rows still show it.
+    first_head: usize,
     /// How many of the page's last rows may show a footer instead of the page.
     foot: usize,
+    /// The place was lost, and nothing was placed since.
+    strayed: bool,
     restless: Restless,
+    /// How often the region changed where it stands, in a row, and the pictures since that
+    /// were the same.
+    stirred: (u8, u8),
     step: Step,
     changed: Range<usize>,
 }
@@ -132,8 +155,12 @@ impl Joiner {
             top: 0,
             seen: None,
             place: 0,
+            head: 0,
+            first_head: 0,
             foot: 0,
+            strayed: false,
             restless: Restless::default(),
+            stirred: (0, 0),
             step: Step::Started,
             changed: 0..0,
         })
@@ -156,6 +183,7 @@ impl Joiner {
             self.anchor = frame;
             Step::Started
         } else if self.seen.as_ref().unwrap_or(&self.anchor.luma) == &frame.luma {
+            self.stirred.1 = self.stirred.1.saturating_add(1);
             match self.step {
                 Step::Started | Step::Joined(_) => Step::Still,
                 step => step,
@@ -167,37 +195,65 @@ impl Joiner {
     }
 
     fn find(&mut self, picture: &[u32], frame: Frame) -> Step {
-        let still = Stillness::between(self.shape, &frame.luma, &self.anchor.luma);
+        let still = Stillness::between(
+            self.shape,
+            &frame.luma,
+            &self.anchor.luma,
+            [self.head, self.foot],
+        );
         let foot = still.foot.max(self.foot);
         match self.locate(&frame, &still, foot) {
-            place::Found::At(top) => self.land(top, picture, frame, &still, foot),
+            place::Found::At(top) => {
+                if top != self.top {
+                    self.stirred = (0, 0);
+                }
+                self.land(top, picture, frame, &still, foot)
+            }
             place::Found::Unsure => self.unplaced(frame, Step::Unsure),
-            place::Found::Nowhere if still.in_place() => {
+            // What only changed in a spot is learned, and what goes on changing, and nothing
+            // else is. The column that tells one row of a table from another also changes where
+            // it stands when the user jumps to other rows, and once that is not looked at any
+            // more, any row fits.
+            place::Found::Nowhere if still.same_page() || self.goes_on(&still) => {
                 self.place = self.top;
                 self.restless.learn(self.shape, &still, self.top);
-                if !still.same_page() {
-                    // Much of it changed where it stands. That may be a picture that loaded,
-                    // and it may be another part of a page of look-alike rows: the page is
-                    // left alone.
-                    return self.unplaced(frame, Step::Still);
-                }
                 self.land(self.top, picture, frame, &still, foot)
             }
             place::Found::Nowhere if still.blank() => self.unplaced(frame, Step::Unsure),
-            place::Found::Nowhere => {
-                if let Some(top) = self.recognise(&frame, &still) {
+            place::Found::Nowhere => match self.recognise(&frame, &still, foot) {
+                place::Found::At(top) => {
                     self.place = top;
                     // Past the page's end it would be added, and for that it is not sure.
                     let past = top + self.shape.height as i64 > self.rows as i64;
                     self.unplaced(frame, if past { Step::Unsure } else { Step::Back })
-                } else {
-                    self.unplaced(frame, Step::Lost)
                 }
-            }
+                place::Found::Unsure => self.unplaced(frame, Step::Unsure),
+                // Much of it changed where it stands. That may be a picture that loaded, and it
+                // may be another part of a page of look-alike rows.
+                place::Found::Nowhere if still.in_place() => self.unplaced(frame, Step::Unsure),
+                place::Found::Nowhere => self.unplaced(frame, Step::Lost),
+            },
         }
     }
 
+    /// Whether the region changes again and again and stands still otherwise, as with a moving
+    /// picture in it. A jump to other rows changes it once.
+    fn goes_on(&mut self, still: &Stillness) -> bool {
+        let (times, since) = self.stirred;
+        let again = if since <= STIRS_WITHIN { times + 1 } else { 1 };
+        self.stirred = (
+            if still.one_piece() {
+                again.min(STIRS)
+            } else {
+                0
+            },
+            0,
+        );
+        self.stirred.0 == STIRS
+    }
+
     fn unplaced(&mut self, frame: Frame, step: Step) -> Step {
+        self.strayed |= step == Step::Lost;
         self.seen = Some(frame.luma);
         step
     }
@@ -239,6 +295,8 @@ impl Joiner {
             let to = height.min(self.most - top);
             self.write(top + from, from..to, picture, &frame);
             if moved {
+                self.head = still.head_ink;
+                self.first_head = self.first_head.max(still.head);
                 self.foot = still.foot;
             }
             if to < height {
@@ -252,6 +310,7 @@ impl Joiner {
         self.anchor = frame;
         self.top = top;
         self.seen = None;
+        self.strayed = false;
         step
     }
 
@@ -269,13 +328,9 @@ impl Joiner {
         self.print.truncate(at * columns);
         self.print
             .extend_from_slice(&frame.print[rows.start * columns..rows.end * columns]);
-        self.restless.renew(self.shape, at, end);
+        self.restless.grow(self.shape, end);
         self.changed = at..end;
         self.rows = end;
-    }
-
-    fn lost(&self) -> bool {
-        self.step == Step::Lost
     }
 
     /// The width of the page.
