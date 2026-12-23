@@ -72,7 +72,7 @@ use crate::icon;
 use crate::keys::{self, Held, RowState};
 use crate::menu::{self, Command, Item, MenuState};
 use crate::recovery::{Balloon, Balloons, Open};
-use crate::standby::{Action, ChildId, Event, Role, Shot, Standby};
+use crate::standby::{Action, ChildId, Event, Phase, Role, Shot, Standby};
 use crate::status::Status;
 use crate::take::{Effect, RecordAction, Take};
 use crate::takeover;
@@ -98,6 +98,9 @@ const HEARTBEAT_MS: u64 = 1_000;
 const RECONTACT_MS: u64 = 5_000;
 /// The pause between two queued editor starts.
 const EDITOR_GAP_MS: u64 = 750;
+
+/// How long a quit waits for the child whose countdown it cancelled.
+const COUNTDOWN_END_MS: u64 = 1_000;
 /// One-shot, armed only while a completion notice waits behind an unconfirmed balloon.
 const HELD_BALLOON_TIMER: usize = 79;
 /// The timer that closes the menu in a test.
@@ -1657,13 +1660,17 @@ impl App {
     /// question and for a main window that wants to show itself: free exactly when Record
     /// itself would be free to start, no request is waiting to be served, and the resident
     /// has no message box of its own open: an editor that came to the front then would
-    /// cover a question the user is still to answer.
+    /// cover a question the user is still to answer. One difference from Record: during the
+    /// countdown to a delayed capture a window may open, because the user is arranging the
+    /// screen and may want that one in the picture.
     fn editor_free(&self) -> bool {
         let queued = REQUESTS.with_borrow(|requests| !requests.is_empty());
+        let mut edge = self.record_edge();
+        edge.standby_busy &= !self.standby.counting(now_ms());
         !queued
             && !QUITTING.get()
             && BOXES_OPEN.get() == 0
-            && self.recording.action(self.record_edge()) == RecordAction::Start
+            && self.recording.action(edge) == RecordAction::Start
     }
 
     /// An editor asks whether it may open. The answer is [`App::editor_free`]; a refusal
@@ -1989,24 +1996,53 @@ impl App {
         }
     }
 
+    /// Whether something that a quit must not interrupt is going on beside the current child.
+    fn working(&self) -> bool {
+        self.recording.active()
+            || self.recording.outstanding()
+            || self.watcher.as_ref().is_some_and(|w| w.connecting())
+            || !recorder_stopped(self.instance.as_deref())
+            || self.recovery.running()
+            || self.former_child_runs()
+    }
+
+    /// Whether a child that is no longer the current one is still running.
+    fn former_child_runs(&self) -> bool {
+        let current = self.standby.current();
+        self.children
+            .iter()
+            .any(|(id, child)| Some(*id) != current && !child.has_exited())
+    }
+
+    /// Cancels a countdown to a delayed capture and waits a moment for its child to end. A
+    /// child whose countdown had just ended is taking a picture by then: it is left alone, and
+    /// the quit is refused as during any other capture.
+    fn end_countdown(&mut self) {
+        self.feed(Event::EndCountdown);
+        let until = now_ms().saturating_add(COUNTDOWN_END_MS);
+        while now_ms() < until {
+            self.poll_children();
+            let shown = matches!(self.standby.phase(), Phase::Busy { visible: true, .. });
+            if shown || !self.standby.capture_pending() && !self.former_child_runs() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     /// Maintenance shutdown leaves all active work alone, including captures that sent
-    /// "done" but haven't exited and recovery workers still writing to the library.
+    /// "done" but haven't exited and recovery workers still writing to the library. A
+    /// countdown is not such work: there is no picture yet, so it is cancelled.
     fn prepare_quit(&mut self) -> bool {
         // Retire an already-exited recovery worker before judging whether it is busy.
         self.poll_recovery();
         self.recorder_events();
+        // Only for a quit that nothing else would refuse.
+        if self.standby.counting(now_ms()) && !self.working() {
+            self.end_countdown();
+        }
         let current = self.standby.current();
-        if self.recording.active()
-            || self.recording.outstanding()
-            || self.watcher.as_ref().is_some_and(|w| w.connecting())
-            || !recorder_stopped(self.instance.as_deref())
-            || self.standby.capture_pending()
-            || self.recovery.running()
-            || self
-                .children
-                .iter()
-                .any(|(id, child)| Some(*id) != current && !child.has_exited())
-        {
+        if self.standby.capture_pending() || self.working() {
             self.log
                 .line("quit refused: capture, recording or recovery is still in progress");
             return false;
@@ -2851,7 +2887,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_POWERBROADCAST => {
             match wp.0 as u32 {
                 PBT_APMSUSPEND => {
-                    with_app(|a| a.log.line("power: suspend"));
+                    // A countdown would run out during the sleep: the picture would be of
+                    // whatever is there on waking, and its missed deadline a failure.
+                    with_app(|a| {
+                        a.log.line("power: suspend");
+                        a.feed(Event::Suspend);
+                    });
                 }
                 PBT_APMRESUMESUSPEND => {
                     with_app(|a| a.log.line("power: resume (user present)"));
@@ -2982,6 +3023,79 @@ mod tests {
         loop {
             std::thread::park();
         }
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture started by the shutdown tests"]
+    fn counting_fixture() {
+        use std::io::Write;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        assert_eq!(ToChild::decode(&line), Ok(ToChild::Cancel));
+        // Past the test harness, which keeps what `print` writes to itself and may have
+        // begun a line of its own.
+        let mut out = std::io::stdout();
+        write!(out, "\n{}", FromChild::record_cancelled().encode()).unwrap();
+        out.flush().unwrap();
+    }
+
+    /// A machine whose child was just sent a delayed capture.
+    fn counting_standby(seconds: u32) -> App {
+        let mut app = ready_standby();
+        app.standby.step(
+            Event::Hotkey(Shot {
+                mode: Mode::SelectAfterDelay(seconds),
+                after: After::AsSetting,
+                qpc: 0,
+            }),
+            now_ms(),
+        );
+        app
+    }
+
+    #[test]
+    fn quit_cancels_a_countdown_and_waits_for_its_child() {
+        let mut app = counting_standby(600);
+        assert!(app.child(1).unwrap().close_and_wait(5_000));
+        app.children.clear();
+        let mut child = standby_fixture(&app.job, "counting_fixture");
+        child.read();
+        app.children.push((1, child));
+        assert!(app.prepare_quit());
+        assert!(app.child(1).is_none());
+        assert_eq!(app.standby.word(), "quitting");
+        // It ended like a finished capture: said to be over, and not a failure.
+        assert_eq!(app.standby.captures(), 1);
+        assert!(!app.standby.warned());
+    }
+
+    #[test]
+    fn quit_leaves_a_countdown_alone_when_something_else_refuses_it() {
+        let mut app = counting_standby(600);
+        let recovery = sleeping_child(&app.job);
+        app.recovery.track_test_worker(recovery);
+        assert!(!app.prepare_quit());
+        assert!(app.standby.counting(now_ms()));
+        assert!(!app.child(1).unwrap().has_exited());
+    }
+
+    #[test]
+    fn the_main_window_may_open_during_a_countdown_and_not_during_the_capture() {
+        let mut app = counting_standby(600);
+        app.instance = Some(format!("editor-countdown-{}", std::process::id()));
+        assert!(app.standby.capture_pending());
+        assert!(app.editor_free());
+        // Record still waits for the delayed capture.
+        assert!(app.record_edge().standby_busy);
+        app.standby.step(
+            Event::Visible {
+                child: 1,
+                pixels_ms: 1,
+                visible_ms: 2,
+            },
+            now_ms(),
+        );
+        assert!(!app.editor_free());
     }
 
     fn ready_standby() -> App {

@@ -616,11 +616,17 @@ fn random_runs_against_a_simulated_edge_keep_every_rule() {
             now += rng.next() % 3_000;
             let ids: Vec<ChildId> = alive.keys().copied().collect();
             let pick = ids.get((rng.next() as usize) % ids.len().max(1)).copied();
-            let event = match (rng.next() % 9, pick) {
+            let event = match (rng.next() % 11, pick) {
                 (0, _) => {
                     hotkeys += 1;
                     Event::Hotkey(shot(hotkeys))
                 }
+                (7, _) => {
+                    hotkeys += 1;
+                    Event::Hotkey(delayed(5, hotkeys))
+                }
+                (8, _) if rng.next().is_multiple_of(4) => Event::Suspend,
+                (8, _) if rng.next().is_multiple_of(4) => Event::EndCountdown,
                 (1, Some(c)) => Event::Ready(c),
                 (2, Some(c)) => Event::Visible {
                     child: c,
@@ -746,4 +752,84 @@ fn a_press_after_the_countdown_ended_is_a_press_during_a_capture() {
             assert!(matches!(out.as_slice(), [Action::Log(text)] if text.contains("ignored")));
         }
     }
+}
+
+#[test]
+fn sleep_ends_a_countdown_without_a_failure() {
+    let mut m = counting_machine();
+    let child = cur(&m);
+    assert!(m.counting(3_000));
+    let out = m.step(Event::Suspend, 3_000);
+    assert_eq!(out[0], Action::Cancel(child));
+    assert!(!m.counting(3_000));
+    // The child answered before the computer slept or right after it woke.
+    let out = done(&mut m, Outcome::Cancelled, 3_020);
+    assert_eq!(starts(&out), vec![child + 1]);
+    assert_eq!((m.failures(), m.warned()), (0, false));
+
+    // The clock ran on for an hour and the child's answer is not there yet.
+    let mut m = counting_machine();
+    m.step(Event::Suspend, 3_000);
+    let woke = 3_600_000;
+    let out = m.step(Event::Tick, woke);
+    assert!(kills(&out).is_empty() && !out.contains(&Action::Warn(true)));
+    assert_eq!(m.deadline(), Some(woke + VISIBLE_TIMEOUT_MS));
+    done(&mut m, Outcome::Cancelled, woke + 20);
+    assert_eq!((m.failures(), m.warned()), (0, false));
+}
+
+#[test]
+fn a_child_that_hangs_after_a_sleep_is_still_replaced() {
+    let mut m = counting_machine();
+    let child = cur(&m);
+    m.step(Event::Suspend, 3_000);
+    let woke = 3_600_000;
+    m.step(Event::Tick, woke);
+    let out = m.step(Event::Tick, woke + VISIBLE_TIMEOUT_MS);
+    assert_eq!(kills(&out), vec![child]);
+    assert_eq!(m.failures(), 1);
+}
+
+#[test]
+fn sleep_and_quit_touch_nothing_but_a_countdown() {
+    for event in [Event::Suspend, Event::EndCountdown] {
+        // A capture in progress, before and after it shows, and one whose countdown is over.
+        let mut busy = ready_machine();
+        busy.step(Event::Hotkey(shot(1)), 1_000);
+        let mut shown = busy.clone();
+        visible(&mut shown, 1_050);
+        let mut over = counting_machine();
+        visible(&mut over, 6_060);
+        for mut m in [ready_machine(), busy, shown, over] {
+            let before = m.clone();
+            assert!(!m.counting(6_100));
+            assert_eq!(m.step(event.clone(), 6_100), []);
+            assert_eq!(m, before);
+        }
+    }
+}
+
+#[test]
+fn a_delayed_capture_that_waits_for_its_child_is_dropped_the_same_way() {
+    for event in [Event::Suspend, Event::EndCountdown] {
+        let mut m = Standby::new();
+        m.step(Event::Begin, 0);
+        m.step(Event::Hotkey(delayed(5, 1)), 10);
+        assert!(m.counting(10) && m.capture_pending());
+        let out = m.step(event, 20);
+        assert!(matches!(out.as_slice(), [Action::Log(_)]));
+        assert!(!m.capture_pending());
+        assert!(sends(&ready(&mut m, 30)).is_empty());
+        assert_eq!(m.word(), "ready");
+    }
+}
+
+#[test]
+fn a_quit_ends_a_countdown_with_the_ordinary_deadline() {
+    let mut m = counting_machine();
+    let child = cur(&m);
+    let out = m.step(Event::EndCountdown, 3_000);
+    assert_eq!(out[0], Action::Cancel(child));
+    assert_eq!(m.deadline(), Some(3_000 + VISIBLE_TIMEOUT_MS));
+    assert!(m.step(Event::EndCountdown, 3_010).is_empty());
 }

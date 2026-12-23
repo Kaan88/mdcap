@@ -29,6 +29,10 @@
 //!   exists yet, so the press is not wasted. The same capture asked for again cancels the
 //!   countdown ([`Action::Cancel`]); any other capture is sent to the same child, which takes it
 //!   at once in place of the delayed one.
+//! - A countdown also ends without a picture when the computer goes to sleep ([`Event::Suspend`])
+//!   and when the resident is asked to quit ([`Event::EndCountdown`]). Neither is a failure. The
+//!   clock may pass the child's deadline while the computer sleeps, before the child could say
+//!   `done`, so that deadline begins again once after the sleep.
 //! - Deadlines: a starting child has [`READY_TIMEOUT_MS`] to say `ready`; a busy child has
 //!   [`VISIBLE_TIMEOUT_MS`] from the `shot` line to say `visible` (missing it also raises the tray
 //!   warning); between `visible` and `done` there is none, because the user may aim for minutes.
@@ -169,6 +173,10 @@ pub enum Event {
     Exited(ChildId, u32),
     /// Time has passed; the edge sends this when the [`Standby::deadline`] it was given is reached.
     Tick,
+    /// The computer is about to sleep: a countdown must not run out while it does.
+    Suspend,
+    /// The user wants to quit: a countdown is ended for it, and nothing else is.
+    EndCountdown,
     /// The resident is quitting.
     Quit,
 }
@@ -189,7 +197,12 @@ impl Event {
             | Event::Exited(c, _)
             | Event::Visible { child: c, .. }
             | Event::Done { child: c, .. } => Some(*c),
-            Event::Begin | Event::Hotkey(_) | Event::Tick | Event::Quit => None,
+            Event::Begin
+            | Event::Hotkey(_)
+            | Event::Tick
+            | Event::Suspend
+            | Event::EndCountdown
+            | Event::Quit => None,
         }
     }
 }
@@ -271,6 +284,8 @@ pub struct Standby {
     captures: u64,
     warned: bool,
     last_failure: Option<String>,
+    /// The child whose countdown a sleep cancelled, until its deadline has begun again.
+    slept: Option<ChildId>,
 }
 
 impl Default for Standby {
@@ -290,6 +305,7 @@ impl Standby {
             captures: 0,
             warned: false,
             last_failure: None,
+            slept: None,
         }
     }
 
@@ -352,6 +368,29 @@ impl Standby {
                     ..
                 }
         )
+    }
+
+    /// Whether the capture that is active or waiting is a delayed one of which no picture exists
+    /// at `now`: the user is still arranging the screen.
+    pub fn counting(&self, now: u64) -> bool {
+        match &self.phase {
+            Phase::Busy {
+                shot,
+                sent_at,
+                visible: false,
+                failed: false,
+                ..
+            } => now < counting_until(shot, *sent_at),
+            Phase::Starting {
+                pending: Some(shot),
+                ..
+            }
+            | Phase::Waiting {
+                pending: Some(shot),
+                ..
+            } => matches!(shot.mode, Mode::SelectAfterDelay(_)),
+            _ => false,
+        }
     }
 
     /// The phase in one word, for the status file and the tray menu: `idle`, `starting`, `ready`,
@@ -418,6 +457,16 @@ impl Standby {
                 }
             }
             Event::Tick => self.tick(now, &mut out),
+            Event::Suspend => {
+                if self.end_countdown("the computer goes to sleep", now, &mut out)
+                    && let Phase::Busy { child, .. } = self.phase
+                {
+                    self.slept = Some(child);
+                }
+            }
+            Event::EndCountdown => {
+                self.end_countdown("mdcap is asked to quit", now, &mut out);
+            }
             Event::Hotkey(shot) => {
                 let phase = std::mem::replace(&mut self.phase, Phase::Idle);
                 self.phase = self.hotkey(phase, shot, now, &mut out);
@@ -598,6 +647,34 @@ impl Standby {
         }
     }
 
+    /// Cancels the countdown to a delayed capture, or drops a delayed capture that still waits
+    /// for its child. Says whether there was one.
+    fn end_countdown(&mut self, why: &str, now: u64, out: &mut Vec<Action>) -> bool {
+        if !self.counting(now) {
+            return false;
+        }
+        match &mut self.phase {
+            Phase::Busy {
+                child,
+                shot,
+                sent_at,
+                ..
+            } => {
+                out.push(Action::Cancel(*child));
+                // Had it just ended, it is on its way to the screen: from now on this is a
+                // capture in progress with the ordinary deadline.
+                shot.mode = Mode::Select;
+                *sent_at = now;
+            }
+            Phase::Starting { pending, .. } | Phase::Waiting { pending, .. } => *pending = None,
+            _ => {}
+        }
+        out.push(Action::Log(format!(
+            "delayed capture: its countdown is cancelled ({why})"
+        )));
+        true
+    }
+
     /// Time has passed: kill lingering children past their time and act on a missed deadline.
     fn tick(&mut self, now: u64, out: &mut Vec<Action>) {
         let (late, keep): (Vec<_>, Vec<_>) = self
@@ -614,6 +691,25 @@ impl Standby {
         }
         let phase = std::mem::replace(&mut self.phase, Phase::Idle);
         self.phase = match phase {
+            Phase::Busy {
+                child,
+                shot,
+                sent_at,
+                visible: false,
+                failed,
+            } if now >= visible_by(&shot, sent_at) && self.slept == Some(child) => {
+                self.slept = None;
+                out.push(Action::Log(String::from(
+                    "child: its deadline passed over a sleep; it begins again",
+                )));
+                Phase::Busy {
+                    child,
+                    shot,
+                    sent_at: now,
+                    visible: false,
+                    failed,
+                }
+            }
             Phase::Starting {
                 child,
                 since,
