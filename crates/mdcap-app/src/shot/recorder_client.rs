@@ -2,7 +2,11 @@
 
 use super::pick::{LinkEvent, RecorderLink};
 use mdcap_capture::{PipeConn, Wake, connect_recorder, recorder_names, start_recorder_process};
-use mdcap_model::{ids::CaptureId, picker::Decision, recording::Target};
+use mdcap_model::{
+    ids::CaptureId,
+    picker::{Decision, Reject},
+    recording::Target,
+};
 use mdcap_proto::recording::{
     AttemptId, Command, FromRecorder, MAX_FRAME_BYTES, Phase, Request, RequestId, Selection,
     SessionToken, Status, encode_request,
@@ -275,6 +279,10 @@ fn user_failure_message(detail: &str) -> &str {
         mdcap_proto::OTHER_BUILD_RECORDER
     } else if detail.contains("may still be active") {
         "Recorder communication failed. Recording may still be active."
+    } else if detail.contains("HdrNeedsCodec") {
+        Reject::HdrNeedsCodec.hint()
+    } else if detail.contains("HdrNeedsDisplay") {
+        Reject::HdrNeedsDisplay.hint()
     } else if detail == "Recorder is already busy" {
         "A recording is already in progress"
     } else if detail == "Recorder library could not be verified" {

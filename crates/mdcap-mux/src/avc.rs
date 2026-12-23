@@ -14,7 +14,7 @@ use std::ops::Range;
 
 /// The H.264 parameters taken from an AVC sample entry for Annex B decoding.
 pub struct DecoderConfig {
-    nal_length: usize,
+    pub(crate) nal_length: usize,
     pub parameter_sets: Vec<u8>,
 }
 
@@ -55,7 +55,7 @@ impl DecoderConfig {
     }
 }
 
-fn append_nal(bytes: &mut &[u8], length_size: usize, out: &mut Vec<u8>) -> Option<()> {
+pub(crate) fn append_nal(bytes: &mut &[u8], length_size: usize, out: &mut Vec<u8>) -> Option<()> {
     let (length, data) = bytes.split_at_checked(length_size)?;
     let len = length
         .iter()

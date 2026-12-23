@@ -330,6 +330,8 @@ struct App {
     /// A recorder was ended and the recovery run promised for it has not been armed yet
     /// (another run was under way). Tried again on every service step.
     recovery_due: bool,
+    /// The library cleaner's slot, and whether a pass is owed.
+    cleanup: super::cleanup::Cleanup,
     balloons: Balloons,
     /// Whether the restart notice for a role of another build was already shown.
     version_noticed: bool,
@@ -430,6 +432,10 @@ impl Resident {
             .ok()
             .and_then(|v| v.parse().ok());
         let window_id = hwnd.0 as isize;
+        let cleanup = super::cleanup::Cleanup::new(
+            config.instance.as_deref(),
+            config.recovery_library.as_deref(),
+        );
         let recovery = StartupRecovery::new(config.instance.clone(), config.recovery_library);
         let watcher = match super::recording::Watcher::start(config.instance.clone(), move || {
             // SAFETY: posts a message with no borrowed data to the resident window.
@@ -489,6 +495,7 @@ impl Resident {
             next_editor_at: 0,
             ending: None,
             recovery_due: false,
+            cleanup,
             balloons: Balloons::default(),
             version_noticed: false,
             editor_block_noticed: false,
@@ -665,6 +672,7 @@ fn service() {
         }
         a.tick_recording(now_ms());
         a.wake_ready_editors();
+        a.step_cleanup();
         a.log.flush();
     });
     // Outside the borrow: the answer to a tray command is a message box.
@@ -771,6 +779,7 @@ impl App {
             .map(|(_, child)| child)
             .flat_map(|child| child.wait_handles().into_iter().map(|(handle, _)| handle))
             .chain(self.recovery.wait_handles())
+            .chain(self.cleanup.wait_handles())
             .chain(self.log.wait_handle())
             .chain(self.settings_sub.handles())
             .chain(self.windows.as_ref().map(super::settings::Worker::handle))
@@ -889,11 +898,16 @@ impl App {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.log.line(&format!("settings reload: {error}"));
+                self.cleanup.due.decide(false);
                 self.settings_warning = true;
                 self.tray(false);
                 return;
             }
         };
+        // Cleanup deletes: only what the file says now counts, never a last good value.
+        self.cleanup
+            .due
+            .decide(matches!(loaded.cleanup(), mdcap_settings::Cleanup::On(_)));
         if !loaded.present() && self.settings_present {
             self.log
                 .line("Settings file disappeared. Keeping the last good preferences.");
@@ -965,12 +979,12 @@ impl App {
         for detail in std::mem::take(&mut update.log) {
             self.log.line(&detail);
         }
-        if let Some(code) = update.exit
-            && code != 0
-        {
-            self.log.line(&format!(
+        match update.exit {
+            Some(0) => self.cleanup.due.ask(),
+            Some(code) => self.log.line(&format!(
                 "recording recovery: worker exited with code {code}"
-            ));
+            )),
+            None => {}
         }
         if update.ready {
             self.recorder_events();
@@ -999,6 +1013,45 @@ impl App {
         }
     }
 
+    /// Whether nothing the resident started, and no recorder, is at work.
+    fn library_idle(&mut self) -> bool {
+        let current = self.standby.current();
+        if QUITTING.get()
+            || self.standby.capture_pending()
+            || self.children.iter().any(|(id, _)| Some(*id) != current)
+            || self.recording.outstanding()
+            || self.recovery.running()
+            || self.recovery_due
+            || !self.pending_editors.is_empty()
+        {
+            return false;
+        }
+        if recorder_stopped(self.instance.as_deref()) {
+            return true;
+        }
+        // The take is over but its recorder has not left: its exit wakes the loop.
+        let recorder = mdcap_recorder_ipc::recorder_names(self.instance.as_deref())
+            .and_then(|(mutex, _)| mdcap_recorder_ipc::published_recorder_identity(&mutex))
+            .ok()
+            .flatten()
+            .map(|(pid, _)| pid);
+        self.cleanup.wait_for_recorder(recorder);
+        false
+    }
+
+    /// Take in what the cleaner did, and start the pass that is owed once nothing else runs.
+    fn step_cleanup(&mut self) {
+        for line in self.cleanup.poll() {
+            self.log.line(&line);
+        }
+        if self.cleanup.ready()
+            && self.library_idle()
+            && let Err(error) = self.cleanup.start(&self.app, &self.job)
+        {
+            self.log.line(&format!("cleanup: could not start: {error}"));
+        }
+    }
+
     fn child(&mut self, id: ChildId) -> Option<&mut Child> {
         self.children
             .iter_mut()
@@ -1011,6 +1064,16 @@ impl App {
     fn feed(&mut self, event: Event) {
         let mut queue = VecDeque::from([event]);
         while let Some(event) = queue.pop_front() {
+            if let Event::Done { outcome, .. } = &event
+                && !matches!(
+                    outcome,
+                    mdcap_proto::Outcome::Cancelled
+                        | mdcap_proto::Outcome::Discarded
+                        | mdcap_proto::Outcome::RecordingStarted
+                )
+            {
+                self.cleanup.due.ask();
+            }
             match &event {
                 Event::RecordingArmed(child, armed) => {
                     let (child, armed) = (*child, *armed);
@@ -1497,7 +1560,12 @@ impl App {
     /// leave the red icon, the one-second timer or a waiting editor behind.
     fn change_take(&mut self, change: impl FnOnce(&mut Self) -> Vec<Effect>) {
         let before = RecordingUi::read(&self.recording);
+        let live = self.recording.take().is_live();
         let effects = change(self);
+        // A take that stopped for lack of disk space ends here too.
+        if live && !self.recording.take().is_live() {
+            self.cleanup.due.ask();
+        }
         self.recording.sync_tip();
         self.update_recording_ui(before);
         self.schedule_recording_probe(now_ms());
@@ -2000,6 +2068,10 @@ impl App {
             self.log
                 .line("quit refused: capture, recording or recovery is still in progress");
             return false;
+        }
+        // A cleanup pass never holds up a quit: it may be ended at any point.
+        for line in self.cleanup.stop() {
+            self.log.line(&line);
         }
         // Check before touching the standby pipe. A recorder can inherit the job
         // despite breakaway, so tracked children alone cannot establish that it is safe.
@@ -3026,6 +3098,7 @@ mod tests {
             next_editor_at: 0,
             ending: None,
             recovery_due: false,
+            cleanup: super::super::cleanup::Cleanup::new(None, None),
             balloons: Balloons::default(),
             version_noticed: false,
             editor_block_noticed: false,
@@ -3411,6 +3484,94 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(app.recovery.running());
+    }
+
+    /// A take that ended owes a cleanup pass, whatever ended it (low disk space included), and
+    /// the pass waits for the recorder to leave without a deadline of its own.
+    #[test]
+    fn a_pass_after_a_recording_waits_for_the_recorder_to_leave() {
+        let mut app = ready_standby();
+        app.instance = Some(format!("clean-after-take-{}", std::process::id()));
+        // A program that ends by itself once its input is closed.
+        app.app = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32\\cmd.exe");
+        let (name, _) = mdcap_recorder_ipc::recorder_names(app.instance.as_deref()).unwrap();
+        let end_take = |app: &mut App| {
+            *app.recording.take_mut() = Take::Live {
+                key: None,
+                process: None,
+                floor: None,
+                stop: None,
+                unresponsive: false,
+                suspect: None,
+            };
+            app.step_cleanup();
+            assert!(!app.cleanup.running(), "a pass started beside a take");
+            app.change_take(|a| {
+                *a.recording.take_mut() = Take::Idle;
+                Vec::new()
+            });
+        };
+        // Not decided on: the end of a take starts nothing.
+        app.cleanup.due.decide(false);
+        end_take(&mut app);
+        app.step_cleanup();
+        assert!(!app.cleanup.running());
+
+        app.cleanup.due.decide(true);
+        let recorder = mdcap_recorder_ipc::claim_recorder(&name).unwrap().unwrap();
+        let identity = mdcap_recorder_ipc::publish_recorder_identity(&name).unwrap();
+        end_take(&mut app);
+        assert_eq!(app.deadline(), None, "the wait costs no wakeup");
+        app.step_cleanup();
+        assert!(!app.cleanup.running());
+        assert_eq!(app.cleanup.wait_handles().count(), 1);
+        drop((recorder, identity));
+        app.step_cleanup();
+        assert!(app.cleanup.running());
+        // A quit does not wait for the pass.
+        assert!(app.prepare_quit());
+        assert!(!app.cleanup.running());
+    }
+
+    #[test]
+    fn a_pass_waits_for_every_child_and_for_recovery() {
+        let mut app = ready_standby();
+        app.instance = Some(format!("clean-idle-{}", std::process::id()));
+        assert!(app.library_idle());
+        // A capture between its key and its done.
+        let ready = app.standby.clone();
+        app.standby.step(
+            Event::Hotkey(Shot {
+                mode: Mode::Select,
+                after: After::AsSetting,
+                qpc: 0,
+            }),
+            2,
+        );
+        assert!(!app.library_idle());
+        app.standby = ready;
+        // A child that said done and has not exited.
+        let leaving = sleeping_child(&app.job);
+        app.children.push((9, leaving));
+        assert!(!app.library_idle());
+        app.children.pop().unwrap().1.close_and_wait(5_000);
+        assert!(app.library_idle());
+        let worker = sleeping_child(&app.job);
+        app.recovery.track_test_worker(worker);
+        app.cleanup.due.decide(true);
+        app.poll_recovery();
+        assert!(!app.library_idle());
+        assert!(!app.cleanup.due.wanted());
+        // Its end is what asks for the first pass.
+        app.recovery.acknowledge().unwrap();
+        let deadline = now_ms() + 5_000;
+        while app.recovery.running() {
+            assert!(now_ms() < deadline, "the recovery fixture did not end");
+            app.poll_recovery();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.cleanup.due.wanted());
+        assert!(app.library_idle());
     }
 
     #[test]

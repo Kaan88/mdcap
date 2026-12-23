@@ -781,3 +781,95 @@ fn ffmpeg_decodes_a_middle_cut_of_the_recorded_fixture_with_sound_in_step() {
     );
     assert!((video_end - seconds(shown)).abs() < 0.05, "{video_end}");
 }
+
+/// What a take in each codec goes through after it: the process dies mid-write, recovery makes
+/// the ordinary file, and the trim editor cuts that. The sample entry, with HDR10's boxes, is
+/// the recording's own at every step, and so is every byte of the pictures.
+#[test]
+fn every_codec_and_hdr10_keep_their_entry_and_bytes_through_recovery_and_a_cut() {
+    use crate::entry::{Colour, ColourBoxes, LightLevel, Mastering};
+    use crate::fragment::{FragmentWriter, VideoFormat, VideoSample};
+
+    let hdr10 = ColourBoxes {
+        colour: Some(Colour::hdr10()),
+        mastering: Some(Mastering {
+            primaries: [(13_250, 34_500), (7_500, 3_000), (34_000, 16_000)],
+            white_point: (15_635, 16_450),
+            max_luminance: 10_000_000,
+            min_luminance: 1,
+        }),
+        light: Some(LightLevel {
+            max_content: 0,
+            max_frame_average: 0,
+        }),
+    };
+    let sdr = ColourBoxes {
+        colour: Some(Colour::bt709()),
+        ..Default::default()
+    };
+    for (codec, ten, colour) in [
+        (Codec::H264, false, sdr),
+        (Codec::Hevc, false, sdr),
+        (Codec::Av1, false, sdr),
+        (Codec::Hevc, true, hdr10),
+        (Codec::Av1, true, hdr10),
+    ] {
+        let source = frames(codec, 240, 30, 60, ten);
+        let mut writer =
+            FragmentWriter::new(VideoFormat { codec, colour }, None, Cutting::Caller).unwrap();
+        let mut file = Vec::new();
+        for frame in &source {
+            let bytes = writer.push_video(VideoSample {
+                data: &frame.data,
+                time: frame.time,
+                decode_time: None,
+                key: frame.key,
+                cut_here: frame.key,
+            });
+            file.extend(bytes.unwrap());
+        }
+        let context = format!("{codec:?} ten bits {ten}");
+        // The process died: the last fragment is torn and no finish was written.
+        file.truncate(file.len() - 9);
+        let scanned = crate::scan::scan(&file);
+        assert!(scanned.fragments > 2, "{context}: {}", scanned.fragments);
+        let recovered = scanned.movie.expect("whole fragments");
+        let entry = recovered.video().unwrap().entry.clone();
+        let boxes: Vec<_> = crate::boxes::children(&entry[86..])
+            .iter()
+            .map(|found| found.kind)
+            .collect();
+        if codec != Codec::H264 {
+            // The synthetic H.264 stream's own colour cannot be verified, so none is stated.
+            assert!(boxes.contains(b"colr"), "{context}");
+        }
+        for kind in [b"mdcv", b"clli"] {
+            assert_eq!(boxes.contains(kind), ten, "{context}");
+        }
+        let whole = crate::movie::progressive(&recovered)
+            .unwrap()
+            .assemble(&file)
+            .unwrap();
+        let ordinary = crate::reader::read_index(&mut std::io::Cursor::new(&whole)).unwrap();
+        let track = ordinary.video().unwrap();
+        assert_eq!(track.entry, entry, "{context}");
+        for (sample, frame) in track.samples.iter().zip(&source) {
+            let bytes = &whole[sample.offset as usize..][..sample.size as usize];
+            // H.264 as `avc3` carries its parameter sets in the key samples too.
+            assert!(bytes.ends_with(&frame.expected), "{context}");
+            assert!(codec == Codec::H264 || bytes.len() == frame.expected.len());
+        }
+        let cut = cut_frame_end(&ordinary, SEC, 2 * SEC).unwrap();
+        let output = cut.rewrite.assemble(&whole).unwrap();
+        let reopened = crate::reader::read_index(&mut std::io::Cursor::new(&output)).unwrap();
+        let track = reopened.video().unwrap();
+        assert_eq!(track.entry, entry, "{context}");
+        assert!(
+            track.samples[0].key && track.samples.len() > 10,
+            "{context}"
+        );
+        // What a decoder is given from the cut file names the codec and the depth.
+        let feed = crate::feed::SampleFeed::from_entry(&track.entry).unwrap();
+        assert_eq!((feed.codec(), feed.ten_bit()), (codec, ten));
+    }
+}

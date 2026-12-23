@@ -1,4 +1,6 @@
 //! The library window and recording editor. Media loads and preview decoding run off the window thread.
+#[path = "ui/cleanup.rs"]
+mod cleanup;
 #[path = "ui/export.rs"]
 mod export;
 #[path = "ui/library.rs"]
@@ -1656,6 +1658,7 @@ impl Shell {
 
     fn pause_for_close(&mut self, now: Instant, force_trim: bool) {
         self.closing.requested = true;
+        self.settings.drop_question();
         self.closing.force_trim |= force_trim;
         self.transport.play_pressed = false;
         self.transport.pause_at(now, false);
@@ -2848,7 +2851,10 @@ impl Shell {
         }
         match page {
             Some(true) => self.open_settings(cx),
-            Some(false) => self.settings.shown = false,
+            Some(false) => {
+                self.settings.shown = false;
+                self.settings.drop_question();
+            }
             None => {}
         }
         self.show_when_admitted(cx);
@@ -4767,7 +4773,10 @@ pub(crate) mod tests {
     fn preview_pts_match_ffprobe_for_ordinary_and_fragmented_clips() {
         use mdcap_media::decoder::{Backend, Factory};
         let mut backends = vec![None, Some(Backend::Software)];
-        if Factory::new().unwrap().has_hardware_mft() {
+        if Factory::new(mdcap_media::decoder::Stream::H264)
+            .unwrap()
+            .has_hardware_mft()
+        {
             backends.push(Some(Backend::HardwareMft));
         } else {
             eprintln!("No dedicated H.264 hardware MFT enumerated");

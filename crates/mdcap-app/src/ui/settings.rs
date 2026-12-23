@@ -28,11 +28,12 @@ use mdcap_library::retention;
 use mdcap_model::{
     keytable::{KeyTable, Problem},
     recording::{Codec, FrameRate},
+    retention::Limits,
     settings::{
         Backdrop, FolderCopy, FolderCopyMode, RecordingSound, ScreenshotAfter, Settings, Theme,
     },
 };
-use mdcap_settings::{Baseline, Loaded, Store};
+use mdcap_settings::{Baseline, Cleanup as Decision, Loaded, Store};
 use mdshared_ui::{
     a11y::{
         self,
@@ -84,6 +85,8 @@ const KEYS_KEEP_WINDOWS: u32 = 33;
 const KEYS_TAKE_AGAIN: u32 = 34;
 const STARTUP_KEEP_WINDOWS: u32 = 35;
 const STARTUP_ON_AGAIN: u32 = 36;
+const KEEP_CLEANUP_OFF: u32 = 37;
+const CLEANUP: u32 = 38;
 const CODEC: u32 = 105;
 const KEEP_HDR: u32 = 107;
 const RETENTION_AGE: u32 = 109;
@@ -96,31 +99,53 @@ const CLEANUP_HELD: u32 = 305;
 const STUCK_STATUS: u32 = 306;
 const STUCK_COPY_NOW: u32 = 307;
 const STUCK_CHOOSE: u32 = 308;
+const CLEANUP_FORECAST: u32 = 309;
 const KEY_FIRST: u32 = 1000;
 const REMOVE_FIRST: u32 = 100_000;
 
 const GB: u64 = 1_000_000_000;
 
-/// What the page knows of the three settings that act outside the library: for each, why the
+/// What the page knows of the settings that act outside the library or delete from it: for
+/// each, why the
 /// file does not decide it, or `None` when it does.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Undecided {
     copy: Option<String>,
     keys: Option<String>,
     startup: Option<String>,
+    cleanup: Option<String>,
 }
 
 /// The library's cleanup as the page shows it.
 #[derive(Default)]
 struct Cleanup {
+    /// The user's decision, as the file states it. `None` until first read.
+    decision: Option<Decision>,
+    /// The limits a question may name, or why there are none: the file's own, not an earlier
+    /// value the page keeps showing for a damaged one. `None` until first read.
+    limits: Option<Result<Limits, String>>,
+    /// The question being counted: the reading it is made from, and the limits it will name.
+    asking: Option<(Baseline, Limits)>,
+    /// What these limits would delete now, counted while cleanup is not on. `None` until
+    /// counted.
+    preview: Option<(Limits, Result<retention::Preview, String>)>,
     /// The cleaner's last status, or why it cannot be read. `None` until first read.
     status: Option<Result<Option<retention::Status>, String>>,
     /// The bytes under the library, when counted.
     bytes: Option<u64>,
-    /// "Clean now" or the clock confirmation is running.
+    /// A question about cleanup, "Clean now" or the clock confirmation is running.
     busy: bool,
     /// What the last "Clean now" said.
     said: String,
+}
+
+impl Cleanup {
+    fn limits(&self) -> Result<Limits, &str> {
+        match &self.limits {
+            None => Err("the settings are still being read"),
+            Some(limits) => limits.as_ref().copied().map_err(String::as_str),
+        }
+    }
 }
 
 /// Recordings whose folder copy no retry will make, as the page shows them.
@@ -182,10 +207,15 @@ const UNAVAILABLE: &str = "Not yet available";
 // only its rows are left off the page, so nothing on it says "Not yet available".
 /// Rows for settings this release does not act on yet (save format, presets, pins, updates).
 const OFFER_UNBUILT: bool = false;
-/// The AV1/HEVC codec choice and Keep HDR: this release records H.264 without HDR only.
-const OFFER_CODECS: bool = false;
-/// The cleanup limits and "Clean now": this release deletes no capture.
-const OFFER_CLEANUP: bool = false;
+/// The recorder refuses a constant frame rate (`Options::supported_by_v1`): it keeps every
+/// picture at the time the compositor made it.
+const OFFER_CONSTANT_RATE: bool = false;
+/// There is one recording quality.
+const OFFER_QUALITY: bool = false;
+/// What the codecs differ in, without a promise about this PC: the recorder finds out.
+const CODEC_HELP: &str =
+    "H.264 plays anywhere. AV1 and HEVC may need a Windows video extension to play.";
+const HDR_HELP: &str = "For a display in HDR mode. A followed window is recorded in SDR.";
 const NOT_DECIDED: &str = "Not decided yet";
 
 fn unavailable(id: u32, label: &str, value: &str) -> Item {
@@ -267,9 +297,37 @@ fn cleanup_rows(cleanup: &Cleanup) -> Vec<Item> {
         Some(bytes) => format!("Library size: {:.2} GB", bytes as f64 / GB as f64),
         None => "Library size: counting\u{2026}".into(),
     };
+    let on = matches!(cleanup.decision, Some(Decision::On(_)));
+    if !matches!(cleanup.decision, Some(Decision::On(_) | Decision::Doubt(_))) {
+        let limits = cleanup.limits();
+        let counted = cleanup
+            .preview
+            .as_ref()
+            .filter(|(counted, _)| limits == Ok(*counted))
+            .map(|(_, preview)| preview);
+        rows.push(
+            Item::new(Row::action(
+                CLEANUP_FORECAST,
+                super::cleanup::forecast(limits, counted),
+                "Count again",
+            ))
+            .stacked(),
+        );
+        rows.push(
+            Item::new(Row::action(CLEAN_NOW, size, "Clean now"))
+                .stacked()
+                .disabled("Turn on cleanup first"),
+        );
+        return rows;
+    }
     let mut clock = false;
     let mut held = None;
+    let held_back = cleanup
+        .decision
+        .as_ref()
+        .and_then(super::cleanup::held_back);
     let state = match &cleanup.status {
+        _ if held_back.is_some() => held_back.unwrap_or_default(),
         None => "Cleanup: reading its status\u{2026}".to_owned(),
         Some(Err(why)) => format!("Cleanup status cannot be read: {why}"),
         Some(Ok(None)) => "Cleanup has not run yet.".to_owned(),
@@ -318,6 +376,8 @@ fn cleanup_rows(cleanup: &Cleanup) -> Vec<Item> {
     .stacked();
     rows.push(if cleanup.busy {
         clean.disabled("Cleanup is running")
+    } else if !on {
+        clean.disabled("The settings need repair")
     } else {
         clean
     });
@@ -574,35 +634,45 @@ fn pages(view: &View<'_>) -> Vec<Page> {
         )
         .stacked(),
     ]);
-    if OFFER_CLEANUP {
-        library.extend([
-            item(
-                Row::text(
-                    RETENTION_AGE,
-                    "Delete captures older than (days)",
-                    s.retention.max_age_days.to_string(),
-                )
-                .help("0 keeps captures however old. Starred captures are never cleaned."),
-            ),
-            item(
-                Row::text(
-                    RETENTION_SIZE,
-                    "Library size limit (GB)",
-                    (s.retention.max_bytes / GB).to_string(),
-                )
-                .help("0 sets no size limit. The oldest captures go first."),
-            ),
-            item(
-                Row::text(
-                    RETENTION_UNUSED,
-                    "Delete cancelled screenshots after (days)",
-                    s.retention.unused_age_days.to_string(),
-                )
-                .help("Only a screenshot you cancelled yourself. 0 treats it like any other."),
-            ),
-        ]);
-        library.extend(cleanup_rows(view.cleanup));
+    library.push(item(Row::toggle(
+        CLEANUP,
+        "Delete old captures automatically",
+        matches!(
+            view.cleanup.decision,
+            Some(Decision::On(_) | Decision::Doubt(_))
+        ),
+    )));
+    if let Some(why) = &view.undecided.cleanup {
+        // The other safety settings say it the same way: undecided is off.
+        library.push(keep_off(KEEP_CLEANUP_OFF, "deleting old captures", why));
     }
+    library.extend([
+        item(
+            Row::text(
+                RETENTION_AGE,
+                "Delete captures older than (days)",
+                s.retention.max_age_days.to_string(),
+            )
+            .help("0 keeps captures however old. Starred captures are never cleaned."),
+        ),
+        item(
+            Row::text(
+                RETENTION_SIZE,
+                "Library size limit (GB)",
+                super::cleanup::size_limit(s.retention.max_bytes),
+            )
+            .help(super::cleanup::size_help()),
+        ),
+        item(
+            Row::text(
+                RETENTION_UNUSED,
+                "Delete cancelled screenshots after (days)",
+                s.retention.unused_age_days.to_string(),
+            )
+            .help("Only a screenshot you cancelled yourself. 0 treats it like any other."),
+        ),
+    ]);
+    library.extend(cleanup_rows(view.cleanup));
     library.extend(stuck_rows(view.stuck, &view.copy_folder));
     if OFFER_UNBUILT {
         library.extend([
@@ -737,8 +807,8 @@ fn pages(view: &View<'_>) -> Vec<Page> {
             s.silent_recording_stop,
         )),
     ];
-    if OFFER_CODECS {
-        recording.push(item(Row::choice(
+    recording.push(item(
+        Row::choice(
             CODEC,
             "Video codec",
             &["H.264", "AV1", "HEVC"],
@@ -747,19 +817,16 @@ fn pages(view: &View<'_>) -> Vec<Page> {
                 Codec::Av1 => 1,
                 Codec::Hevc => 2,
             },
-        )));
-    }
-    if OFFER_UNBUILT {
+        )
+        .help(CODEC_HELP),
+    ));
+    recording.push(item(
+        Row::toggle(KEEP_HDR, "Keep HDR (AV1 or HEVC)", s.recording.keep_hdr).help(HDR_HELP),
+    ));
+    if OFFER_CONSTANT_RATE {
         recording.push(unavailable(106, "Frame rate mode", "Variable"));
     }
-    if OFFER_CODECS {
-        recording.push(item(Row::toggle(
-            KEEP_HDR,
-            "Keep HDR (AV1 or HEVC)",
-            s.recording.keep_hdr,
-        )));
-    }
-    if OFFER_UNBUILT {
+    if OFFER_QUALITY {
         recording.push(unavailable(108, "Recording quality", "High"));
     }
 
@@ -786,7 +853,7 @@ fn pages(view: &View<'_>) -> Vec<Page> {
     vec![
         Page::new("Keys", keys).help_under(),
         Page::new("Screenshots", screenshots),
-        Page::new("Recording", recording),
+        Page::new("Recording", recording).help_under(),
         Page::new("Library", library).help_under(),
         Page::new("Appearance", appearance),
         Page::new("About", about),
@@ -842,7 +909,7 @@ impl PageState {
         self.root = root.map(Path::to_owned);
         self.instance = instance.map(str::to_owned);
         self.request_windows_state();
-        self.request_cleanup_status();
+        self.request_cleanup_status(false);
         self.request_stuck_copies();
         match Store::for_run(root, instance) {
             Ok(store) => {
@@ -859,7 +926,12 @@ impl PageState {
     /// The notice for the main window while cleanup is paused: the cleaner stopped because
     /// something is wrong, and says why. Waiting and making way are not shown there.
     pub(super) fn cleanup_paused(&self) -> Option<String> {
-        if !OFFER_CLEANUP {
+        // Cleanup that is off, or was never decided, has nothing to be paused.
+        let decision = self.cleanup.decision.as_ref()?;
+        if let Some(why) = super::cleanup::held_back(decision) {
+            return Some(format!("{why}. See Settings, Library."));
+        }
+        if !matches!(decision, Decision::On(_)) {
             return None;
         }
         match &self.cleanup.status {
@@ -886,7 +958,8 @@ impl PageState {
     pub(super) fn opened(&mut self) {
         self.shown = true;
         self.request_windows_state();
-        self.request_cleanup_status();
+        self.request_cleanup_status(true);
+        self.count_cleanup();
         self.request_stuck_copies();
     }
 
@@ -995,7 +1068,12 @@ impl PageState {
 
     /// A reading from the watch thread: the only way a snapshot reaches the page.
     fn loaded(&mut self, result: io::Result<Loaded>) {
-        let before = (self.settings.clone(), self.undecided.clone());
+        let before = (
+            self.settings.clone(),
+            self.undecided.clone(),
+            self.cleanup.decision.clone(),
+            self.cleanup.limits.clone(),
+        );
         match result {
             Ok(loaded) if self.present && !loaded.present() => {
                 // The baseline stays the one of the file that was there: an edit made now
@@ -1008,8 +1086,11 @@ impl PageState {
                 self.undecided = Undecided {
                     copy: why.clone(),
                     keys: why.clone(),
-                    startup: why,
+                    startup: why.clone(),
+                    cleanup: why.clone(),
                 };
+                self.cleanup.limits = why.clone().map(Err);
+                self.cleanup.decision = why.map(Decision::Undecided);
                 self.recording_copy = Err("the settings file is missing".into());
             }
             Ok(loaded) => {
@@ -1022,7 +1103,10 @@ impl PageState {
                     copy: loaded.undecided_reason("folder_copy"),
                     keys: loaded.undecided_reason("windows_key_takeover"),
                     startup: loaded.undecided_reason("start_with_windows"),
+                    cleanup: loaded.undecided_reason("library_cleanup"),
                 };
+                self.cleanup.decision = Some(loaded.cleanup());
+                self.cleanup.limits = Some(loaded.cleanup_limits());
                 self.recording_copy = loaded.folder_copy(true).cloned();
                 self.settings = loaded.effective(self.base.is_some().then_some(&self.settings));
                 self.base = Some(loaded.baseline());
@@ -1030,9 +1114,19 @@ impl PageState {
             Err(error) => {
                 self.warnings = format!("Settings could not be read: {error}");
                 self.recording_copy = Err(format!("the settings could not be read: {error}"));
+                self.cleanup.limits = Some(Err("the settings could not be read".into()));
             }
         }
-        if before != (self.settings.clone(), self.undecided.clone()) {
+        let after = (
+            self.settings.clone(),
+            self.undecided.clone(),
+            self.cleanup.decision.clone(),
+            self.cleanup.limits.clone(),
+        );
+        if before != after {
+            if before.2 != after.2 || before.3 != after.3 {
+                self.count_cleanup();
+            }
             self.refresh_form();
         }
     }
@@ -1091,6 +1185,28 @@ impl PageState {
                 match note {
                     CleanupNote::Status(status) => self.cleanup.status = Some(status),
                     CleanupNote::Bytes(bytes) => self.cleanup.bytes = Some(bytes),
+                    CleanupNote::Preview(limits, preview) => {
+                        self.cleanup.preview = Some((limits, preview));
+                    }
+                    CleanupNote::Question(question) => self.put_question(question),
+                    CleanupNote::TurnOn(yes) => {
+                        self.cleanup.busy = false;
+                        if let Some((base, limits)) = yes
+                            && let Err(error) = self.save(
+                                CLEANUP,
+                                super::cleanup::DECISION,
+                                None,
+                                Some(base),
+                                None,
+                                move |settings| {
+                                    super::cleanup::turn_on(settings, limits);
+                                    Ok(())
+                                },
+                            )
+                        {
+                            self.status = error.to_string();
+                        }
+                    }
                     CleanupNote::Done(said) => {
                         self.cleanup.busy = false;
                         self.cleanup.said = said;
@@ -1124,13 +1240,120 @@ impl PageState {
         }
     }
 
-    fn request_cleanup_status(&self) {
-        // Without the cleanup rows nothing shows the status: no walk of the library for it.
-        if !OFFER_CLEANUP {
+    /// Read the cleaner's status, which the main window's notice needs too, and for the page
+    /// (`size`) walk the library for its size.
+    fn request_cleanup_status(&self, size: bool) {
+        if let (Some(proxy), Some(root)) = (self.proxy.clone(), self.root.clone()) {
+            std::thread::spawn(move || post_cleanup_state(&proxy, &root, size));
+        }
+    }
+
+    /// While the page is open and cleanup is not on, count what its limits would delete.
+    fn count_cleanup(&self) {
+        if !self.shown
+            || !matches!(
+                self.cleanup.decision,
+                Some(Decision::Off | Decision::Undecided(_))
+            )
+        {
             return;
         }
-        if let (Some(proxy), Some(root)) = (self.proxy.clone(), self.root.clone()) {
-            std::thread::spawn(move || post_cleanup_state(&proxy, &root));
+        if let (Some(proxy), Some(root), Ok(limits)) =
+            (self.proxy.clone(), self.root.clone(), self.cleanup.limits())
+        {
+            std::thread::spawn(move || {
+                let preview = super::cleanup::count(&root, limits);
+                proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::Preview(
+                    limits, preview,
+                ))));
+            });
+        }
+    }
+
+    /// The press that turns cleanup on: count, then ask, and only a yes is saved. The draft's
+    /// baseline is the reading the question is made from, so limits changed elsewhere in the
+    /// meantime refuse it.
+    fn ask_cleanup(&mut self) {
+        if self.cleanup.busy {
+            return;
+        }
+        if let Some(limits) = self.begin_question()
+            && let (Some(proxy), Some(root)) = (self.proxy.clone(), self.root.clone())
+        {
+            std::thread::spawn(move || {
+                let question = super::cleanup::prepare(&root, limits);
+                proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::Question(
+                    question,
+                ))));
+            });
+        }
+        // The toggle shows what is saved until the answer is.
+        self.refresh_form();
+    }
+
+    /// Start counting for the question, or say why it cannot be asked: with a damaged limit
+    /// the page shows another value than the file holds, and a yes must be about one of them.
+    fn begin_question(&mut self) -> Option<Limits> {
+        let limits = match (self.cleanup.limits(), &self.base) {
+            (Ok(limits), Some(base)) if self.root.is_some() => {
+                self.cleanup.asking = Some((base.clone(), limits));
+                limits
+            }
+            (Err(why), _) => {
+                self.status = super::cleanup::refusal(why);
+                return None;
+            }
+            _ => {
+                self.status = "The library is unavailable.".into();
+                return None;
+            }
+        };
+        self.cleanup.busy = true;
+        self.cleanup.preview = None;
+        self.status = super::cleanup::COUNTING.into();
+        Some(limits)
+    }
+
+    /// The question is counted: show it, unless the page was closed or the limits changed.
+    fn put_question(&mut self, question: super::cleanup::Question) {
+        if let Some((base, text)) = self.take_question(question)
+            && let Some(proxy) = self.proxy.clone()
+        {
+            std::thread::spawn(move || {
+                let yes = super::reuse::ask_yes_no(&text);
+                proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::TurnOn(
+                    yes.then_some(base),
+                ))));
+            });
+        }
+    }
+
+    /// The counted question when it is still the one to ask: what a yes saves, and its text.
+    /// It stays `busy` until the answer.
+    fn take_question(
+        &mut self,
+        question: super::cleanup::Question,
+    ) -> Option<((Baseline, Limits), String)> {
+        let limits = question.limits;
+        self.cleanup.preview = Some((limits, question.preview));
+        // One counted for an earlier press that was dropped answers nothing.
+        let asked = self.cleanup.asking.take_if(|(_, asked)| *asked == limits)?;
+        if self.cleanup.limits() != Ok(limits) {
+            self.cleanup.busy = false;
+            self.status = "The limits changed while they were counted. Cleanup was not turned \
+                           on; try again."
+                .into();
+            return None;
+        }
+        self.status.clear();
+        Some((asked, question.text))
+    }
+
+    /// The page or the window was closed: a question still being counted is not asked.
+    pub(super) fn drop_question(&mut self) {
+        if self.cleanup.asking.take().is_some() {
+            self.cleanup.busy = false;
+            self.status.clear();
         }
     }
 
@@ -1152,6 +1375,9 @@ impl PageState {
     }
 
     fn clean_now(&mut self) {
+        if !matches!(self.cleanup.decision, Some(Decision::On(_))) {
+            return;
+        }
         let (Some(proxy), Some(root)) = (self.proxy.clone(), self.root.clone()) else {
             return;
         };
@@ -1175,7 +1401,7 @@ impl PageState {
         std::thread::spawn(move || {
             let said = run_cleaner(&root, instance.as_deref());
             proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::Done(said))));
-            post_cleanup_state(&proxy, &root);
+            post_cleanup_state(&proxy, &root, true);
         });
     }
 
@@ -1198,7 +1424,7 @@ impl PageState {
                 String::new()
             };
             proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::Done(said))));
-            post_cleanup_state(&proxy, &root);
+            post_cleanup_state(&proxy, &root, true);
         });
     }
 
@@ -1221,14 +1447,34 @@ impl PageState {
         }
     }
 
-    /// Save one edit, drafted against `base`, on a worker. `then` is what follows a save in
-    /// Windows.
+    /// Save one row's edit, drafted against `base`.
     fn change(
         &mut self,
         id: u32,
         value: Value,
         base: Option<Baseline>,
         then: Option<(Which, bool)>,
+    ) -> io::Result<()> {
+        let draft = if let Value::Text(text) = &value {
+            Some(text.clone())
+        } else {
+            None
+        };
+        self.save(id, edited_fields(id), draft, base, then, move |settings| {
+            apply(settings, id, value.clone())
+        })
+    }
+
+    /// Save an edit of these fields, drafted against `base`, on a worker. `then` is what
+    /// follows a save in Windows.
+    fn save(
+        &mut self,
+        id: u32,
+        fields: &'static [&'static str],
+        draft: Option<String>,
+        base: Option<Baseline>,
+        then: Option<(Which, bool)>,
+        edit: impl Fn(&mut Settings) -> io::Result<()> + Send + 'static,
     ) -> io::Result<()> {
         if self.saving {
             return Err(io::Error::other(
@@ -1248,7 +1494,7 @@ impl PageState {
             .ok_or_else(|| io::Error::other("The settings window is unavailable"))?;
         // Checked here against what the page shows, and again by the store, under its lock,
         // against the same legacy-aware reading as it is then.
-        apply(&mut self.settings.clone(), id, value.clone())?;
+        edit(&mut self.settings.clone())?;
         let then = then.filter(|_| self.profile);
         if then.is_some() {
             self.watch_windows(&proxy);
@@ -1256,15 +1502,8 @@ impl PageState {
         std::thread::Builder::new()
             .name("ui-settings-edit".into())
             .spawn(move || {
-                let draft = if let Value::Text(text) = &value {
-                    Some(text.clone())
-                } else {
-                    None
-                };
                 let result = store
-                    .edit(&base, edited_fields(id), |settings| {
-                        apply(settings, id, value)
-                    })
+                    .edit(&base, fields, edit)
                     .map(|loaded| loaded.baseline())
                     .map_err(|error| error.to_string());
                 let saved = result.is_ok();
@@ -1350,12 +1589,23 @@ impl PageState {
                 id: id @ (TAKEOVER | STARTUP),
                 value,
             } => self.change(id, value, base, Some((which_of(id), false))),
+            // Turning it off needs no question.
+            Outcome::Changed {
+                id: CLEANUP,
+                value: Value::Bool(true),
+            } => {
+                self.ask_cleanup();
+                return true;
+            }
             Outcome::Changed { id, value } => self.change(id, value, base, None),
             Outcome::Action(ADD_KEY) => {
                 self.change(ADD_KEY, Value::Text(self.new_key.clone()), base, None)
             }
             // "Keep off": the same record the control would write, stating "off".
             Outcome::Action(KEEP_COPY_OFF) => self.change(COPY, Value::Choice(2), base, None),
+            Outcome::Action(KEEP_CLEANUP_OFF) => {
+                self.change(CLEANUP, Value::Bool(false), base, None)
+            }
             Outcome::Action(KEEP_KEYS_OFF) => self.change(
                 TAKEOVER,
                 Value::Bool(false),
@@ -1402,7 +1652,13 @@ impl PageState {
                 return true;
             }
             Outcome::Action(CLEANUP_STATUS) => {
-                self.request_cleanup_status();
+                self.request_cleanup_status(true);
+                return true;
+            }
+            Outcome::Action(CLEANUP_FORECAST) => {
+                self.cleanup.preview = None;
+                self.count_cleanup();
+                self.refresh_form();
                 return true;
             }
             Outcome::Action(STUCK_STATUS) => {
@@ -1437,6 +1693,7 @@ impl PageState {
             }
             Outcome::Closed => {
                 self.shown = false;
+                self.drop_question();
                 self.capturing = false;
                 self.draft.clear();
                 self.new_key.clear();
@@ -1906,6 +2163,8 @@ fn apply(settings: &mut Settings, id: u32, value: Value) -> io::Result<()> {
         (TEMPLATE, Value::Text(text)) if mdcap_model::names::valid_template(&text) => {
             settings.folder_copy.filename_template = text
         }
+        // Turning it on is the answer to a question: see `cleanup::turn_on`.
+        (CLEANUP, Value::Bool(false)) => settings.library_cleanup = false,
         (RETENTION_AGE, Value::Text(text)) => {
             settings.retention.max_age_days = whole_number(&text, "Age limit")?
         }
@@ -2019,6 +2278,8 @@ fn edited_fields(id: u32) -> &'static [&'static str] {
         SCREENSHOTS => &["screenshots_folder"],
         RECORDINGS => &["recordings_folder"],
         TEMPLATE => &["filename_template"],
+        // Off alone: turning it on is `cleanup::DECISION`, with the limits asked about.
+        CLEANUP => &["library_cleanup"],
         RETENTION_AGE => &["retention_days"],
         RETENTION_SIZE => &["retention_bytes"],
         RETENTION_UNUSED => &["retention_unused_days"],
@@ -2063,16 +2324,25 @@ pub(super) enum Note {
 pub(super) enum CleanupNote {
     Status(Result<Option<retention::Status>, String>),
     Bytes(u64),
+    /// What these limits would delete now.
+    Preview(Limits, Result<retention::Preview, String>),
+    /// The question before turning cleanup on is counted and can be asked.
+    Question(super::cleanup::Question),
+    /// It was answered: on yes, the reading it was made from and the limits it named; nothing
+    /// on no.
+    TurnOn(Option<(Baseline, Limits)>),
     /// "Clean now" or the clock confirmation ended, with what it said.
     Done(String),
 }
 
-fn post_cleanup_state(proxy: &Proxy<Msg>, root: &Path) {
+fn post_cleanup_state(proxy: &Proxy<Msg>, root: &Path, size: bool) {
     let status = retention::read_status(root).map_err(|error| error.to_string());
     proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::Status(status))));
-    proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::Bytes(
-        library_bytes(root),
-    ))));
+    if size {
+        proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::Bytes(
+            library_bytes(root),
+        ))));
+    }
 }
 
 /// The bytes of every file under the library, as far as it can be listed.
@@ -2239,6 +2509,7 @@ impl Drop for Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mdcap_model::retention::DAY_MS;
 
     #[test]
     fn key_edits_validate_against_the_table_they_are_applied_to() {
@@ -2577,7 +2848,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Release scope: no codec or HDR choice, no cleanup, nothing "Not yet available".
+    /// Release scope: nothing "Not yet available".
     #[test]
     fn the_page_offers_nothing_outside_the_release_scope() {
         let (store, dir) = scratch("release-scope");
@@ -2591,12 +2862,7 @@ mod tests {
             .filter_map(|item| item.row().id())
             .collect();
         for hidden in [
-            CODEC,
-            KEEP_HDR,
-            RETENTION_AGE,
-            RETENTION_SIZE,
-            RETENTION_UNUSED,
-            CLEAN_NOW,
+            // Nothing ran yet, so there is no status to show or repair.
             CLEANUP_STATUS,
             CONFIRM_CLOCK,
             CLEANUP_HELD,
@@ -2613,7 +2879,21 @@ mod tests {
         ] {
             assert!(!ids.contains(&hidden), "row {hidden} is offered");
         }
-        assert!(ids.contains(&RATE) && ids.contains(&COPY) && ids.contains(&OPEN_FILE));
+        for offered in [
+            RATE,
+            CODEC,
+            KEEP_HDR,
+            COPY,
+            CLEANUP,
+            RETENTION_AGE,
+            RETENTION_SIZE,
+            RETENTION_UNUSED,
+            CLEANUP_FORECAST,
+            CLEAN_NOW,
+            OPEN_FILE,
+        ] {
+            assert!(ids.contains(&offered), "row {offered} is left off");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2643,6 +2923,299 @@ mod tests {
         page.loaded(store.load());
         assert!(!has(&page, KEEP_KEYS_OFF) && !has(&page, KEEP_STARTUP_OFF));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn row(page: &PageState, id: u32) -> Option<&Item> {
+        page.form
+            .pages()
+            .iter()
+            .flat_map(|group| &group.items)
+            .find(|item| item.row().id() == Some(id))
+    }
+
+    /// An upgrade shows "Not decided yet" with its limits, whatever they are, and offers no
+    /// pass; the user's own press records the decision with the limits it was made for.
+    #[test]
+    fn cleanup_is_undecided_until_the_user_turns_it_on_and_off_ends_it() {
+        let (store, dir) = scratch("cleanup-decision");
+        for old in [
+            "version=1\nfolder_copy=all\n",
+            "version=1\nfolder_copy=all\nretention_days=30\nretention_bytes=5000000000\n\
+             retention_unused_days=1\n",
+        ] {
+            std::fs::write(store.path(), old).unwrap();
+            let mut page = PageState::new();
+            page.loaded(store.load());
+            assert!(page.undecided.cleanup.is_some());
+            assert!(row(&page, KEEP_CLEANUP_OFF).is_some());
+            let toggle = |page: &PageState| {
+                matches!(
+                    row(page, CLEANUP).unwrap().row(),
+                    Row::Toggle { value: true, .. }
+                )
+            };
+            assert!(!toggle(&page));
+            assert!(row(&page, CLEAN_NOW).unwrap().is_disabled());
+            // The limits can be set before the decision; that decides nothing.
+            assert!(!row(&page, RETENTION_AGE).unwrap().is_disabled());
+            store
+                .edit(
+                    &page.base.clone().unwrap(),
+                    edited_fields(RETENTION_AGE),
+                    |settings| apply(settings, RETENTION_AGE, Value::Text("60".into())),
+                )
+                .unwrap();
+            page.loaded(store.load());
+            assert!(matches!(store.cleanup().unwrap(), Decision::Undecided(_)));
+            // A stop of some earlier cleanup is no notice while there is no decision.
+            page.cleanup.status = Some(Ok(Some(stopped())));
+            assert_eq!(page.cleanup_paused(), None);
+
+            // The row's own edit can only turn it off: on is the answer to the question.
+            assert!(apply(&mut page.settings.clone(), CLEANUP, Value::Bool(true)).is_err());
+            let limits = page.cleanup.limits().unwrap();
+            yes(&store, page.base.as_ref().unwrap(), limits).unwrap();
+            page.loaded(store.load());
+            let limits = page.settings.retention;
+            assert_eq!(limits.max_age_days, 60);
+            assert_eq!(store.cleanup().unwrap(), Decision::On(limits));
+            assert!(toggle(&page) && row(&page, KEEP_CLEANUP_OFF).is_none());
+            assert!(!row(&page, CLEAN_NOW).unwrap().is_disabled());
+            assert!(row(&page, CLEANUP_FORECAST).is_none());
+            assert!(row(&page, CLEANUP_STATUS).is_some());
+            assert!(page.cleanup_paused().unwrap().contains("the journal"));
+
+            // A limit that goes missing suspends it, visibly, and never becomes the default.
+            let whole = std::fs::read_to_string(store.path()).unwrap();
+            let cut: String = whole
+                .lines()
+                .filter(|line| !line.starts_with("retention_days"))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            std::fs::write(store.path(), cut).unwrap();
+            page.loaded(store.load());
+            assert!(row(&page, CLEAN_NOW).unwrap().is_disabled());
+            assert!(page.cleanup_paused().unwrap().contains("retention_days"));
+            std::fs::write(store.path(), whole).unwrap();
+            page.loaded(store.load());
+
+            store
+                .edit(
+                    &page.base.clone().unwrap(),
+                    edited_fields(CLEANUP),
+                    |settings| apply(settings, CLEANUP, Value::Bool(false)),
+                )
+                .unwrap();
+            page.loaded(store.load());
+            assert_eq!(store.cleanup().unwrap(), Decision::Off);
+            assert!(!toggle(&page) && row(&page, KEEP_CLEANUP_OFF).is_none());
+            assert!(row(&page, CLEAN_NOW).unwrap().is_disabled());
+            assert_eq!(page.cleanup_paused(), None);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The question is about the limits shown: if they changed since, the yes is refused.
+    #[test]
+    fn a_yes_to_other_limits_than_the_files_is_not_saved() {
+        let (store, dir) = scratch("cleanup-stale");
+        std::fs::write(
+            store.path(),
+            "version=1\nretention_days=3650\nretention_bytes=0\nretention_unused_days=0\n",
+        )
+        .unwrap();
+        let asked = store.load().unwrap().baseline();
+        store
+            .update(|settings| settings.retention.max_age_days = 1)
+            .unwrap();
+        let refused = yes(&store, &asked, Limits::new(3650, 0, 0, DAY_MS));
+        assert!(matches!(
+            refused,
+            Err(mdcap_settings::EditError::Changed("retention_days"))
+        ));
+        assert!(matches!(store.cleanup().unwrap(), Decision::Undecided(_)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What a yes to the question saves, as the page saves it.
+    fn yes(
+        store: &Store,
+        base: &Baseline,
+        limits: Limits,
+    ) -> Result<Loaded, mdcap_settings::EditError> {
+        store.edit(base, super::super::cleanup::DECISION, |settings| {
+            super::super::cleanup::turn_on(settings, limits);
+            Ok(())
+        })
+    }
+
+    fn question(limits: Limits) -> super::super::cleanup::Question {
+        super::super::cleanup::Question {
+            limits,
+            preview: Ok(retention::Preview::default()),
+            text: "Turn on cleanup?".into(),
+        }
+    }
+
+    /// Review finding 1: the page keeps showing 3650 days for `retention_days=ten`, while the
+    /// file reads as the default of 90. Neither is asked about until the limit is repaired,
+    /// and a yes writes the limits it was asked, never what the file reads as.
+    #[test]
+    fn a_damaged_limit_is_not_asked_about_and_never_saved_as_its_default() {
+        let (store, dir) = scratch("cleanup-damaged");
+        let mut page = PageState::new();
+        page.root = Some(dir.clone());
+        assert_eq!(page.begin_question(), None, "before the first reading");
+        let whole = "version=1\nretention_days=3650\nretention_bytes=0\nretention_unused_days=0\n";
+        std::fs::write(store.path(), whole).unwrap();
+        page.loaded(store.load());
+        std::fs::write(store.path(), whole.replace("3650", "ten")).unwrap();
+        page.loaded(store.load());
+        assert_eq!(page.settings.retention.max_age_days, 3650);
+        assert_eq!(store.load().unwrap().settings.retention.max_age_days, 90);
+        assert_eq!(page.begin_question(), None);
+        assert!(page.cleanup.asking.is_none() && !page.cleanup.busy);
+        assert!(page.status.contains("retention_days"), "{}", page.status);
+        let Row::Action { label, .. } = row(&page, CLEANUP_FORECAST).unwrap().row() else {
+            panic!("an action row")
+        };
+        assert!(label.contains("can't be turned on yet"), "{label}");
+
+        // "Keep off" states only that: the damaged limit stays for the user to see.
+        store
+            .edit(
+                page.base.as_ref().unwrap(),
+                edited_fields(CLEANUP),
+                |settings| apply(settings, CLEANUP, Value::Bool(false)),
+            )
+            .unwrap();
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        assert!(text.contains("retention_days=ten"), "{text}");
+        page.loaded(store.load());
+        assert_eq!(page.begin_question(), None);
+
+        // Whatever the file reads as, a yes writes the limits it was given for.
+        let asked = Limits::new(400, 7 * GB, 3, DAY_MS);
+        yes(&store, page.base.as_ref().unwrap(), asked).unwrap();
+        assert_eq!(store.cleanup().unwrap(), Decision::On(asked));
+
+        // Entered again, the limit can be asked about.
+        std::fs::write(store.path(), whole.replace("3650", "ten")).unwrap();
+        page.loaded(store.load());
+        store
+            .edit(
+                page.base.as_ref().unwrap(),
+                edited_fields(RETENTION_AGE),
+                |settings| apply(settings, RETENTION_AGE, Value::Text("30".into())),
+            )
+            .unwrap();
+        page.loaded(store.load());
+        let limits = Limits::new(30, 0, 0, DAY_MS);
+        assert_eq!(page.begin_question(), Some(limits));
+        let (answer, _) = page.take_question(question(limits)).unwrap();
+        assert_eq!(answer, (page.base.clone().unwrap(), limits));
+
+        // The file is gone: what is shown is only a memory of it.
+        page.cleanup.busy = false;
+        std::fs::remove_file(store.path()).unwrap();
+        page.loaded(store.load());
+        assert_eq!(page.begin_question(), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The count can take seconds: it is shown, and a page closed meanwhile asks nothing.
+    #[test]
+    fn a_question_is_counted_visibly_and_dropped_when_the_page_closes() {
+        let (store, dir) = scratch("cleanup-counting");
+        std::fs::write(store.path(), "version=1\nretention_days=30\n").unwrap();
+        let mut page = PageState::new();
+        page.root = Some(dir.clone());
+        page.loaded(store.load());
+        page.shown = true;
+        let limits = page.begin_question().unwrap();
+        page.refresh_form();
+        assert!(page.status.contains("Counting"), "{}", page.status);
+        let Row::Action { label, .. } = row(&page, CLEANUP_FORECAST).unwrap().row() else {
+            panic!("an action row")
+        };
+        assert!(label.contains("Counting"), "{label}");
+        assert!(page.cleanup.busy);
+
+        assert!(page.outcome(Outcome::Closed));
+        assert!(!page.shown && !page.cleanup.busy && page.status.is_empty());
+        assert!(page.take_question(question(limits)).is_none());
+        // Its count is still a count.
+        assert!(page.cleanup.preview.is_some());
+
+        // Limits that changed while they were counted are not the ones to ask about.
+        page.begin_question().unwrap();
+        store
+            .update(|settings| settings.retention.max_age_days = 5)
+            .unwrap();
+        page.loaded(store.load());
+        assert!(page.take_question(question(limits)).is_none());
+        assert!(!page.cleanup.busy && page.status.contains("changed"));
+
+        // Undisturbed, it is asked once, and stays busy until the answer.
+        let limits = page.begin_question().unwrap();
+        assert_eq!(limits.max_age_days, 5);
+        assert!(page.take_question(question(limits)).is_some());
+        assert!(page.status.is_empty() && page.cleanup.busy);
+        assert!(page.take_question(question(limits)).is_none());
+        page.note(Note::Cleanup(CleanupNote::TurnOn(None)));
+        assert!(!page.cleanup.busy);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A count for limits that are not the shown ones is not shown as theirs.
+    #[test]
+    fn a_count_belongs_to_the_limits_it_was_made_for() {
+        let (store, dir) = scratch("cleanup-count");
+        std::fs::write(store.path(), "version=1\nretention_days=30\n").unwrap();
+        let mut page = PageState::new();
+        page.loaded(store.load());
+        let label = |page: &PageState| match row(page, CLEANUP_FORECAST).unwrap().row() {
+            Row::Action { label, .. } => label.clone(),
+            _ => panic!("an action row"),
+        };
+        assert!(label(&page).contains("Counting"));
+        let preview = retention::Preview {
+            captures: 3,
+            bytes: 2 * GB,
+            low_disk: 0,
+            still_over: false,
+        };
+        page.note(Note::Cleanup(CleanupNote::Preview(
+            page.settings.retention,
+            Ok(preview),
+        )));
+        assert!(label(&page).contains("3 captures (2.00 GB)"));
+        store
+            .update(|settings| settings.retention.max_age_days = 90)
+            .unwrap();
+        page.loaded(store.load());
+        assert!(label(&page).contains("Counting"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn stopped() -> retention::Status {
+        retention::Status {
+            time_ms: 0,
+            outcome: retention::Outcome::Uncertain,
+            reason: "the journal is damaged".into(),
+            deleted: 0,
+            kept: 0,
+            unmanaged: 0,
+            unmanaged_bytes: 0,
+            orphans: 0,
+            still_over: false,
+            low_disk: false,
+            clock: false,
+            deferred: 0,
+            deferred_since_ms: 0,
+            held: 0,
+            held_captures: Vec::new(),
+        }
     }
 
     #[test]

@@ -10,7 +10,8 @@ selected is under [Future, maybe](#future-maybe) and is not designed here.
 
 ### Release scope (first release)
 
-The first release is screenshots as they work today plus basic H.264 recording. What is built
+The first release was screenshots as they work today plus basic H.264 recording. After 0.5.0
+the other codecs, Keep HDR and the library cleanup were opened as well (below). What is built
 but not offered stays in the code for later releases; only the way in is closed, so nothing a
 user can reach fails or says "Not built yet":
 
@@ -20,23 +21,27 @@ user can reach fails or says "Not built yet":
 - Screenshot overlay: with a selection, the tool keys work (V, A, Shift+A, R, E, D, H, T,
   Shift+X, N, B, G, M, U), and so do Delete, Ctrl+D, Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z. The keys
   of what is not built (O, I, K, Ctrl+Shift+S, Ctrl+P, Ctrl+T, Ctrl+A, Shift+F, Shift+I) are
-  still swallowed and do nothing. Before a selection, S, P, R and T are the recording picker's
-  sound, pointer, rate and countdown keys. Typing a size still works; a first `x` is ignored, so
+  still swallowed and do nothing. In the recording picker, S, P, R, T, V and H are the
+  sound, pointer, rate, countdown, codec and Keep HDR keys. Typing a size still works; a first `x` is ignored, so
   Redact is Shift+X on the overlay (the editor takes X too).
-- Recording is H.264 without HDR. `record-choices.txt` entries for AV1, HEVC or Keep HDR load
-  as H.264 / off, and the recorder's wire parser answers a request for them with
-  `unsupported`. Existing HEVC and AV1 clips still play and recover.
+- Recording offers H.264 (the default), HEVC and AV1, and Keep HDR with the last two, in the
+  picker and in Settings. A saved choice is used as saved. H.264 with Keep HDR loads with Keep
+  HDR off, and Keep HDR stays saved but unused for a window or a display that is not in HDR mode.
+  The recorder still refuses constant frame rate with `unsupported`. **Never tried on real
+  hardware since the choices were opened:** an AV1, HEVC or HDR10 take made through the picker,
+  and playing one in the trim editor. CI runs the paths against fakes; its machines have no
+  hardware encoder, and the hand checks are in [Live batch](docs/live-batch.md#recording-options-and-cleanup-hand-checks).
 - `mdcap-app pin` prints "pin is not available in this version" and exits 1; no capture ends
   as pinned.
 - Settings page (0.5.0): the rows for what this release does not act on are left off the page
-  (`OFFER_UNBUILT`, `OFFER_CODECS`, `OFFER_CLEANUP` in `ui/settings.rs`): save format, image
-  encoding, picture quality, size presets, frame rate mode, recording quality, the video codec,
-  Keep HDR, the cleanup limits with Clean now, the two pin rows and updates. A `settings.txt`
-  that asks for AV1, HEVC or Keep HDR records H.264 without HDR (the picker loads it that way).
-- `mdcap-app clean` prints "cleanup is not available in this version" and exits 1 without opening
-  the library: the first release deletes no capture, on its own or on command. `delay:` and
-  `preset:` are also refused in the resident's `capture` request and in the screenshot child's
-  `--mode`.
+  (`OFFER_UNBUILT`, `OFFER_CONSTANT_RATE`, `OFFER_QUALITY` in `ui/settings.rs`): save format,
+  image encoding, picture quality, size presets, frame rate mode (the recorder only writes
+  variable rate), recording quality (there is one), the two pin rows and updates.
+- The library cleanup deletes nothing until the user has turned it on in Settings ▸ Library,
+  also after an upgrade and in a new installation: see "Only an explicit record decides" under
+  [Settings that reach outside the library](#settings-that-reach-outside-the-library).
+- `delay:` and `preset:` are also refused in the resident's `capture` request and in the
+  screenshot child's `--mode`.
 
 **M1 snapshot, draft 3, 2026-12-04. The spikes have been run, and M1 is
 built and works end to end:** the tray program `mdcap.exe` (icon, native menu, hotkeys, the
@@ -708,9 +713,10 @@ keeping a reference in view.
    (the recording then follows that window, even when it moves or is covered) or press `F` for a
    display.
 2. A bar under the selection: sound (off, system or application), frame rate (30, 60, 120,
-   display), pointer on or off, and **Record**. The last choices are kept. Codec and Keep HDR
-   are saved choices. Their picker controls are pending.
-   `Enter` starts.
+   display), pointer on or off, codec (`V`: H.264, HEVC, AV1), Keep HDR (`H`) and **Record**.
+   The last choices are kept. Keep HDR can be turned on only with HEVC or AV1 and for a
+   region or display that is in HDR mode; pressing it otherwise says why, and choosing H.264
+   turns it off. `Enter` starts.
 3. A countdown of three (can be turned off), then the overlay goes away. What stays: a thin frame
    just outside the recorded region and the bar hanging on it. Both are left out of the recording
    by the system (`WDA_EXCLUDEFROMCAPTURE`) and never take focus.
@@ -778,6 +784,8 @@ keeping a reference in view.
   key picture from a streaming encoder within two seconds. If it does not, or the encoder is
   unavailable, the take is prepared as H.264 SDR and the bar shows the reason. The file, the
   sound and the take's clock start only after that, so a fallback loses and repeats nothing.
+  The two seconds bound what mdcap waits for, not a driver call that never returns: such a call
+  holds the start, with the bar still saying that it is starting.
   H.264 starts without any such check. If H.264 cannot start, mdcap reports the error. See
   spike S4.
   The shared application delay-loads Media Foundation. Screenshots can start on Windows N.
@@ -804,8 +812,10 @@ keeping a reference in view.
   that pattern says nothing about equal quality.)
 - **Playing AV1 and HEVC back** in the trim editor needs Media Foundation decoders from the
   Windows AV1 and HEVC Video Extensions. Both decoded fully with the extensions installed in
-  S4. The editor's capability hook can report which extension is needed. Preview and H.264
-  transcoding integration are tracked in the [recorder plan](docs/recorder-plan.md#trim-editor-hook).
+  S4. Without one, the editor names the extension that is missing; trimming and exporting
+  without re-encoding still work. An HDR10 clip is shown converted to SDR by the display
+  driver, and only where the driver says that it can. There is no H.264 copy of an AV1 or HEVC
+  clip yet: see the [recorder plan](docs/recorder-plan.md#trim-editor-hook).
 - **Sound:** WASAPI loopback captures the system mix or one application's process tree.
   Application sound follows the selected window's process by default. The recorder also accepts
   an explicit application selection by PID, creation time and executable path.
@@ -1020,15 +1030,32 @@ The original recording stays in the library; an export is a new file.
   after the capture is finished, the compressed `original.png`, which replaces the fast one only
   when its pixels are verified equal.
 - **Limits:** age (default 90 days) and total size (default 20 GB), whichever is reached first;
-  cleaned oldest first, when the tool is idle. Starred captures are never cleaned. The shorter
+  cleaned oldest first, when the tool is idle, **and only after the user has turned cleanup on**.
+  The limits alone decide nothing: a file that holds them and no `library_cleanup` record is
+  "not decided", and nothing is deleted, for low disk space either. Starred captures are never cleaned. The shorter
   one-day lifetime applies only to a screenshot the user cancelled themselves (Esc, right click,
   the close button, Alt+F4): the overlay's pick carries where the cancel came from, and only a
   user's own cancel writes `cancel=user` into the final `used` record and `meta.txt`. An overlay
   or input channel that was lost, a crash and a recovery write no such line and the capture
   lives as long as any other. The limits and "clean now" are in Settings, with the library's
-  present size.
-- **Cleanup worker:** `mdcap-app clean [--library DIR]`, the only code that deletes captures
-  the user did not ask to delete. Its one rule: **when anything is uncertain, the pass deletes
+  present size. While cleanup is not on, the limits can be set there, and the page counts what
+  they would delete now (`retention::preview`, which writes nothing). Turning cleanup on counts,
+  shows "Counting" meanwhile, and asks: the question names each limit, the count, and, whenever a
+  size limit is set, that low disk space also deletes the oldest captures of a library under that
+  limit. The count includes those and says how many they are. Only a yes writes the decision, and it
+  writes exactly the limits the question named. A question still being counted is dropped when the
+  page is closed or the limits change. It is not asked while a limit in the file is damaged, because
+  the page then shows another value than the file holds; turning cleanup off, or "Keep off", writes
+  that alone and leaves a damaged limit as it is. "Clean now" works only while cleanup is on.
+  The minimum age is a day; a settings file can raise it, and a smaller value there counts as a day.
+- **Cleanup worker:** `mdcap-app clean [--library DIR] [--instance NAME]`, the only code that
+  deletes captures the user did not ask to delete. However it is started, it acts only on
+  `Cleanup::On`: a `library_cleanup=true` record in a settings file without doubts that also
+  states the limits. Anything else ends the role with "deleted nothing" and the reason. Without
+  `--instance` the decision is the user's own, and a library that has its own
+  `settings\settings.txt` (a named run's) is refused, because that decision is not about it. It asks
+  again before each deletion, so turning cleanup off or changing a limit stops a pass that is
+  running. Its one rule: **when anything is uncertain, the pass deletes
   nothing more and says why.** A pass keeps no state from an earlier pass (no checkpoint, no
   cache); it reads the whole journal and lists the whole library each time, and a library that
   cannot be read within the pass's budget (60 s, at background priority) is not cleaned.
@@ -1037,8 +1064,7 @@ The original recording stays in the library; an export is a new file.
     not one plain single-name file; the pending deletion intent cannot be read; any directory
     under the library cannot be listed completely or is a link (it could hide a second folder
     of a capture); the settings file gives any warning, holds an unknown or repeated name, or
-    is not this version's (a misspelt limit would otherwise become its default; a missing file
-    means the defaults); or the clock is not trusted. A refusal applies to age, size and
+    is not this version's (a misspelt limit would otherwise become its default); or the clock is not trusted. A refusal applies to age, size and
     low-disk deletions and to finishing a pending deletion alike.
   - *The clock* is trusted only while the wall clock agrees (within five minutes, plus a ten
     thousandth of the time passed) with a baseline in the library's `retention-clock` plus
@@ -1208,22 +1234,28 @@ and location and never falls back to a default folder.
 
 Three settings let mdcap act outside its library: `folder_copy` (files in other folders),
 `windows_key_takeover` (two registry values of the user's account) and `start_with_windows`
-(the `Run` entry). One rule governs them: **when anything is uncertain, keep the last good
+(the `Run` entry). A fourth, `library_cleanup`, stays inside the library but deletes from it for
+good, so it is held to the same rule. One rule governs them: **when anything is uncertain, keep the last good
 values, do nothing outside the library, and change nothing in Windows.**
 
-- **Only an explicit record decides.** For each of the three, the settings file either holds
+- **Only an explicit record decides.** For each of the four, the settings file either holds
   a valid record or the setting is *not decided*. A missing file, an omitted or misspelt
   name, a damaged or repeated value, a file without a readable version: none of them is a
   decision. The typed default of each is the value that does nothing (`off`, `false`,
-  `false`), so code that forgets to ask still does nothing, and the code that acts asks
-  `Loaded::folder_copy`, `takeover` and `start_with_windows`, which answer only from the
-  record. A folder the file does not state is the system's default only while the file holds
+  `false`, `false`), so code that forgets to ask still does nothing, and the code that acts asks
+  `Loaded::folder_copy`, `takeover`, `start_with_windows` and `cleanup`, which answer only from
+  the record. Cleanup asks for more: each limit has to be stated too, and any doubt about the
+  file suspends it, because a last good value is no reason to delete. A folder the file does not state is the system's default only while the file holds
   no unknown name (which might be the folder's, misspelt).
 - **Not decided means hands off:** no folder copy, no registry write, no `Run` entry created
   or removed, and the Windows capture keys are not registered unless the takeover is already
   verified in the registry. Settings shows "Not decided yet" with the reason beside the
   control, and a "Keep off" button; either answer writes the record.
-- **A new installation gets its defaults as records, once.** The choices of a new
+- **Cleanup is never decided for the user.** Neither an upgrade nor a new installation writes
+  `library_cleanup`: only the user's own yes in Settings does. Versions up to 0.5.0 do not know
+  the name; going back to one of them leaves the record in the file as an unknown name, which
+  they treat as a doubt about the folders the file does not state.
+- **A new installation gets its other defaults as records, once.** The choices of a new
   installation (folder copy for every capture, the keys taken, start at sign-in, the last as
   answered in the installer) are written into a new settings file by the installer's
   `--configure-startup` or by the resident's first start (which writes start at sign-in off:
@@ -1948,20 +1980,30 @@ the resident or the standby child used any processor time or grew.
 
 ### Resident cleanup hook
 
-**Not wired yet.** The cleaner runs only when `mdcap-app clean` is started by hand. The
-launcher is ready: `mdcap::sys::cleanup::launch(&mut slot, app, job, library)` starts the role
-as a below-normal-priority child in the resident's single `Option<Child>` slot, in the
-resident's job, with restricted pipe handles; the resident reaps it on process exit, reads its
-few bounded lines and clears the slot. The intended calls, from events the resident already
-has and without an idle wakeup or linking the resident to the library:
+`mdcap::sys::cleanup::Cleanup` starts the role as a below-normal-priority child in one slot, in
+the resident's job, with restricted pipe handles. The process is created on a thread of its own;
+the resident reads its few bounded lines into the log and clears the slot when it exits. The
+resident is not linked to the library. A pass is owed (`mdcap::cleanup::Due`) after events the
+resident already has:
 
-- once after startup recovery has left the library idle (this pass records the clock baseline
-  after a restart, deletes nothing and exits with success: "waiting");
-- after a screenshot or a recorder and completion chain has finished (a later pass in the same
-  run of the system is the one that deletes);
-- after a low-disk recording start was refused and the recorder has exited.
+- startup recovery has ended with success (this pass records the clock baseline after a
+  restart, deletes nothing and exits with success: "waiting");
+- a screenshot was kept (a later pass in the same run of the system is the one that deletes);
+- a take has ended, whatever ended it: this includes one refused or stopped for low disk space.
 
-Nothing the resident does is needed for safety. The cleaner yields by itself to every
+It starts once nothing else is at work: no capture, picker, take, recovery, waiting editor or
+child that is still leaving. After a take the recorder closes its pipe before it has left, so the
+resident waits on the recorder's process handle. There is no timer and no polling, and with no
+pass owed there is no extra handle. Events that come while a pass runs are answered by one pass
+after it. A pass that makes way for other work (the completion of a recording that is still
+copying, or an open main window) is not repeated by itself; the next event tries again.
+
+**Only when decided on.** The decision comes from the settings reading the resident already
+receives, without waiting for it. Undecided, off, missing, unreadable or damaged all mean that
+nothing is started and that what was owed is forgotten, so turning cleanup on starts nothing
+until the next event. The role checks the same record itself.
+
+A quit does not wait for a pass: it ends the process. Nothing the resident does is needed for safety. The cleaner yields by itself to every
 foreground role, including a standby child from its capture line on, so the resident need not
 cancel it before dispatching a capture; killing it at any point is also safe, because a
 deletion in progress is finished or dropped by the next pass. The pins process, once built,
@@ -2133,11 +2175,12 @@ private for resident and child together. This cost awaits the owner's acceptance
 | The GPU device or duplication fails, no frame arrives by the deadline, the display seems asleep, or the rebuild runs past 150 ms or fails | The picture is the GDI copy from the key, SDR only; the record says why |
 | The GPU step crashes inside the driver (native code, not a Rust panic) | The `shot` child and overlay end. If held acquisition crashes before the original is adoptable, that capture is lost (the writer is started, not durable, when the acquire runs); the standby-start copy runs before any key, and a key pressed while it still runs can be lost the same way; earlier owner measurements put this window at roughly 50–70 ms. Two unresolved GPU-work crashes disable holding for up to seven days. A separate GPU process would contain this risk. A crash in the later cold rebuild leaves the already durable original. |
 | No standby child is ready when the key is pressed | A child is started at once (66 ms median to visible, measured) |
-| The AV1 or HEVC Video Extensions are missing | Recording in that codec still works. The trim editor can use the capability hook to say which extension playback needs and present the H.264 export choice. Transcoding requires a source decoder. |
+| The AV1 or HEVC Video Extensions are missing | Recording in that codec still works. The trim editor says which extension playback needs; trimming and exporting without re-encoding still work. |
 | The `shot` child crashes | The resident starts the next standby child; whatever the child had written to the library stays |
 | The clipboard is held by another program | Retries for a second, then a notice names the holder with "Try again"; the capture is in the library regardless |
 | The folder cannot be written (full, removed, no permission) | The library still has it; a notice gives the reason and "Choose another folder" |
-| The library's disk is full | Cleans to the limit first; if still full, captures go to the clipboard only and the tray says so |
+| The library's disk is low (under 1.5 GiB free) or full | With cleanup turned on and a size limit set, the next pass while mdcap is idle deletes the oldest captures it may, also in a library under the limit, until 1.5 GiB is free, and none if that cannot be reached. Nothing is cleaned before a capture. A recording does not start, and one in progress stops at about 1 GB (below). A screenshot is stored before anything else, so one that cannot be written fails: nothing goes to the clipboard, and the resident's log has the reason |
+| Cleanup is not decided, off, or its record is damaged | Nothing is deleted, by any entry point; Settings says which it is |
 | The helper crashes or stalls | Ended and restarted once; the export is offered again; PNG and JPEG never depend on it |
 | The encoder fails in mid-recording | The file is closed at the last whole piece; the notice says how much was kept |
 | Free space on the recording's disk falls to about 1 GB | The recording stops by itself, the file is finished and kept, and a notice says why (no length or size cap otherwise) |

@@ -176,6 +176,9 @@ pub struct Settings {
     pub silent_recording_stop: bool,
     pub exclude_pins: bool,
     pub restore_pins: bool,
+    /// The user has turned the library cleanup on. `false` also stands for "not decided";
+    /// what may delete asks the settings store, which tells the two apart.
+    pub library_cleanup: bool,
     pub retention: Limits,
     pub theme: Theme,
     pub backdrop: Backdrop,
@@ -184,15 +187,30 @@ pub struct Settings {
 }
 
 /// The fields whose value lets mdcap act outside its library: copy files to other folders or
-/// change Windows (two registry values, the Run entry).
+/// change Windows (two registry values, the Run entry), or delete captures inside it.
 ///
 /// Only an explicit, verified record in the settings file decides them. A reader that finds no
 /// such record holds the value of [`Settings::default`], which is the one that does nothing.
-pub const SAFETY_FIELDS: [&str; 3] = ["folder_copy", "windows_key_takeover", "start_with_windows"];
+pub const SAFETY_FIELDS: [&str; 4] = [
+    "folder_copy",
+    "windows_key_takeover",
+    "start_with_windows",
+    "library_cleanup",
+];
+
+/// The safety fields a new installation decides. The cleanup is not one of them: it deletes
+/// captures for good, so only the user's own choice in Settings turns it on.
+pub const FRESH_FIELDS: [&str; 3] = ["folder_copy", "windows_key_takeover", "start_with_windows"];
+
+/// The limits the user is shown when turning the cleanup on, and the floor under them. They are
+/// written with the decision, and without a record for each of the shown ones there is none: a
+/// limit that went missing must not become its default.
+pub const CLEANUP_LIMITS: [&str; 3] =
+    ["retention_days", "retention_bytes", "retention_unused_days"];
 
 impl Default for Settings {
     /// What a reader holds for every field the file does not state. For the fields that act
-    /// outside the library ([`SAFETY_FIELDS`]) this is the value that does nothing: an
+    /// outside the library or delete from it ([`SAFETY_FIELDS`]) this is the value that does nothing: an
     /// omitted, misspelt or damaged record can never turn a copy or a Windows change on.
     /// The product's defaults for a new installation are [`Settings::fresh_install`].
     fn default() -> Self {
@@ -214,6 +232,7 @@ impl Default for Settings {
             silent_recording_stop: false,
             exclude_pins: true,
             restore_pins: false,
+            library_cleanup: false,
             retention: Limits::new(90, 20_000_000_000, 1, DAY_MS),
             theme: Theme::System,
             backdrop: Backdrop::Acrylic,
@@ -226,8 +245,8 @@ impl Default for Settings {
 impl Settings {
     /// The choices DESIGN.md gives a new installation: the folder copy for every capture, the
     /// Windows capture keys taken, started at sign-in. The settings store writes them into
-    /// the file once, when it finds a profile mdcap has never used; nothing reads them as a
-    /// fallback.
+    /// the file once ([`FRESH_FIELDS`]), when it finds a profile mdcap has never used; nothing
+    /// reads them as a fallback. The library cleanup stays undecided.
     pub fn fresh_install() -> Self {
         let unstated = Self::default();
         Self {
@@ -259,6 +278,10 @@ mod tests {
         let settings = Settings::fresh_install();
         assert!(settings.windows_key_takeover);
         assert!(settings.start_with_windows);
+        // Nothing but the user's own choice turns deleting on.
+        assert!(!unstated.library_cleanup && !settings.library_cleanup);
+        assert!(!FRESH_FIELDS.contains(&"library_cleanup"));
+        assert!(SAFETY_FIELDS.contains(&"library_cleanup"));
         assert_eq!(settings.folder_copy.mode, FolderCopyMode::All);
         assert_eq!(settings.keys.len(), 4);
         assert!(settings.keys.check().is_empty());

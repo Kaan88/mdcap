@@ -145,6 +145,16 @@ Marked **(owner)** where the owner decided in the review of round 1.
 - **Explorer restart** (only on the user's Yes): the shell process is ended; Windows normally
   restarts it, and if no shell window is back in 3 s `explorer.exe` is started.
 
+## Library cleanup
+
+`tests/cleanup.rs` runs the real resident with the fake app in a library of its own. With cleanup
+decided on, a pass follows startup recovery and each screenshot; after it is turned off in the
+settings file no further one starts. With no settings file, a file of an earlier version that only
+holds limits, a file that says off and a damaged record, the role is never started. The wait for a
+recorder that is still leaving is a unit test with a claimed recorder name, not a real recorder.
+What the role deletes is tested in `mdcap-library` and `mdcap-app`. A pass beside a real
+recording and its folder copy was never watched on a desktop.
+
 ## Recording tray (R19a)
 
 The resident connects as a passive watcher on a worker thread. A user- and session-scoped

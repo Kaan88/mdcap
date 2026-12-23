@@ -21,6 +21,8 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID
 
 const HEADER: &[u8] = include_bytes!("../../../mdcap-mux/tests/fixtures/h264-720.header");
 const IDR: &[u8] = include_bytes!("../../../mdcap-mux/tests/fixtures/h264-720-idr.annexb");
+const AV1_KEY: &[u8] = include_bytes!("../../../mdcap-mux/tests/fixtures/s4-nvidia-av1-key.obu");
+const HEVC_KEY: &[u8] = include_bytes!("../../../mdcap-mux/tests/fixtures/s4-nvidia-hevc-key.hevc");
 const SIZE: (u32, u32) = (1280, 720);
 /// Slower than the 60 fps ceiling, so the pacer passes every picture.
 const PICTURE_INTERVAL: Duration = Duration::from_millis(40);
@@ -110,6 +112,19 @@ struct KeyPerInput {
 }
 
 impl KeyPerInput {
+    fn of(codec: RecordingCodec, used: &Arc<AtomicU32>) -> Self {
+        let key = match codec {
+            RecordingCodec::H264 => return Self::h264(used),
+            RecordingCodec::Av1 => AV1_KEY,
+            RecordingCodec::Hevc => HEVC_KEY,
+        };
+        Self {
+            key: key.to_vec(),
+            ready: VecDeque::new(),
+            used: used.clone(),
+        }
+    }
+
     fn h264(used: &Arc<AtomicU32>) -> Self {
         Self {
             key: [HEADER, IDR].concat(),
@@ -257,24 +272,33 @@ fn all_files(dir: &Path) -> Vec<(PathBuf, u64)> {
 
 #[test]
 fn a_fallback_to_h264_keeps_all_sound_and_pictures_from_the_one_gate_in_one_file() {
-    take("fallback-gate", RecordingCodec::Av1, Duration::ZERO);
+    take("fallback-gate", RecordingCodec::Av1, false, Duration::ZERO);
 }
 
 /// H.264 as it always started: no wait for a codec, and the gate is the start itself.
 #[test]
 fn h264_opens_its_gate_at_once() {
-    take("h264-gate", RecordingCodec::H264, Duration::ZERO);
+    take("h264-gate", RecordingCodec::H264, true, Duration::ZERO);
+}
+
+/// AV1 and HEVC that work: the take is in that codec from the one gate on, H.264 is never
+/// opened, and the wait for the first key left nothing in the file.
+#[test]
+fn a_codec_that_works_records_the_whole_take_in_it() {
+    take("av1-gate", RecordingCodec::Av1, true, Duration::ZERO);
+    take("hevc-gate", RecordingCodec::Hevc, true, Duration::ZERO);
 }
 
 /// A first picture that arrives late does not move the gate: the sound before it stays.
 #[test]
 fn a_late_first_picture_does_not_move_the_gate_or_trim_the_sound_before_it() {
     let late = Duration::from_millis(400);
-    take("late-picture-h264", RecordingCodec::H264, late);
-    take("late-picture-fallback", RecordingCodec::Hevc, late);
+    take("late-picture-h264", RecordingCodec::H264, true, late);
+    take("late-picture-fallback", RecordingCodec::Hevc, false, late);
 }
 
-fn take(name: &str, codec: RecordingCodec, first_after: Duration) {
+/// One take in `codec`, whose transform answers every input when it `works`, or none.
+fn take(name: &str, codec: RecordingCodec, works: bool, first_after: Duration) {
     let root = scratch(name);
     let options = Options {
         codec,
@@ -335,6 +359,7 @@ fn take(name: &str, codec: RecordingCodec, first_after: Duration) {
                 opened.push(options.codec);
                 Ok(match options.codec {
                     RecordingCodec::H264 => Box::new(KeyPerInput::h264(&h264_used)),
+                    codec if works => Box::new(KeyPerInput::of(codec, &Arc::default())),
                     _ => Box::new(Stalled {
                         inputs: av1_inputs.clone(),
                     }),
@@ -352,6 +377,11 @@ fn take(name: &str, codec: RecordingCodec, first_after: Duration) {
         assert_eq!(opened, [RecordingCodec::H264]);
         assert!(settled - preparing < deadline, "{}", settled - preparing);
         assert_eq!(av1_inputs.load(Ordering::Acquire), 0);
+        assert!(pipeline.video_warnings.is_empty());
+    } else if works {
+        // One transform proves the codec and the take gets a fresh one.
+        assert_eq!(opened, [codec, codec]);
+        assert!(settled - preparing < deadline, "{}", settled - preparing);
         assert!(pipeline.video_warnings.is_empty());
     } else {
         // The codec was serviced for its whole deadline and then gave way to H.264, with
@@ -416,7 +446,16 @@ fn take(name: &str, codec: RecordingCodec, first_after: Duration) {
     let mut file = File::open(&files[0]).unwrap();
     let movie = read_fragmented_index(&mut file).unwrap().movie;
     let video = movie.video().unwrap();
-    assert!(matches!(&video.entry[4..8], b"avc1" | b"avc3"));
+    let written: &[&[u8]] = match codec {
+        RecordingCodec::Av1 if works => &[b"av01"],
+        RecordingCodec::Hevc if works => &[b"hvc1"],
+        _ => &[b"avc1", b"avc3"],
+    };
+    assert!(
+        written.contains(&&video.entry[4..8]),
+        "{:?}",
+        &video.entry[4..8]
+    );
 
     // Every picture captured from the gate on is in the file once, at its own time.
     let delivered = delivered.lock().unwrap().clone();
@@ -544,7 +583,7 @@ fn a_codec_that_settles_records_on_a_fresh_transform() {
     options.codec = RecordingCodec::Av1;
     let uses: Vec<Arc<AtomicU32>> = Vec::new();
     let uses = std::cell::RefCell::new(uses);
-    let key = include_bytes!("../../../mdcap-mux/tests/fixtures/s4-nvidia-av1-key.obu");
+    let key = AV1_KEY;
     let colour = ColourBoxes {
         colour: Some(Colour::desktop_sdr()),
         ..Default::default()
@@ -575,6 +614,134 @@ fn a_codec_that_settles_records_on_a_fresh_transform() {
         }))
     });
     assert!(matches!(refused, Err(VideoStartError::Bitstream(_))));
+}
+
+/// A take that keeps HDR ends when the display leaves HDR mode: its file cannot describe what
+/// follows. What was recorded is a whole HDR10 clip, and the bar and the tray say why.
+#[test]
+fn a_display_that_leaves_hdr_mode_ends_an_hdr_take_with_its_file_whole() {
+    let root = scratch("hdr-mode-change");
+    let options = Options {
+        codec: RecordingCodec::Hevc,
+        keep_hdr: true,
+        countdown: false,
+        ..Options::default()
+    };
+    let recording = reserve(
+        &root,
+        None,
+        Rect::new(0, 0, SIZE.0 as i32, SIZE.1 as i32),
+        options,
+        mdcap_capture::Source::default(),
+    )
+    .unwrap();
+    let clock = Clock::new().unwrap();
+    let (device, context) = testing::device().expect("a Direct3D 11 device");
+    let picture = testing::picture(&device, SIZE.0, SIZE.1).unwrap();
+    let source = TimedSource {
+        device,
+        context,
+        picture,
+        clock,
+        next: None,
+        first_after: Duration::ZERO,
+        border: BorderOutcome::default(),
+        started: Arc::default(),
+        delivered: Arc::default(),
+    };
+    let hdr_mode = Arc::new(AtomicBool::new(true));
+    let mode = hdr_mode.clone();
+    let keep_hdr = KeepHdr::from_snapshot(
+        Ok(HdrSnapshot {
+            hdr_mode: true,
+            colour: Ok(Some(ColourBoxes {
+                colour: Some(Colour::hdr10()),
+                ..Default::default()
+            })),
+        }),
+        Box::new(move || Some(mode.load(Ordering::Acquire))),
+    );
+    let mut pipeline = Pipeline::with_source(
+        SourceSetup {
+            source: Box::new(source),
+            display_capture: true,
+            refresh: 60,
+            white: 1.0,
+            watched: None,
+            keep_hdr: Some(keep_hdr),
+        },
+        options,
+        clock,
+        || Ok(None),
+        &recording,
+        &fail::Hooks::default(),
+        // The pixels are not looked at, and a software rasterizer may lack P010: only the
+        // conversion is a stand-in here.
+        |source, options, colour| {
+            assert_eq!((options.codec, options.hdr10), (RecordingCodec::Hevc, true));
+            let (width, height) = source.size();
+            Ok(VideoPath {
+                converter: Converter::new(source.device(), source.context(), width, height, 2)
+                    .map_err(VideoStartError::Convert)?,
+                encoder: Box::new(KeyPerInput::of(options.codec, &Arc::default())),
+                format: VideoFormat {
+                    codec: Codec::Hevc,
+                    colour,
+                },
+            })
+        },
+    )
+    .unwrap();
+    assert!(pipeline.video_warnings.is_empty());
+    assert!(pipeline.display.is_some(), "an HDR take watches the mode");
+    let mut events = Vec::new();
+    pipeline.start().unwrap();
+    // The mode is sampled once a second; an unchanged one leaves the take alone.
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(1500) {
+        assert!(pipeline.step(&mut |event| events.push(event)).unwrap());
+    }
+    hdr_mode.store(false, Ordering::Release);
+    let changed = Instant::now();
+    while pipeline.step(&mut |event| events.push(event)).unwrap() {
+        assert!(changed.elapsed() < Duration::from_secs(20), "still running");
+    }
+    let of_mode: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                WorkerEvent::VideoWarning(_) | WorkerEvent::HdrModeChanged
+            )
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        of_mode,
+        [
+            WorkerEvent::VideoWarning("Display HDR changed · stopping".into()),
+            WorkerEvent::HdrModeChanged
+        ]
+    );
+    pipeline.stop(&mut |_| {}).unwrap();
+    let report = Box::new(pipeline).into_output().close(&mut |_| {}, false);
+    assert!(report.finished && report.status.failed.is_none());
+    let files = mp4_files(&root);
+    assert_eq!(files.len(), 1, "{:?}", all_files(&root));
+    let movie = read_fragmented_index(&mut File::open(&files[0]).unwrap())
+        .unwrap()
+        .movie;
+    let video = movie.video().unwrap();
+    assert_eq!(&video.entry[4..8], b"hvc1");
+    // `colr` as nclx: BT.2020, PQ, BT.2020 non-constant.
+    assert!(
+        video
+            .entry
+            .windows(14)
+            .any(|bytes| bytes == b"colrnclx\0\x09\0\x10\0\x09")
+    );
+    assert!(to_100ns(video.end(), video.timescale) >= 14_000_000);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A Keep HDR request that ends up as an SDR take is an SDR take: nothing watches the
@@ -641,6 +808,13 @@ fn a_keep_hdr_request_that_records_sdr_does_not_watch_the_hdr_mode() {
             }),
         );
         let wanted_hdr = keep_hdr.colour.is_some();
+        let expected = [
+            keep_hdr.warning.map(str::to_owned),
+            Some(format!(
+                "HEVC unavailable · {}",
+                if wanted_hdr { "H.264 SDR" } else { "H.264" }
+            )),
+        ];
         let used = Arc::new(AtomicU32::new(0));
         let mut opened = Vec::new();
         let pipeline = Pipeline::with_source(
@@ -673,6 +847,18 @@ fn a_keep_hdr_request_that_records_sdr_does_not_watch_the_hdr_mode() {
                 (RecordingCodec::H264, false)
             ]
         );
+        // The bar gets every reason: why not HDR, and why not HEVC.
+        let expected: Vec<_> = expected.into_iter().flatten().collect();
+        if pipeline.video_warnings.last() != Some(&expected[expected.len() - 1]) {
+            // A rasterizer without P010 targets fails one step earlier.
+            assert!(wanted_hdr, "{:?}", pipeline.video_warnings);
+            assert_eq!(
+                pipeline.video_warnings,
+                ["HEVC P010 conversion failed · H.264 SDR"]
+            );
+        } else {
+            assert_eq!(pipeline.video_warnings, expected, "case {index}");
+        }
         assert!(pipeline.display.is_none(), "case {index}: an HDR watch");
         // The watch would sample once a second.
         thread::sleep(Duration::from_millis(1200));
