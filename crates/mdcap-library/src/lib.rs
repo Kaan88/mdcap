@@ -2574,6 +2574,7 @@ pub use unmarked::{
 mod completion;
 mod copy_destination;
 pub mod owned;
+pub mod scroll;
 pub use completion::{
     ExportLock, ExportOutcome, LEGACY_THUMBNAIL_MARKER, PENDING, PendingCompletion, THUMBNAIL,
     THUMBNAIL_ATTEMPTS, THUMBNAIL_FAILURES, claim_thumbnail, completion_log, export_recording,

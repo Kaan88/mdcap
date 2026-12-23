@@ -6,6 +6,7 @@
 pub mod icons;
 mod pill;
 mod pin;
+pub mod scroll;
 pub mod toolbar;
 
 pub use pin::{PinLook, pin_margin, pin_picture};

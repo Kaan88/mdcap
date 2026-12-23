@@ -16,3 +16,13 @@ A `pointer` line in an object file is `pointer`, a colour that is not used, a si
 1, the place of the picture's upper left corner, and the PNG in hexadecimal. The text that was
 read is kept and written again unchanged, because the digest in the journal is of the file.
 Pictures over 512 pixels a side are refused, before their pixels are allocated.
+
+# Scrolling captures
+
+`scroll::Rows` keeps the finished rows of a page in a file named like a write temporary and locked
+while it is open, so every sweep that exists already handles it. `scroll::commit` writes the page
+as `exact.png` through `commit_confirmed_picture`. The selection is the region's corner with the
+page's size, because older readers check the picture's size against the selection and nothing
+else. `selection_piece` lines are of the region, for "last region". The rows are read into one
+`Image` for the encoder, so a page needs four bytes a pixel in memory at the end, twice while it
+is copied to the clipboard.

@@ -30,3 +30,5 @@
 "crates/mdcap-app/tests/pins.rs","mdcap-app","--test pins","a_pin_is_left_out_of_a_screen_copy_until_the_setting_says_otherwise","1","","0","",""
 "crates/mdcap-app/tests/pins.rs","mdcap-app","--test pins","pins_come_back_after_a_restart_unless_closed_or_deleted","1","","0","",""
 "crates/mdcap-app/tests/pins.rs","mdcap-app","--test pins","ctrl_p_on_the_overlay_pins_the_selection_where_it_was","1","","0","",""
+"crates/mdcap-app/tests/capture_modes.rs","mdcap-app","--test capture_modes","s_makes_the_selection_a_scrolling_capture","1","","0","",""
+"crates/mdcap-app/src/shot/scroll/tests.rs","mdcap-app","--bin mdcap-app","shot::scroll::tests::live_scrolling_joins_the_screen_without_taking_focus","1","","0","",""

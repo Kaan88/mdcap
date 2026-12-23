@@ -20,6 +20,11 @@ mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4
 windows = "=0.62.2"
 windows-core = "=0.62.2"
 
+# Joining a scrolling page compares every pixel of every picture. Without the optimiser that is
+# many times slower: a development build could not follow the scrolling, nor its tests end.
+[profile.dev.package.mdcap-model]
+opt-level = 2
+
 # Wide codec regression fixtures exercise the production job's wall and CPU limits.
 [profile.test.package.rav1e]
 opt-level = 3

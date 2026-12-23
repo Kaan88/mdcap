@@ -185,3 +185,23 @@ fn the_pointer_is_left_out_until_p_shows_it() {
     assert!(!entry.capture.annotated);
     assert_eq!(run.exported().rgba, base(&entry).rgba);
 }
+
+/// `S` from the overlay's own loop to the finished page and back out through it. Nothing
+/// scrolls here, so the page is what the region shows; the joining on the real screen is in
+/// `shot::scroll::tests`.
+#[test]
+#[ignore = "shows the overlay on the desktop"]
+fn s_makes_the_selection_a_scrolling_capture() {
+    let run = Run::new("scrolling");
+    let script = "0 move 300 200\n20 key 1\n60 down 320 240\n80 up 320 240\n\
+                  120 key s\n500 key enter\n600 key save\n";
+    let (entry, _) = run.shot(
+        &["--mode", "select", "--presets", "Page 200x120"],
+        Some(script),
+    );
+    let picture = base(&entry);
+    assert_eq!((picture.width, picture.height), (200, 120));
+    assert_eq!(run.exported().rgba, picture.rgba);
+    let meta = fs::read_to_string(entry.directory.unwrap().join("meta.txt")).unwrap();
+    assert!(meta.contains("\nscrolled=v1;"), "{meta}");
+}

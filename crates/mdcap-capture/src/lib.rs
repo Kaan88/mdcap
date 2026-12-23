@@ -16,6 +16,7 @@ mod live;
 mod overlay;
 mod pins;
 mod rebuild;
+mod scroll;
 mod warm;
 
 pub use clipboard::{ClipboardError, clipboard_files, publish_clipboard};
@@ -47,6 +48,10 @@ pub use overlay::{
     PreviewLayer, Raster, Shown, Tile, Wake, Witness, activation_count, close_requested, drag_file,
     input_tick, next_event, tick_now, wait_for_composition, work_area,
 };
+pub use overlay::{HINT_ARROW, ScrollKeys, Suspended};
 pub use pins::{PinEvent, PinHost, PinMenuItem, PinWaker, PinWindow, pin_events};
 pub use rebuild::{Counts, Distortion, Rebuilt, TileHashes, rebuild, tile_hashes};
+#[cfg(feature = "test-hooks")]
+pub use scroll::ScrollingWindow;
+pub use scroll::{RegionCopy, WheelError, WheelTarget};
 pub use warm::{KeyFrame, KeyFrameError, Unproven, Warm, fp16_fixture};
