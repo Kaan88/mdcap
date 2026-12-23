@@ -1,7 +1,7 @@
 //! The text mode in the screenshot editor: its events, its results, and where it stands on
 //! the canvas. The mode itself is [`crate::recognise`].
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use mdshared_ui::{
     gfx::{Painter, Rect},
@@ -50,13 +50,16 @@ impl library::Viewer {
 
     /// Draws the mode's boxes over the picture. The caller has clipped to the canvas.
     pub(super) fn draw_text_marks(&self, p: &mut Painter, canvas: Rect) {
-        if let Some(text) = &self.text {
-            let placed = self.placed(canvas);
-            let scale = placed.w / self.rendered().width as f32;
-            draw_marks(p, &text.marks(), &text.outlines(), |at| {
-                (placed.x + at.x * scale, placed.y + at.y * scale)
-            });
-        }
+        let (marks, outlines) = match (&self.text, &self.leftover) {
+            (Some(text), _) => (text.marks(), text.outlines()),
+            (None, Some(left)) => (left.marks(&self.edit.document), Vec::new()),
+            (None, None) => return,
+        };
+        let placed = self.placed(canvas);
+        let scale = placed.w / self.rendered().width as f32;
+        draw_marks(p, &marks, &outlines, |at| {
+            (placed.x + at.x * scale, placed.y + at.y * scale)
+        });
     }
 
     pub(super) fn draw_text_card(
@@ -84,7 +87,8 @@ impl Shell {
         viewer.edit.reading = true;
         viewer.drag(None);
         viewer.note.clear();
-        let picture = viewer.rendered().clone();
+        viewer.leftover = None;
+        let picture = Arc::clone(viewer.rendered());
         viewer.text = Some(TextMode::start(picture, &viewer.edit.document, move || {
             proxy(Msg::TextRead)
         }));
@@ -155,7 +159,7 @@ impl Shell {
             }
             TextCommand::Code(code) => text.show_code(code, Instant::now()),
             TextCommand::RedactAll => {
-                let Some(covering) = text.redactions(&viewer.edit.document, origin) else {
+                let Some(mut covering) = text.redactions(&viewer.edit.document, origin) else {
                     return;
                 };
                 viewer.leave_text();
@@ -168,6 +172,7 @@ impl Shell {
                     } else {
                         Tool::Redact
                     }));
+                    viewer.leftover = covering.leftover.take();
                     viewer.discard_on_close = false;
                 }
                 viewer.note = covering.told(applied);
@@ -479,6 +484,43 @@ mod tests {
             viewer.edit.document.objects[0].shape,
             Geometry::Redact { from, .. } if from == [158., 158.]
         ));
+    }
+
+    /// What Redact all left is marked over the picture until it is covered, and the picture
+    /// that is read is shared with the worker, not copied.
+    #[test]
+    fn the_lines_that_are_left_stay_marked_in_the_editor() {
+        use crate::recognise::tests::sample_with_a_gap;
+        let directory = crate::annotation::TestDirectory::new("text-left");
+        let mut viewer = viewer(&directory, 300, 100);
+        assert!(Arc::ptr_eq(viewer.rendered(), &viewer.image));
+        let mode = TextMode::shown(sample_with_a_gap(), (300, 100), &Document::default());
+        let mut covering = mode.redactions(&viewer.edit.document, [0., 0.]).unwrap();
+        assert!(viewer.edit.redact_all(&covering.boxes));
+        viewer.render().unwrap();
+        let plain = draw(&viewer);
+        viewer.leftover = covering.leftover.take();
+        let marked = draw(&viewer);
+        let placed = viewer.placed(library::Viewer::canvas(W, H));
+        let at = ((placed.y + 15.) as usize * W as usize + (placed.x + 55.) as usize) * 4;
+        assert_ne!(marked.pixels[at..at + 3], plain.pixels[at..at + 3]);
+        let shared = Arc::clone(viewer.rendered());
+        let before = shared.rgba.clone();
+        assert!(viewer.edit.redact_all(&[([5., 5.], [110., 30.])]));
+        viewer.render().unwrap();
+        assert!(
+            viewer
+                .leftover
+                .as_ref()
+                .unwrap()
+                .marks(&viewer.edit.document)
+                .is_empty()
+        );
+        // The share a worker holds is not drawn into.
+        assert_eq!(shared.rgba, before);
+        assert_ne!(viewer.rendered().rgba, before);
+        viewer.abandon_edits();
+        assert!(viewer.leftover.is_none());
     }
 
     #[test]

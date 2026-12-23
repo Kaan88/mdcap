@@ -201,3 +201,51 @@ fn live_windows_reads_interface_text_and_finds_what_is_sensitive() {
     let address = report.regions[0].bounds;
     assert!(address.left > 130. && address.right > 380. && address.right < 560.);
 }
+
+/// The commonest selection: a box drawn round one line of text, 20 to 30 pixels high. Windows
+/// gets it with a border, and the boxes come back in the selection's own pixels.
+#[test]
+#[ignore = "needs an English Windows OCR language"]
+fn live_windows_reads_a_selection_one_text_line_high() {
+    for height in [20u32, 24, 30] {
+        let width = 420u32;
+        let mut bitmap = mdshared_text::Bitmap::new(width, height);
+        bitmap.clear([255; 3]);
+        let mut gfx = Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.);
+        let middle = height as f32 / 2.;
+        let text = "Quiet morning at the lake, mail@example.com";
+        painter.text(Face::Ui, 16., 40., middle, text, [20; 3], 370.);
+        let end = 40. + painter.measure(Face::Ui, 16., text);
+        let start = 40. + painter.measure(Face::Ui, 16., "Quiet morning at the lake, ");
+        let mut rgba = bitmap.pixels;
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+            pixel[3] = 255;
+        }
+        let (gray, _) = mdcap_recognize::gray(width, height, &rgba).unwrap();
+        let found = read(&gray, Some("en-US")).unwrap().unwrap();
+        let text = found.text.unwrap();
+        assert!(
+            text.copy_all().starts_with("Quiet morning at the lake"),
+            "{height}: {:?}",
+            text.copy_all()
+        );
+        assert_eq!(text.lines().len(), 1, "{height}");
+        let first = text.lines()[0].words()[0].bounds;
+        assert!(
+            (first.left - 40.).abs() < 5. && first.top >= 0. && first.bottom <= height as f32,
+            "{height}: {first:?}"
+        );
+        // Not at the border's offset: the box holds the middle of the line.
+        assert!(first.top < middle && middle < first.bottom, "{first:?}");
+        let report = found.sensitive.unwrap();
+        assert!(report.is_complete(), "{height}: {report:?}");
+        assert_eq!(report.regions.len(), 1, "{height}: {:?}", text.copy_all());
+        let address = report.regions[0].bounds;
+        assert!(
+            address.left <= start + 4. && address.right >= end - 4.,
+            "{height}: {address:?} for {start} to {end}"
+        );
+    }
+}

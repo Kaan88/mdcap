@@ -201,6 +201,19 @@ fn segment(p: &mut Painter, a: (f32, f32), b: (f32, f32)) {
     );
 }
 
+/// Draws a row that is `wide` at size 12 in `w`, in smaller letters where it needs them.
+fn whole_row(
+    p: &mut Painter,
+    face: Face,
+    wide: f32,
+    (x, y, w): (f32, f32, f32),
+    row: &str,
+    colour: [u8; 3],
+) {
+    let size = if wide > w { 12. * w / wide - 0.1 } else { 12. };
+    p.text(face, size, x, y, row, colour, w + 20.);
+}
+
 /// Draws a card moved by `offset`, over the frame the caller drew.
 pub(crate) fn draw_card(
     p: &mut Painter,
@@ -230,13 +243,13 @@ pub(crate) fn draw_card(
         } else {
             (Face::Ui, p.measure(Face::Ui, 12., row))
         };
-        let size = if wide > w { 12. * w / wide - 0.1 } else { 12. };
-        p.text(face, size, x, y + ROW / 2., row, pal.text, w + 20.);
+        whole_row(p, face, wide, (x, y + ROW / 2., w), row, pal.text);
         y += ROW;
     }
-    if let Some(host) = &view.host {
-        let label = format!("Goes to {host}");
-        p.text(Face::Semibold, 12., x, y + ROW / 2., &label, pal.text, w);
+    // The end of the host is what says where the link leads, so it is never cut either.
+    for row in &view.host {
+        let wide = p.measure(Face::Semibold, 12., row);
+        whole_row(p, Face::Semibold, wide, (x, y + ROW / 2., w), row, pal.text);
         y += ROW;
     }
     for warning in &view.warnings {

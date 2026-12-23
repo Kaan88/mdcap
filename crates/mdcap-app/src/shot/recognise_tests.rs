@@ -28,7 +28,9 @@ fn reading() -> Edit {
         rounded: None,
         repeat: None,
         coverage: vec![SELECTION],
-        base: Image::new(300, 100, [250, 250, 250, 255].repeat(300 * 100)).unwrap(),
+        base: Image::new(300, 100, [250, 250, 250, 255].repeat(300 * 100))
+            .unwrap()
+            .into(),
         rendered: None,
         shown_rebuild: false,
     });
@@ -102,6 +104,56 @@ fn redact_all_covers_the_marked_word_in_what_is_shown_and_delivered() {
         document.objects[..],
         [ref object] if matches!(object.shape, Geometry::Redact { .. })
     ));
+}
+
+/// The amber boxes of what was not covered are on the overlay, and never in the picture.
+#[test]
+fn what_redact_all_left_stays_marked_on_the_overlay_only() {
+    let mut edit = reading();
+    edit.text.as_mut().unwrap().mode = TextMode::shown(
+        crate::recognise::tests::sample_with_a_gap(),
+        (300, 100),
+        &Document::default(),
+    );
+    edit.redact_text().unwrap();
+    let paper = [250, 250, 250, 255];
+    assert!(
+        edit.note
+            .as_deref()
+            .unwrap()
+            .starts_with("Not everything is covered: 1 match")
+    );
+    assert_eq!(edit.session.tool, Tool::Redact);
+    assert_ne!(pixel(&edit, 55, 15), paper);
+    assert_eq!(pixel(&edit, 150, 90), paper);
+    // Covering the line by hand takes its box away, and its undo brings it back.
+    edit.session.picture = Some([300., 100.]);
+    edit.session.press([5., 5.], 2.);
+    edit.session.moved([110., 30.], false);
+    edit.session.release();
+    edit.render().unwrap();
+    assert!(
+        edit.leftover
+            .as_ref()
+            .unwrap()
+            .lines
+            .marks(&edit.session.document)
+            .is_empty()
+    );
+    assert_eq!(pixel(&edit, 55, 15), [25, 25, 25, 255]);
+    edit.session.command(Command::Undo);
+    edit.render().unwrap();
+    assert_ne!(pixel(&edit, 55, 15), paper);
+    // Without its redactions nothing is left to say.
+    edit.session.command(Command::Undo);
+    edit.render().unwrap();
+    assert_eq!(pixel(&edit, 55, 15), paper);
+    edit.session.command(Command::Redo);
+    edit.render().unwrap();
+    assert_ne!(pixel(&edit, 55, 15), paper);
+    let (snapshot, _) = edit.finish();
+    let picture = snapshot.unwrap().rendered.unwrap();
+    assert_eq!(picture.rgba[(15 * 300 + 55) * 4..][..4], paper);
 }
 
 #[test]

@@ -12,6 +12,9 @@ const SLOP: f32 = 3.;
 /// Room left round a covered region, in picture pixels: glyph edges are drawn a little
 /// outside the box an engine gives for a word.
 const REDACTION_PAD: f32 = 2.;
+/// From this many degrees on, text counts as turned: the box of a word is then an upright box
+/// worked out from the angle, not one the engine measured.
+const TURNED: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Picked {
@@ -70,10 +73,11 @@ impl Redactions {
                 places(n)
             );
         }
+        // What is missing comes first: a long note is cut at its end.
         format!(
-            "Covered {}, but not everything: {}. Drag over what is left to cover it.",
-            places(n),
-            self.gaps.join("; ")
+            "Not everything is covered: {}. Covered {}. Drag over what is left to cover it.",
+            self.gaps.join("; "),
+            places(n)
         )
     }
 }
@@ -109,9 +113,10 @@ pub struct LinkCard {
 impl LinkCard {
     fn new(link: &InspectedLink) -> Option<Self> {
         // The canonical form is ASCII. Anything else could be drawn as something it is not.
-        link.target
-            .bytes()
-            .all(|b| b.is_ascii_graphic())
+        [Some(&link.target), link.host.as_ref()]
+            .into_iter()
+            .flatten()
+            .all(|part| part.bytes().all(|b| b.is_ascii_graphic()))
             .then(|| Self {
                 target: link.target.clone(),
                 host: link.host.clone(),
@@ -127,6 +132,29 @@ impl LinkCard {
             let (row, after) = rest.split_at(rest.len().min(columns.max(1)));
             rows.push(row);
             rest = after;
+        }
+        rows
+    }
+
+    /// The host cut into rows of at most `columns` characters. The last row is as full as it
+    /// can be and starts at a dot where there is one, because the end of a host says whose it
+    /// is.
+    pub fn host_rows(&self, columns: usize) -> Vec<&str> {
+        let columns = columns.max(1);
+        let mut rest = self.host.as_deref().unwrap_or_default();
+        let mut rows = Vec::new();
+        while !rest.is_empty() {
+            let mut cut = rest.len().saturating_sub(columns);
+            // A host is ASCII, as the target it is from.
+            if cut > 0
+                && let Some(dot) = rest[cut - 1..].find('.')
+                && cut + dot < rest.len()
+            {
+                cut += dot;
+            }
+            let (before, row) = rest.split_at(cut);
+            rows.insert(0, row);
+            rest = before;
         }
         rows
     }
@@ -340,6 +368,7 @@ impl Reader {
                 .incomplete_geometry
                 .iter()
                 .map(|gap| gap.line)
+                .chain(report.unreconciled_lines.iter().copied())
                 .collect();
             doubtful.sort_unstable();
             doubtful.dedup();
@@ -383,31 +412,43 @@ impl Reader {
             boxes.retain(|other| !covered.contains(*other));
             boxes.push(covered);
         }
+        Some(Redactions {
+            boxes,
+            gaps: self.gaps(),
+        })
+    }
+
+    /// Why covering what was found is not covering everything.
+    fn gaps(&self) -> Vec<String> {
         let mut gaps = Vec::new();
-        if !report.is_complete() {
-            let unplaced = report.incomplete_geometry.len();
-            if unplaced > 0 {
-                gaps.push(format!(
-                    "{} without a certain place",
-                    counted(unplaced, "match", "matches")
-                ));
-            }
-            let lines = report.unreconciled_lines.len();
-            if lines > 0 {
-                gaps.push(format!(
-                    "{} could not be checked reliably",
-                    counted(lines, "line", "lines")
-                ));
-            }
-            let failed = report.failed_detectors.len();
-            if failed > 0 {
-                gaps.push(format!("{} failed", counted(failed, "check", "checks")));
-            }
+        let (Ok(report), Ok(text)) = (&self.found.sensitive, &self.found.text) else {
+            return gaps;
+        };
+        let unplaced = report.incomplete_geometry.len();
+        if unplaced > 0 {
+            gaps.push(format!(
+                "{} without a certain place",
+                counted(unplaced, "match", "matches")
+            ));
+        }
+        let lines = report.unreconciled_lines.len();
+        if lines > 0 {
+            gaps.push(format!(
+                "{} could not be checked reliably",
+                counted(lines, "line", "lines")
+            ));
+        }
+        let failed = report.failed_detectors.len();
+        if failed > 0 {
+            gaps.push(format!("{} failed", counted(failed, "check", "checks")));
         }
         if text.scale < 1. {
             gaps.push("the picture was read at a smaller size".into());
         }
-        Some(Redactions { boxes, gaps })
+        if turned(text).is_some() {
+            gaps.push("the text is turned, so its boxes are approximate".into());
+        }
+        gaps
     }
 
     /// Why sensitive text was not looked for, when it was not.
@@ -445,6 +486,18 @@ impl Reader {
     /// What was found, and what went wrong, in one or a few short sentences.
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
+        // What was not checked comes first: a long note is cut at its end.
+        if self.has_text() {
+            if self.gaps().is_empty() {
+                parts.extend(self.unchecked());
+            } else {
+                parts.push(
+                    "Not all of it could be checked for sensitive items, so look for them \
+                     yourself too."
+                        .into(),
+                );
+            }
+        }
         let codes = self.codes().len();
         match &self.found.text {
             Ok(text) if self.has_text() => {
@@ -466,10 +519,11 @@ impl Reader {
                     found.push(counted(sensitive, "sensitive item", "sensitive items"));
                 }
                 parts.push(format!("Found {}.", found.join(", ")));
-                if let Some(angle) = text.angle.filter(|angle| angle.abs() >= 0.5) {
+                if let Some(angle) = turned(text) {
                     parts.push(format!(
                         "The text is turned by {:.0}°, so its outlines are approximate.",
-                        angle.abs()
+                        // Half a degree is not "0°".
+                        angle.max(1.)
                     ));
                 }
                 if text.scale < 1. {
@@ -501,22 +555,17 @@ impl Reader {
                 _ => "Codes could not be looked for.".into(),
             });
         }
-        if self.has_text() {
-            match &self.found.sensitive {
-                Ok(report) if !report.is_complete() => parts.push(
-                    "Not all of it could be checked for sensitive items, so look for them \
-                     yourself too."
-                        .into(),
-                ),
-                _ => parts.extend(self.unchecked()),
-            }
-        }
         parts.join(" ")
     }
 }
 
 const SMALLER: &str = "The picture is larger than Windows reads at once and was read at a smaller size, so small \
      text may be missing.";
+
+/// How far the text is turned, in degrees, when that is enough to matter.
+fn turned(text: &crate::Text) -> Option<f32> {
+    text.angle.map(f32::abs).filter(|&angle| angle >= TURNED)
+}
 
 /// A failure in the user's words.
 pub fn told(error: &Error) -> String {
@@ -741,6 +790,28 @@ mod tests {
             assert_eq!(rows.concat(), link.target);
             assert!(rows.iter().all(|row| row.len() <= columns.max(1)));
         }
+        // The host's end is on the last row, whole from a dot where that is possible.
+        let hosted = |host: &str| LinkCard {
+            target: format!("https://{host}/"),
+            host: Some(host.into()),
+            warnings: Vec::new(),
+        };
+        let host = "secure.login.bank.example.accounts.evil.test";
+        for columns in [1, 9, 12, 20, 43, 44, 1000] {
+            let card = hosted(host);
+            let rows = card.host_rows(columns);
+            assert_eq!(rows.concat(), host);
+            assert!(rows.iter().all(|row| (1..=columns).contains(&row.len())));
+            if columns >= 9 {
+                assert!(rows.last().unwrap().ends_with("evil.test"), "{rows:?}");
+            }
+        }
+        assert_eq!(
+            hosted(host).host_rows(20),
+            ["secure.", "login.bank.example.", "accounts.evil.test"]
+        );
+        let label = "a".repeat(60);
+        assert_eq!(hosted(&label).host_rows(50), [&label[..10], &label[..50]]);
         // A target that is not plain ASCII is never offered to open.
         let odd = InspectedLink {
             scheme: LinkScheme::Https,
@@ -784,6 +855,27 @@ mod tests {
         assert_eq!(marked(&r, MarkKind::Sensitive).len(), 3);
     }
 
+    #[test]
+    fn every_line_with_a_gap_is_marked_once() {
+        let gap = |line| IncompleteGeometry {
+            kind: SensitiveKind::Email,
+            line,
+            range: 0..1,
+        };
+        let r = reader(
+            Ok(page(&["a", "b", "c", "d"])),
+            Ok(SensitiveReport {
+                incomplete_geometry: vec![gap(2), gap(0), gap(2)],
+                unreconciled_lines: vec![2, 3],
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            marked(&r, MarkKind::Doubtful),
+            [0., 40., 60.].map(|top| rect(0., top, 10., top + 10.))
+        );
+    }
+
     /// It never says that everything is covered while any check or place is missing.
     #[test]
     fn redact_all_names_every_reason_it_is_not_complete() {
@@ -819,12 +911,21 @@ mod tests {
             let r = reader(Ok(page(&["a b", "c"])), Ok(report));
             let plan = r.redactions((100, 100)).unwrap();
             assert_eq!(plan.gaps, [reason]);
-            assert!(r.summary().contains("Not all of it could be checked"));
+            // What is missing comes before what was found and what was covered.
+            assert!(r.summary().starts_with("Not all of it could be checked"));
+            assert!(r.summary().contains("Found 2 lines."));
             let told = plan.told(true);
             assert!(
-                told.contains("not everything") && told.contains(reason),
+                told.starts_with(&format!("Not everything is covered: {reason}. Covered")),
                 "{told}"
             );
+        }
+        for (angle, gaps) in [(0.49, 0), (0.5, 1), (-0.5, 1), (-12., 1), (90., 1)] {
+            let mut text = page(&["a b"]);
+            text.angle = Some(angle);
+            let r = reader(Ok(text), Ok(SensitiveReport::default()));
+            assert_eq!(r.redactions((9, 9)).unwrap().gaps.len(), gaps, "{angle}");
+            assert_eq!(r.summary().starts_with("Not all"), gaps == 1);
         }
         let mut small = page(&["a b"]);
         small.scale = 0.5;
@@ -838,7 +939,7 @@ mod tests {
         ] {
             let r = reader(Ok(page(&["a"])), Err(error));
             assert!(r.redactions((9, 9)).is_none());
-            assert!(r.summary().contains(&r.unchecked().unwrap()));
+            assert!(r.summary().starts_with(&r.unchecked().unwrap()));
         }
     }
 

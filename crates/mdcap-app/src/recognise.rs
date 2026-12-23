@@ -18,7 +18,7 @@ pub(crate) use helper::{MODE, run_worker};
 pub(crate) use open::{finish as finish_opening, launch};
 
 use std::{
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -26,8 +26,8 @@ use mdcap_draw::{
     icons,
     toolbar::{Group, Item, Strip},
 };
-use mdcap_library::annotations::{Document, Point as DocumentPoint};
-use mdcap_recognize::{Card, Mark, Point, Press, Reader, Rect as Area};
+use mdcap_library::annotations::{Crop, Document, Geometry, Object, Point as DocumentPoint};
+use mdcap_recognize::{Card, LinkCard, Mark, MarkKind, Point, Press, Reader, Rect as Area};
 use mdshared_text::image::Image;
 use mdshared_ui::{gfx::Rect, glyph};
 
@@ -101,23 +101,27 @@ pub(crate) struct TextMode {
     /// what was read.
     document: Document,
     card: Option<Shown>,
+    /// The picked language it is read in.
+    asked: Option<String>,
 }
 
 impl TextMode {
-    /// Starts reading a copy of the picture as it is shown. `wake` runs on a worker when
+    /// Starts reading the picture as it is shown. The picture is shared, not copied, so this
+    /// takes no time on the interface's thread. `wake` runs on a worker when
     /// [`poll`](Self::poll) has something to answer. Dropping the mode ends the reading and
     /// its process.
     pub(crate) fn start(
-        image: Image,
+        image: Arc<Image>,
         document: &Document,
         wake: impl Fn() + Send + 'static,
     ) -> Self {
         let language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Self {
             size: (image.width, image.height),
-            state: State::Reading(helper::Pending::start(image, language, wake)),
+            state: State::Reading(helper::Pending::start(image, language.clone(), wake)),
             document: document.clone(),
             card: None,
+            asked: language,
         }
     }
 
@@ -132,6 +136,7 @@ impl TextMode {
             size,
             document: document.clone(),
             card: None,
+            asked: None,
         }
     }
 
@@ -151,6 +156,7 @@ impl TextMode {
                 let reader = Reader::new(found);
                 let summary = reader.summary();
                 if reader.is_empty() {
+                    self.forget_language();
                     Finished::Ended(summary)
                 } else {
                     self.state = State::Shown(Box::new(reader));
@@ -159,6 +165,15 @@ impl TextMode {
             }
             Err(reason) => Finished::Ended(reason),
         })
+    }
+
+    /// Goes back to Windows' own order after a reading in the picked language found nothing:
+    /// the mode is over, and with it the row on which another language could be picked.
+    fn forget_language(&self) {
+        let mut picked = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        if self.asked.is_some() && *picked == self.asked {
+            *picked = None;
+        }
     }
 
     /// Whether the picture that was read is the one this document makes.
@@ -389,8 +404,10 @@ impl TextMode {
         if !self.reads(document) {
             return None;
         }
-        let plan = self.reader()?.redactions(self.size)?;
+        let reader = self.reader()?;
+        let plan = reader.redactions(self.size)?;
         (!plan.boxes.is_empty()).then(|| Covering {
+            leftover: Leftover::new(&reader.marks(), document.crop),
             boxes: plan
                 .boxes
                 .iter()
@@ -454,12 +471,61 @@ pub(crate) struct Covering {
     pub boxes: Vec<(DocumentPoint, DocumentPoint)>,
     /// Whether everything found is covered once `boxes` are.
     pub complete: bool,
+    /// The lines that hold what the boxes do not cover for certain.
+    pub leftover: Option<Leftover>,
     plan: mdcap_recognize::Redactions,
 }
 
 impl Covering {
     pub(crate) fn told(&self, applied: bool) -> String {
         self.plan.told(applied)
+    }
+}
+
+/// The doubtful lines of a reading after its boxes were covered. They stay marked until the
+/// user has covered them too, because the note only says that there are some.
+pub(crate) struct Leftover {
+    lines: Vec<Mark>,
+    crop: Option<Crop>,
+}
+
+impl Leftover {
+    fn new(marks: &[Mark], crop: Option<Crop>) -> Option<Self> {
+        let lines: Vec<_> = marks
+            .iter()
+            .filter(|mark| mark.kind == MarkKind::Doubtful)
+            .copied()
+            .collect();
+        (!lines.is_empty()).then_some(Self { lines, crop })
+    }
+
+    /// The marks to show, in the picture's pixels: those no redaction holds. There are none
+    /// with another crop than the one that was read, or once every redaction was taken back.
+    pub(crate) fn marks(&self, document: &Document) -> Vec<Mark> {
+        let redacted = |object: &Object| matches!(object.shape, Geometry::Redact { .. });
+        if document.crop != self.crop || !document.objects.iter().any(redacted) {
+            return Vec::new();
+        }
+        let (x, y) = self
+            .crop
+            .map_or((0., 0.), |crop| (crop.x as f32, crop.y as f32));
+        let covers = |mark: &Mark| {
+            let b = mark.bounds;
+            document.objects.iter().any(|object| match object.shape {
+                Geometry::Redact { from, to, .. } => {
+                    from[0].min(to[0]) <= b.left + x
+                        && from[1].min(to[1]) <= b.top + y
+                        && from[0].max(to[0]) >= b.right + x
+                        && from[1].max(to[1]) >= b.bottom + y
+                }
+                _ => false,
+            })
+        };
+        self.lines
+            .iter()
+            .filter(|mark| !covers(mark))
+            .copied()
+            .collect()
     }
 }
 
@@ -483,7 +549,8 @@ pub(crate) struct CardView {
     pub rect: Rect,
     pub title: &'static str,
     pub rows: Vec<String>,
-    pub host: Option<String>,
+    /// Where the link goes, on as many rows as its host needs.
+    pub host: Vec<String>,
     pub warnings: Vec<&'static str>,
     pub strip: Strip<CardCommand>,
     /// The link, when all of it is on the card.
@@ -494,11 +561,11 @@ impl CardView {
     fn layout(card: Card, room: Rect, anchor: Option<Rect>) -> Option<Self> {
         let w = CARD_W.min(room.w - 16.);
         let columns = ((w - 2. * CARD_PAD) / COLUMN).floor();
-        if columns < 12. || room.h < 120. {
+        if columns < 12. || room.h < 140. {
             return None;
         }
         let columns = columns as usize;
-        let mut host = None;
+        let mut host = Vec::new();
         let mut warnings = Vec::new();
         let mut target = None;
         let height = |rows: usize, lines: usize| {
@@ -507,16 +574,21 @@ impl CardView {
         let rows = match card.link {
             Some(link) => {
                 let rows: Vec<String> = link.rows(columns).into_iter().map(Into::into).collect();
-                host = link.host;
+                host = host_lines(&link, columns);
                 warnings = link.warnings;
-                let lines = usize::from(host.is_some()) + warnings.len();
-                if height(rows.len(), lines) <= room.h - 16. {
+                if height(rows.len(), host.len() + warnings.len()) <= room.h - 16. {
                     target = Some(link.target);
                     rows
                 } else {
                     // Not all of it fits, so it is not offered to open.
                     warnings = vec!["This link is too long to show in full: copy it instead."];
-                    first_rows(rows, TEXT_ROWS.min(3))
+                    // The end of the host says whose it is, so that part is what stays.
+                    let fits = ((room.h - 16. - height(0, 1)) / ROW).max(1.) as usize;
+                    if host.len() > fits {
+                        host.drain(..host.len() - fits);
+                        host[0].insert(0, '…');
+                    }
+                    first_rows(rows, (fits - host.len()).min(3))
                 }
             }
             None => {
@@ -525,7 +597,7 @@ impl CardView {
                 first_rows(rows.collect(), TEXT_ROWS)
             }
         };
-        let h = height(rows.len(), usize::from(host.is_some()) + warnings.len());
+        let h = height(rows.len(), host.len() + warnings.len());
         let (x, y) = match anchor {
             Some(a) if a.bottom() + 8. + h <= room.bottom() - 8. => (a.x, a.bottom() + 8.),
             Some(a) if a.y - 8. - h >= room.y + 8. => (a.x, a.y - 8. - h),
@@ -584,6 +656,20 @@ impl CardView {
     fn opens(&self) -> Option<&str> {
         self.target.as_deref()
     }
+}
+
+/// "Goes to" and the whole host, on one row or on rows of its own.
+fn host_lines(link: &LinkCard, columns: usize) -> Vec<String> {
+    const GOES_TO: &str = "Goes to ";
+    let Some(host) = &link.host else {
+        return Vec::new();
+    };
+    if GOES_TO.len() + host.len() <= columns {
+        return vec![format!("{GOES_TO}{host}")];
+    }
+    std::iter::once(GOES_TO.trim_end().to_owned())
+        .chain(link.host_rows(columns).into_iter().map(Into::into))
+        .collect()
 }
 
 /// The first rows of a longer text, with an ellipsis where it goes on.

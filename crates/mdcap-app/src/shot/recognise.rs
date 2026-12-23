@@ -7,7 +7,10 @@
 //! mean the text only while the mode is on.
 
 use std::{
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver},
+    },
     time::Instant,
 };
 
@@ -18,7 +21,8 @@ use mdshared_ui::gfx::Rect as BoxRect;
 
 use super::{super::ResultBox, Action, Aim, Command, Edit, Tool};
 use crate::recognise::{
-    CardAsk, CardCommand, CardView, Finished, Overlaid, TextCommand, TextMode, draw_card, launch,
+    CardAsk, CardCommand, CardView, Finished, Leftover, Overlaid, TextCommand, TextMode, draw_card,
+    launch,
 };
 
 /// The labels under which the overlay registers the mode's two keys.
@@ -35,6 +39,12 @@ pub(super) struct Text {
     pressed: Option<CardCommand>,
     /// The shell is being handed a link.
     opening: Option<Receiver<Result<(), String>>>,
+}
+
+/// The lines Redact all left, and their boxes in the layer.
+pub(super) struct Uncovered {
+    lines: Leftover,
+    overlaid: Overlaid,
 }
 
 /// What a wake came to.
@@ -77,8 +87,9 @@ impl Edit {
         aim.size.clear();
         aim.hint = None;
         self.note = None;
+        self.drop_leftover();
         let snapshot = self.snapshot.as_ref().expect("just frozen");
-        let picture = self.cache.image().unwrap_or(&snapshot.base).clone();
+        let picture = Arc::clone(self.cache.image().unwrap_or(&snapshot.base));
         let wake = Wake::current();
         self.text = Some(Text {
             mode: TextMode::start(picture, &self.session.document, move || wake.post()),
@@ -118,6 +129,30 @@ impl Edit {
             let changed = Overlaid::changed(text.overlaid.as_ref(), Some(&next));
             text.overlaid = Some(next);
             self.touch(changed);
+        }
+    }
+
+    /// The boxes over the picture: the mode's, or what Redact all left.
+    pub(super) fn text_marks(&self) -> Option<&Overlaid> {
+        match &self.text {
+            Some(text) => text.overlaid.as_ref(),
+            None => self.leftover.as_ref().map(|left| &left.overlaid),
+        }
+    }
+
+    /// Takes the box off each line that a redaction holds now.
+    pub(super) fn refresh_leftover(&mut self) {
+        if let Some(left) = &mut self.leftover {
+            let next = Overlaid::new(&left.lines.marks(&self.session.document), &[]);
+            let changed = Overlaid::changed(Some(&left.overlaid), Some(&next));
+            left.overlaid = next;
+            self.touch(changed);
+        }
+    }
+
+    fn drop_leftover(&mut self) {
+        if let Some(left) = self.leftover.take() {
+            self.touch(Overlaid::changed(Some(&left.overlaid), None));
         }
     }
 
@@ -347,7 +382,7 @@ impl Edit {
 
     /// Puts a redaction on each marked item, and ends the mode.
     fn redact_text(&mut self) -> ResultBox<()> {
-        let Some(covering) = self
+        let Some(mut covering) = self
             .text
             .as_ref()
             .and_then(|text| text.mode.redactions(&self.session.document, [0., 0.]))
@@ -363,6 +398,10 @@ impl Edit {
             } else {
                 Tool::Redact
             }));
+            self.leftover = covering.leftover.take().map(|lines| Uncovered {
+                lines,
+                overlaid: Overlaid::new(&[], &[]),
+            });
         }
         self.render()?;
         self.note = Some(covering.told(applied));

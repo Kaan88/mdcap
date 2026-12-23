@@ -484,6 +484,8 @@ pub(super) struct Viewer {
     preview: mdcap_library::annotations::PreviewCache,
     /// The text mode, while it is on.
     pub text: Option<crate::recognise::TextMode>,
+    /// The lines Redact all did not cover for certain, marked until the user has covered them.
+    pub leftover: Option<crate::recognise::Leftover>,
 }
 
 impl Viewer {
@@ -505,6 +507,7 @@ impl Viewer {
             annotation_error,
             preview: Default::default(),
             text: None,
+            leftover: None,
         };
         if let Err(error) = viewer.render() {
             viewer.annotation_error = Some(error.to_string());
@@ -598,13 +601,14 @@ impl Viewer {
     /// Gives up the unsaved edits: the viewer shows the last revision it saved or loaded.
     pub fn abandon_edits(&mut self) {
         self.text = None;
+        self.leftover = None;
         self.edit = crate::annotation::Session::new(self.saved.clone());
         self.save_failure = None;
         self.discard_on_close = false;
         let _ = self.render();
     }
 
-    pub fn rendered(&self) -> &Image {
+    pub fn rendered(&self) -> &std::sync::Arc<Image> {
         self.preview.image().unwrap_or(&self.image)
     }
 

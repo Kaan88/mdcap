@@ -106,6 +106,82 @@ impl<E: OcrEngine> OcrEngine for FitOcr<E> {
     }
 }
 
+/// Windows reads nothing in a very low or very narrow picture, and a selection round one line
+/// of text is one.
+const ROOM: u32 = 100;
+
+/// An engine that gets a picture too low or too narrow to read with a plain border above and
+/// below, or at both sides. Boxes come back in the pixels of the picture that was asked about.
+pub struct PadOcr<E>(pub E);
+
+impl<E: OcrEngine> OcrEngine for PadOcr<E> {
+    fn recognize(
+        &self,
+        image: &GrayImage,
+        language: Option<&str>,
+        control: &Control,
+    ) -> Result<Text, Error> {
+        let (width, height) = image.dimensions();
+        // The other side is left alone, so a long line is not made too long for the engine.
+        let border = |side: u32| ROOM.saturating_sub(side).div_ceil(2);
+        let (x, y) = (border(width), border(height));
+        if (x, y) == (0, 0) {
+            return self.0.recognize(image, language, control);
+        }
+        let padded = pad(image, x, y)?;
+        control.check()?;
+        let mut text = self.0.recognize(&padded, language, control)?;
+        let (x, y) = (x as f32, y as f32);
+        let frame = Rect {
+            left: 0.,
+            top: 0.,
+            right: width as f32,
+            bottom: height as f32,
+        };
+        // Nothing is drawn in the border, so the part of a box that is over it covers nothing,
+        // and what is left still covers all of the word.
+        text.map_bounds(|rect| {
+            Rect {
+                left: rect.left - x,
+                top: rect.top - y,
+                right: rect.right - x,
+                bottom: rect.bottom - y,
+            }
+            .clamped_to(frame)
+        });
+        Ok(text)
+    }
+}
+
+/// The picture with a border in the colour most of its edge has.
+fn pad(image: &GrayImage, x: u32, y: u32) -> Result<GrayImage, Error> {
+    let (width, height) = image.dimensions();
+    let rows = || image.pixels().chunks_exact(width as usize);
+    let mut counts = [0u32; 256];
+    let sides = rows().flat_map(|row| [row[0], row[row.len() - 1]]);
+    for &pixel in rows()
+        .next()
+        .into_iter()
+        .chain(rows().next_back())
+        .flatten()
+    {
+        counts[usize::from(pixel)] += 1;
+    }
+    for pixel in sides {
+        counts[usize::from(pixel)] += 1;
+    }
+    let plain = (0..=255u8)
+        .max_by_key(|&shade| counts[usize::from(shade)])
+        .unwrap_or(255);
+    let (w, h) = (width + 2 * x, height + 2 * y);
+    let mut out = vec![plain; w as usize * h as usize];
+    for (row, line) in rows().enumerate() {
+        let at = (row + y as usize) * w as usize + x as usize;
+        out[at..at + line.len()].copy_from_slice(line);
+    }
+    GrayImage::new(w, h, out)
+}
+
 impl Recognition {
     /// The result of a picture that was made smaller before it was sent, in the pixels of the
     /// picture it was made from.
@@ -312,6 +388,113 @@ mod tests {
         assert_eq!(result.codes.unwrap()[0].quad.unwrap()[2].x, 200.);
         let region = result.sensitive.unwrap().regions[0];
         assert_eq!((region.kind, region.bounds), (SensitiveKind::Email, whole));
+    }
+
+    /// Reads one word where the picture has black pixels.
+    struct Ink;
+    impl OcrEngine for Ink {
+        fn recognize(
+            &self,
+            image: &GrayImage,
+            _: Option<&str>,
+            _: &Control,
+        ) -> Result<Text, Error> {
+            let (w, h) = image.dimensions();
+            assert!(w >= 100 && h >= 100, "{w} x {h}");
+            let dark = |x: u32, y: u32| image.pixels()[(y * w + x) as usize] == 0;
+            let columns: Vec<_> = (0..w).filter(|&x| (0..h).any(|y| dark(x, y))).collect();
+            let rows: Vec<_> = (0..h).filter(|&y| (0..w).any(|x| dark(x, y))).collect();
+            let edge = image.pixels()[0];
+            // As an engine does, the box is a little larger than the ink.
+            let bounds = Rect {
+                left: columns[0] as f32 - 1.,
+                top: rows[0] as f32 - 1.,
+                right: *columns.last().unwrap() as f32 + 2.,
+                bottom: *rows.last().unwrap() as f32 + 2.,
+            };
+            let text = String::from("a@example.test");
+            let word = Word {
+                text: text.clone(),
+                bounds,
+            };
+            Ok(Text::new(
+                Some(format!("shade {edge}")),
+                Direction::LeftToRight,
+                vec![TextLine::new(text, vec![word]).unwrap()],
+            ))
+        }
+    }
+
+    #[test]
+    fn a_low_or_narrow_picture_is_read_with_a_border_and_its_boxes_put_back() {
+        // The word reaches the picture's own top and bottom edge in the first one.
+        for (w, h, ink) in [
+            (300u32, 20u32, (30, 0, 90, 20)),
+            (301, 27, (0, 4, 301, 20)),
+            (31, 300, (2, 100, 29, 120)),
+            (24, 24, (4, 4, 20, 20)),
+            (200, 120, (10, 10, 50, 30)),
+        ] {
+            let mut pixels = vec![240u8; (w * h) as usize];
+            for y in ink.1..ink.3 {
+                for x in ink.0..ink.2 {
+                    pixels[(y * w + x) as usize] = 0;
+                }
+            }
+            let result = Recognizer::new(FitOcr(PadOcr(Ink)), SensitiveDetector::default())
+                .start(Request {
+                    image: GrayImage::new(w, h, pixels).unwrap(),
+                    language: None,
+                    timeout: Duration::from_secs(10),
+                })
+                .unwrap()
+                .wait()
+                .unwrap();
+            let text = result.text.unwrap();
+            assert_eq!(text.scale, 1.);
+            assert_eq!(text.language.as_deref(), Some("shade 240"));
+            let expected = Rect {
+                left: (ink.0 as f32 - 1.).max(0.),
+                top: (ink.1 as f32 - 1.).max(0.),
+                right: (ink.2 as f32 + 1.).min(w as f32),
+                bottom: (ink.3 as f32 + 1.).min(h as f32),
+            };
+            assert_eq!(text.lines()[0].words()[0].bounds, expected, "{w} x {h}");
+            let report = result.sensitive.unwrap();
+            assert!(report.is_complete(), "{w} x {h}");
+            assert_eq!(report.regions[0].bounds, expected);
+        }
+    }
+
+    /// A long line over the engine's limit gets no more length from its border.
+    #[test]
+    fn a_border_does_not_make_a_long_line_too_long() {
+        struct Wide;
+        impl OcrEngine for Wide {
+            fn recognize(
+                &self,
+                image: &GrayImage,
+                _: Option<&str>,
+                _: &Control,
+            ) -> Result<Text, Error> {
+                let (w, h) = image.dimensions();
+                if w.max(h) > 500 {
+                    return Err(Error::OcrImageTooLarge(500));
+                }
+                assert!(h >= 100);
+                Ok(Text::new(None, Direction::LeftToRight, Vec::new()))
+            }
+        }
+        let result = Recognizer::new(FitOcr(PadOcr(Wide)), SensitiveDetector::default())
+            .start(Request {
+                image: GrayImage::new(1000, 40, vec![255; 40_000]).unwrap(),
+                language: None,
+                timeout: Duration::from_secs(10),
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(result.text.unwrap().scale, 0.5);
     }
 
     /// An engine that refuses whatever it is given is not asked for ever.

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::annotation::{Command, Session, Tool};
 use mdcap_capture::{Event, Key, Overlay, Shown};
 use mdcap_draw::{
@@ -34,6 +36,8 @@ pub(super) struct Edit {
     last_text: Option<(Pt, std::time::Instant)>,
     /// The text mode, while it is on.
     text: Option<recognise::Text>,
+    /// The lines Redact all did not cover for certain, marked until the user has covered them.
+    leftover: Option<recognise::Uncovered>,
     /// Text the user copied, for the worker that owns the clipboard.
     clip: Option<String>,
 }
@@ -43,7 +47,8 @@ pub(super) struct Snapshot {
     pub rounded: Option<Rounded>,
     pub repeat: Option<RepeatRegion>,
     pub coverage: Vec<Rect>,
-    pub base: Image,
+    /// Shared with the text mode's worker, which must not copy it on this thread.
+    pub base: Arc<Image>,
     pub rendered: Option<Image>,
     pub shown_rebuild: bool,
 }
@@ -126,7 +131,7 @@ impl Snapshot {
             rounded: aim.rounded,
             repeat,
             coverage,
-            base,
+            base: Arc::new(base),
             rendered: None,
             shown_rebuild,
         })
@@ -165,6 +170,7 @@ impl Edit {
             idle_press: false,
             last_text: None,
             text: None,
+            leftover: None,
             clip: None,
         }
     }
@@ -216,6 +222,7 @@ impl Edit {
                 self.dirty.get().map_or(dirty, |other| other.union(dirty)),
             ));
         }
+        self.refresh_leftover();
         Ok(())
     }
 
@@ -223,17 +230,18 @@ impl Edit {
     /// part: the next call reports only what changed after this one.
     pub fn layer(&self) -> Option<Layer<'_>> {
         let snapshot = self.snapshot.as_ref()?;
-        let image = match (self.cache.image(), &self.text) {
-            (Some(image), _) => image,
+        let marked = self.text.is_some() || self.leftover.is_some();
+        let image = match self.cache.image() {
+            Some(image) => image,
             // Nothing is drawn yet: the frozen selection itself, for the text mode's boxes.
-            (None, Some(_)) => &snapshot.base,
-            (None, None) => return None,
+            None if marked => &snapshot.base,
+            None => return None,
         };
         Some(Layer {
             rect: snapshot.rect,
             image,
             dirty: self.dirty.take(),
-            marks: self.text.as_ref().and_then(|text| text.overlaid.as_ref()),
+            marks: self.text_marks(),
         })
     }
 
@@ -570,7 +578,7 @@ mod tests {
             rounded: None,
             repeat: None,
             coverage: vec![rect],
-            base,
+            base: Arc::new(base),
             rendered: None,
             shown_rebuild: false,
         }

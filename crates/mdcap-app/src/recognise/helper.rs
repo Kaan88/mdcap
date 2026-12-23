@@ -6,14 +6,17 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, TryRecvError},
+    },
     time::Duration,
 };
 
 use mdcap_codec::{Cancellation, Errand, SectionView};
 use mdcap_recognize::{
-    Error, FitOcr, GrayImage, Recognition, Recognizer, Request, SensitiveDetector, WindowsOcr,
-    gray, told, wire,
+    Error, FitOcr, GrayImage, PadOcr, Recognition, Recognizer, Request, SensitiveDetector,
+    WindowsOcr, gray, told, wire,
 };
 use mdshared_text::image::Image;
 
@@ -36,7 +39,7 @@ pub(super) struct Pending {
 
 impl Pending {
     pub(super) fn start(
-        image: Image,
+        image: Arc<Image>,
         language: Option<String>,
         wake: impl Fn() + Send + 'static,
     ) -> Self {
@@ -166,7 +169,7 @@ pub(crate) fn run_worker() -> i32 {
 fn recognise(ask: &wire::Ask) -> Result<Recognition, Error> {
     let len = ask.input_len().map_err(|_| Error::InvalidImage)?;
     let pixels = SectionView::open(ask.section, len).map_err(|_| Error::InvalidImage)?;
-    Recognizer::new(FitOcr(WindowsOcr), SensitiveDetector::default())
+    Recognizer::new(FitOcr(PadOcr(WindowsOcr)), SensitiveDetector::default())
         .start(Request {
             image: GrayImage::new(ask.width, ask.height, pixels.bytes().to_vec())?,
             language: ask.language.clone(),

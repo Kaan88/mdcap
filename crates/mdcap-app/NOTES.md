@@ -459,6 +459,13 @@ module of `shot/annotate.rs`, because it works on the frozen selection and its l
   cancels the token, and the helper ends within its 10 ms poll.
 - The overlay draws the boxes into its annotation layer row by row, not as controls: each control
   is a window. Only the rows of boxes that changed are repainted.
+- `Leftover` is what Redact all could not cover, as marks. The mode is over by then, so the hosts
+  hold it (`Viewer::leftover`, `Edit::leftover`) and draw it where the mode's marks were. It is in
+  the overlay's layer only as marks, never in the picture that is delivered.
+- The picture is an `Arc` in the viewer, the preview cache and the overlay's snapshot, so `Ctrl+T`
+  and Copy take a share. The cache draws through `Arc::make_mut`.
+- `sensitive/wrapped.rs` joins lines after each was checked alone. It decides per match from the
+  joined text and the lines' boxes; its tests break every kind of item at every place.
 - On the overlay the wake for a finished reading comes through `Event::Wake`, as every worker's
   does. `Woken::Close` becomes the user's own close key.
 - `MDCAP_TEXT_MODE_OUT=<file.png>` makes the editor's toolbar test write what it drew.

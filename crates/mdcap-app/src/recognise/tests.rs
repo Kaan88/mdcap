@@ -2,8 +2,9 @@ use std::time::{Duration, Instant};
 
 use mdcap_library::annotations::{Crop, Document};
 use mdcap_recognize::{
-    Code, CodeFormat, Direction, Error, Mark, MarkKind, Point, Recognition, Rect as Area,
-    SensitiveKind, SensitiveRegion, SensitiveReport, Text, TextLine, Word, inspect_link,
+    Code, CodeFormat, Direction, Error, IncompleteGeometry, Mark, MarkKind, Point, Recognition,
+    Rect as Area, SensitiveKind, SensitiveRegion, SensitiveReport, Text, TextLine, Word,
+    inspect_link,
 };
 use mdshared_ui::gfx::{Face, Gfx, Painter, Rect};
 
@@ -71,6 +72,19 @@ pub(crate) fn sample() -> Recognition {
     }
 }
 
+/// The same with a match in the first line that has no certain place.
+pub(crate) fn sample_with_a_gap() -> Recognition {
+    let mut found = sample();
+    if let Ok(report) = &mut found.sensitive {
+        report.incomplete_geometry.push(IncompleteGeometry {
+            kind: SensitiveKind::Phone,
+            line: 0,
+            range: 0..5,
+        });
+    }
+    found
+}
+
 fn mode() -> TextMode {
     TextMode::shown(sample(), (300, 100), &Document::default())
 }
@@ -87,6 +101,7 @@ fn reading(result: Result<Recognition, String>, document: &Document) -> TextMode
         size: (300, 100),
         document: document.clone(),
         card: None,
+        asked: None,
     };
     wakes.recv_timeout(Duration::from_secs(10)).unwrap();
     mode
@@ -246,6 +261,9 @@ fn the_row_offers_what_the_result_allows() {
     assert!(!redact.enabled && redact.tip.contains("were found"));
 }
 
+/// The pick is one for the whole process, so the tests that make one take turns.
+static LANGUAGE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// With one language installed there is nothing to choose. A pick is for a different one.
 #[test]
 fn the_row_offers_the_other_installed_languages() {
@@ -266,6 +284,7 @@ fn the_row_offers_the_other_installed_languages() {
             .map(Into::into)
             .into();
     }
+    let _alone = LANGUAGE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let mode = TextMode::shown(found, (300, 100), &Document::default());
     assert_eq!(read_as(&mode), [false, true, false, false]);
     assert!(!mode.pick_language(1) && !mode.pick_language(9));
@@ -274,6 +293,90 @@ fn the_row_offers_the_other_installed_languages() {
         super::LANGUAGE.lock().unwrap().take().as_deref(),
         Some("tr-TR")
     );
+}
+
+/// A pick that reads nothing would otherwise stay: the mode ends, and its row with it.
+#[test]
+fn a_picked_language_that_reads_nothing_is_forgotten() {
+    let _alone = LANGUAGE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let nothing = || {
+        Ok(Recognition {
+            text: Ok(Text::new(None, Direction::LeftToRight, Vec::new())),
+            codes: Ok(Vec::new()),
+            sensitive: Ok(SensitiveReport::default()),
+        })
+    };
+    let document = Document::default();
+    let picked = || super::LANGUAGE.lock().unwrap().clone();
+    let pick = |tag: &str| *super::LANGUAGE.lock().unwrap() = Some(tag.into());
+    let asked = |result, tag: &str| TextMode {
+        asked: Some(tag.into()),
+        ..reading(result, &document)
+    };
+    pick("tr-TR");
+    // Something was read: the pick stays, and the row to change it is there.
+    asked(Ok(sample()), "tr-TR").poll(&document);
+    assert_eq!(picked().as_deref(), Some("tr-TR"));
+    // Another pick than the one this reading was in is not this reading's to forget.
+    asked(nothing(), "de-DE").poll(&document);
+    reading(nothing(), &document).poll(&document);
+    assert_eq!(picked().as_deref(), Some("tr-TR"));
+    assert!(matches!(
+        asked(nothing(), "tr-TR").poll(&document),
+        Some(Finished::Ended(_))
+    ));
+    assert_eq!(picked(), None);
+}
+
+/// The lines that are left stay marked until a redaction holds them.
+#[test]
+fn what_redact_all_left_stays_marked_until_it_is_covered() {
+    use mdcap_library::annotations::{Geometry, Object, Redaction};
+    let crop = Some(Crop {
+        x: 100,
+        y: 200,
+        width: 300,
+        height: 100,
+    });
+    let mut document = Document {
+        crop,
+        objects: Vec::new(),
+    };
+    let covering = |found| {
+        TextMode::shown(found, (300, 100), &document)
+            .redactions(&document, [100., 200.])
+            .unwrap()
+    };
+    assert!(covering(sample()).leftover.is_none());
+    let covering = covering(sample_with_a_gap());
+    assert!(!covering.complete);
+    let left = covering.leftover.as_ref().unwrap();
+    assert!(left.marks(&document).is_empty());
+    let redact = |from, to| Object {
+        colour: [25; 3],
+        shape: Geometry::Redact {
+            from,
+            to,
+            block: 8.,
+            style: Redaction::Solid,
+        },
+    };
+    for &(from, to) in &covering.boxes {
+        document.objects.push(redact(from, to));
+    }
+    let line = Mark {
+        kind: MarkKind::Doubtful,
+        bounds: area(10., 10., 100., 22.),
+    };
+    assert_eq!(left.marks(&document), [line]);
+    // Half of it is not enough. A box drawn from its far corner counts.
+    document.objects.push(redact([105., 205.], [150., 230.]));
+    assert_eq!(left.marks(&document), [line]);
+    document.objects.push(redact([205., 230.], [105., 205.]));
+    assert!(left.marks(&document).is_empty());
+    document.objects.pop();
+    document.crop = None;
+    assert!(left.marks(&document).is_empty());
 }
 
 const ROOM: Rect = Rect {
@@ -296,7 +399,7 @@ fn a_link_opens_only_from_its_card_and_never_with_the_click_that_showed_it() {
     let view = card(&mode);
     assert_eq!(view.title, "QR code");
     assert_eq!(view.rows.concat(), "https://example.test/a?b=1");
-    assert_eq!(view.host.as_deref(), Some("example.test"));
+    assert_eq!(view.host, ["Goes to example.test"]);
     // The card is below its code, not under the pointer.
     assert!(view.rect.y >= 60. && view.rect.bottom() <= ROOM.h);
     let press =
@@ -319,7 +422,7 @@ fn a_link_opens_only_from_its_card_and_never_with_the_click_that_showed_it() {
     // A code that is no link has nothing to open.
     mode.show_code(1, shown);
     let view = card(&mode);
-    assert!(view.host.is_none());
+    assert!(view.host.is_empty());
     assert!(view.strip.item(CardCommand::Open).is_none());
     assert_eq!(
         mode.card_press(&view, CardCommand::Open, shown + OPEN_AFTER),
@@ -353,6 +456,42 @@ fn a_link_that_does_not_fit_on_the_card_can_only_be_copied() {
         mode.card(Rect::new(0., 0., 100., 600.), |p| (p.x, p.y))
             .is_none()
     );
+}
+
+/// Where a link leads is at the end of its host, and that end is always on the card.
+#[test]
+fn a_long_host_is_on_the_card_to_its_end() {
+    let host = format!("{}evil.test", "accounts.bank.example.".repeat(10));
+    let link = format!("https://{host}/");
+    let shown = |link: &str, room: Rect| {
+        let mut found = sample();
+        found.codes = Ok(vec![code(link, Some((200., 20.)))]);
+        let mut mode = TextMode::shown(found, (300, 100), &Document::default());
+        mode.press([220., 40.], 2., Instant::now());
+        mode.card(room, |p| (p.x, p.y))
+    };
+    let view = shown(&link, ROOM).unwrap();
+    assert_eq!(view.host[0], "Goes to");
+    assert_eq!(view.host[1..].concat(), host);
+    assert!(view.host.last().unwrap().ends_with(".evil.test"));
+    assert!(view.strip.item(CardCommand::Open).is_some());
+    // Each row is drawn inside the card.
+    let mut bitmap = mdshared_text::Bitmap::new(8, 8);
+    let mut gfx = Gfx::new();
+    let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.);
+    for row in &view.host {
+        assert!(painter.measure(Face::Semibold, 12., row) < 2. * view.rect.w);
+    }
+
+    // Where the card has no room for all of it, the end is what is left, and nothing opens.
+    for height in [140., 160., 200., 230.] {
+        let room = Rect::new(0., 0., 300., height);
+        let view = shown(&format!("{link}{}", "a".repeat(900)), room).unwrap();
+        assert!(view.strip.item(CardCommand::Open).is_none());
+        assert!(view.host[0].starts_with('…'), "{:?}", view.host);
+        assert!(view.host.last().unwrap().ends_with("evil.test"));
+        assert!(view.rect.h <= height && view.warnings[0].contains("too long"));
+    }
 }
 
 /// A row of a link is drawn whole: the card counts on this width for a character.

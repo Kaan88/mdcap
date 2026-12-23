@@ -3538,7 +3538,7 @@ fn write_shot(
                 }
             }
             let (expected, shown) = if let Some(snapshot) = snapshot {
-                (snapshot.base, snapshot.rendered)
+                (Arc::unwrap_or_clone(snapshot.base), snapshot.rendered)
             } else if let Some(exact) = &exact {
                 (exact.image.clone(), None)
             } else {
@@ -4124,7 +4124,7 @@ mod tests {
                 rounded: None,
                 repeat: None,
                 coverage: vec![rect],
-                base,
+                base: base.into(),
                 rendered: Some(flat.clone()),
                 shown_rebuild: hdr,
             });
@@ -4344,7 +4344,7 @@ mod tests {
             rounded: None,
             repeat: None,
             coverage: vec![rect],
-            base,
+            base: base.into(),
             rendered: Some(flat),
             shown_rebuild: false,
         });

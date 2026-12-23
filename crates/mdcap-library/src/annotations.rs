@@ -1,6 +1,6 @@
 //! Editable screenshot objects and the SDR compositor. Coordinates refer to the verified
 //! selection's device pixels, before the optional editor crop.
-use std::{fmt::Write as _, io, path::Path};
+use std::{fmt::Write as _, io, path::Path, sync::Arc};
 
 use mdcap_model::{geom::Rect, journal::AnnotationState};
 use mdshared_text::{Subpixel, TextEngine, text::Brush};
@@ -924,16 +924,18 @@ pub fn composite_checked(
 /// The caller must keep the same immutable base for the lifetime of this cache.
 #[derive(Default)]
 pub struct PreviewCache {
-    rendered: Option<(Document, Image)>,
+    rendered: Option<(Document, Arc<Image>)>,
 }
 
 impl PreviewCache {
-    pub fn image(&self) -> Option<&Image> {
+    /// The rendered picture. A worker can keep a share of it: a later change then works on a
+    /// copy, and the share stays what it was.
+    pub fn image(&self) -> Option<&Arc<Image>> {
         self.rendered.as_ref().map(|(_, image)| image)
     }
 
     pub fn into_image(self) -> Option<Image> {
-        self.rendered.map(|(_, image)| image)
+        self.rendered.map(|(_, image)| Arc::unwrap_or_clone(image))
     }
 
     /// Returns the dirty rectangle in the rendered image's coordinates.
@@ -961,6 +963,7 @@ impl PreviewCache {
             if let Some(part) = dirty.intersect(bounds) {
                 let mut patch = extract(base, part, &|| Ok(()))?;
                 render_objects(&mut patch, part, bounds, &next.objects, &|| Ok(()))?;
+                let image = Arc::make_mut(image);
                 let stride = image.width as usize * 4;
                 let start = ((part.y - bounds.y) as usize * image.width as usize
                     + (part.x - bounds.x) as usize)
@@ -976,7 +979,7 @@ impl PreviewCache {
             }
             before.clone_from(next);
         } else {
-            self.rendered = Some((next.clone(), composite(base.clone(), next)?));
+            self.rendered = Some((next.clone(), Arc::new(composite(base.clone(), next)?)));
         }
         Ok(Some(Rect::new(
             dirty.x - bounds.x,
