@@ -141,6 +141,8 @@ runner gave these failures on `main` before the fix and none after it:
   a picture just after it could be skipped and lost. The pacer now counts from the
   picture (`mdcap-model`, `pacing.rs`), and the tests compare the file against the
   delivered pictures under the pacer's rules.
+  On 2026-12-23 the first of them failed once more, with 9 of the 10 pictures it wants in
+  its 1.5 seconds. The take now goes on until there are 10.
 - `record::tests::quiesce_drains_the_encoder_after_stop_fails`. A fragment write still
   in flight at the injected stop failure was acknowledged after the failure's snapshot,
   so the count was one higher. The test fixture now lets in-flight writes settle before
