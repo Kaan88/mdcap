@@ -862,6 +862,11 @@ impl PageState {
         }
     }
 
+    /// The limits the library is cleaned by, while cleaning is offered.
+    pub(super) fn cleaning(&self) -> Option<mdcap_model::retention::Limits> {
+        OFFER_CLEANUP.then_some(self.settings.retention)
+    }
+
     /// The notice for the main window while cleanup is paused: the cleaner stopped because
     /// something is wrong, and says why. Waiting and making way are not shown there.
     pub(super) fn cleanup_paused(&self) -> Option<String> {

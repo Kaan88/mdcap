@@ -548,10 +548,9 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::super::deliver::{output_pixels, save};
-    use super::super::library::{DECODE_GATE, thumbnail};
     use super::super::shell::{View, Words};
+    use super::super::{grid, library::DECODE_GATE, outgoing, thumbnails};
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn a_save_conflict_keeps_the_edits_and_never_loops_on_close() {
@@ -791,12 +790,18 @@ mod tests {
         let path = String::from_utf16(&words).unwrap();
         assert_eq!(fs::read(path).unwrap(), png);
         assert_eq!(fs::read(prepared).unwrap(), png);
-        let cancel = AtomicBool::new(false);
-        let thumb = thumbnail(&library, viewer.source.entry(), &DECODE_GATE, &cancel).unwrap();
-        assert_eq!(
-            thumb.image.rgba,
-            expected.scaled_to_fit(248, 144).unwrap().rgba
-        );
+        let entry = viewer.source.entry();
+        let aspect = expected.width as f32 / expected.height as f32;
+        let want = grid::want(entry.capture.id, aspect, 1.);
+        let job = thumbnails::Job::new(entry.clone(), want);
+        let mut thumb = thumbnails::make(&job, &DECODE_GATE).unwrap();
+        let cut = grid::cut_thumbnail(&expected, want).unwrap();
+        assert_eq!(thumb.image.rgba, cut.rgba);
+        // The file a drag offers is refused once its pixels are not the thumbnail's.
+        let now = output_pixels(&library, &viewer.source, None).unwrap();
+        assert!(outgoing::is_seen(&now, &thumb).unwrap());
+        thumb.image = std::sync::Arc::new(viewer.image.scaled(1, 1).unwrap());
+        assert!(!outgoing::is_seen(&now, &thumb).unwrap());
         let quiet = note_thumbnail(outbound).unwrap();
         assert_eq!(quiet.rgba, expected.scaled_to_fit(308, 171).unwrap().rgba);
         drop(viewer);

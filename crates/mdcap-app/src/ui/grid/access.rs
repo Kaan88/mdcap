@@ -7,7 +7,7 @@ use mdcap_model::ids::CaptureId;
 use mdshared_ui::a11y::{self, Tree, accesskit::NodeId};
 use mdshared_ui::gfx::Rect;
 
-use super::{Page, Part};
+use super::{AHEAD, Page, Part};
 
 /// The tiles' list, by its author id.
 const TILES: &str = "library-captures";
@@ -49,8 +49,9 @@ impl Page {
     fn accessible_tiles(&self, tree: &mut Tree) -> NodeId {
         use a11y::accesskit::{Action, Node, Role};
         let list = a11y::id(TILES);
-        let mut ids = Vec::with_capacity(self.listed.len());
-        for (at, id) in self.listed.iter().enumerate() {
+        let mut ids = Vec::new();
+        for at in self.told() {
+            let id = &self.listed[at];
             let Some(item) = self.item(*id) else { continue };
             let node_id = a11y::item_id(list, key(*id));
             let mut node = Node::new(Role::ListBoxOption);
@@ -75,11 +76,23 @@ impl Page {
         node.set_author_id(TILES);
         node.set_bounds(a11y::bounds(self.body));
         node.set_multiselectable();
-        node.set_size_of_set(ids.len());
+        node.set_size_of_set(self.listed.len());
         node.add_action(Action::Focus);
         node.set_children(ids);
         tree.add(list, node);
         list
+    }
+
+    /// The tiles the tree names: those in view, a row beyond, and the one the keyboard is on. A
+    /// library can hold thousands; each says its place among all of them.
+    fn told(&self) -> impl Iterator<Item = usize> {
+        let (top, bottom) = (self.offset, self.offset + self.body.h);
+        let near = self.grid.visible(top - AHEAD, bottom + AHEAD);
+        let cursor = self.choice.cursor_place(&self.listed);
+        let cursor = cursor.filter(|at| !near.contains(at));
+        let before = cursor.filter(|&at| at < near.start);
+        let after = cursor.filter(|&at| at >= near.end);
+        before.into_iter().chain(near).chain(after)
     }
 
     /// The node the keyboard is on.
@@ -112,6 +125,13 @@ impl Page {
     /// Selects a tile a reader asked for and brings it into view.
     pub fn accessible_select(&mut self, at: usize) {
         self.choice.only(&self.listed, at);
+        self.focus = None;
+        self.reveal(at);
+    }
+
+    /// Puts the keyboard's place on a tile a reader moved to, and brings it into view.
+    pub fn accessible_look(&mut self, at: usize) {
+        self.choice.look_at(&self.listed, at);
         self.focus = None;
         self.reveal(at);
     }

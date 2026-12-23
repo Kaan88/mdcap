@@ -299,7 +299,7 @@ fn a_thumbnail_is_cut_to_the_shapes_tiles_have_and_never_enlarged() {
     let want = |width, height| {
         let mut item = library(1, 1).remove(0);
         (item.width, item.height) = (width, height);
-        want(&item, 1.0)
+        want(item.id, item.aspect(), 1.0)
     };
     let blank = |w: u32, h: u32| Image::new(w, h, vec![9; (w * h * 4) as usize]).unwrap();
     // A plain screenshot is only scaled.
@@ -582,7 +582,7 @@ fn tab_stays_in_its_area_and_the_ring_follows_buttons_that_change() {
     assert_eq!(bench.page.focus, Some(Part::Kind(Kind::All)));
     bench.key(KeyName::Down, NONE);
     bench.key(KeyName::Enter, NONE);
-    assert_eq!(bench.page.filter().kind, Kind::Screenshots);
+    assert_eq!(bench.page.filter.kind, Kind::Screenshots);
     bench.page.enter(Region::Header);
     assert_eq!(bench.page.focus, Some(Part::Sort));
     assert!(!bench.page.tab(false));

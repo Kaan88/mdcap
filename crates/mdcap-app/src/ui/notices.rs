@@ -18,6 +18,8 @@ pub(super) enum Topic {
     Delivery,
     /// A capture asked for from the Capture menu that could not be started.
     Capture,
+    /// Captures that could not be deleted.
+    Removal,
     /// The resident is another build.
     Restart,
     /// The library's journal is damaged, was repaired or could not be read again.

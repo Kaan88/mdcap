@@ -1,10 +1,10 @@
 //! From the library's record of a capture to the grid's.
 
-use std::io;
+use std::{io, path::Path};
 
 use mdcap_library::HistoryEntry;
 use mdcap_model::grid::{Item, days::Date};
-use mdcap_model::journal::CaptureKind;
+use mdcap_model::journal::{Capture, CaptureKind};
 
 /// What only the capture's folder says of it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -14,11 +14,11 @@ pub(crate) struct OnDisk {
     pub hdr: bool,
 }
 
-/// Adds up a capture's files. It reads its folder, so it belongs on the worker that reads the
+/// Adds up the files in a capture's folder. It reads the disk, so it belongs on the worker that reads the
 /// library; the page lists the captures without it until it is known.
-pub(crate) fn on_disk(entry: &HistoryEntry) -> io::Result<OnDisk> {
+pub(crate) fn on_disk(directory: Option<&Path>) -> io::Result<OnDisk> {
     let mut out = OnDisk::default();
-    let Some(directory) = &entry.directory else {
+    let Some(directory) = directory else {
         return Ok(out);
     };
     for file in std::fs::read_dir(directory)? {
@@ -33,6 +33,16 @@ pub(crate) fn on_disk(entry: &HistoryEntry) -> io::Result<OnDisk> {
     Ok(out)
 }
 
+/// Whether a screenshot is all of what the displays showed: it is of no program then.
+fn is_whole_screen(capture: &Capture) -> bool {
+    let field = |fields: &[String], key: &str| {
+        let value = fields.iter().find_map(|field| field.strip_prefix(key));
+        value.map(str::to_owned)
+    };
+    let taken = field(&capture.extras.created, "region=");
+    taken.is_some() && taken == field(&capture.extras.used, "selection=")
+}
+
 /// A capture as the grid lists it. One whose time cannot be read as a date is listed under the
 /// first day there is.
 pub(crate) fn item(entry: &HistoryEntry, on_disk: OnDisk) -> Item {
@@ -42,7 +52,11 @@ pub(crate) fn item(entry: &HistoryEntry, on_disk: OnDisk) -> Item {
         id: capture.id,
         recording: capture.kind == CaptureKind::Recording,
         title: capture.title.clone(),
-        program: capture.app.clone(),
+        program: if capture.app.trim().is_empty() && is_whole_screen(capture) {
+            "Whole screen".into()
+        } else {
+            capture.app.clone()
+        },
         date: Date::new(when.year as i32, when.month, when.day),
         hour: when.hour,
         minute: when.minute,
@@ -63,7 +77,18 @@ pub(crate) fn item(entry: &HistoryEntry, on_disk: OnDisk) -> Item {
 mod tests {
     use super::*;
     use mdcap_model::ids::CaptureId;
-    use mdcap_model::journal::{Capture, Finished};
+    use mdcap_model::journal::Finished;
+
+    #[test]
+    fn a_screenshot_of_everything_is_the_whole_screens() {
+        let mut capture = Capture::new(CaptureId::new(1, 1), 1, CaptureKind::Screenshot);
+        capture.extras.created = vec!["region=0,0,1920,1080".into()];
+        assert!(!is_whole_screen(&capture));
+        capture.extras.used = vec!["selection=0,0,800,600".into()];
+        assert!(!is_whole_screen(&capture));
+        capture.extras.used = vec!["selection=0,0,1920,1080".into()];
+        assert!(is_whole_screen(&capture));
+    }
 
     #[test]
     fn an_entry_brings_its_marks_and_what_its_folder_holds() {
@@ -83,7 +108,7 @@ mod tests {
             annotation_uncertain: false,
             stray_damage: false,
         };
-        let found = on_disk(&entry).unwrap();
+        let found = on_disk(entry.directory.as_deref()).unwrap();
         assert_eq!(
             found,
             OnDisk {
@@ -96,9 +121,12 @@ mod tests {
         assert_eq!((listed.bytes, listed.length_ms), (42, Some(41_000)));
         assert_eq!((listed.date.year, listed.date.month), (2026, 12));
         std::fs::remove_dir_all(&directory).unwrap();
-        assert!(on_disk(&entry).is_err());
+        assert!(on_disk(entry.directory.as_deref()).is_err());
         entry.directory = None;
-        assert_eq!(on_disk(&entry).unwrap(), OnDisk::default());
+        assert_eq!(
+            on_disk(entry.directory.as_deref()).unwrap(),
+            OnDisk::default()
+        );
         assert!(item(&entry, OnDisk::default()).missing);
     }
 }

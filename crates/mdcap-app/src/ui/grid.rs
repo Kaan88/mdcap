@@ -13,8 +13,6 @@
 //! `find::find` is the plain one. Rectangles come from [`Page::layout`]; drawing, hit tests and the accessibility
 //! tree all read those.
 
-#![allow(dead_code)] // The window calls it once its views are split.
-
 #[path = "grid/access.rs"]
 mod access;
 #[path = "grid/draw.rs"]
@@ -50,7 +48,8 @@ use mdshared_ui::picture::Picture;
 use mdshared_ui::scroll::{SmoothScroll, scrollbar};
 use mdshared_ui::{glyph, tooltip::Over};
 
-pub(super) use parts::size_text;
+pub(super) use input::Reply;
+use parts::size_text;
 
 /// The window's title row; the page starts under it.
 pub(super) const TITLE_H: f32 = 40.0;
@@ -67,6 +66,9 @@ const CAPTION_H: f32 = 40.0;
 /// The highest a tile's picture gets, in the widest card. Thumbnails are asked for at this
 /// height whatever the card's, so a window that changes its width loads nothing again.
 const TILE_MAX: f32 = 156.0;
+
+/// Whether captures can be pinned to the screen. Nothing offers it until they can.
+const PINS: bool = false;
 
 /// A thumbnail the page needs: at most this large in device pixels, and of this shape.
 /// [`cut_thumbnail`] makes it from the whole picture.
@@ -302,6 +304,9 @@ pub(super) struct Page {
     /// The library has not been read yet.
     reading: bool,
     damaged: bool,
+    /// The height the window's own info bars take under the header.
+    room: f32,
+    high_contrast: bool,
     storage: Storage,
     keys: Vec<KeyLine>,
 
@@ -363,6 +368,8 @@ impl Page {
             today,
             reading: true,
             damaged: false,
+            room: 0.0,
+            high_contrast: false,
             storage: Storage::default(),
             keys: Vec::new(),
             filter: Filter::default(),
@@ -422,6 +429,19 @@ impl Page {
         self.damaged = damaged;
     }
 
+    /// The room the window's info bars take under the header; the page starts below it.
+    pub fn set_room(&mut self, room: f32) {
+        self.room = room;
+    }
+
+    pub fn set_high_contrast(&mut self, on: bool) {
+        self.high_contrast = on;
+    }
+
+    pub fn today(&self) -> Date {
+        self.today
+    }
+
     pub fn set_storage(&mut self, storage: Storage) {
         self.storage = storage;
     }
@@ -442,15 +462,6 @@ impl Page {
             .map(|found| (found.id, found))
             .collect();
         self.rearrange(same);
-    }
-
-    /// The query whose results are shown.
-    pub fn query(&self) -> Option<&str> {
-        self.query.as_deref()
-    }
-
-    pub fn filter(&self) -> &Filter {
-        &self.filter
     }
 
     pub fn set_filter(&mut self, filter: Filter) {
@@ -544,12 +555,34 @@ impl Page {
         self.choice.in_order(&self.listed)
     }
 
-    /// Selects one capture and scrolls it into view: the page was opened from it.
-    pub fn select(&mut self, id: CaptureId) {
+    /// Selects these, as far as they are listed: what Undo brought back.
+    pub fn select_all(&mut self, ids: &[CaptureId]) {
+        let places: Vec<usize> = (0..self.listed.len())
+            .filter(|&at| ids.contains(&self.listed[at]))
+            .collect();
+        let Some(&first) = places.first() else {
+            return;
+        };
+        self.choice.only(&self.listed, first);
+        let before = self.choice.clone();
+        self.choice.band(&self.listed, &before, &places);
+        self.reveal(first);
+    }
+
+    /// Puts the keyboard's place on a capture and scrolls to it, without selecting it.
+    pub fn look_at(&mut self, id: CaptureId) {
         if let Some(at) = self.listed.iter().position(|&other| other == id) {
-            self.choice.only(&self.listed, at);
+            self.choice.look_at(&self.listed, at);
             self.reveal(at);
+            let to = self.scroll.target();
+            self.scroll.jump_to(to, self.grid.height(), self.body.h);
         }
+    }
+
+    /// The keyboard went elsewhere: its place no longer shows.
+    pub fn blur(&mut self) {
+        self.ring = false;
+        self.focus = None;
     }
 
     pub fn clear_selection(&mut self) -> bool {
@@ -658,7 +691,7 @@ impl Page {
             "Star"
         };
         let row = |command, label: &str| Row::new(Pick::Do(command), label).enabled(files);
-        vec![
+        let mut rows = vec![
             Row::new(Pick::Open, "Open")
                 .hint("Enter")
                 .icon(glyph::OPEN)
@@ -679,10 +712,6 @@ impl Page {
                 .icon(glyph::SAVE_AS)
                 .sep()
                 .into(),
-            row(Command::Pin, "Pin to the screen")
-                .hint("P")
-                .icon(glyph::PIN)
-                .into(),
             Row::new(Pick::Star, star)
                 .hint("S")
                 .icon(parts::I_STAR)
@@ -695,7 +724,12 @@ impl Page {
                 .icon(glyph::DELETE)
                 .sep()
                 .danger(),
-        ]
+        ];
+        if PINS {
+            let pin = row(Command::Pin, "Pin to the screen");
+            rows.insert(6, pin.hint("P").icon(glyph::PIN).into());
+        }
+        rows
     }
 
     /// Does what a row of [`Page::menu`] stands for.
@@ -749,6 +783,12 @@ impl Page {
         self.controls.clear();
         self.repair = self.damaged.then(|| repair_bar(p, card));
         let mut top = card.y + HEAD_H;
+        if self.room > 0.0 {
+            top += self.room + 8.0;
+            if let Some((_, r)) = &mut self.repair {
+                r.y = top;
+            }
+        }
         if let Some((bar, r)) = &self.repair {
             if let Some(action) = bar.action_rect(p, *r, 1) {
                 self.controls.push((Part::Repair, action));
@@ -1004,9 +1044,36 @@ impl Page {
         })
     }
 
+    /// What the pointer is on.
+    pub fn under(&self) -> Option<Part> {
+        self.hot
+    }
+
     /// Whether the pointer is on something that is dragged out: the cursor is the open hand.
     pub fn grabs(&self) -> bool {
         self.hot == Some(Part::Drag)
+    }
+}
+
+impl Page {
+    /// What the page needs at this scale: the tiles in view first, then those a row beyond, and
+    /// the picture on the drag chip.
+    pub fn wanted(&self, scale: f32) -> Vec<Want> {
+        if self.reading || self.listed.is_empty() {
+            return Vec::new();
+        }
+        let (top, bottom) = (self.offset, self.offset + self.body.h);
+        let seen = self.grid.visible(top, bottom);
+        let near = self.grid.visible(top - AHEAD, bottom + AHEAD);
+        let beyond = (seen.end..near.end).chain(near.start..seen.start);
+        let chip = self.selection().first().copied();
+        let listed = seen.clone().chain(beyond).map(|at| self.listed[at]);
+        listed
+            .chain(chip)
+            .filter_map(|id| self.item(id))
+            .filter(|item| !item.missing)
+            .map(|item| want(item.id, item.aspect(), scale))
+            .collect()
     }
 }
 
@@ -1072,13 +1139,14 @@ fn repair_bar(p: &mut Painter, card: Rect) -> (InfoBar, Rect) {
 }
 
 /// The thumbnail a capture is asked for with, on a screen of this scale: whole, unless its shape
-/// is one no tile has.
-fn want(item: &Item, scale: f32) -> Want {
+/// is one no tile has. It is also what the strip at a capture's left cuts its pictures from: they
+/// are 104 wide and no higher than that, and nothing here is narrower.
+pub(super) fn want(id: CaptureId, aspect: f32, scale: f32) -> Want {
     let height = (TILE_MAX * scale).ceil();
     let shapes = (SHAPES.0 * (1.0 - FILL), SHAPES.1 * (1.0 + FILL));
     Want {
-        id: item.id,
-        width: (height * item.aspect().clamp(shapes.0, shapes.1)).ceil() as u32,
+        id,
+        width: (height * aspect.clamp(shapes.0, shapes.1)).ceil() as u32,
         height: height as u32,
     }
 }

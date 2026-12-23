@@ -10,7 +10,7 @@ use mdcap::{
 use mdcap_model::keytable::{Mode, Row};
 use mdshared_ui::{
     gfx::Rect,
-    host::KeyPress,
+    host::{Event, KeyPress},
     keys::KeyName,
     menu::{Item, Menu},
     submenu::Outcome,
@@ -79,8 +79,32 @@ pub(super) fn open(button: Rect, keys: &[Row], look: &Look) -> Menu<Ask> {
     menu
 }
 
+/// Gives an event to an open menu of the window. While it is open the pointer, the wheel and the
+/// keyboard are its alone; a press outside only closes it. `None` for what is not a menu's.
+pub(super) fn route<T: Clone>(
+    menu: &mut Menu<T>,
+    event: &Event,
+    pointer: (f32, f32),
+) -> Option<Outcome<T>> {
+    let drawn = |changed| {
+        if changed {
+            Outcome::Changed
+        } else {
+            Outcome::Nothing
+        }
+    };
+    Some(match event {
+        Event::PointerMove { x, y } => drawn(menu.route_pointer(*x, *y).changed),
+        Event::PointerLeave | Event::Release { .. } | Event::MenuKey { .. } => Outcome::Nothing,
+        Event::Press { x, y, .. } => menu.click(*x, *y),
+        Event::Wheel { dy, .. } => drawn(menu.route_wheel(pointer.0, pointer.1, *dy).changed),
+        Event::Key(k) => key(menu, k),
+        _ => return None,
+    })
+}
+
 /// What a key does to the open menu. Every key is the menu's while it is open.
-pub(super) fn key(menu: &mut Menu<Ask>, key: &KeyPress) -> Outcome<Ask> {
+fn key<T: Clone>(menu: &mut Menu<T>, key: &KeyPress) -> Outcome<T> {
     match key.name {
         Some(KeyName::Escape | KeyName::Tab) => Outcome::Close,
         Some(KeyName::Down) => {

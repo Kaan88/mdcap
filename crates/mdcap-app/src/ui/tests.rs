@@ -2708,11 +2708,12 @@ fn everything_the_title_row_used_to_say_has_an_info_bar_and_none_hides_another()
         Topic::Restart,
         Topic::History,
     ];
+    // The Library says of a damaged history itself, with the button on its own page.
+    assert_eq!(topics(&shell), all[..3]);
+    shell.state = State::Loading { slow: false };
     assert_eq!(topics(&shell), all);
     let history = |shell: &Shell| shell.wanted_notices().pop().unwrap();
     assert_eq!(history(&shell).act, Some(Act::Repair));
-    assert!(!history(&shell).closable, "the library is empty");
-    shell.state = State::Loading { slow: false };
     assert!(history(&shell).closable, "over a capture");
     // While the repair runs it cannot be asked for again.
     shell.repairing = true;
@@ -2743,7 +2744,9 @@ fn every_view_draws_at_every_size_and_keeps_to_the_card() {
                 let mut p = Painter::new(&mut bitmap, &mut gfx, 1.);
                 shell::draw_card(&mut p, &look, &s);
                 if in_library {
-                    shell.draw_library(&mut p, &s);
+                    let mut anim = mdshared_ui::anim::Animator::new();
+                    shell.list_captures();
+                    shell.draw_library(&mut p, &mut anim, (w, h));
                 } else {
                     shell.draw_recording(&mut p, &s);
                 }

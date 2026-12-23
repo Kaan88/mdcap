@@ -1,15 +1,12 @@
 //! The pointer and the keyboard on the library page.
 
-use mdcap_model::grid::choice::Choice;
 use mdcap_model::grid::filter::Filter;
 use mdcap_model::grid::rows::Move;
-use mdcap_model::ids::CaptureId;
-use mdshared_ui::gfx::Rect;
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::scroll::offset_for_thumb;
 
 use super::{
-    Action, Anchor, Band, Command, Menu, Page, Part, Press, Region, quick_actions, tick_rect,
+    Action, Anchor, Band, Command, Menu, PINS, Page, Part, Press, Region, quick_actions, tick_rect,
 };
 
 /// What came of an event. The window draws again when it was `used`.
@@ -234,6 +231,11 @@ impl Page {
     /// The press was taken away: a drag that Windows ran, or a menu, ended it.
     pub fn press_ended(&mut self) {
         self.press = None;
+    }
+
+    /// Whether a press on the page is held.
+    pub fn held(&self) -> bool {
+        self.press.is_some()
     }
 
     /// The wheel over the page; `dy` is the toolkit's, positive when the content moves down.
@@ -506,7 +508,7 @@ impl Page {
             (KeyName::Char('c'), true, false) => acted(self, Command::Copy, run),
             (KeyName::Char('c'), true, true) => acted(self, Command::CopyFile, run),
             (KeyName::Char('s'), true, false) => acted(self, Command::SaveAs, run),
-            (KeyName::Char('p'), false, false) => acted(self, Command::Pin, run),
+            (KeyName::Char('p'), false, false) if PINS => acted(self, Command::Pin, run),
             (KeyName::Delete, false, false) => acted(self, Command::Delete, run),
             (KeyName::Char('s'), false, false) => {
                 let action = self.star(self.acted());
@@ -551,26 +553,6 @@ impl Page {
         let x = (r.x + r.w * 0.5).clamp(self.body.x, self.body.right());
         let y = (r.y + r.h * 0.5).clamp(self.body.y, self.body.bottom());
         Reply::with(Some(Action::Menu(Menu::Capture, Anchor::Point(x, y))))
-    }
-
-    /// The selection as it is, for a caller that wants to put it back after Undo.
-    pub fn choice(&self) -> &Choice {
-        &self.choice
-    }
-
-    /// The middle of a listed capture's picture.
-    pub fn point(&self, id: CaptureId) -> (f32, f32) {
-        let at = self.listed.iter().position(|&other| other == id);
-        at.and_then(|at| self.tile_rect(at))
-            .map_or((0.0, 0.0), |r| (r.cx(), r.cy()))
-    }
-
-    /// Where a part is, for a menu or a tip to hang from.
-    pub fn place_of(&self, part: Part) -> Option<Rect> {
-        match part {
-            Part::Tile(at) => self.tile_rect(at),
-            _ => self.rect(part),
-        }
     }
 }
 

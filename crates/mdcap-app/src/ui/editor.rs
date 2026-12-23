@@ -18,47 +18,6 @@ impl Shell {
         self.output_error = result.as_ref().err().cloned();
     }
 
-    pub(super) fn drag_screenshot(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
-        if self.screenshot_output || self.closing.requested {
-            return;
-        }
-        let Some((entry, Some(thumbnail))) = self.history.thumbnails.get(&id).cloned() else {
-            return;
-        };
-        if entry.capture.kind != CaptureKind::Screenshot {
-            return;
-        }
-        let Ok(root) = self.root.as_ref().cloned() else {
-            return;
-        };
-        self.screenshot_output = true;
-        self.output_error = None;
-        let proxy = cx.proxy();
-        track_worker(std::thread::spawn(move || {
-            let result = (|| {
-                let source = mdcap_library::screenshot_source(&entry).map_err(|e| e.to_string())?;
-                let prepared =
-                    deliver::output_pixels(&root, &source, None).map_err(|e| e.to_string())?;
-                let shown = prepared
-                    .image()
-                    .scaled_to_fit(248, 144)
-                    .ok_or("Invalid thumbnail pixels")?;
-                let original = &thumbnail.image;
-                if Some(prepared.base_digest().map_err(|e| e.to_string())?) != thumbnail.base
-                    || (shown.width, shown.height, &shown.rgba)
-                        != (original.width, original.height, &original.rgba)
-                {
-                    return Err("The screenshot changed after the thumbnail was drawn".into());
-                }
-                deliver::handoff(&root, &prepared, true)
-            })();
-            proxy.send(Msg::ScreenshotOutput {
-                result,
-                stale: false,
-            });
-        }));
-    }
-
     pub(super) fn flush_annotations(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if let State::Screenshot(viewer) = &mut self.state {
             let cancelled = viewer.edit.active();

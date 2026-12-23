@@ -108,6 +108,7 @@ impl Page {
             hovered: self.hot == Some(part),
             pressed: matches!(self.press, Some(Press::Part(down)) if down == part),
             focused: self.ring && self.focus == Some(part),
+            high_contrast: self.high_contrast,
             ..Look::default()
         }
     }
@@ -382,7 +383,7 @@ impl Page {
                 Part::Drag => {
                     let first = ids.first().and_then(|&id| self.item(id));
                     drag_chip(p, pal, r, look.hovered, ids.len() > 1, |p, t| {
-                        let ask = first.map(|item| want(item, 1.0 / p.px()));
+                        let ask = first.map(|item| want(item.id, item.aspect(), 1.0 / p.px()));
                         match ask.map(&mut *thumbs) {
                             Some(Thumb::Ready(image)) => {
                                 if let Some(part) = cut(&image, t.w / t.h) {
@@ -437,7 +438,7 @@ impl Page {
             let thumb = if item.missing {
                 Thumb::Failed
             } else {
-                thumbs(want(item, scale))
+                thumbs(want(id, item.aspect(), scale))
             };
             if !seen.contains(&at) {
                 continue;
