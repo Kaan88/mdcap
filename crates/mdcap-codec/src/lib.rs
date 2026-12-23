@@ -22,8 +22,10 @@ mod worker;
 
 #[cfg(windows)]
 pub use animation::{AnimationOptions, DecodedFrame};
+#[cfg(all(windows, feature = "worker"))]
+pub use process::SectionView;
 #[cfg(windows)]
-pub use process::{Cancellation, EncodeContext, encode_animated_webp, encode_with};
+pub use process::{Cancellation, EncodeContext, Errand, encode_animated_webp, encode_with};
 #[cfg(all(windows, feature = "worker"))]
 pub use worker::run_worker;
 
