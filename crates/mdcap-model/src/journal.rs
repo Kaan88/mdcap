@@ -772,6 +772,19 @@ pub fn replay(text: &str) -> Replayed {
     replayed
 }
 
+/// The captures a journal says were deleted: by a whole record, or by a damaged one that
+/// readably was one. For a reader of a damaged journal, where a capture that is not there may
+/// also be one whose `created` record was lost.
+pub fn deleted(text: &str) -> HashSet<CaptureId> {
+    let lines = text.lines().filter(|line| line.starts_with("deleted\t"));
+    lines
+        .filter_map(|line| match decode_line(line) {
+            Ok(record) => Some(record_id(&record)),
+            Err(_) => damaged_deletion(line),
+        })
+        .collect()
+}
+
 /// The captures as they are folded, with a map from id to place for a one-pass replay.
 ///
 /// A deleted capture keeps its place and is marked dead instead of being removed, so deleting

@@ -1,7 +1,7 @@
 use super::{
     AnnotationState, CaptureKind, Finished, LineError, Record, VERSION, compact, decode_line,
-    encode, header, header_version, needs_newline_before_append, repair, repair_marking, replay,
-    with_checksum, without_damage,
+    deleted, encode, header, header_version, needs_newline_before_append, repair, repair_marking,
+    replay, with_checksum, without_damage,
 };
 use crate::ids::CaptureId;
 use std::collections::HashSet;
@@ -432,6 +432,24 @@ fn captures_come_back_newest_first() {
     let replayed = replay(&journal(&records));
     let ids: Vec<CaptureId> = replayed.captures.iter().map(|capture| capture.id).collect();
     assert_eq!(ids, vec![id(3), id(2), id(1)]);
+}
+
+#[test]
+fn a_deletion_is_known_beside_damage() {
+    let deleted_line = |n| {
+        encode(&Record::Deleted {
+            id: id(n),
+            extra: vec![],
+        })
+    };
+    let torn = format!("{}\t", deleted_line(2).rsplit_once('\t').unwrap().0);
+    let text = format!(
+        "{}\nnonsense\n{}\n{torn}\ndeleted\tnobody\tx\n",
+        encode(&Record::AnnotationUncertain { id: id(3) }),
+        deleted_line(1),
+    );
+    assert_ne!(replay(&text).damaged, 0);
+    assert_eq!(deleted(&text), HashSet::from([id(1), id(2)]));
 }
 
 #[test]

@@ -19,7 +19,7 @@ pub const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 /// Zooming in stops where the window would have more pixels than this, unless the picture at
 /// its own size already has: the window's bitmap is made anew on every step.
 pub const MAX_SURFACE: u64 = 16 * 1024 * 1024;
-/// Neither side of a zoomed pin is longer than this. GDI and DWM work with 16-bit sizes.
+/// Neither side of a pin is longer than this, at any zoom. GDI and DWM work with 16-bit sizes.
 const MAX_SIDE: i64 = 16_384;
 /// Zooming out stops before the longer side is shorter than this, so a pin can be hit again.
 const MIN_SIDE: i64 = 32;
@@ -69,13 +69,16 @@ impl Pin {
     /// longer than all displays together needs it, as a scrolled page can be: it starts at the
     /// largest step that shows it whole on the display it was taken on, or at the smallest one.
     pub fn fit(&mut self, displays: &[Rect]) {
-        let Some(desktop) = displays.iter().copied().reduce(Rect::union) else {
-            return;
-        };
-        if self.natural.0 <= desktop.w && self.natural.1 <= desktop.h {
+        let corner = Pt::new(self.rect.x, self.rect.y);
+        let desktop = displays.iter().copied().reduce(Rect::union);
+        let longer = |d: Rect| self.natural.0 > d.w || self.natural.1 > d.h;
+        if !desktop.is_some_and(longer) {
+            // A window of its own size can still be longer than Windows takes.
+            if let Some(step) = self.largest(self.zoom) {
+                self.zoom_to(step, corner);
+            }
             return;
         }
-        let corner = Pt::new(self.rect.x, self.rect.y);
         let on = displays
             .iter()
             .copied()
@@ -146,9 +149,31 @@ impl Pin {
         self.zoom_to(to, at)
     }
 
+    /// Whether the picture can be shown at its own size: a very long one cannot.
+    pub fn has_actual_size(&self) -> bool {
+        self.allows(100, 0)
+    }
+
     /// Shows the picture at its own size again, keeping the point under `at`.
     pub fn actual_size(&mut self, at: Pt) -> bool {
-        self.zoom_to(100, at)
+        self.has_actual_size() && self.zoom_to(100, at)
+    }
+
+    /// Takes the size of `shown` again, an earlier state of this pin: Windows did not show the
+    /// present one. Whether that is another size.
+    pub fn back_to(&mut self, shown: &Pin) -> bool {
+        let other = self.zoom != shown.zoom;
+        if other {
+            self.zoom = shown.zoom;
+            self.rect = shown.rect;
+        }
+        other
+    }
+
+    /// The largest step up to `most` that a window can have.
+    fn largest(&self, most: u16) -> Option<u16> {
+        let steps = ZOOMS.iter().rev().filter(|&&step| step <= most);
+        steps.copied().find(|&step| self.allows(step, 0))
     }
 
     fn zoom_to(&mut self, zoom: u16, at: Pt) -> bool {
@@ -180,14 +205,15 @@ impl Pin {
         let (w, h) = self.size_at(zoom);
         let (w, h) = (i64::from(w), i64::from(h));
         let surface = (w * h) as u64;
-        zoom == 100
-            || if zoom > 100 {
-                w.max(h) <= MAX_SIDE
-                    && surface <= MAX_SURFACE
-                    // Zooming out by a step that is still an enlargement is always possible.
-                    && (zoom < self.zoom || others.saturating_add(surface) <= MAX_PIXELS)
-            } else {
-                w.max(h) >= MIN_SIDE
+        w.max(h) <= MAX_SIDE
+            && match zoom {
+                100 => true,
+                101.. => {
+                    surface <= MAX_SURFACE
+                        // Zooming out by a step that is still an enlargement is always possible.
+                        && (zoom < self.zoom || others.saturating_add(surface) <= MAX_PIXELS)
+                }
+                _ => w.max(h) >= MIN_SIDE,
             }
     }
 
@@ -389,10 +415,17 @@ fn read_line(line: &str) -> Option<Pin> {
         return None;
     }
     let mut pin = Pin::new(serial, id, Rect::new(x, y, w, h));
-    if !ZOOMS.contains(&zoom) || !pin.allows(zoom, 0) {
+    if !ZOOMS.contains(&zoom) {
         return None;
     }
-    pin.zoom_to(zoom, Pt::new(x, y));
+    if pin.allows(zoom, 0) {
+        pin.zoom_to(zoom, Pt::new(x, y));
+    } else if zoom > 100 || pin.has_actual_size() {
+        return None;
+    } else {
+        // Saved at a size that no window has.
+        pin.zoom_to(pin.largest(zoom)?, Pt::new(x, y));
+    }
     pin.set_opacity(opacity);
     pin.through = through;
     Some(pin)
@@ -551,6 +584,41 @@ mod tests {
         let mut blind = pin(Rect::new(0, 0, 10, 9000));
         blind.fit(&[]);
         assert_eq!(blind.zoom(), 100);
+    }
+
+    #[test]
+    fn no_step_makes_a_window_longer_than_windows_takes() {
+        let at = Pt::new(0, 0);
+        let display = [Rect::new(0, 0, 1920, 1080)];
+        let mut page = pin(Rect::new(0, 0, 1200, 32_000));
+        assert!(!page.has_actual_size() && !page.actual_size(at));
+        page.fit(&display);
+        // In by the wheel as far as it goes: 50 % is 16,000 pixels, 67 % is 21,440.
+        page.zoom_by(20, at, 0);
+        assert_eq!((page.zoom(), page.rect().h), (50, 16_000));
+        assert!(!page.actual_size(at));
+        // Also when no display is known, or when they are together longer than the picture.
+        for displays in [&[][..], &[Rect::new(0, 0, 1920, 40_000)]] {
+            let mut page = pin(Rect::new(0, 0, 1200, 32_000));
+            page.fit(displays);
+            assert_eq!(page.zoom(), 50, "{displays:?}");
+        }
+        // One saved at its own size comes back at the largest there is.
+        let saved = line(&page).replace("\t50\t100", "\t100\t100");
+        let back = from_text(&format!("{HEADER}\n{saved}\n")).unwrap();
+        assert_eq!((back.pins[0].zoom(), back.left.len()), (50, 0));
+    }
+
+    #[test]
+    fn a_size_that_was_not_shown_is_taken_back() {
+        let at = Pt::new(120, 120);
+        let mut p = pin(Rect::new(100, 100, 400, 300));
+        let shown = p.clone();
+        p.set_opacity(50);
+        assert!(!p.back_to(&shown), "the same size");
+        p.zoom_by(3, at, 0);
+        assert!(p.back_to(&shown));
+        assert_eq!((p.rect(), p.zoom(), p.opacity()), (shown.rect(), 100, 50));
     }
 
     #[test]

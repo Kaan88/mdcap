@@ -8,10 +8,11 @@
 //! `pins.txt` (places, zoom, opacity; no titles) and one PNG for each pin, because the picture a
 //! capture gives can change after it was pinned. A PNG is written before the line that names it
 //! and removed after it. At a restore the journal is asked first: a capture that was deleted is
-//! not brought back, and the next write removes its PNG.
+//! not brought back, and the next write removes its PNG. A pin whose PNG is gone is forgotten
+//! too: it can never come back.
 //!
-//! What could not be brought back, or was never asked for, is not lost to the pins of this run:
-//! every write carries its lines over and spares its pictures. A state that is not one, or is of
+//! What could not be brought back but may be another time, or was never asked for, is not lost
+//! to the pins of this run: every write carries its lines over and spares its pictures. A state that is not one, or is of
 //! a later version, is not written over at all. Only [`PinStore::clear`], which is the user
 //! turning the setting off, forgets such pins. Only files with this module's own names are ever
 //! removed. Call from a file worker.
@@ -77,8 +78,15 @@ pub struct Back {
     /// Pins whose capture was deleted. The next [`PinStore::write`] forgets them, as the user
     /// asked by deleting the capture.
     pub deleted: usize,
+    /// Pins whose saved picture is not there any more. The next write forgets them as well.
+    pub lost: usize,
+    /// Whether the next write has something to forget, so one is due.
+    pub stale: bool,
     /// What could not be read, in words. It stays in the saved state.
     pub failed: Vec<String>,
+    /// Some of that is for the library's own repair: its journal is damaged, and the captures
+    /// are not in what is left of it.
+    pub repair: bool,
 }
 
 /// The most text a saved state has. Far more than the pins of one run need.
@@ -256,49 +264,116 @@ impl PinStore {
         Ok(())
     }
 
+    /// The names of this module's pictures in the directory.
+    fn pictures(directory: &Path) -> io::Result<Vec<(String, CaptureId)>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(directory)? {
+            if let Some(name) = entry?.file_name().to_str()
+                && let Some(id) = picture_id(name)
+            {
+                found.push((name.to_owned(), id));
+            }
+        }
+        Ok(found)
+    }
+
     /// The pins to bring back. It writes and removes nothing.
     ///
-    /// A pin whose capture the journal no longer has is not among them, and the next
-    /// [`Self::write`] forgets it. When the state or the journal is damaged, whatever can be read
-    /// comes back and the rest stays saved.
+    /// A pin whose capture was deleted is not among them, nor is one whose picture is gone, and
+    /// the next [`Self::write`] forgets both. When the state or the journal is damaged, whatever
+    /// can be read comes back and the rest stays saved while its picture is there.
     pub fn restore(&mut self) -> io::Result<Back> {
         let saved = self.read()?;
         let mut back = Back::default();
-        let mut left = saved.left;
-        if !left.is_empty() {
-            back.failed
-                .push(format!("{} damaged lines of saved pins", left.len()));
+        let mut left = Vec::new();
+        if saved == pins::Saved::default() {
+            self.left = Some(left);
+            return Ok(back);
         }
-        if !saved.pins.is_empty() {
-            let directory = self.directory();
-            let journal = read_captures(&self.root)?;
-            for pin in saved.pins {
-                let failed = match journal.get(pin.id) {
-                    Some(capture) => match self.saved_picture(&directory, &pin) {
-                        Ok(image) => {
-                            self.ours.insert(Self::picture_of(&pin));
-                            back.pins.push(Restored {
-                                title: title_of(capture),
-                                pin,
-                                image,
-                            });
-                            continue;
-                        }
-                        Err(error) => error.to_string(),
-                    },
-                    None if journal.damaged == 0 => {
+        let directory = self.directory();
+        let journal = read_captures(&self.root)?;
+        let known = if journal.damaged == 0 {
+            BTreeSet::new()
+        } else {
+            let text = fs::read(self.root.join("journal.txt"))?;
+            journal::deleted(&String::from_utf8_lossy(&text))
+                .into_iter()
+                .collect()
+        };
+        // Missing from a damaged journal alone is no proof: its line may be a damaged one.
+        let deleted =
+            |id| journal.get(id).is_none() && (journal.damaged == 0 || known.contains(&id));
+        for pin in saved.pins {
+            let failed = match journal.get(pin.id) {
+                Some(capture) => match self.saved_picture(&directory, &pin) {
+                    Ok(image) => {
                         self.ours.insert(Self::picture_of(&pin));
-                        back.deleted += 1;
+                        back.pins.push(Restored {
+                            title: title_of(capture),
+                            pin,
+                            image,
+                        });
                         continue;
                     }
-                    // Its line may be one of the damaged ones.
-                    None => "not in the damaged library journal".into(),
-                };
-                // It may be readable next time.
-                back.failed.push(format!("{}: {failed}", pin.id.to_text()));
-                left.push(pins::line(&pin));
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        back.lost += 1;
+                        continue;
+                    }
+                    // It may be readable next time.
+                    Err(error) => error.to_string(),
+                },
+                None if deleted(pin.id) => {
+                    back.deleted += 1;
+                    continue;
+                }
+                None => {
+                    back.repair = true;
+                    "not in the damaged library journal".into()
+                }
+            };
+            back.failed.push(format!("{}: {failed}", pin.id.to_text()));
+            left.push(pins::line(&pin));
+        }
+        let pictures = Self::pictures(&directory)?;
+        let (named, nameless): (Vec<_>, Vec<_>) = saved
+            .left
+            .into_iter()
+            .partition(|line| pins::named(line).is_some());
+        let mut damaged = Vec::new();
+        for line in named {
+            let key = pins::named(&line).expect("just asked");
+            let picture = Self::picture(key);
+            if deleted(key.0) {
+                back.deleted += 1;
+            } else if pictures.iter().any(|(name, _)| *name == picture) {
+                damaged.push(line);
+            } else {
+                back.lost += 1;
             }
         }
+        // The pictures that a line without a name can still mean.
+        let whose = |(name, id): &(String, CaptureId)| {
+            let taken = |line: &String| pins::named(line).map(Self::picture).as_ref() == Some(name);
+            !deleted(*id) && !self.ours.contains(name) && !left.iter().chain(&damaged).any(taken)
+        };
+        if pictures.iter().any(whose) {
+            damaged.extend(nameless);
+        } else {
+            back.lost += nameless.len();
+        }
+        if !damaged.is_empty() {
+            back.failed
+                .push(format!("{} damaged lines of saved pins", damaged.len()));
+            left.extend(damaged);
+        }
+        // The picture of a deleted capture goes with the next write, whatever else stays.
+        for (name, id) in pictures {
+            if deleted(id) {
+                back.stale = true;
+                self.ours.insert(name);
+            }
+        }
+        back.stale |= back.deleted != 0 || back.lost != 0;
         self.left = Some(left);
         Ok(back)
     }
@@ -322,14 +397,14 @@ impl PinStore {
 
 /// Whether a file name is one [`PinStore::picture`] makes.
 fn is_picture(name: &str) -> bool {
-    name.strip_suffix(".png")
-        .and_then(|stem| stem.rsplit_once('-'))
-        .is_some_and(|(id, serial)| {
-            CaptureId::parse(id).is_some_and(|parsed| parsed.to_text() == id)
-                && serial
-                    .parse::<u32>()
-                    .is_ok_and(|number| number.to_string() == serial)
-        })
+    picture_id(name).is_some()
+}
+
+/// The capture in a file name that [`PinStore::picture`] made.
+fn picture_id(name: &str) -> Option<CaptureId> {
+    let (id, serial) = name.strip_suffix(".png")?.rsplit_once('-')?;
+    let number: u32 = serial.parse().ok()?;
+    CaptureId::parse(id).filter(|parsed| parsed.to_text() == id && number.to_string() == serial)
 }
 
 #[cfg(test)]
@@ -591,6 +666,7 @@ mod tests {
         assert_ne!(read_captures(&dir.0).unwrap().damaged, 0);
         let back = store.restore().unwrap();
         assert_eq!((back.deleted, back.failed.len()), (0, 1));
+        assert!(back.repair && !back.stale);
         store.write(&[]).unwrap();
         assert!(
             dir.0
@@ -598,6 +674,94 @@ mod tests {
                 .join(PinStore::picture_of(&gone))
                 .exists()
         );
+    }
+
+    #[test]
+    fn a_pin_that_can_never_come_back_is_forgotten() {
+        let dir = Dir::new();
+        let rect = Rect::new(-10, 8, 12, 9);
+        let stored = capture(&dir.0, "A", rect);
+        let image = pinned_picture(&dir.0, stored.id).unwrap().image;
+        let all: Vec<_> = (1..=3).map(|serial| pin(serial, &stored, rect)).collect();
+        let mut store = PinStore::new(&dir.0);
+        for pin in &all {
+            store.keep(pin, &image).unwrap();
+        }
+        store.write(&all).unwrap();
+        let folder = dir.0.join("pins");
+        let state = folder.join("pins.txt");
+        // The picture of the second is gone, and so is that of the third, whose line is
+        // damaged. A line that names nothing has no picture left to mean either.
+        for pin in &all[1..] {
+            fs::remove_file(folder.join(PinStore::picture_of(pin))).unwrap();
+        }
+        let third = pins::line(&all[2]);
+        let text = fs::read_to_string(&state).unwrap();
+        let text = text.replace(&third, &third.replace("solid", "maybe"));
+        fs::write(&state, format!("{text}nonsense\n")).unwrap();
+        let mut store = PinStore::new(&dir.0);
+        let back = store.restore().unwrap();
+        assert_eq!((back.pins.len(), back.lost, back.deleted), (1, 3, 0));
+        assert!(back.failed.is_empty() && back.stale, "{:?}", back.failed);
+        // Told once: the next start knows nothing of them.
+        store.write(&all[..1]).unwrap();
+        let back = PinStore::new(&dir.0).restore().unwrap();
+        assert_eq!((back.pins.len(), back.lost, back.stale), (1, 0, false));
+    }
+
+    #[test]
+    fn the_picture_of_a_deleted_capture_never_stays() {
+        let dir = Dir::new();
+        let rect = Rect::new(-10, 8, 12, 9);
+        let (kept, gone) = (capture(&dir.0, "Kept", rect), capture(&dir.0, "Gone", rect));
+        let image = pinned_picture(&dir.0, kept.id).unwrap().image;
+        let old = [
+            pin(1, &kept, rect),
+            pin(2, &gone, rect),
+            pin(3, &gone, rect),
+        ];
+        let folder = dir.0.join("pins");
+        let state = folder.join("pins.txt");
+        let journal = dir.0.join("journal.txt");
+        discard(&dir.0, &gone).unwrap();
+        let whole = fs::read(&journal).unwrap();
+        for damaged in [false, true] {
+            // One line reads, the next has only its name left, and one names nothing.
+            let mut store = PinStore::new(&dir.0);
+            store.clear().unwrap();
+            for pin in &old {
+                store.keep(pin, &image).unwrap();
+            }
+            store.write(&old).unwrap();
+            let orphan = folder.join(PinStore::picture((gone.id, 9)));
+            fs::write(&orphan, b"whose").unwrap();
+            let whose = folder.join(PinStore::picture((kept.id, 9)));
+            fs::write(&whose, b"whose").unwrap();
+            let line = pins::line(&old[2]);
+            let text = fs::read_to_string(&state).unwrap();
+            let text = text.replace(&line, &line.replace("solid", "maybe"));
+            fs::write(&state, format!("{text}nonsense\n")).unwrap();
+            let mut bytes = whole.clone();
+            if damaged {
+                bytes.extend_from_slice(b"garbage without a checksum\n");
+            }
+            fs::write(&journal, bytes).unwrap();
+
+            let mut store = PinStore::new(&dir.0);
+            let back = store.restore().unwrap();
+            assert_eq!((back.pins.len(), back.deleted, back.lost), (1, 2, 0));
+            // The nameless line may mean the picture of the capture that is there.
+            assert_eq!((back.failed.len(), back.stale), (1, true));
+            store.write(&old[..1]).unwrap();
+            let mut left: Vec<_> = PinStore::pictures(&folder).unwrap();
+            left.sort();
+            let names: Vec<_> = left.into_iter().map(|(name, _)| name).collect();
+            let expected = [
+                PinStore::picture_of(&old[0]),
+                PinStore::picture((kept.id, 9)),
+            ];
+            assert_eq!(names, expected, "damaged journal: {damaged}");
+        }
     }
 
     #[test]
@@ -618,12 +782,12 @@ mod tests {
         // The second picture is damaged as well: both files stay.
         let second = folder.join(PinStore::picture_of(&two));
         fs::write(&second, b"not a picture").unwrap();
+        let orphan = folder.join(PinStore::picture((stored.id, 77)));
+        fs::write(&orphan, b"whose").unwrap();
         let found = store.restore().unwrap();
         assert_eq!((found.pins.len(), found.failed.len()), (1, 2));
         assert!(second.exists());
         // A closed pin's picture goes; one that a line without a name may mean stays.
-        let orphan = folder.join(PinStore::picture((stored.id, 77)));
-        fs::write(&orphan, b"whose").unwrap();
         store.write(&[]).unwrap();
         assert!(!folder.join(PinStore::picture_of(&one)).exists());
         assert!(second.exists() && orphan.exists());
