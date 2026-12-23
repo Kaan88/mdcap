@@ -154,7 +154,9 @@ fn a_freeform_outline_cuts_the_picture_and_the_file() {
 fn the_pointer_is_left_out_until_p_shows_it() {
     let run = Run::new("pointer");
     let script = "0 key f\n60 key p\n120 key save\n";
-    let (entry, _) = run.shot(&["--mode", "select"], Some(script));
+    // A runner without a mouse shows no pointer, so the program brings one of its own.
+    let arguments = ["--mode", "select", "--inject", "stand-in-pointer"];
+    let (entry, _) = run.shot(&arguments, Some(script));
     let source = mdcap_library::screenshot_source(&entry).unwrap();
     let objects = annotations::load(&entry).unwrap().objects;
     // The overlay put it where the library says it was, and nowhere in the original.
@@ -163,7 +165,7 @@ fn the_pointer_is_left_out_until_p_shows_it() {
     assert!(matches!(objects[0].shape, Geometry::Pointer { .. }));
     assert_ne!(run.exported().rgba, base(&entry).rgba);
     let run = Run::new("no-pointer");
-    let (entry, _) = run.shot(&["--mode", "select"], Some("0 key f\n60 key save\n"));
+    let (entry, _) = run.shot(&arguments, Some("0 key f\n60 key save\n"));
     assert!(!entry.capture.annotated);
     assert_eq!(run.exported().rgba, base(&entry).rgba);
 }

@@ -39,7 +39,8 @@ The runner's desktop is interactive, so the strict list really captures the scre
 
 - `mdcap-app --test capture_modes` runs the program itself on that desktop with a scripted
   overlay: a two-second delay, a preset from its digit and from a key row, a freeform outline,
-  and the pointer shown with `P`. Each test reads the library's picture and the exported file
+  and the pointer shown with `P` (a stand-in picture, because the runner has no mouse and shows
+  no pointer; reading the system's own is not proved there). Each test reads the library's picture and the exported file
   back. They run without the GPU, the clipboard and any registered key, so they prove the
   capture, the aiming rules and the files, and not the pill's looks, `Esc` during a countdown or
   a hand on the mouse.

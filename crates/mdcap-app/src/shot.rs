@@ -64,6 +64,8 @@ struct Options {
 
 #[derive(Clone, Copy)]
 enum Injection {
+    /// A pointer of a known look where the system's is, for a machine that shows none.
+    Pointer,
     WorkerPanic,
     Metadata,
     RebuildPanic,
@@ -140,6 +142,7 @@ fn parse(args: Vec<OsString>) -> Result<Options, String> {
             }
             Some("--inject") => {
                 options.inject = Some(match value()?.to_str() {
+                    Some("stand-in-pointer") => Injection::Pointer,
                     Some("panic-in-interact") => Injection::Panic,
                     Some("panic-in-library") => Injection::WorkerPanic,
                     Some("metadata-failure") => Injection::Metadata,
@@ -1331,6 +1334,14 @@ fn take(
         };
         if metadata.displays.is_empty() {
             metadata.displays = fallback_metadata(bounds).displays;
+        }
+        if matches!(options.inject, Some(Injection::Pointer)) {
+            metadata.cursor = Some(mdcap_capture::Cursor {
+                width: 12,
+                height: 20,
+                hotspot: Pt::new(3, 2),
+                rgba: [255, 0, 255, 255].repeat(12 * 20),
+            });
         }
         let capture_log = format!(
             "profile pipe_us={} dispatch_us={} setup_us={} blit_us={} metadata_us={}",
