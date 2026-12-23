@@ -38,6 +38,21 @@ const WM_MOUSELEAVE: u32 = 0x02a3;
 const WAKE: u32 = WM_APP + 1;
 const ESCAPE: u32 = WM_APP + 2;
 
+/// Whether a window is a pin, of whichever process.
+pub(crate) fn is_pin(hwnd: HWND) -> bool {
+    let mut class = [0u16; 16];
+    // SAFETY: writes at most the buffer; a handle that has gone gives no name.
+    let length = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    // SAFETY: the name is a constant with a terminator.
+    class[..length] == *unsafe { PIN.as_wide() }
+}
+
+/// Whether the topmost window at a desktop point is a pin that takes the mouse.
+pub fn pin_at(at: Pt) -> bool {
+    // SAFETY: a read-only question about a point.
+    is_pin(unsafe { WindowFromPoint(POINT { x: at.x, y: at.y }) })
+}
+
 /// What happened to a pin or its process. Pins are named by the number they were opened with,
 /// and points are device pixels of the desktop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,7 +233,7 @@ pub fn pin_events() -> Result<Vec<PinEvent>> {
 
 /// One pin's window: topmost, layered with per-pixel alpha, never activated, and in no
 /// taskbar or Alt+Tab list.
-pub struct PinWindow(Hwnd);
+pub struct PinWindow(pub(crate) Hwnd);
 
 impl PinWindow {
     /// Creates it hidden.
@@ -674,6 +689,7 @@ mod tests {
             .unwrap();
         window.raise();
         window.move_to(Pt::new(-8000, -9000)).unwrap();
+        assert!(is_pin(hwnd) && !is_pin(HWND::default()));
         let mut rect = RECT::default();
         // SAFETY: reads this thread's window.
         unsafe { GetWindowRect(hwnd, &mut rect) }.unwrap();

@@ -74,6 +74,8 @@ pub struct Model {
     said: Option<String>,
     /// `said` is why an installation the user asked for did not happen.
     failed: bool,
+    /// Pins on the screen that an installation closes for good.
+    pins: usize,
 }
 
 impl Model {
@@ -86,7 +88,32 @@ impl Model {
             step: Step::Idle,
             said: None,
             failed: false,
+            pins: 0,
         }
+    }
+
+    /// How many pins an installation closes for good: Setup ends every mdcap process, the one
+    /// that holds the pins too, and only "Restore pins at startup" brings them back. Whether
+    /// what is shown changed.
+    pub fn set_pins(&mut self, pins: usize) -> bool {
+        let changed = self.act() == Some(Act::Install) && self.pins != pins;
+        self.pins = pins;
+        changed
+    }
+
+    pub fn pins(&self) -> usize {
+        self.pins
+    }
+
+    /// What an installation costs beyond the restart, said beside its button.
+    fn cost(&self) -> Option<String> {
+        let what = match self.pins {
+            0 => return None,
+            1 => "The pin on the screen closes".to_owned(),
+            n => format!("The {n} pins on the screen close"),
+        };
+        (self.act() == Some(Act::Install))
+            .then(|| format!("{what} and stay closed unless \"Restore pins at startup\" is on"))
     }
 
     /// Whether Hub manages the updates. While it does there is nothing to press here.
@@ -276,6 +303,9 @@ impl Model {
                 if let Some(notes) = &offer.notes {
                     line.push_str(&format!(". {notes}"));
                 }
+                if let Some(cost) = self.cost() {
+                    line.push_str(&format!(". {cost}"));
+                }
                 line
             }
         })
@@ -294,7 +324,7 @@ impl Model {
         let text = match self.step {
             Step::Downloading(done, size) => format!("{} %", percent(done, size)),
             Step::Idle if self.failed => self.said.clone().unwrap_or_default(),
-            _ => String::new(),
+            _ => self.cost().unwrap_or_default(),
         };
         Some(Bar {
             title,
@@ -350,6 +380,37 @@ mod tests {
         m.checked(&Ok(Answer::Preview(version("0.6.0-rc.1"))));
         assert!(m.line().contains("a preview (0.6.0-rc.1)"));
         assert!(m.bar().is_none());
+    }
+
+    #[test]
+    fn pins_that_would_be_lost_are_said_beside_the_button() {
+        let mut m = model(Place::Installed);
+        // Nothing is on offer, so nothing changes on the page.
+        assert!(!m.set_pins(2));
+        m.check();
+        m.checked(&newer("0.5.1"));
+        let line = m.offer_line().unwrap();
+        assert!(line.ends_with(
+            "The 2 pins on the screen close and stay closed unless \"Restore pins at startup\" is on"
+        ));
+        assert!(m.bar().unwrap().text.starts_with("The 2 pins"));
+        assert!(!m.set_pins(2) && m.set_pins(1));
+        assert!(
+            m.bar()
+                .unwrap()
+                .text
+                .starts_with("The pin on the screen closes")
+        );
+        assert!(m.set_pins(0));
+        assert_eq!(m.bar().unwrap().text, "");
+        // A copy that only opens the release page closes nothing.
+        m.set_place(Place::Portable);
+        assert!(!m.set_pins(3));
+        assert!(!m.offer_line().unwrap().contains("pins"));
+        // While it downloads the line is about the download.
+        m.set_place(Place::Installed);
+        m.install().unwrap();
+        assert!(!m.offer_line().unwrap().contains("pins"));
     }
 
     #[test]

@@ -100,7 +100,8 @@ pub(in crate::shot) fn deliver(
     let mut done = Delivered {
         outcome: Outcome::Saved,
         notice: match action {
-            Action::Keep | Action::Cancel => String::new(),
+            // A pin is its own notice.
+            Action::Keep | Action::Cancel | Action::Pin => String::new(),
             _ => "Saved".into(),
         },
         failure: None,

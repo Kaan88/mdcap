@@ -497,3 +497,69 @@ fn ctrl_p_on_the_overlay_pins_the_selection_where_it_was() {
     assert_eq!(pins(pid, 1)[0].1, framed(pinned.rect), "the pin's place");
     run.order(Order::CloseAll);
 }
+
+/// What an update does to pins: Setup asks for this quit before it replaces anything, and goes
+/// on only when it can hold the launch gate alone. It names every mdcap process of the account,
+/// so it runs on a machine that has no other.
+#[test]
+#[ignore = "ends every mdcap of this account; only for a hosted runner"]
+fn setup_ends_the_pins_and_they_come_back_only_with_the_setting() {
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        println!("SKIP: this would close the pins and the tray program of the person working here");
+        return;
+    }
+    let run = Run::new("setup");
+    let first = run.capture("Orders", FIRST);
+    let local = run.root.join("local");
+    let settings = local.join("mdcap").join("settings.txt");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    // The ordinary mdcap, whose files are this test's own.
+    let start = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_mdcap-app"))
+            .arg("pin")
+            .args(arguments)
+            .arg("--library")
+            .arg(&run.root)
+            .env("LOCALAPPDATA", &local)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let gate_is_free = || {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(local.join("mdcap").join("setup.lock"))
+            .is_ok()
+    };
+    let quit = || {
+        let mdcap = PathBuf::from(env!("CARGO_BIN_EXE_mdcap-app")).with_file_name("mdcap.exe");
+        Command::new(mdcap)
+            .args(["--quit", "--wait"])
+            .env("LOCALAPPDATA", &local)
+            .status()
+            .unwrap()
+            .code()
+    };
+    point(Pt::new(5, 5));
+    for (restore, back) in [("false", 0), ("true", 1)] {
+        fs::write(&settings, format!("version=1\nrestore_pins={restore}\n")).unwrap();
+        let mut holder = start(&["--add", &first.id.to_text()]);
+        pins(holder.id(), 1);
+        assert!(matches!(edge::listed(None), Shown::Pins(pins) if pins.len() == 1));
+        assert!(!gate_is_free(), "a pin's process holds the gate");
+        assert_eq!(quit(), Some(0), "restore_pins={restore}");
+        assert!(ended(&mut holder));
+        assert_eq!(edge::listed(None), Shown::None);
+        assert!(gate_is_free());
+        // What the tray program starts when it is up again.
+        let mut holder = start(&["--restore"]);
+        if back == 1 {
+            assert_eq!(pins(holder.id(), 1)[0].1, framed(FIRST));
+            edge::order(None, Order::CloseAll);
+        }
+        assert!(ended(&mut holder));
+    }
+}

@@ -64,6 +64,37 @@ impl Pin {
         }
     }
 
+    /// Makes a new pin fit where it can be seen and taken hold of. Only a picture with a side
+    /// longer than all displays together needs it, as a scrolled page can be: it starts at the
+    /// largest step that shows it whole on the display it was taken on, or at the smallest one.
+    pub fn fit(&mut self, displays: &[Rect]) {
+        let Some(desktop) = displays.iter().copied().reduce(Rect::union) else {
+            return;
+        };
+        if self.natural.0 <= desktop.w && self.natural.1 <= desktop.h {
+            return;
+        }
+        let corner = Pt::new(self.rect.x, self.rect.y);
+        let on = displays
+            .iter()
+            .copied()
+            .find(|display| display.contains(corner))
+            .unwrap_or(displays[0]);
+        let steps = ZOOMS.iter().rev().filter(|&&step| step < 100);
+        let mut allowed = steps.copied().filter(|&step| self.allows(step));
+        let fits = |&step: &u16| {
+            let (w, h) = self.size_at(step);
+            w <= on.w && h <= on.h
+        };
+        let Some(step) = allowed.clone().find(fits).or_else(|| allowed.next_back()) else {
+            return;
+        };
+        self.zoom_to(step, corner);
+        // Its top left corner stays in view even when no step is small enough.
+        self.rect.x = self.rect.x.min(on.right() - self.rect.w).max(on.x);
+        self.rect.y = self.rect.y.min(on.bottom() - self.rect.h).max(on.y);
+    }
+
     /// The picture's rectangle where the user put it.
     pub fn rect(&self) -> Rect {
         self.rect
@@ -445,6 +476,39 @@ mod tests {
         let mut dot = pin(Rect::new(0, 0, 3, 3));
         assert!(!dot.zoom_by(-1, at));
         assert!(dot.zoom_by(20, at));
+    }
+
+    #[test]
+    fn a_page_longer_than_the_desktop_starts_small_enough_to_be_seen() {
+        let (left, right) = (Rect::new(0, 0, 1920, 1080), Rect::new(1920, 0, 1280, 720));
+        let displays = [left, right];
+        // Anything that was on the screen at once stays exactly where it was.
+        for at in [
+            Rect::new(40, 900, 700, 1080),
+            Rect::new(1000, 100, 2000, 500),
+            Rect::new(0, 0, 3200, 1080),
+        ] {
+            let mut p = pin(at);
+            p.fit(&displays);
+            assert_eq!((p.rect(), p.zoom()), (at, 100));
+        }
+        // A page of three screens is shown whole on the display it was scrolled on.
+        let mut page = pin(Rect::new(2000, 300, 700, 2100));
+        page.fit(&displays);
+        assert_eq!(page.zoom(), 33);
+        assert_eq!(page.rect(), Rect::new(2000, 27, 231, 693));
+        assert_eq!(page.natural(), (700, 2100));
+        assert!(page.actual_size(Pt::new(2000, 27)));
+        assert_eq!(page.rect(), Rect::new(2000, 27, 700, 2100));
+        // The longest page fits at no step: the smallest one, from the display's top.
+        let mut longest = pin(Rect::new(100, 200, 1200, 32_000));
+        longest.fit(&displays);
+        assert_eq!(longest.zoom(), 10);
+        assert_eq!(longest.rect(), Rect::new(100, 0, 120, 3200));
+        // Without a display nothing is known, so nothing changes.
+        let mut blind = pin(Rect::new(0, 0, 10, 9000));
+        blind.fit(&[]);
+        assert_eq!(blind.zoom(), 100);
     }
 
     #[test]

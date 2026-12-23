@@ -68,6 +68,10 @@ pub(super) struct Updates {
     at_start: bool,
     /// Why the settings file does not decide about the check at start; `None` when it does.
     undecided: Option<String>,
+    /// Pins come back by themselves at the next start, so an installation costs none.
+    restores: bool,
+    /// Counts the pins on the screen.
+    count: fn() -> usize,
     /// The number of the last download, and what stops it.
     job: (u64, Arc<AtomicBool>),
     close: bool,
@@ -81,6 +85,8 @@ impl Updates {
             offered: true,
             at_start: false,
             undecided: None,
+            restores: false,
+            count: pins_on_screen,
             job: (0, Arc::default()),
             close: false,
         }
@@ -126,7 +132,14 @@ impl Updates {
         );
         let changed = (self.at_start, &self.undecided) != (now.0, &now.1);
         (self.at_start, self.undecided) = now;
-        changed
+        self.restores = loaded.trusted("restore_pins") && loaded.settings.restore_pins;
+        self.count_pins() || changed
+    }
+
+    /// Looks how many pins an installation would close for good. Whether the page changes.
+    fn count_pins(&mut self) -> bool {
+        let lost = if self.restores { 0 } else { (self.count)() };
+        self.model.set_pins(lost)
     }
 
     /// What a worker reports.
@@ -144,8 +157,12 @@ impl Updates {
                 if let Some(outcome) = &outcome {
                     self.model.ended(outcome);
                 }
+                self.count_pins();
             }
-            Note::Checked(result) => self.model.checked(&result),
+            Note::Checked(result) => {
+                self.model.checked(&result);
+                self.count_pins();
+            }
             Note::Progress(job, done) if job == self.job.0 => {
                 self.model.progress(done);
             }
@@ -179,7 +196,14 @@ impl Updates {
     /// The button of the bar and of the page's row was pressed.
     pub fn press(&mut self) {
         match self.model.act() {
-            Some(Act::Install) => self.install(),
+            Some(Act::Install) => {
+                // A pin made since the page was drawn is said first; the next press goes on.
+                let said = self.model.pins();
+                self.count_pins();
+                if self.model.pins() <= said {
+                    self.install();
+                }
+            }
             Some(Act::Stop) => {
                 self.job.1.store(true, Ordering::Relaxed);
                 self.model.stop();
@@ -300,6 +324,17 @@ impl Updates {
     }
 }
 
+/// The pins of the ordinary mdcap, which is the only one that updates itself. The list is read
+/// from memory and waits for nothing.
+fn pins_on_screen() -> usize {
+    match mdcap::sys::pins::listed(None) {
+        mdcap::sys::pins::Shown::Pins(pins) => pins.len(),
+        // Another build's list cannot be read, and there is one only while there is a pin.
+        mdcap::sys::pins::Shown::OtherBuild => 1,
+        mdcap::sys::pins::Shown::None => 0,
+    }
+}
+
 /// Remove what an installation left. The runner that opened this window may still be ending, and
 /// Windows keeps its file until then, so this tries for a few seconds.
 fn sweep(stage: Stage) {
@@ -400,6 +435,41 @@ mod tests {
         let mut portable = Updates::new();
         found(&mut portable, false, Place::Portable, offer());
         assert_eq!(rows(&portable)[1].2, "Open the release page");
+    }
+
+    #[test]
+    fn pins_that_do_not_come_back_are_said_before_the_press_counts() {
+        use std::sync::atomic::AtomicUsize;
+        static PINS: AtomicUsize = AtomicUsize::new(0);
+        let mut updates = Updates::new();
+        updates.count = || PINS.load(Ordering::Relaxed);
+        found(&mut updates, false, Place::Installed, offer());
+        let line = |updates: &Updates| rows(updates)[1].1.clone();
+        assert!(!line(&updates).contains("on the screen"));
+        // Pinned since: the press says so and starts nothing, and the next one goes on.
+        PINS.store(2, Ordering::Relaxed);
+        updates.press();
+        assert!(line(&updates).contains("The 2 pins on the screen close"));
+        assert_eq!(updates.job.0, 0);
+        updates.press();
+        assert_eq!(updates.job.0, 1);
+        updates.press();
+
+        // With the pins' own setting on nothing is lost.
+        let dir = std::env::temp_dir().join(format!("mdcap-ui-pins-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = mdcap_settings::Store::new(&dir);
+        let decided = "version=1\ncheck_updates_at_start=true\n";
+        std::fs::write(store.path(), format!("{decided}restore_pins=true\n")).unwrap();
+        updates.loaded(&store.load().unwrap());
+        assert!(!line(&updates).contains("on the screen"));
+        // Turned off, or in doubt: said again.
+        for off in ["", "restore_pins=false\n", "restore_pins=perhaps\n"] {
+            std::fs::write(store.path(), format!("{decided}{off}")).unwrap();
+            updates.loaded(&store.load().unwrap());
+            assert!(line(&updates).contains("The 2 pins"), "{off:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

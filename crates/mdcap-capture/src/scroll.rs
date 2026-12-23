@@ -144,7 +144,8 @@ pub struct WheelTarget {
 }
 
 impl WheelTarget {
-    /// The window shown at a desktop position, or `None` when there is none or it is mdcap's.
+    /// The window shown at a desktop position, or `None` when there is none or it is mdcap's: a
+    /// window of this process, or a pin, which another one holds and would zoom.
     pub fn at(at: Pt) -> Option<Self> {
         let window = window_at(at)?;
         let mut process = 0;
@@ -154,7 +155,9 @@ impl WheelTarget {
             GetCurrentProcessId()
         };
         (process != 0 && process != own || cfg!(feature = "test-hooks"))
-            .then_some(Self { window, at })
+            .then_some(())
+            .filter(|()| !crate::pins::is_pin(HWND(window as *mut c_void)))
+            .map(|()| Self { window, at })
     }
 
     /// Turns the wheel one notch down over the window, if it is still the one at the point.
