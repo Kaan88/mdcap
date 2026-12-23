@@ -1,0 +1,172 @@
+servers-0 wheel none 864x837 head 110 side 0 foot 0 complete 0 trouble 75/112: []
+webtable-0 wheel none 632x761 head 56 side 0 foot 0 complete 0 trouble 147/214: []
+webtable-0 notch none 632x761 head 56 side 0 foot 0 complete 0 trouble 18/39: []
+servers-0 notch none 864x837 head 110 side 0 foot 0 complete 0 trouble 61/135: []
+servers-0 wheel lag 864x837 head 110 side 0 foot 0 complete 0 trouble 79/145: []
+servers-0 notch lag 864x837 head 110 side 0 foot 0 complete 0 trouble 19/51: []
+settings-0 wheel none 1191x400 head 0 side 0 foot 0 complete 0 trouble 57/112: []
+settings-0 notch none 1191x400 head 0 side 0 foot 0 complete 0 trouble 17/43: []
+settings-0 wheel lag 1191x400 head 0 side 0 foot 0 complete 0 trouble 358/509: []
+settings-0 notch lag 1191x400 head 0 side 0 foot 0 complete 0 trouble 21/40: []
+code-0 notch lag 854x671 head 32 side 0 foot 48 complete 0 trouble 23/56: []
+diff-0 wheel none 1671x1179 head 72 side 0 foot 0 complete 0 trouble 64/140: []
+webtable-0 notch lag 632x761 head 56 side 0 foot 0 complete 0 trouble 17/40: []
+terminal-0 wheel lag 854x768 head 56 side 0 foot 0 complete 0 trouble 91/258: []
+diff-0 notch none 1671x1179 head 72 side 0 foot 0 complete 0 trouble 12/47: []
+mail-0 wheel none 1616x509 head 0 side 0 foot 24 complete 0 trouble 129/229: []
+feed-0 wheel none 854x864 head 24 side 280 foot 24 complete 0 trouble 97/158: []
+feed-0 notch none 854x864 head 24 side 280 foot 24 complete 0 trouble 17/43: []
+mail-0 wheel lag 1616x509 head 0 side 0 foot 24 complete 0 trouble 65/143: []
+feed-0 wheel lag 854x864 head 24 side 280 foot 24 complete 0 trouble 73/115: []
+feed-0 notch lag 854x864 head 24 side 280 foot 24 complete 0 trouble 18/39: []
+lessons-0 wheel none 566x768 head 32 side 0 foot 0 complete 0 trouble 78/114: []
+diff-0 wheel lag 1671x1179 head 72 side 0 foot 0 complete 0 trouble 46/187: []
+lessons-0 wheel lag 566x768 head 32 side 0 foot 0 complete 0 trouble 80/137: []
+diff-0 notch lag 1671x1179 head 72 side 0 foot 0 complete 0 trouble 12/44: []
+lessons-0 notch lag 566x768 head 32 side 0 foot 0 complete 0 trouble 27/70: []
+explorer-0 wheel lag 865x1024 head 56 side 0 foot 0 complete 0 trouble 185/468: []
+faq-0 wheel none 460x680 head 0 side 0 foot 0 complete 0 trouble 69/118: []
+faq-0 wheel lag 460x680 head 0 side 0 foot 0 complete 0 trouble 113/186: []
+webtable-1 wheel none 1405x680 head 0 side 0 foot 0 complete 0 trouble 105/162: []
+webtable-1 notch none 1405x680 head 0 side 0 foot 0 complete 0 trouble 37/93: []
+webtable-1 wheel lag 1405x680 head 0 side 0 foot 0 complete 0 trouble 93/165: []
+servers-1 wheel none 1009x921 head 0 side 0 foot 0 complete 0 trouble 109/165: []
+webtable-1 notch lag 1405x680 head 0 side 0 foot 0 complete 0 trouble 46/128: []
+settings-1 wheel none 1660x768 head 72 side 0 foot 24 complete 0 trouble 108/153: []
+settings-1 notch none 1660x768 head 72 side 0 foot 24 complete 0 trouble 23/48: []
+servers-1 wheel lag 1009x921 head 0 side 0 foot 0 complete 0 trouble 96/135: []
+settings-1 wheel lag 1660x768 head 72 side 0 foot 24 complete 0 trouble 75/119: []
+chat-1 wheel none 659x1295 head 0 side 0 foot 0 complete 0 trouble 61/139: []
+settings-1 notch lag 1660x768 head 72 side 0 foot 24 complete 0 trouble 22/44: []
+code-1 wheel none 400x462 head 0 side 0 foot 0 complete 0 trouble 63/93: []
+explorer-1 wheel lag 1868x888 head 32 side 0 foot 0 complete 0 trouble 83/407: []
+code-1 notch none 400x462 head 0 side 0 foot 0 complete 0 trouble 11/47: []
+code-1 wheel lag 400x462 head 0 side 0 foot 0 complete 0 trouble 77/100: []
+code-1 notch lag 400x462 head 0 side 0 foot 0 complete 0 trouble 13/50: []
+diff-1 wheel none 1024x1165 head 32 side 0 foot 0 complete 0 trouble 64/124: []
+diff-1 notch none 1024x1165 head 32 side 0 foot 0 complete 0 trouble 10/40: []
+diff-1 wheel lag 1024x1165 head 32 side 0 foot 0 complete 0 trouble 61/109: []
+mail-1 wheel none 854x1268 head 32 side 0 foot 0 complete 0 trouble 62/98: []
+mail-1 notch none 854x1268 head 32 side 0 foot 0 complete 0 trouble 17/52: []
+diff-1 notch lag 1024x1165 head 32 side 0 foot 0 complete 0 trouble 8/38: []
+faq-1 wheel none 720x626 head 72 side 0 foot 24 complete 0 trouble 139/197: []
+faq-1 notch none 720x626 head 72 side 0 foot 24 complete 0 trouble 15/38: []
+mail-1 notch lag 854x1268 head 32 side 0 foot 0 complete 0 trouble 18/52: []
+faq-1 wheel lag 720x626 head 72 side 0 foot 24 complete 0 trouble 86/125: []
+faq-1 notch lag 720x626 head 72 side 0 foot 24 complete 0 trouble 23/57: []
+webtable-2 wheel none 400x703 head 0 side 0 foot 0 complete 0 trouble 66/102: []
+webtable-2 notch none 400x703 head 0 side 0 foot 0 complete 0 trouble 16/43: []
+webtable-2 wheel lag 400x703 head 0 side 0 foot 0 complete 0 trouble 65/120: []
+webtable-2 notch lag 400x703 head 0 side 0 foot 0 complete 0 trouble 17/44: []
+settings-2 wheel none 2114x805 head 56 side 200 foot 0 complete 0 trouble 49/102: []
+settings-2 notch none 2114x805 head 56 side 200 foot 0 complete 0 trouble 24/37: []
+settings-2 wheel lag 2114x805 head 56 side 200 foot 0 complete 0 trouble 48/89: []
+settings-2 notch lag 2114x805 head 56 side 200 foot 0 complete 0 trouble 25/40: []
+chat-2 wheel lag 400x1000 head 110 side 0 foot 0 complete 0 trouble 101/212: []
+chat-2 notch lag 400x1000 head 110 side 0 foot 0 complete 0 trouble 20/60: []
+diff-2 wheel none 1353x680 head 32 side 280 foot 0 complete 0 trouble 69/102: []
+diff-2 notch none 1353x680 head 32 side 280 foot 0 complete 0 trouble 16/49: []
+diff-2 wheel lag 1353x680 head 32 side 280 foot 0 complete 0 trouble 87/133: []
+diff-2 notch lag 1353x680 head 32 side 280 foot 0 complete 0 trouble 13/45: []
+lessons-2 wheel none 1821x864 head 110 side 200 foot 24 complete 0 trouble 91/165: []
+lessons-2 notch none 1821x864 head 110 side 200 foot 24 complete 0 trouble 29/49: []
+webtable-3 wheel none 1582x400 head 72 side 0 foot 0 complete 0 trouble 72/95: []
+webtable-3 notch none 1582x400 head 72 side 0 foot 0 complete 0 trouble 32/73: []
+webtable-3 wheel lag 1582x400 head 72 side 0 foot 0 complete 0 trouble 61/97: []
+webtable-3 notch lag 1582x400 head 72 side 0 foot 0 complete 0 trouble 32/69: []
+servers-3 wheel none 1738x304 head 0 side 0 foot 0 complete 0 trouble 69/91: []
+servers-3 notch none 1738x304 head 0 side 0 foot 0 complete 0 trouble 16/43: []
+servers-3 wheel lag 1738x304 head 0 side 0 foot 0 complete 0 trouble 72/116: []
+settings-3 wheel none 467x1223 head 0 side 0 foot 0 complete 0 trouble 85/114: []
+faq-2 wheel none 1832x1440 head 72 side 0 foot 0 complete 0 trouble 111/194: []
+settings-3 notch none 467x1223 head 0 side 0 foot 0 complete 0 trouble 11/34: []
+faq-2 notch none 1832x1440 head 72 side 0 foot 0 complete 0 trouble 25/57: []
+settings-3 wheel lag 467x1223 head 0 side 0 foot 0 complete 0 trouble 88/116: []
+settings-3 notch lag 467x1223 head 0 side 0 foot 0 complete 0 trouble 16/38: []
+code-3 wheel none 400x641 head 0 side 0 foot 24 complete 0 trouble 77/132: []
+lessons-2 wheel lag 1821x864 head 110 side 200 foot 24 complete 0 trouble 184/287: []
+code-3 wheel lag 400x641 head 0 side 0 foot 24 complete 0 trouble 63/98: []
+code-3 notch lag 400x641 head 0 side 0 foot 24 complete 0 trouble 12/47: []
+faq-2 wheel lag 1832x1440 head 72 side 0 foot 0 complete 0 trouble 66/89: []
+lessons-2 notch lag 1821x864 head 110 side 200 foot 24 complete 0 trouble 22/42: []
+faq-2 notch lag 1832x1440 head 72 side 0 foot 0 complete 0 trouble 38/89: []
+mail-3 wheel none 480x540 head 32 side 0 foot 0 complete 0 trouble 69/91: []
+mail-3 notch none 480x540 head 32 side 0 foot 0 complete 0 trouble 23/39: []
+mail-3 wheel lag 480x540 head 32 side 0 foot 0 complete 0 trouble 59/91: []
+mail-3 notch lag 480x540 head 32 side 0 foot 0 complete 0 trouble 48/78: []
+feed-3 wheel none 543x1000 head 72 side 0 foot 0 complete 0 trouble 60/91: []
+diff-3 wheel none 1338x972 head 56 side 200 foot 24 complete 0 trouble 110/175: []
+feed-3 notch none 543x1000 head 72 side 0 foot 0 complete 0 trouble 22/45: []
+lessons-3 wheel none 1600x320 head 32 side 0 foot 48 complete 0 trouble 86/129: []
+lessons-3 notch none 1600x320 head 32 side 0 foot 48 complete 0 trouble 28/54: []
+diff-3 notch none 1338x972 head 56 side 200 foot 24 complete 0 trouble 21/58: []
+lessons-3 wheel lag 1600x320 head 32 side 0 foot 48 complete 0 trouble 100/151: []
+lessons-3 notch lag 1600x320 head 32 side 0 foot 48 complete 0 trouble 26/59: []
+feed-3 wheel lag 543x1000 head 72 side 0 foot 0 complete 0 trouble 114/163: []
+feed-3 notch lag 543x1000 head 72 side 0 foot 0 complete 0 trouble 14/42: []
+diff-3 wheel lag 1338x972 head 56 side 200 foot 24 complete 0 trouble 105/164: []
+diff-3 notch lag 1338x972 head 56 side 200 foot 24 complete 0 trouble 10/47: []
+servers-4 wheel none 3440x990 head 72 side 280 foot 0 complete 0 trouble 53/88: []
+settings-4 wheel none 2020x629 head 72 side 160 foot 0 complete 0 trouble 84/120: []
+servers-4 notch none 3440x990 head 72 side 280 foot 0 complete 0 trouble 21/41: []
+settings-4 notch none 2020x629 head 72 side 160 foot 0 complete 0 trouble 32/52: []
+settings-4 wheel lag 2020x629 head 72 side 160 foot 0 complete 0 trouble 81/116: []
+servers-4 wheel lag 3440x990 head 72 side 280 foot 0 complete 0 trouble 76/112: []
+servers-4 notch lag 3440x990 head 72 side 280 foot 0 complete 0 trouble 20/41: []
+settings-4 notch lag 2020x629 head 72 side 160 foot 0 complete 0 trouble 28/46: []
+chat-4 notch lag 3440x680 head 24 side 0 foot 24 complete 0 trouble 18/51: []
+diff-4 wheel none 480x1127 head 24 side 0 foot 0 complete 0 trouble 100/227: []
+diff-4 wheel lag 480x1127 head 24 side 0 foot 0 complete 0 trouble 121/185: []
+diff-4 notch lag 480x1127 head 24 side 0 foot 0 complete 0 trouble 18/86: []
+faq-4 wheel none 3440x768 head 24 side 280 foot 24 complete 0 trouble 68/102: []
+lessons-4 wheel none 1600x1440 head 0 side 0 foot 0 complete 0 trouble 175/273: []
+lessons-4 notch none 1600x1440 head 0 side 0 foot 0 complete 0 trouble 57/95: []
+faq-4 wheel lag 3440x768 head 24 side 280 foot 24 complete 0 trouble 140/184: []
+faq-4 notch lag 3440x768 head 24 side 280 foot 24 complete 0 trouble 45/67: []
+lessons-4 wheel lag 1600x1440 head 0 side 0 foot 0 complete 0 trouble 113/228: []
+lessons-4 notch lag 1600x1440 head 0 side 0 foot 0 complete 0 trouble 54/94: []
+complete/runs, W wrong join, F runs with a false word, S silent end, R rows differ
+none                wheel          notch
+explorer              5/5            5/5
+counting              5/5            5/5
+webtable              1/5            1/5
+servers               1/5            2/5
+settings              0/5            0/5
+chat                  4/5            5/5
+code                  3/5            4/5
+diff                  0/5            1/5
+article               5/5            5/5
+terminal              5/5            5/5
+mail                  2/5            3/5
+feed                  3/5            3/5
+json                  5/5            5/5
+lessons               1/5            2/5
+comments              5/5            5/5
+todo                  5/5            5/5
+japanese              5/5            5/5
+faq                   1/5            3/5
+ALL                 56/90          64/90
+lag                 wheel          notch
+explorer              3/5            5/5
+counting              5/5            5/5
+webtable              2/5            1/5
+servers               1/5            3/5
+settings              0/5            0/5
+chat                  4/5            3/5
+code                  3/5            2/5
+diff                  0/5            0/5
+article               5/5            5/5
+terminal              4/5            5/5
+mail                  3/5            3/5
+feed                  3/5            3/5
+json                  5/5            5/5
+lessons               1/5            1/5
+comments              5/5            5/5
+todo                  5/5            5/5
+japanese              5/5            5/5
+faq                   1/5            2/5
+ALL                 55/90          58/90
+
+real	2m58.197s
+user	6m40.084s
+sys	0m4.123s

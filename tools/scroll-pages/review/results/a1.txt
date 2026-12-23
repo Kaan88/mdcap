@@ -1,0 +1,75 @@
+thumbs-0 wheel hover 1366x864 head 56 side 280 foot 0 complete 0 trouble 75/100: []
+thumbs-0 notch hover 1366x864 head 56 side 280 foot 0 complete 0 trouble 46/66: []
+thumbs-0 auto hover 1366x864 head 56 side 280 foot 0 complete 0 trouble 55/94: []
+thumbs-1 wheel hover 1600x350 head 0 side 160 foot 24 complete 0 trouble 74/108: []
+thumbs-1 notch hover 1600x350 head 0 side 160 foot 24 complete 0 trouble 13/37: []
+products-0 wheel hover 1920x1440 head 72 side 0 foot 0 complete 0 trouble 114/183: []
+products-0 notch hover 1920x1440 head 72 side 0 foot 0 complete 0 trouble 14/39: []
+products-0 auto hover 1920x1440 head 72 side 0 foot 0 complete 0 trouble 41/122: []
+products-1 wheel hover 816x320 head 32 side 0 foot 0 complete 0 trouble 70/104: []
+products-1 notch hover 816x320 head 32 side 0 foot 0 complete 0 trouble 13/50: []
+thumbs-2 wheel hover 854x1014 head 56 side 280 foot 0 complete 0 trouble 87/101: []
+thumbs-2 notch hover 854x1014 head 56 side 280 foot 0 complete 0 trouble 10/34: []
+thumbs-2 auto hover 854x1014 head 56 side 280 foot 0 complete 0 trouble 37/87: []
+chat-2 auto hover 400x1000 head 110 side 0 foot 0 complete 0 trouble 42/213: []
+explorer-3 notch none 1366x400 head 0 side 200 foot 0 complete 0 trouble 29/39: []
+products-2 wheel hover 1366x320 head 0 side 0 foot 24 complete 0 trouble 158/234: []
+products-2 notch hover 1366x320 head 0 side 0 foot 24 complete 0 trouble 13/45: []
+products-2 auto hover 1366x320 head 0 side 0 foot 24 complete 0 trouble 36/104: []
+thumbs-3 wheel hover 720x772 head 0 side 0 foot 48 complete 0 trouble 94/136: []
+thumbs-3 notch hover 720x772 head 0 side 0 foot 48 complete 0 trouble 19/33: []
+thumbs-3 auto hover 720x772 head 0 side 0 foot 48 complete 0 trouble 96/118: []
+products-3 wheel hover 1620x445 head 56 side 0 foot 0 complete 0 trouble 66/112: []
+products-3 notch hover 1620x445 head 56 side 0 foot 0 complete 0 trouble 19/33: []
+thumbs-4 wheel hover 461x573 head 56 side 0 foot 48 complete 0 trouble 116/166: []
+thumbs-4 notch hover 461x573 head 56 side 0 foot 48 complete 0 trouble 30/73: []
+products-4 wheel hover 1665x320 head 0 side 0 foot 0 complete 0 trouble 87/140: []
+products-4 notch hover 1665x320 head 0 side 0 foot 0 complete 0 trouble 13/45: []
+thumbs-5 notch hover 566x761 head 24 side 0 foot 24 complete 0 trouble 14/36: []
+products-5 notch hover 400x864 head 24 side 0 foot 0 complete 0 trouble 13/38: []
+products-5 auto hover 400x864 head 24 side 0 foot 0 complete 0 trouble 41/137: []
+complete/runs, W wrong join, F runs with a false word, S silent end, R rows differ
+none                wheel          notch           auto
+explorer              6/6            5/6            6/6
+counting              6/6            6/6            6/6
+thumbs                6/6            6/6            6/6
+webtable              6/6            6/6            6/6
+servers               6/6            6/6            6/6
+settings              6/6            6/6            6/6
+chat                  6/6            6/6            6/6
+code                  6/6            6/6            6/6
+diff                  6/6            6/6            6/6
+article               6/6            6/6            6/6
+terminal              6/6            6/6            6/6
+mail                  6/6            6/6            6/6
+feed                  6/6            6/6            6/6
+json                  6/6            6/6            6/6
+lessons               6/6            6/6            6/6
+comments              6/6            6/6            6/6
+todo                  6/6            6/6            6/6
+japanese              6/6            6/6            6/6
+products              6/6            6/6            6/6
+faq                   6/6            6/6            6/6
+ALL               120/120        119/120        120/120
+hover               wheel          notch           auto
+explorer              6/6            6/6            6/6
+counting              6/6            6/6            6/6
+thumbs                1/6            0/6            3/6
+webtable              6/6            6/6            6/6
+servers               6/6            6/6            6/6
+settings              6/6            6/6            6/6
+chat                  6/6            6/6            5/6
+code                  6/6            6/6            6/6
+diff                  6/6            6/6            6/6
+article               6/6            6/6            6/6
+terminal              6/6            6/6            6/6
+mail                  6/6            6/6            6/6
+feed                  6/6            6/6            6/6
+json                  6/6            6/6            6/6
+lessons               6/6            6/6            6/6
+comments              6/6            6/6            6/6
+todo                  6/6            6/6            6/6
+japanese              6/6            6/6            6/6
+products              1/6            0/6            3/6
+faq                   6/6            6/6            6/6
+ALL               110/120        108/120        113/120

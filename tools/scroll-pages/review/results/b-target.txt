@@ -1,0 +1,21 @@
+complete/runs, W wrong join, F runs with a false word, S silent end, R rows differ
+none                wheel          notch
+explorer              7/8            7/8
+counting              8/8            7/8
+webtable              3/8            3/8
+servers               2/8            1/8
+settings              1/8            1/8
+chat                  6/8            7/8
+code                  6/8            6/8
+diff                  1/8            0/8
+article               6/8            7/8
+terminal              8/8            8/8
+mail                  3/8            6/8
+feed                  4/8            4/8
+json                  8/8            8/8
+lessons               5/8            4/8
+comments              5/8            5/8
+todo                  8/8            8/8
+japanese              8/8            7/8
+faq                   1/8            2/8
+ALL                90/144         91/144

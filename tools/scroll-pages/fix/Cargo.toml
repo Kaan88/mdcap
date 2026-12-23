@@ -1,0 +1,10 @@
+[package]
+name = "gen"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+mdcap-model = { path = "../../../crates/mdcap-model" }
+[profile.release]
+debug = 0
+opt-level = 3
+[workspace]

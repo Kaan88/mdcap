@@ -1,0 +1,208 @@
+thumbs-100 wheel hover 1376x400 head 72 side 280 foot 0 complete 0 trouble 136/200: []
+thumbs-100 notch hover 1376x400 head 72 side 280 foot 0 complete 0 trouble 16/30: []
+thumbs-100 wheel lag 1376x400 head 72 side 280 foot 0 complete 0 trouble 70/121: []
+thumbs-100 notch lag 1376x400 head 72 side 280 foot 0 complete 0 trouble 16/30: []
+webtable-100 wheel hover 1737x1000 head 72 side 280 foot 0 complete 0 trouble 103/137: []
+faq-100 wheel hover 1600x802 head 72 side 0 foot 48 complete 0 trouble 102/172: []
+thumbs-101 wheel hover 854x802 head 32 side 0 foot 24 complete 0 trouble 99/117: []
+thumbs-101 notch hover 854x802 head 32 side 0 foot 24 complete 0 trouble 13/37: []
+thumbs-101 wheel lag 854x802 head 32 side 0 foot 24 complete 0 trouble 95/137: []
+products-100 notch hover 2147x1069 head 72 side 280 foot 0 complete 0 trouble 12/37: []
+thumbs-101 notch lag 854x802 head 32 side 0 foot 24 complete 0 trouble 13/37: []
+products-100 notch lag 2147x1069 head 72 side 280 foot 0 complete 0 trouble 12/37: []
+json-101 wheel hover 1166x716 head 24 side 0 foot 48 complete 0 trouble 108/137: []
+products-101 wheel hover 1600x1440 head 110 side 0 foot 24 complete 0 trouble 83/124: []
+thumbs-102 wheel hover 838x819 head 110 side 0 foot 0 complete 0 trouble 78/94: []
+settings-102 notch none 1024x304 head 72 side 160 foot 48 complete 0 trouble 77/101: []
+settings-102 notch hover 1024x304 head 72 side 160 foot 48 complete 0 trouble 26/39: []
+thumbs-102 notch hover 838x819 head 110 side 0 foot 0 complete 0 trouble 24/69: []
+settings-102 notch lag 1024x304 head 72 side 160 foot 48 complete 0 trouble 26/39: []
+products-101 notch hover 1600x1440 head 110 side 0 foot 24 complete 0 trouble 23/37: []
+thumbs-102 wheel lag 838x819 head 110 side 0 foot 0 complete 0 trouble 181/303: []
+products-101 wheel lag 1600x1440 head 110 side 0 foot 24 complete 0 trouble 57/104: []
+thumbs-102 notch lag 838x819 head 110 side 0 foot 0 complete 0 trouble 24/69: []
+products-101 notch lag 1600x1440 head 110 side 0 foot 24 complete 0 trouble 23/37: []
+products-102 wheel hover 3440x768 head 32 side 0 foot 0 complete 0 trouble 66/104: []
+products-102 notch hover 3440x768 head 32 side 0 foot 0 complete 0 trouble 12/35: []
+products-102 wheel lag 3440x768 head 32 side 0 foot 0 complete 0 trouble 66/121: []
+thumbs-103 wheel hover 1538x1213 head 24 side 280 foot 24 complete 0 trouble 127/193: []
+products-102 notch lag 3440x768 head 32 side 0 foot 0 complete 0 trouble 12/35: []
+thumbs-103 wheel lag 1538x1213 head 24 side 280 foot 24 complete 0 trouble 93/141: []
+products-103 wheel hover 1020x306 head 0 side 200 foot 48 complete 0 trouble 89/117: []
+products-103 notch hover 1020x306 head 0 side 200 foot 48 complete 0 trouble 19/39: []
+products-103 wheel lag 1020x306 head 0 side 200 foot 48 complete 0 trouble 72/134: []
+products-103 notch lag 1020x306 head 0 side 200 foot 48 complete 0 trouble 19/39: []
+thumbs-104 notch hover 1395x479 head 0 side 0 foot 0 complete 0 trouble 21/43: []
+thumbs-104 notch lag 1395x479 head 0 side 0 foot 0 complete 0 trouble 21/43: []
+diff-104 notch hover 1800x835 head 72 side 0 foot 48 complete 0 trouble 29/65: []
+diff-104 notch lag 1800x835 head 72 side 0 foot 48 complete 0 trouble 29/65: []
+terminal-104 notch hover 1920x864 head 0 side 280 foot 0 complete 0 trouble 14/52: []
+terminal-104 notch lag 1920x864 head 0 side 280 foot 0 complete 0 trouble 14/52: []
+products-104 notch hover 1024x750 head 24 side 0 foot 0 complete 0 trouble 16/38: []
+products-104 notch lag 1024x750 head 24 side 0 foot 0 complete 0 trouble 16/38: []
+thumbs-105 wheel hover 3440x1200 head 0 side 0 foot 48 complete 0 trouble 75/98: []
+chat-105 wheel hover 1920x400 head 72 side 0 foot 48 complete 0 trouble 72/85: []
+chat-105 notch hover 1920x400 head 72 side 0 foot 48 complete 0 trouble 14/38: []
+chat-105 notch lag 1920x400 head 72 side 0 foot 48 complete 0 trouble 14/38: []
+thumbs-105 notch hover 3440x1200 head 0 side 0 foot 48 complete 0 trouble 14/38: []
+thumbs-105 wheel lag 3440x1200 head 0 side 0 foot 48 complete 0 trouble 61/107: []
+thumbs-105 notch lag 3440x1200 head 0 side 0 foot 48 complete 0 trouble 14/38: []
+products-105 wheel hover 1366x998 head 32 side 0 foot 48 complete 0 trouble 74/111: []
+products-105 notch hover 1366x998 head 32 side 0 foot 48 complete 0 trouble 11/44: []
+products-105 wheel lag 1366x998 head 32 side 0 foot 48 complete 0 trouble 97/198: []
+products-105 notch lag 1366x998 head 32 side 0 foot 48 complete 0 trouble 11/44: []
+thumbs-106 wheel hover 2560x435 head 24 side 0 foot 0 complete 0 trouble 76/113: []
+thumbs-106 notch hover 2560x435 head 24 side 0 foot 0 complete 0 trouble 11/33: []
+thumbs-106 wheel lag 2560x435 head 24 side 0 foot 0 complete 0 trouble 55/111: []
+thumbs-106 notch lag 2560x435 head 24 side 0 foot 0 complete 0 trouble 11/33: []
+products-106 wheel hover 786x891 head 24 side 0 foot 24 complete 0 trouble 201/272: []
+products-106 notch hover 786x891 head 24 side 0 foot 24 complete 0 trouble 11/33: []
+products-106 wheel lag 786x891 head 24 side 0 foot 24 complete 0 trouble 63/114: []
+products-106 notch lag 786x891 head 24 side 0 foot 24 complete 0 trouble 11/33: []
+thumbs-107 wheel hover 1513x730 head 0 side 280 foot 0 complete 0 trouble 73/86: []
+thumbs-107 notch hover 1513x730 head 0 side 280 foot 0 complete 0 trouble 13/36: []
+thumbs-107 wheel lag 1513x730 head 0 side 280 foot 0 complete 0 trouble 109/257: []
+thumbs-107 notch lag 1513x730 head 0 side 280 foot 0 complete 0 trouble 13/36: []
+products-107 wheel hover 2080x680 head 0 side 280 foot 0 complete 0 trouble 73/86: []
+products-107 notch hover 2080x680 head 0 side 280 foot 0 complete 0 trouble 16/38: []
+counting-108 notch none 1366x1053 head 32 side 280 foot 0 complete 0 trouble 82/223: []
+thumbs-108 wheel hover 1024x1000 head 0 side 200 foot 0 complete 0 trouble 91/115: []
+thumbs-108 notch hover 1024x1000 head 0 side 200 foot 0 complete 0 trouble 21/35: []
+products-107 wheel lag 2080x680 head 0 side 280 foot 0 complete 0 trouble 132/260: []
+thumbs-108 wheel lag 1024x1000 head 0 side 200 foot 0 complete 0 trouble 105/229: []
+thumbs-108 notch lag 1024x1000 head 0 side 200 foot 0 complete 0 trouble 21/35: []
+products-107 notch lag 2080x680 head 0 side 280 foot 0 complete 0 trouble 16/38: []
+counting-108 notch hover 1366x1053 head 32 side 280 foot 0 complete 0 trouble 131/402: []
+counting-108 notch lag 1366x1053 head 32 side 280 foot 0 complete 0 trouble 131/402: []
+diff-108 wheel lag 1066x864 head 32 side 0 foot 0 complete 0 trouble 62/269: []
+faq-108 wheel hover 410x874 head 72 side 0 foot 0 complete 0 trouble 69/79: []
+products-108 wheel hover 1361x1000 head 72 side 0 foot 24 complete 0 trouble 69/79: []
+products-108 notch hover 1361x1000 head 72 side 0 foot 24 complete 0 trouble 13/39: []
+faq-108 wheel lag 410x874 head 72 side 0 foot 0 complete 0 trouble 178/376: []
+products-108 wheel lag 1361x1000 head 72 side 0 foot 24 complete 0 trouble 138/233: []
+products-108 notch lag 1361x1000 head 72 side 0 foot 24 complete 0 trouble 13/39: []
+thumbs-109 wheel hover 1366x1440 head 24 side 0 foot 0 complete 0 trouble 90/134: []
+thumbs-109 notch hover 1366x1440 head 24 side 0 foot 0 complete 0 trouble 30/72: []
+thumbs-109 wheel lag 1366x1440 head 24 side 0 foot 0 complete 0 trouble 65/125: []
+thumbs-109 notch lag 1366x1440 head 24 side 0 foot 0 complete 0 trouble 30/72: []
+explorer-110 notch hover 1920x970 head 72 side 0 foot 24 complete 0 trouble 36/66: []
+explorer-110 notch lag 1920x970 head 72 side 0 foot 24 complete 0 trouble 36/66: []
+thumbs-110 wheel hover 1572x836 head 110 side 0 foot 24 complete 0 trouble 91/103: []
+thumbs-110 notch hover 1572x836 head 110 side 0 foot 24 complete 0 trouble 18/38: []
+thumbs-110 wheel lag 1572x836 head 110 side 0 foot 24 complete 0 trouble 73/154: []
+thumbs-110 notch lag 1572x836 head 110 side 0 foot 24 complete 0 trouble 18/38: []
+chat-110 notch hover 1024x1440 head 24 side 280 foot 0 complete 0 trouble 17/41: []
+chat-110 notch lag 1024x1440 head 24 side 280 foot 0 complete 0 trouble 17/41: []
+thumbs-111 wheel hover 1610x320 head 0 side 0 foot 0 complete 0 trouble 146/183: []
+thumbs-111 notch hover 1610x320 head 0 side 0 foot 0 complete 0 trouble 22/36: []
+thumbs-111 wheel lag 1610x320 head 0 side 0 foot 0 complete 0 trouble 168/188: []
+thumbs-111 notch lag 1610x320 head 0 side 0 foot 0 complete 0 trouble 22/36: []
+products-110 wheel hover 2094x1123 head 110 side 0 foot 48 complete 0 trouble 84/164: []
+products-110 notch hover 2094x1123 head 110 side 0 foot 48 complete 0 trouble 18/38: []
+products-110 wheel lag 2094x1123 head 110 side 0 foot 48 complete 0 trouble 56/184: []
+servers-111 wheel hover 1920x864 head 0 side 0 foot 0 complete 0 trouble 128/208: []
+products-110 notch lag 2094x1123 head 110 side 0 foot 48 complete 0 trouble 18/38: []
+thumbs-112 wheel lag 566x320 head 32 side 0 foot 0 complete 0 trouble 96/171: []
+products-111 wheel hover 2560x920 head 32 side 160 foot 48 complete 0 trouble 65/129: []
+products-111 notch hover 2560x920 head 32 side 160 foot 48 complete 0 trouble 17/42: []
+products-111 notch lag 2560x920 head 32 side 160 foot 48 complete 0 trouble 17/42: []
+faq-112 wheel hover 401x962 head 0 side 0 foot 0 complete 0 trouble 112/156: []
+products-112 wheel hover 3440x623 head 72 side 200 foot 0 complete 0 trouble 69/109: []
+products-112 notch hover 3440x623 head 72 side 200 foot 0 complete 0 trouble 18/32: []
+explorer-113 notch hover 854x1175 head 110 side 280 foot 0 complete 0 trouble 35/95: []
+products-112 wheel lag 3440x623 head 72 side 200 foot 0 complete 0 trouble 92/183: []
+explorer-113 notch lag 854x1175 head 110 side 280 foot 0 complete 0 trouble 35/95: []
+products-112 notch lag 3440x623 head 72 side 200 foot 0 complete 0 trouble 18/32: []
+thumbs-113 notch hover 3440x883 head 110 side 200 foot 48 complete 0 trouble 20/34: []
+chat-113 notch hover 584x1234 head 24 side 0 foot 0 complete 0 trouble 13/66: []
+thumbs-113 notch lag 3440x883 head 110 side 200 foot 48 complete 0 trouble 20/34: []
+chat-113 notch lag 584x1234 head 24 side 0 foot 0 complete 0 trouble 13/66: []
+code-113 notch hover 3440x1440 head 0 side 0 foot 48 complete 0 trouble 26/47: []
+code-113 notch lag 3440x1440 head 0 side 0 foot 48 complete 0 trouble 26/47: []
+products-113 notch hover 1460x346 head 56 side 0 foot 48 complete 0 trouble 14/53: []
+products-113 notch lag 1460x346 head 56 side 0 foot 48 complete 0 trouble 14/53: []
+thumbs-114 wheel hover 1824x507 head 24 side 160 foot 48 complete 0 trouble 68/93: []
+thumbs-114 notch hover 1824x507 head 24 side 160 foot 48 complete 0 trouble 21/35: []
+thumbs-114 wheel lag 1824x507 head 24 side 160 foot 48 complete 0 trouble 84/157: []
+thumbs-114 notch lag 1824x507 head 24 side 160 foot 48 complete 0 trouble 21/35: []
+code-114 notch hover 608x768 head 32 side 0 foot 48 complete 0 trouble 22/91: []
+code-114 notch lag 608x768 head 32 side 0 foot 48 complete 0 trouble 22/91: []
+products-114 wheel hover 1920x1274 head 0 side 0 foot 0 complete 0 trouble 109/152: []
+products-114 notch hover 1920x1274 head 0 side 0 foot 0 complete 0 trouble 16/42: []
+products-114 wheel lag 1920x1274 head 0 side 0 foot 0 complete 0 trouble 84/156: []
+thumbs-115 notch hover 2560x1203 head 72 side 200 foot 0 complete 0 trouble 18/38: []
+products-114 notch lag 1920x1274 head 0 side 0 foot 0 complete 0 trouble 16/42: []
+thumbs-115 notch lag 2560x1203 head 72 side 200 foot 0 complete 0 trouble 18/38: []
+products-115 notch hover 400x400 head 0 side 0 foot 0 complete 0 trouble 19/55: []
+products-115 notch lag 400x400 head 0 side 0 foot 0 complete 0 trouble 19/55: []
+complete/runs, W wrong join, F runs with a false word, S silent end, R rows differ
+none                wheel          notch
+explorer            16/16          16/16
+counting            16/16          15/16
+thumbs              16/16          16/16
+webtable            16/16          16/16
+servers             16/16          16/16
+settings            16/16          15/16
+chat                16/16          16/16
+code                16/16          16/16
+diff                16/16          16/16
+article             16/16          16/16
+terminal            16/16          16/16
+mail                16/16          16/16
+feed                16/16          16/16
+json                16/16          16/16
+lessons             16/16          16/16
+comments            16/16          16/16
+todo                16/16          16/16
+japanese            16/16          16/16
+products            16/16          16/16
+faq                 16/16          16/16
+ALL               320/320        318/320
+hover               wheel          notch
+explorer            16/16          14/16
+counting            16/16          15/16
+thumbs               4/16           2/16
+webtable            15/16          16/16
+servers             15/16          16/16
+settings            16/16          15/16
+chat                15/16          13/16
+code                16/16          14/16
+diff                16/16          15/16
+article             16/16          16/16
+terminal            16/16          15/16
+mail                16/16          16/16
+feed                16/16          16/16
+json                15/16          16/16
+lessons             16/16          16/16
+comments            16/16          16/16
+todo                16/16          16/16
+japanese            16/16          16/16
+products             5/16           1/16
+faq                 13/16          16/16
+ALL               290/320        280/320
+lag                 wheel          notch
+explorer            16/16          14/16
+counting            16/16          15/16
+thumbs               3/16           2/16
+webtable            16/16          16/16
+servers             16/16          16/16
+settings            16/16          15/16
+chat                16/16          13/16
+code                16/16          14/16
+diff                15/16          15/16
+article             16/16          16/16
+terminal            16/16          15/16
+mail                16/16          16/16
+feed                16/16          16/16
+json                16/16          16/16
+lessons             16/16          16/16
+comments            16/16          16/16
+todo                16/16          16/16
+japanese            16/16          16/16
+products             6/16           1/16
+faq                 15/16          16/16
+ALL               295/320        280/320
+
+real	6m24.980s
+user	20m0.355s
+sys	0m25.734s

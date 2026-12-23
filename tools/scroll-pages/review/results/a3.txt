@@ -1,0 +1,42 @@
+thumbs-0 wheel lag 1366x864 head 56 side 280 foot 0 complete 0 trouble 56/113: []
+thumbs-0 notch lag 1366x864 head 56 side 280 foot 0 complete 0 trouble 46/66: []
+thumbs-1 wheel lag 1600x350 head 0 side 160 foot 24 complete 0 trouble 80/98: []
+thumbs-1 notch lag 1600x350 head 0 side 160 foot 24 complete 0 trouble 13/37: []
+products-0 wheel lag 1920x1440 head 72 side 0 foot 0 complete 0 trouble 64/143: []
+products-0 notch lag 1920x1440 head 72 side 0 foot 0 complete 0 trouble 14/39: []
+products-1 notch lag 816x320 head 32 side 0 foot 0 complete 0 trouble 13/50: []
+thumbs-2 notch lag 854x1014 head 56 side 280 foot 0 complete 0 trouble 10/34: []
+products-2 notch lag 1366x320 head 0 side 0 foot 24 complete 0 trouble 13/45: []
+thumbs-3 wheel lag 720x772 head 0 side 0 foot 48 complete 0 trouble 61/120: []
+thumbs-3 notch lag 720x772 head 0 side 0 foot 48 complete 0 trouble 19/33: []
+products-3 wheel lag 1620x445 head 56 side 0 foot 0 complete 0 trouble 93/174: []
+products-3 notch lag 1620x445 head 56 side 0 foot 0 complete 0 trouble 19/33: []
+thumbs-4 notch lag 461x573 head 56 side 0 foot 48 complete 0 trouble 30/73: []
+products-4 notch lag 1665x320 head 0 side 0 foot 0 complete 0 trouble 13/45: []
+complete/runs, W wrong join, F runs with a false word, S silent end, R rows differ
+lag                 wheel          notch
+explorer              5/5            5/5
+counting              5/5            5/5
+thumbs                2/5            0/5
+webtable              5/5            5/5
+servers               5/5            5/5
+settings              5/5            5/5
+chat                  5/5            5/5
+code                  5/5            5/5
+diff                  5/5            5/5
+article               5/5            5/5
+terminal              5/5            5/5
+mail                  5/5            5/5
+feed                  5/5            5/5
+json                  5/5            5/5
+lessons               5/5            5/5
+comments              5/5            5/5
+todo                  5/5            5/5
+japanese              5/5            5/5
+products              3/5            0/5
+faq                   5/5            5/5
+ALL                95/100         90/100
+
+real	0m30.451s
+user	1m56.067s
+sys	0m2.847s

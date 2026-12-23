@@ -1,0 +1,22 @@
+counting-4 wheel none 1199x768 head 32 side 280 foot 0 complete 0 trouble 53/170: ["Back deep 3040 top 3071", "Back deep 3040 top 3071", "Back deep 3040 top 3071", "SILENT end Back deep 3040 of 3071"]
+complete/runs, W wrong join, F runs with a false word, S silent end, R rows differ
+none                wheel          notch
+explorer              8/8            7/8
+counting        5/8 F1 S1            5/8
+webtable              8/8            8/8
+servers               7/8            7/8
+settings              8/8            8/8
+chat                  8/8            8/8
+code                  8/8            8/8
+diff                  8/8            8/8
+article               8/8            8/8
+terminal              8/8            8/8
+mail                  8/8            7/8
+feed                  8/8            8/8
+json                  8/8            8/8
+lessons               8/8            7/8
+comments              8/8            8/8
+todo                  8/8            8/8
+japanese              8/8            8/8
+faq                   8/8            8/8
+ALL         140/144 F1 S1        137/144
