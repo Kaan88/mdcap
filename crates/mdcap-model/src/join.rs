@@ -6,16 +6,24 @@
 //! to be placed, is left out, and the next one is tried. A picture that fits nowhere is
 //! [`Step::Lost`]; the page stays as it is until a picture fits again.
 //!
-//! A picture is compared in tiles of 16 by 8 pixels, on its brightness. Three things in it are
+//! A picture is compared in tiles of 16 by 8 pixels, on its brightness. Most programs move a
+//! page by whole pixels. Once one has, a picture must lie on the page to the pixel: the numbers
+//! by which the rows of a list are told apart differ in no more than that. Four things in it are
 //! not the page moving, and each has its own answer:
 //!
 //! - **What stays where it is** while the rest moves (a header, a footer, a side column) is
-//!   told by comparing with the last picture placed. Such tiles say nothing about the place.
+//!   told by comparing with the last picture placed. Such tiles say nothing about the place, as
+//!   long as they are in one piece: single digits that stay do say that the page did not move
+//!   to where others stand.
+//! - **The row under the pointer** is shaded, and stays where the pointer is while the page
+//!   moves. The page keeps such a row here and there. The shade is measured on the paper of a
+//!   row and taken off before anything in it is compared; what is left at its two ends or
+//!   around it, a bar or a line, is not looked at.
 //! - **What changes by itself** (a caret, a clock, a moving picture) is learned while the region
 //!   does not move, and is not looked at. Only a small spot, or one piece of the region that
 //!   goes on changing, counts as that: the numbers and titles by which look-alike rows are told
-//!   apart also change where they stand when the user jumps by whole rows. A small spot that was
-//!   not learned is let pass, and so is something that came where nothing was, as a picture that
+//!   apart also change where they stand when the user jumps by whole rows. A spot of a digit or
+//!   two that was not learned is let pass, and so is something that came where nothing was, as a picture that
 //!   loads late does. Anything more, and the picture is not placed: it may as well be another
 //!   row of the same table.
 //! - **What repeats** (table rows, lines of dashes, empty paper) fits in more than one place.
@@ -112,6 +120,8 @@ pub struct Joiner {
     luma: Vec<u8>,
     /// The print of every row of the page: a byte for each tile column.
     print: Vec<u8>,
+    /// The mark of every row, by which one is told from another that has the same print.
+    mark: Vec<u8>,
     /// Rows the caller has taken.
     written: usize,
     /// The last picture that was placed, and the page's row at its top.
@@ -129,6 +139,10 @@ pub struct Joiner {
     foot: usize,
     /// The place was lost, and nothing was placed since.
     strayed: bool,
+    /// Whether the page moved by whole pixels the last time it moved.
+    to_pixel: Option<bool>,
+    /// Which tile columns stay where they are while the page moves, once it has moved.
+    sides: Vec<bool>,
     restless: Restless,
     /// How often the region changed where it stands, in a row, and the pictures since that
     /// were the same.
@@ -150,6 +164,7 @@ impl Joiner {
             pixels: Vec::new(),
             luma: Vec::new(),
             print: Vec::new(),
+            mark: Vec::new(),
             written: 0,
             anchor: Frame::default(),
             top: 0,
@@ -159,6 +174,8 @@ impl Joiner {
             first_head: 0,
             foot: 0,
             strayed: false,
+            to_pixel: None,
+            sides: Vec::new(),
             restless: Restless::default(),
             stirred: (0, 0),
             step: Step::Started,
@@ -195,17 +212,16 @@ impl Joiner {
     }
 
     fn find(&mut self, picture: &[u32], frame: Frame) -> Step {
-        let still = Stillness::between(
-            self.shape,
-            &frame.luma,
-            &self.anchor.luma,
-            [self.head, self.foot],
-        );
+        let still = Stillness::between(self.shape, &frame, &self.anchor, [self.head, self.foot]);
         let foot = still.foot.max(self.foot);
         match self.locate(&frame, &still, foot) {
-            place::Found::At(top) => {
+            place::Found::At(top, exact) => {
                 if top != self.top {
                     self.stirred = (0, 0);
+                    self.to_pixel = Some(exact);
+                    if exact {
+                        self.sides = self.side_columns(&frame, &still, top);
+                    }
                 }
                 self.land(top, picture, frame, &still, foot)
             }
@@ -221,7 +237,7 @@ impl Joiner {
             }
             place::Found::Nowhere if still.blank() => self.unplaced(frame, Step::Unsure),
             place::Found::Nowhere => match self.recognise(&frame, &still, foot) {
-                place::Found::At(top) => {
+                place::Found::At(top, _) => {
                     self.place = top;
                     // Past the page's end it would be added, and for that it is not sure.
                     let past = top + self.shape.height as i64 > self.rows as i64;
@@ -249,7 +265,8 @@ impl Joiner {
             },
             0,
         );
-        self.stirred.0 == STIRS
+        // A small spot is known sooner: a new title or row is no such spot three times.
+        self.stirred.0 == STIRS || self.stirred.0 + 1 == STIRS && still.small_piece()
     }
 
     fn unplaced(&mut self, frame: Frame, step: Step) -> Step {
@@ -328,6 +345,9 @@ impl Joiner {
         self.print.truncate(at * columns);
         self.print
             .extend_from_slice(&frame.print[rows.start * columns..rows.end * columns]);
+        self.mark.truncate(at * columns);
+        self.mark
+            .extend_from_slice(&frame.mark[rows.start * columns..rows.end * columns]);
         self.restless.grow(self.shape, end);
         self.changed = at..end;
         self.rows = end;

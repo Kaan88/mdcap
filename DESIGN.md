@@ -558,17 +558,38 @@ What is joined:
   picture that moves by itself is told from a jump by going on moving, which takes four changes.
   A page that is ended while the place is lost says on the finished page's bar that its end is
   missing, as it does when the disk or the page is full.
-- **What was measured** (2026-12-23, generated pages in regions of 400 to 1,800 by 200 to 900
-  pixels, with and without a header, a footer or a side column, by the wheel, Page Down and larger
-  jumps). In 1,350 runs over lists of files, tables, logs, code, cards and settings nothing was
-  joined in a wrong place, and no picture that was not in the page was called "already taken" or
-  "not moved" (before the same day's review: 18 runs and 8,678 pictures). In 1,800 runs made to
-  mislead it 13 pages went wrong (105 before). They are what remains, and the pixels hardly tell
-  more: a jump in a region that shows less than one card, of cards alike but for their titles;
-  rows whose numbers lie under a side column; a log that repeats the same lines at the same
-  second; a nearly empty ruled page. In the same places "already taken" can be said of a part that
-  only looks like one that was. Of 40 such runs over cards under a fixed header none went wrong
-  (12 before), and with a footer as well 4 did (8 before).
+- The pointer has to be over the region to turn the wheel, and most lists shade the row under it.
+  That shade stays where the pointer is while the page moves. It is measured on the paper of each
+  row, up to 48 of 255 levels, and taken off before the row is compared; a bar at the row's end or
+  a line around it is not looked at. The joined page keeps such a row where the region stood when
+  its rows were taken. Moving the pointer out of the list before the last picture does not remove
+  those further up.
+- Once the page has moved by whole pixels, as it does in nearly every program, a picture must lie
+  on it to the pixel. The numbers in a list of files differ from each other by no more than what a
+  move by part of a pixel would do to them.
+- **What was measured** (2026-12-23, pages drawn with four real fonts, light and dark, in regions
+  of 400 to 3,440 by 300 to 1,440 pixels, with and without a header, a footer and a side column; by
+  the smooth wheel, the wheel by whole rows, Page Down, larger jumps and dragging the bar; each with
+  and without a row shaded by 5 to 40 levels under the pointer; the simulated user scrolls back up a
+  little when the bar says so). On pages that were drawn after the last change and not looked at
+  before, of tables, lists of files that count, settings, chats, code, logs, articles and mail:
+  - 399 of 404 runs by the wheel came out whole (98.8 %), and 198 of the 202 with the shade.
+    Before that day's change it was 303 of 468 on a like set (64.7 %).
+  - By Page Down, jumps and dragging 545 of 606 did (89.9 %; 58.7 % before). Most of the others
+    were jumps past what was joined, and the bar said that the end is missing.
+  - In none of the 1,010 runs was anything joined in a wrong place, and in none was a stretch
+    that is not in the page called "already taken" or "not moved".
+- **What remains.** Cards with plain pictures, large icons, rows that differ in nothing but a
+  number, and spreadsheets are harder: 153 of 172 runs by the wheel came out whole, one of the
+  others with a wrong "already taken", and 207 of 258 otherwise. In the sets used while working on
+  it a few such pages were also joined wrongly, after a jump or a fast drag, or in a region that
+  shows less than one card: there the picture is the same to the last pixel as one that was taken, and only the titles
+  that are out of sight differ. The real fonts were drawn by FreeType; no real program's window
+  is among the pages.
+- One picture of a 3,440 by 1,440 region takes 16 to 20 ms of one core for settings, chats, code,
+  logs and articles, 48 ms for a list of files and 43 ms for a table as wide as the region (median, on a
+  4-core server; 104 ms for the table before). The slowest were 130 to 250 ms. The copies are meant
+  to come every 33 ms, so on such lists the strip follows at about twenty pictures a second.
 - A page holds at most 32,000 rows and 50 million pixels, which every reader of the library opens.
   At the limit the bar says so and the page is kept as it is.
 

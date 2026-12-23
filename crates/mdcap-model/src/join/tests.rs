@@ -1,5 +1,7 @@
 use super::*;
 
+mod rows;
+
 /// A small generator with a seed, so a failure can be run again.
 struct Dice(u64);
 
