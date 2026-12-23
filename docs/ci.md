@@ -111,6 +111,10 @@ of processor time and the no-GPU standby child 15.6 ms (one clock tick); each gr
 together. The commit before it measured 1.70 and 25.49 MB. The resident used 0 ms and the
 standby child 15.7 ms (one clock tick) over ten idle minutes, as before.
 
+Later on 2026-12-23, with the recording options, cleanup and the capture modes merged in:
+`mdcap.exe` 1.72 MB and `mdcap-app.exe` 30.24 MB, 31.96 MB together. The resident used 0 ms and
+the standby child 15.6 ms; private memory went from 1852 to 1848 KiB and from 2828 to 2964 KiB.
+
 `-MaxTotalBytes` and `-MaxIdleProcessorMs` turn a number into a failure, and `-Strict`
 also fails on a missing standby child or a process that starts or exits while idle.
 Without them the script only reports, and it fails only when it cannot measure.

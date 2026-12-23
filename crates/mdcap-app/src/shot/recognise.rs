@@ -17,6 +17,7 @@ use std::{
 use mdcap_capture::{Event, Key, Overlay, Wake};
 use mdcap_draw::{Draw, Sprite, toolbar::Row};
 use mdcap_model::geom::{Pt, Rect};
+use mdshared_text::image::Image;
 use mdshared_ui::gfx::Rect as BoxRect;
 
 use super::{super::ResultBox, Action, Aim, Command, Edit, PreviewCache, Tool};
@@ -88,8 +89,7 @@ impl Edit {
         aim.hint = None;
         self.note = None;
         self.drop_leftover();
-        let snapshot = self.snapshot.as_ref().expect("just frozen");
-        let picture = Arc::clone(self.cache.image().unwrap_or(&snapshot.base));
+        let picture = self.shown_picture()?;
         let wake = Wake::current();
         self.text = Some(Text {
             mode: TextMode::start(picture, &self.session.document, move || wake.post()),
@@ -99,6 +99,20 @@ impl Edit {
             opening: None,
         });
         Ok(())
+    }
+
+    /// The frozen selection as the overlay shows it, which is what is read. Freezing can have
+    /// laid the pointer into it; then the layer is painted now, or the pointer would vanish from
+    /// the screen for as long as the mode is on. Without any object nothing is copied.
+    fn shown_picture(&mut self) -> ResultBox<Arc<Image>> {
+        if !self.session.document.is_empty() {
+            self.render()?;
+        }
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .ok_or("There is no frozen selection")?;
+        Ok(Arc::clone(self.cache.image().unwrap_or(&snapshot.base)))
     }
 
     /// Ends the mode and its reading. With `keep` the selection stays frozen for a tool.

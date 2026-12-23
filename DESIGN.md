@@ -24,9 +24,9 @@ user can reach fails or says "Not built yet":
   of what is not built (I, K, Ctrl+Shift+S, Ctrl+P, Shift+F, Shift+I) are
   still swallowed and do nothing. Ctrl+T reads the text of the selection; while text is shown,
   Ctrl+A and Ctrl+C mean the text, and otherwise Ctrl+A does nothing and Ctrl+C copies the
-  picture. In the recording picker, S, P, R, T, V and H are the
-  sound, pointer, rate, countdown, codec and Keep HDR keys. Typing a size still works; a first
-  `x` is ignored, so Redact is Shift+X on the overlay (the editor takes X too).
+  picture. In the recording picker, S, P, R, T, V and H are the sound, pointer, rate, countdown,
+  codec and Keep HDR keys, and O does nothing. Typing a size still works; a first `x` is
+  ignored, so Redact is Shift+X on the overlay (the editor takes X too).
 - Recording offers H.264 (the default), HEVC and AV1, and Keep HDR with the last two, in the
   picker and in Settings. A saved choice is used as saved. H.264 with Keep HDR loads with Keep
   HDR off, and Keep HDR stays saved but unused for a window or a display that is not in HDR mode.
@@ -36,6 +36,8 @@ user can reach fails or says "Not built yet":
   hardware encoder, and the hand checks are in [Live batch](docs/live-batch.md#recording-options-and-cleanup-hand-checks).
 - `mdcap-app pin` prints "pin is not available in this version" and exits 1; no capture ends
   as pinned.
+- The search and the grouping of the library by day are logic without a page: nothing in the
+  main window leads to them yet.
 - Settings page (0.5.0): the rows for what this release does not act on are left off the page
   (`OFFER_UNBUILT`, `OFFER_CONSTANT_RATE`, `OFFER_QUALITY` in `ui/settings.rs`): save format,
   image encoding, picture quality, frame rate mode (the recorder only writes
@@ -800,7 +802,11 @@ Built 2026-12-23. The two sections above are what it does; these are the choices
   A press on a word selects it and a drag extends the range. The options row has Copy (the
   selection, or all text without one), Redact all with the number of items, an item for each code
   that could not be placed, the other installed languages, and Done. `Esc` closes a code's card,
-  then the mode. Any drawing tool, undo or delete ends the mode and does what it does.
+  then the mode. Any drawing tool, undo, delete or `P` ends the mode and does what it does.
+- **The pointer and the outline.** What is read is what shows: with the pointer shown, a word
+  under it is read as far as it can be seen, so hide the pointer first when Redact all must find
+  everything. Outside a freeform outline there is nothing to read. Leaving the mode without a
+  change gives the selection back as it was, with the pointer over it.
 - **`Ctrl+C` with nothing selected** copies nothing and says how to select: the mode never
   guesses between the picture and the text. The Copy button in the toolbar and `Enter` still
   copy the picture.
@@ -2237,11 +2243,11 @@ GPU is not needed.
 | Hotkey to original durable | none set | 110.5 ms median, 100 to 160 (M1) |
 | Hotkey to GPU frame available | none set (a confirmed capture waits for it until 300 ms after the confirm) | 345.5 ms median, 319 to 424 (M1, another run of twenty with the GPU step on: there pixels 24.5, visible 54 and durable 106.5 ms median) |
 | Selection released to clipboard filled | 100 ms for a 3440 x 1440 PNG | not measured |
-| Idle: processor | zero processor time over ten idle minutes | 0 ms over 60 s, resident and standby child (S1). Ten minutes on the CI runner (release, no-GPU standby child, 2026-12-16): resident 0 ms, standby child 15.6 ms (one clock tick); private memory +56 KiB each. The warm standby (held device) over ten minutes not measured |
+| Idle: processor | zero processor time over ten idle minutes | 0 ms over 60 s, resident and standby child (S1). Ten minutes on the CI runner (release, no-GPU standby child, 2026-12-23): resident 0 ms, standby child 15.6 ms (one clock tick); private memory resident -4 KiB, child +136 KiB (+56 KiB each on 2026-12-16). The warm standby (held device) over ten minutes not measured |
 | Idle: memory | under 10 MB private memory; no GPU device, no window bitmap, no fonts held | about 2.5 MiB resident with icon, about 1.5 MiB standby child without a GPU device (S1). With the held device and duplication (owner's decision of 2026-12-05) the standby child is 52.4 to 54.3 MiB private; with the standby-start copy 91.2 to 93.3 MiB private (about 95 MiB with the resident) and about +79 MiB local graphics memory per 3440 x 1440 HDR output (release, one output, 170 standbys). The copy's cost awaits the owner's acceptance |
 | Recording at 3440 x 1440, 143 frames a second | no dropped frames; under 5 % of one core outside the encoder | one minute: AV1 and H.264 no drops, HEVC 360 dropped; 5.44 % and 5.47 % (S4); ten minutes not measured |
 | Start at sign-in to hotkeys live | under 300 ms | not measured |
-| Executables | under 6 MB together without the helper's encoders | 31.40 MB together with the encoders and text recognition: `mdcap.exe` 1.70 MB, `mdcap-app.exe` 29.70 MB (release, CI budgets job, 2026-12-23). Text recognition is 4.22 MB of it: `mdcap-app.exe` was 25.49 MB on the commit before (24.48 MB together on 2026-12-16). The size without the encoders not measured |
+| Executables | under 6 MB together without the helper's encoders | 31.96 MB together with the encoders, text recognition, the recording options, cleanup and the capture modes: `mdcap.exe` 1.72 MB, `mdcap-app.exe` 30.24 MB (release, CI budgets job, 2026-12-23; 24.48 MB together on 2026-12-16). Text recognition is 4.22 MB of it, measured alone on its branch. The size without the encoders not measured |
 
 Held-GPU durability experiment (10 December 2026, owner PC, HDR, debug build, scripted real
 standby captures). A fullscreen fixture was attempted, but later verification showed that it

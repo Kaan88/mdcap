@@ -360,12 +360,13 @@ impl Shell {
     }
 }
 
-/// Whether a key is one the editor changes the picture or picks a tool with.
+/// Whether a key is one the editor changes the picture or picks a tool with: `P` shows or hides
+/// the pointer in it.
 fn is_edit_key(name: Option<&KeyName>, ctrl: bool) -> bool {
     match name {
         Some(KeyName::Delete) => !ctrl,
         Some(KeyName::Char(c)) if ctrl => matches!(c, 'z' | 'y' | 'd'),
-        Some(KeyName::Char(c)) => matches!(c, '[' | ']') || Tool::key(*c, false).is_some(),
+        Some(KeyName::Char(c)) => matches!(c, '[' | ']' | 'p') || Tool::key(*c, false).is_some(),
         _ => false,
     }
 }
@@ -432,6 +433,17 @@ mod tests {
         viewer.draw(&mut painter, &LIGHT, W, H, None);
         viewer.draw_text_card(&mut painter, &LIGHT, canvas, (0., 0.));
         bitmap
+    }
+
+    /// Each key that changes the picture ends the mode, so its boxes never lie over another
+    /// picture than the one that was read.
+    #[test]
+    fn a_key_that_changes_the_picture_ends_the_mode() {
+        let edits = |c: char, ctrl| is_edit_key(Some(&KeyName::Char(c)), ctrl);
+        assert!(edits('p', false) && edits('r', false) && edits('z', true));
+        assert!(!edits('p', true) && !edits('c', true) && !edits('t', true));
+        assert!(is_edit_key(Some(&KeyName::Delete), false));
+        assert!(!is_edit_key(Some(&KeyName::Escape), false) && !is_edit_key(None, false));
     }
 
     /// Boxes, presses and redactions agree on where a word is, with a crop in the way.
