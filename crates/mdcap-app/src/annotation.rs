@@ -336,6 +336,8 @@ pub(crate) struct Session {
     pub use_sample: bool,
     /// The whole picture's size, so a loupe or a callout is placed where it shows.
     pub picture: Option<[f32; 2]>,
+    /// The host's text mode is on: its item is lit in place of the tool's.
+    pub reading: bool,
     styles: [Style; TOOLS.len()],
     selected: Option<usize>,
     undo: Vec<Document>,
@@ -388,6 +390,7 @@ impl Session {
             colour: styles[0].colour,
             use_sample: false,
             picture: None,
+            reading: false,
             styles,
             selected: None,
             undo: Vec::new(),
@@ -920,17 +923,16 @@ impl Session {
             } else {
                 tip
             };
-            Item::icon(Command::Tool(tool), icon, tip).on(self.tool == tool)
+            Item::icon(Command::Tool(tool), icon, tip).on(self.tool == tool && !self.reading)
         };
         let mut first = vec![item(Tool::Select)];
         if editor {
             first.extend([item(Tool::Crop), item(Tool::Eyedropper)]);
         }
-        first.push(Item::icon(
-            Command::Recognise,
-            icons::RECOGNISE,
-            "Select text · Ctrl+T",
-        ));
+        first.push(
+            Item::icon(Command::Recognise, icons::RECOGNISE, "Select text · Ctrl+T")
+                .on(self.reading),
+        );
         vec![
             Group::new(first),
             Group::new(

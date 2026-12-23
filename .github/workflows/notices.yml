@@ -28,14 +28,6 @@ jobs:
           CARGO_TERM_COLOR: never
         run: ./scripts/test-source-notices.ps1
       - run: git diff --stat
-      - name: which languages Windows can read here
-        shell: powershell
-        continue-on-error: true
-        run: |
-          $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
-          "max dimension: $([Windows.Media.Ocr.OcrEngine]::MaxImageDimension)"
-          "languages: $([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | ForEach-Object LanguageTag)"
-          Get-WindowsCapability -Online -Name 'Language.OCR*' | Where-Object { $_.State -eq 'Installed' -or $_.Name -like '*en-US*' } | Format-Table -AutoSize
       - shell: pwsh
         run: |
           git config user.name 'github-actions[bot]'
@@ -45,4 +37,27 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             git commit -m 'Regenerate THIRD-PARTY-NOTICES.txt for text recognition'
             git push origin HEAD:claude/text-recognition
+          }
+
+  imports:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-static
+      - run: cargo build --release --locked -p mdcap -p mdcap-app
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - shell: pwsh
+        run: |
+          . ./scripts/release-imports.ps1
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          foreach ($exe in 'mdcap.exe', 'mdcap-app.exe') {
+            $dlls = @(& $dumpbin /nologo /imports "target/release/$exe" | ForEach-Object { if ($_ -match '^\s*([\w.-]+\.dll)\s*$') { $Matches[1] } })
+            "$exe $((Get-Item "target/release/$exe").Length) bytes: $($dlls -join ' ')"
+            Assert-MdcapReleaseImports $exe $dlls
           }

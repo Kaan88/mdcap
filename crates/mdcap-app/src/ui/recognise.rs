@@ -45,6 +45,7 @@ impl library::Viewer {
     /// Ends the mode. Its reading stops with it.
     pub(super) fn leave_text(&mut self) {
         self.text = None;
+        self.edit.reading = false;
     }
 
     /// Draws the mode's boxes over the picture. The caller has clipped to the canvas.
@@ -80,6 +81,7 @@ impl Shell {
             return;
         };
         viewer.edit.rest();
+        viewer.edit.reading = true;
         viewer.drag(None);
         viewer.note.clear();
         let picture = viewer.rendered().clone();

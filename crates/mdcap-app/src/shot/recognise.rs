@@ -73,6 +73,7 @@ impl Edit {
             return Ok(());
         }
         self.session.rest();
+        self.session.reading = true;
         aim.size.clear();
         aim.hint = None;
         self.note = None;
@@ -94,6 +95,7 @@ impl Edit {
         let Some(text) = self.text.take() else {
             return;
         };
+        self.session.reading = false;
         self.touch(Overlaid::changed(text.overlaid.as_ref(), None));
         if text.froze && !keep && self.session.document.is_empty() && self.cache.image().is_none() {
             self.snapshot = None;
