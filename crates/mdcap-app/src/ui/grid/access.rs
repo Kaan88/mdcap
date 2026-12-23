@@ -1,14 +1,13 @@
 //! What a screen reader finds on the library page: the list, the header's buttons and the
 //! tiles as one list with a selection. Positions are the layout's.
 
-use mdcap_model::grid::Item;
-use mdcap_model::grid::filter::{self, Kind};
 use mdcap_model::ids::CaptureId;
+use mdcap_model::search::{Filter, Item};
 use mdshared_ui::a11y::{self, Tree, accesskit::NodeId};
 use mdshared_ui::gfx::Rect;
 
 use super::commands::{self, Command};
-use super::{AHEAD, Page, Part};
+use super::{AHEAD, Page, Part, filter_label, sort_label};
 
 /// The tiles' list, by its author id.
 const TILES: &str = "library-captures";
@@ -41,7 +40,7 @@ impl Page {
             tree.add(id, node);
             out.push(id);
         }
-        if !self.listed.is_empty() {
+        if !self.listing.ids.is_empty() {
             out.push(self.accessible_tiles(tree));
         }
         out
@@ -52,7 +51,7 @@ impl Page {
         let list = a11y::id(TILES);
         let mut ids = Vec::new();
         for at in self.told() {
-            let id = &self.listed[at];
+            let id = &self.listing.ids[at];
             let Some(item) = self.item(*id) else { continue };
             let node_id = a11y::item_id(list, key(*id));
             let mut node = Node::new(Role::ListBoxOption);
@@ -77,7 +76,7 @@ impl Page {
         node.set_author_id(TILES);
         node.set_bounds(a11y::bounds(self.body));
         node.set_multiselectable();
-        node.set_size_of_set(self.listed.len());
+        node.set_size_of_set(self.listing.ids.len());
         node.add_action(Action::Focus);
         node.set_children(ids);
         tree.add(list, node);
@@ -89,7 +88,7 @@ impl Page {
     pub(super) fn told(&self) -> impl Iterator<Item = usize> {
         let (top, bottom) = (self.offset, self.offset + self.body.h);
         let near = self.grid.visible(top - AHEAD, bottom + AHEAD);
-        let cursor = self.choice.cursor_place(&self.listed);
+        let cursor = self.choice.cursor_place(&self.listing.ids);
         let cursor = cursor.filter(|at| !near.contains(at));
         let before = cursor.filter(|&at| at < near.start);
         let after = cursor.filter(|&at| at >= near.end);
@@ -116,7 +115,8 @@ impl Page {
         control.map(|(part, _)| *part).or_else(|| {
             let list = a11y::id(TILES);
             let at = self
-                .listed
+                .listing
+                .ids
                 .iter()
                 .position(|&id| a11y::item_id(list, key(id)) == node)?;
             Some(Part::Tile(at))
@@ -125,39 +125,36 @@ impl Page {
 
     /// Selects a tile a reader asked for and brings it into view.
     pub fn accessible_select(&mut self, at: usize) {
-        self.choice.only(&self.listed, at);
+        self.choice.only(&self.listing.ids, at);
         self.focus = None;
         self.reveal(at);
     }
 
     /// Puts the keyboard's place on a tile a reader moved to, and brings it into view.
     pub fn accessible_look(&mut self, at: usize) {
-        self.choice.look_at(&self.listed, at);
+        self.choice.look_at(&self.listing.ids, at);
         self.focus = None;
         self.reveal(at);
     }
 
     fn is_on(&self, part: Part) -> bool {
         match part {
-            Part::Kind(kind) => self.filter.program.is_none() && self.filter.kind == kind,
-            Part::Program(at) => {
-                let name = self.counts.programs.get(at).map(|(name, _)| name);
-                name.is_some() && self.filter.program.as_ref() == name
-            }
+            Part::Kind(kind) => self.view.program.is_none() && self.view.filter == kind,
+            Part::Program(at) => self.chosen_program() == Some(at),
             _ => false,
         }
     }
 
     /// "Weekly orders – Larkspur, Fennel, today 14:02, screenshot, annotated".
     pub(super) fn words(&self, item: &Item) -> String {
-        let clock = item.clock();
-        let when = match self.today.number() - item.date.number() {
+        let (day, clock) = (item.taken.day, item.taken.clock());
+        let when = match self.today.since(day) {
             0 => format!("today {clock}"),
             1 => format!("yesterday {clock}"),
-            _ => format!("{} {}, {clock}", item.date.long(), item.date.year),
+            _ => format!("{} {}, {clock}", day.long(), day.date().0),
         };
         let mut words = vec![
-            filter::program(item).to_owned(),
+            item.app.clone(),
             when,
             if item.recording {
                 "recording"
@@ -171,7 +168,7 @@ impl Page {
         }
         words.extend(item.length().map(|length| format!("{length} long")));
         for (on, word) in [
-            (item.hdr, "HDR"),
+            (self.hdr.contains(&item.id), "HDR"),
             (item.annotated, "annotated"),
             (item.starred, "starred"),
             (item.missing, "files missing"),
@@ -188,24 +185,21 @@ impl Page {
         let plain = |label: &str, author: &str| Some((label.to_owned(), author.to_owned()));
         match part {
             Part::Kind(kind) => Some((
-                format!("{}, {}", kind.label(), self.counts.kind(kind)),
+                format!("{}, {}", filter_label(kind), self.counts.of(kind)),
                 format!("library-kind-{}", kind_name(kind)),
             )),
             Part::Program(at) => {
-                let (name, count) = self.counts.programs.get(at)?;
+                let program = self.programs.get(at)?;
                 Some((
-                    format!("{name}, {count}"),
-                    format!("library-program-{name}"),
+                    format!("{}, {}", program.name, program.count),
+                    format!("library-program-{}", program.key),
                 ))
             }
             Part::MorePrograms => plain("More programs", "library-more-programs"),
             Part::Storage => plain("Library storage", "library-storage"),
-            Part::Title => Some((
-                format!("Show: {}", self.filter.title()),
-                "library-filter".into(),
-            )),
+            Part::Title => Some((format!("Show: {}", self.title()), "library-filter".into())),
             Part::Sort => Some((
-                format!("Sort: {}", self.sort.label()),
+                format!("Sort: {}", sort_label(self.view.sort)),
                 "library-sort".into(),
             )),
             Part::Clear => plain("Clear the selection", "library-clear"),
@@ -227,12 +221,12 @@ impl Page {
     }
 }
 
-fn kind_name(kind: Kind) -> &'static str {
+fn kind_name(kind: Filter) -> &'static str {
     match kind {
-        Kind::All => "all",
-        Kind::Screenshots => "screenshots",
-        Kind::Recordings => "recordings",
-        Kind::Starred => "starred",
-        Kind::Annotated => "annotated",
+        Filter::All => "all",
+        Filter::Screenshots => "screenshots",
+        Filter::Recordings => "recordings",
+        Filter::Starred => "starred",
+        Filter::Annotated => "annotated",
     }
 }

@@ -1107,7 +1107,7 @@ impl Shell {
         let day = date.weekday_name();
         all.push((
             "Taken",
-            format!("{day}, {} {}, {clock}", date.long(), date.year),
+            format!("{day}, {} {}, {clock}", date.long(), date.date().0),
         ));
         let (w, h) = match &self.state {
             State::Screenshot(viewer) => (viewer.rendered().width, viewer.rendered().height),

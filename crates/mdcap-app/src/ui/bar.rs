@@ -13,7 +13,7 @@ use super::{
     shell::{self, CARD_WIDE},
 };
 use mdcap_library::HistoryEntry;
-use mdcap_model::grid::days::Date;
+use mdcap_model::search::Day;
 use mdshared_text::image::Image;
 use mdshared_ui::{
     controls::button::{self, Kind},
@@ -162,30 +162,21 @@ pub(super) enum Progress {
 /// What stands between two facts of a second line, and between a name and its key.
 pub(super) const DOT: &str = " \u{b7} ";
 
-/// Today in the user's own time zone.
-pub(super) fn today() -> Date {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as u64);
-    date(now).0
-}
+pub(super) use mdcap_library::today;
 
 /// The day and the time of day of a capture, in the user's own time zone.
-pub(super) fn date(time_ms: u64) -> (Date, String) {
-    let f = mdcap_library::local_fields(time_ms).unwrap_or_default();
-    (
-        Date::new(f.year as i32, f.month, f.day),
-        format!("{:02}:{:02}", f.hour, f.minute),
-    )
+pub(super) fn date(time_ms: u64) -> (Day, String) {
+    let taken = mdcap_library::local_moment(time_ms);
+    (taken.day, taken.clock())
 }
 
 /// What a day is called in a line of facts: "Today", "Yesterday", a weekday of this week, or
 /// its date.
-fn day(date: Date, today: Date) -> String {
-    match today.number() - date.number() {
+fn day(date: Day, today: Day) -> String {
+    match today.since(date) {
         0 => "Today".into(),
         1 => "Yesterday".into(),
-        ago if (2..=today.weekday() as i64).contains(&ago) => date.weekday_name().into(),
+        ago if (2..=today.weekday() as i32).contains(&ago) => date.weekday_name().into(),
         _ => date.short(today),
     }
 }
@@ -203,7 +194,7 @@ pub(super) struct About {
 }
 
 impl About {
-    pub fn of(entry: &HistoryEntry, today: Date) -> Self {
+    pub fn of(entry: &HistoryEntry, today: Day) -> Self {
         let capture = &entry.capture;
         let (taken, clock) = date(capture.time_ms);
         let (title, app) = (capture.title.trim(), capture.app.trim());
@@ -585,7 +576,7 @@ mod tests {
             format!("Fennel \u{b7} {clock}")
         );
         // Another day is always named: the time alone would be taken for today's.
-        let later = Date::of_number(today.number() + 40);
+        let later = today.plus(40);
         assert!(!About::of(&entry, later).meta(false, &[]).contains("Today"));
         // With no title the program is the title and is not said twice.
         entry.capture.title.clear();
@@ -599,8 +590,8 @@ mod tests {
     #[test]
     fn days_are_named_until_they_are_a_week_old() {
         // 23 December 2026 is a Wednesday.
-        let today = Date::new(2026, 12, 23);
-        let named = |d| day(Date::new(2026, 12, d), today);
+        let today = Day::new(2026, 12, 23).unwrap();
+        let named = |d| day(Day::new(2026, 12, d).unwrap(), today);
         assert_eq!(named(23), "Today");
         assert_eq!(named(22), "Yesterday");
         assert_eq!(named(21), "Monday");

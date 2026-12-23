@@ -79,6 +79,28 @@ pub struct Item {
     pub missing: bool,
 }
 
+impl Item {
+    /// Width over height; a capture of no known size counts as 16:10.
+    pub fn aspect(&self) -> f32 {
+        if self.width == 0 || self.height == 0 {
+            1.6
+        } else {
+            self.width as f32 / self.height as f32
+        }
+    }
+
+    /// "0:41", "1:02:09" for a finished recording.
+    pub fn length(&self) -> Option<String> {
+        let seconds = self.duration_ms? / 1000;
+        let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+        Some(if hours > 0 {
+            format!("{hours}:{minutes:02}:{seconds:02}")
+        } else {
+            format!("{minutes}:{seconds:02}")
+        })
+    }
+}
+
 /// Which kind of capture the page lists.
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub enum Filter {
@@ -167,6 +189,22 @@ pub struct Group {
     pub heading: Heading,
     /// The positions in [`Listing::ids`].
     pub range: Range<usize>,
+}
+
+/// Splits days that are in order of time, either way round, into the runs of one heading.
+pub fn groups(days: impl IntoIterator<Item = Day>, today: Day) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
+    for (at, day) in days.into_iter().enumerate() {
+        let heading = Heading::of(day, today);
+        match groups.last_mut() {
+            Some(group) if group.heading == heading => group.range.end = at + 1,
+            _ => groups.push(Group {
+                heading,
+                range: at..at + 1,
+            }),
+        }
+    }
+    groups
 }
 
 /// The captures a view shows, in order.
@@ -430,19 +468,11 @@ impl Index {
             Sort::Oldest => rows.reverse(),
             Sort::Largest => rows.sort_by_key(|row| std::cmp::Reverse(row.item.bytes)),
         }
-        let mut groups: Vec<Group> = Vec::new();
-        if view.query.is_empty() && view.sort != Sort::Largest {
-            for (at, row) in rows.iter().enumerate() {
-                let heading = Heading::of(row.item.taken.day, today);
-                match groups.last_mut() {
-                    Some(group) if group.heading == heading => group.range.end = at + 1,
-                    _ => groups.push(Group {
-                        heading,
-                        range: at..at + 1,
-                    }),
-                }
-            }
-        }
+        let groups = if view.query.is_empty() && view.sort != Sort::Largest {
+            groups(rows.iter().map(|row| row.item.taken.day), today)
+        } else {
+            Vec::new()
+        };
         Listing {
             ids: rows.iter().map(|row| row.item.id).collect(),
             groups,

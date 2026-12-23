@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 
 use crate::ids::CaptureId;
+use crate::search::{Listing, Place};
 
 /// The selected captures, the one the keyboard is on and the fixed end of a `Shift` run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -148,24 +149,31 @@ impl Choice {
             .extend(over.iter().filter_map(|&at| order.get(at)));
     }
 
-    /// The list changed: what is no longer in it is no longer selected. When the capture the
-    /// keyboard was on is gone, the keyboard goes to the one now in its place, unselected.
-    pub fn retain(&mut self, order: &[CaptureId]) {
-        if !self.chosen.is_empty() {
-            let listed: HashSet<CaptureId> = order.iter().copied().collect();
-            self.chosen.retain(|id| listed.contains(id));
-        }
-        match self.cursor_place(order) {
-            Some(at) => self.place = at,
-            None if self.cursor.is_some() => {
-                self.cursor = None;
-                self.put(order, self.place.min(order.len().saturating_sub(1)));
-            }
-            None => {}
-        }
-        if place(order, self.anchor).is_none() {
+    /// The list changed from `old` to `new`: what is no longer in it is no longer selected, and
+    /// when the capture the keyboard was on is gone, the keyboard goes to the nearest one that
+    /// is still listed, unselected. `anchor` is the capture the page is scrolled to; returns
+    /// where that one went.
+    pub fn carry(
+        &mut self,
+        old: &Listing,
+        new: &Listing,
+        anchor: Option<CaptureId>,
+    ) -> Option<CaptureId> {
+        let place = new.carry(
+            old,
+            &Place {
+                selected: self.in_order(&old.ids),
+                cursor: self.cursor,
+                anchor,
+            },
+        );
+        self.chosen = place.selected.into_iter().collect();
+        self.cursor = place.cursor;
+        self.place = self.cursor_place(&new.ids).unwrap_or(0);
+        if self::place(&new.ids, self.anchor).is_none() {
             self.anchor = self.cursor;
         }
+        place.anchor
     }
 }
 
@@ -175,6 +183,15 @@ mod tests {
 
     fn list(n: u64) -> Vec<CaptureId> {
         (0..n).map(|i| CaptureId::new(1_000 + i, 1)).collect()
+    }
+
+    /// The list changes from one order to another.
+    fn change(choice: &mut Choice, old: &[CaptureId], new: &[CaptureId]) {
+        let listing = |ids: &[CaptureId]| Listing {
+            ids: ids.to_vec(),
+            ..Listing::default()
+        };
+        choice.carry(&listing(old), &listing(new), None);
     }
 
     fn places(choice: &Choice, order: &[CaptureId]) -> Vec<usize> {
@@ -232,7 +249,7 @@ mod tests {
         c.only(&order, 1);
         let mut longer = vec![CaptureId::new(9_999, 1)];
         longer.extend(&order);
-        c.retain(&longer);
+        change(&mut c, &order, &longer);
         assert_eq!(places(&c, &longer), [2]);
         assert_eq!(c.cursor_place(&longer), Some(2));
     }
@@ -242,10 +259,10 @@ mod tests {
         let order = list(5);
         let mut c = Choice::default();
         c.only(&order, 4);
-        c.retain(&order[..4]);
+        change(&mut c, &order, &order[..4]);
         assert!(c.is_empty());
         assert_eq!(c.cursor(), Some(order[3]));
-        c.retain(&[]);
+        change(&mut c, &order[..4], &[]);
         assert_eq!(c.cursor(), None);
     }
 

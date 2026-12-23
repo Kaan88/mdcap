@@ -854,3 +854,20 @@ fn time_a_keystroke_over_ten_thousand_captures() {
     println!("keystroke:      {mean:?} mean, {worst:?} worst");
     assert!(worst < Duration::from_millis(5), "{worst:?} a keystroke");
 }
+
+#[test]
+fn a_length_reads_as_minutes_and_gains_hours_when_there_are_any() {
+    let mut item = item(1, Day::default(), "Reel", "Harbour");
+    assert_eq!(item.length(), None);
+    for (ms, text) in [
+        (0, "0:00"),
+        (41_999, "0:41"),
+        (63_000, "1:03"),
+        (3_729_000, "1:02:09"),
+    ] {
+        item.duration_ms = Some(ms);
+        assert_eq!(item.length().as_deref(), Some(text));
+    }
+    (item.width, item.height) = (1600, 0);
+    assert_eq!(item.aspect(), 1.6);
+}

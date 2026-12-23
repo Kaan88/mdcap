@@ -4,14 +4,8 @@
 
 use super::*;
 use grid::{Action, Anchor, KeyLine, Page, Pick, Region, Storage, Thumb, entry};
-use mdcap_model::{
-    grid::{
-        Item,
-        days::Date,
-        find::{self, Found},
-    },
-    keytable::{Mode, Row},
-};
+use mdcap_library::{OnDisk, today};
+use mdcap_model::keytable::{Mode, Row};
 use mdshared_app::watch::FileWatcher;
 use mdshared_ui::{
     a11y::{
@@ -34,7 +28,7 @@ pub(super) enum Note {
     /// Another process wrote to the journal.
     Journal,
     /// What the captures' folders hold.
-    Sizes(Vec<(CaptureId, entry::OnDisk)>),
+    Sizes(Vec<(CaptureId, OnDisk)>),
     Taken(outgoing::Taken),
     Starred(Result<(), String>),
     Deleted(mdcap_library::retention::Removal),
@@ -56,7 +50,7 @@ pub(super) struct Library {
     pub page: Page,
     pub menu: Option<Menu<Pick>>,
     /// What each capture's folder holds, as far as it was looked at.
-    sizes: HashMap<CaptureId, entry::OnDisk>,
+    sizes: HashMap<CaptureId, OnDisk>,
     measuring: bool,
     /// Captures that changed while the folders were being looked at: they are looked at again.
     changed: HashSet<CaptureId>,
@@ -91,20 +85,6 @@ impl Library {
             take_next: None,
         }
     }
-}
-
-/// Today in the user's own time zone.
-fn today() -> Date {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let now = mdcap_library::local_fields(now.as_millis() as u64).unwrap_or_default();
-    Date::new(now.year as i32, now.month, now.day)
-}
-
-/// What a search finds: the one place another way of searching takes over.
-fn search(items: &[Item], today: Date, query: &str) -> Option<Vec<Found>> {
-    find::find(items, today, query)
 }
 
 /// The keys the empty library names: the first two that select, and the one that records.
@@ -191,7 +171,12 @@ impl Shell {
             let sizes = unknown
                 .into_iter()
                 // A folder that cannot be read counts as empty; its thumbnail says the rest.
-                .map(|(id, dir)| (id, entry::on_disk(dir.as_deref()).unwrap_or_default()))
+                .map(|(id, dir)| {
+                    (
+                        id,
+                        mdcap_library::on_disk(dir.as_deref()).unwrap_or_default(),
+                    )
+                })
                 .collect();
             proxy.send(Msg::Library(Note::Sizes(sizes)));
         }));
@@ -203,20 +188,14 @@ impl Shell {
             return;
         }
         let sizes = &self.library.sizes;
-        let items: Vec<Item> = self
-            .history
-            .entries
+        let entries = &self.history.entries;
+        let (items, hdr) = entry::items(entries, |id| sizes.get(&id).copied());
+        let bytes = items
             .iter()
-            .map(|entry| {
-                let size = sizes.get(&entry.capture.id).copied();
-                entry::item(entry, size.unwrap_or_default())
-            })
-            .collect();
-        let known = items.iter().all(|item| sizes.contains_key(&item.id));
-        let bytes = known.then(|| items.iter().map(|item| item.bytes).sum());
+            .try_fold(0, |sum: u64, item| Some(sum.saturating_add(item.bytes?)));
         let limits = self.settings.cleaning();
         let page = &mut self.library.page;
-        page.set_items(items, today());
+        page.set_items(items, hdr, today());
         page.set_damaged(self.history.damaged != 0 && !self.repairing);
         page.set_storage(Storage {
             bytes,
@@ -235,10 +214,7 @@ impl Shell {
 
     /// Shows what the search field asks for.
     fn find_captures(&mut self) {
-        let query = self.search.text();
-        let page = &mut self.library.page;
-        let found = search(page.items(), page.today(), query);
-        page.set_results(query, found);
+        self.library.page.set_search(self.search.text());
     }
 
     pub(super) fn library_note(&mut self, cx: &mut Cx<'_, Msg>, note: Note) {

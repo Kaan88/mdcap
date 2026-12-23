@@ -16,8 +16,9 @@ use super::{
 };
 use mdcap_library::HistoryEntry;
 use mdcap_model::{
-    grid::days::{self, Date},
+    grid::days,
     journal::CaptureKind,
+    search::{self, Day},
 };
 use mdshared_ui::{
     anim::Animator,
@@ -54,10 +55,11 @@ pub(super) struct Row {
 
 /// Places captures of these shapes (width over height) and days, newest first, in a column
 /// `w` wide. Returns them with the height of it all.
-pub(super) fn strip_rows(captures: &[(f32, Date)], w: f32, today: Date) -> (Vec<Row>, f32) {
+pub(super) fn strip_rows(captures: &[(f32, Day)], w: f32, today: Day) -> (Vec<Row>, f32) {
     let mut rows = Vec::with_capacity(captures.len());
     let mut y = 0.;
-    for group in days::groups(captures.iter().map(|(_, date)| *date), today) {
+    let groups = search::groups(captures.iter().map(|(_, day)| *day), today);
+    for group in days::named(&groups, today) {
         let mut label = Some(group.name);
         y += LABEL_H;
         for (shape, _) in &captures[group.range] {
@@ -71,7 +73,7 @@ pub(super) fn strip_rows(captures: &[(f32, Date)], w: f32, today: Date) -> (Vec<
 }
 
 /// A capture's shape as it is shown: the selection's, or the whole picture's without one.
-fn shape(entry: &HistoryEntry) -> f32 {
+pub(super) fn shape(entry: &HistoryEntry) -> f32 {
     let (w, h) = size(entry);
     if w == 0 || h == 0 {
         1.6
@@ -83,18 +85,7 @@ fn shape(entry: &HistoryEntry) -> f32 {
 /// The size of a capture's picture before its annotations: what was selected of it, which the
 /// journal keeps beside the size of the whole.
 pub(super) fn size(entry: &HistoryEntry) -> (u32, u32) {
-    let capture = &entry.capture;
-    let used = capture.extras.used.iter().rev();
-    let selection = used
-        .filter_map(|field| field.strip_prefix("selection="))
-        .find_map(|value| {
-            let mut sides = value.split(',').skip(2).map(|side| side.trim().parse());
-            let (Some(Ok(w)), Some(Ok(h))) = (sides.next(), sides.next()) else {
-                return None;
-            };
-            (w > 0 && h > 0).then_some((w, h))
-        });
-    selection.unwrap_or((capture.width, capture.height))
+    mdcap_library::confirmed_size(&entry.capture)
 }
 
 /// Where the thumbnails scroll: under the command bar's line, to the window's bottom.
@@ -107,7 +98,7 @@ fn pane(left: Rect) -> Rect {
 #[derive(Default)]
 pub(super) struct Strip {
     /// The snapshot and the day the rows were made for.
-    of: Option<(u64, Date)>,
+    of: Option<(u64, Day)>,
     rows: Vec<Row>,
     height: f32,
     scroll: SmoothScroll,
@@ -123,7 +114,7 @@ pub(super) struct Strip {
 
 impl Strip {
     /// Brings the rows in line with the library.
-    pub fn follow(&mut self, history: &History, today: Date) {
+    pub fn follow(&mut self, history: &History, today: Day) {
         let of = Some((history.revision, today));
         if self.of == of {
             return;
@@ -344,7 +335,7 @@ impl Strip {
 
 /// A capture in one line, for a screen reader: "Weekly orders, Fennel, Today 14:02, screenshot,
 /// annotated".
-pub(super) fn words(entry: &HistoryEntry, today: Date) -> String {
+pub(super) fn words(entry: &HistoryEntry, today: Day) -> String {
     let about = About::of(entry, today);
     let capture = &entry.capture;
     let mut all = vec![
@@ -369,7 +360,7 @@ pub(super) fn words(entry: &HistoryEntry, today: Date) -> String {
 }
 
 /// The tooltip of a thumbnail.
-pub(super) fn tip(entry: &HistoryEntry, today: Date) -> String {
+pub(super) fn tip(entry: &HistoryEntry, today: Day) -> String {
     let mut tip = About::of(entry, today).tip();
     if entry.directory.is_none() {
         tip.push_str("\nIts files are missing");
@@ -408,7 +399,7 @@ mod tests {
 
     fn strip(history: &History) -> Strip {
         let mut strip = Strip::default();
-        strip.follow(history, Date::new(2026, 12, 23));
+        strip.follow(history, Day::new(2026, 12, 23).unwrap());
         strip
     }
 
@@ -426,8 +417,8 @@ mod tests {
 
     #[test]
     fn thumbnails_keep_their_shapes_between_their_least_and_greatest_height() {
-        let day = Date::new(2026, 12, 23);
-        let before = Date::new(2026, 12, 22);
+        let day = Day::new(2026, 12, 23).unwrap();
+        let before = Day::new(2026, 12, 22).unwrap();
         let shapes = [
             (8., day),
             (1.6, day),
@@ -523,11 +514,11 @@ mod tests {
         let at = strip.offset;
         let entries = history.entries.clone();
         history.replace(entries);
-        strip.follow(&history, Date::new(2026, 12, 23));
+        strip.follow(&history, Day::new(2026, 12, 23).unwrap());
         rest(&mut strip, left);
         assert_eq!(strip.offset, at);
         history.replace(Vec::new());
-        strip.follow(&history, Date::new(2026, 12, 23));
+        strip.follow(&history, Day::new(2026, 12, 23).unwrap());
         rest(&mut strip, left);
         assert_eq!((strip.range(left), strip.offset), (0..0, 0.));
         assert_eq!(strip.hit(&history, left, 60., 200.), None);

@@ -52,6 +52,11 @@ impl Day {
         Day(self.0.saturating_add(days))
     }
 
+    /// How many days this one is after `earlier`; negative when it is before it.
+    pub fn since(self, earlier: Day) -> i32 {
+        self.0.saturating_sub(earlier.0)
+    }
+
     /// The Monday of this day's week.
     fn monday(self) -> Day {
         self.plus(-(self.weekday() as i32))
@@ -76,6 +81,11 @@ pub struct Moment {
 }
 
 impl Moment {
+    /// "14:02".
+    pub fn clock(self) -> String {
+        format!("{:02}:{:02}", self.minute / 60, self.minute % 60)
+    }
+
     /// The moment of a Unix time in milliseconds in UTC, for a caller whose system cannot say
     /// what the local time was.
     pub fn utc(time_ms: u64) -> Moment {

@@ -39,10 +39,7 @@ impl Shell {
             self.history.entries[shown]
                 .iter()
                 .filter(|entry| entry.directory.is_some())
-                .map(|entry| {
-                    let item = grid::entry::item(entry, Default::default());
-                    grid::want(item.id, item.aspect(), cx.scale())
-                })
+                .map(|entry| grid::want(entry.capture.id, captures::shape(entry), cx.scale()))
                 .collect()
         };
         for _ in 0..self.history.want(&wants) {

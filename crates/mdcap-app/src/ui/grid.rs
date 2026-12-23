@@ -2,16 +2,15 @@
 //! bar, and every capture as a tile, by day. docs/ui-design.md ("Library") is its design.
 //!
 //! [`Page`] holds what is listed, selected and scrolled to; it opens no file and knows no
-//! window. The window gives it the captures ([`Page::set_items`]), a search's results
-//! ([`Page::set_results`]) and its size, passes it the pointer and the keys, and does what the
+//! window. The window gives it the captures ([`Page::set_items`]), what is searched for
+//! ([`Page::set_search`]) and its size, passes it the pointer and the keys, and does what the
 //! [`Action`]s it gets back say. [`Page::draw`] draws the list and the card's content over the
 //! chrome and the card the window has already painted, and asks for the thumbnails of the
 //! tiles in view, and no others, through a callback.
 //!
-//! The rows, the days, the selection and the filters are `mdcap_model::grid`: this module gives
-//! them pixels. A search is anything of the shape `mdcap_model::grid::find::Search`;
-//! `find::find` is the plain one. Rectangles come from [`Page::layout`]; drawing, hit tests and the accessibility
-//! tree all read those.
+//! What is listed, counted and found is `mdcap_model::search`; the rows, the days' names and the
+//! selection are `mdcap_model::grid`. This module gives them pixels. Rectangles come from
+//! [`Page::layout`]; drawing, hit tests and the accessibility tree all read those.
 
 #[path = "grid/access.rs"]
 mod access;
@@ -32,17 +31,15 @@ use super::look::{R_SMALL, T_TITLE};
 use super::notices::WIDEST;
 use super::parts::DRAG_W;
 use super::shell::{self, HEAD_CY, HEAD_H, LIST_FROM, LIST_TOP, LIST_W, TITLE_H};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
 use mdcap_model::grid::choice::Choice;
-use mdcap_model::grid::days::{self, Date, Group};
-use mdcap_model::grid::filter::{Counts, Filter, Kind, Sort, program};
-use mdcap_model::grid::find::Found;
-use mdcap_model::grid::rows::{FILL, Measures, Rows, SHAPES};
-use mdcap_model::grid::{Item, rows};
+use mdcap_model::grid::days::{self, Group};
+use mdcap_model::grid::rows::{self, FILL, Measures, Rows, SHAPES};
 use mdcap_model::ids::CaptureId;
+use mdcap_model::search::{Counts, Day, Filter, Index, Item, Listing, Program, Query, Sort, View};
 use mdshared_text::image::Image;
 use mdshared_ui::controls::{button, menu_button};
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
@@ -126,7 +123,8 @@ pub(super) enum Menu {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Pick {
     Do(Command),
-    Kind(Kind),
+    Kind(Filter),
+    /// By its [`Program::key`].
     Program(Option<String>),
     Sort(Sort),
     Heading,
@@ -163,8 +161,8 @@ pub(super) struct KeyLine {
 /// Something on the page the pointer or the keyboard can be on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Part {
-    Kind(Kind),
-    /// A program by its place in the counts.
+    Kind(Filter),
+    /// A program by its place among those with a capture of the chosen kind.
     Program(usize),
     MorePrograms,
     Storage,
@@ -314,9 +312,10 @@ enum Press {
 }
 
 pub(super) struct Page {
-    items: Vec<Item>,
-    places: HashMap<CaptureId, usize>,
-    today: Date,
+    index: Index,
+    /// The captures an HDR original is kept of.
+    hdr: HashSet<CaptureId>,
+    today: Day,
     /// The library has not been read yet.
     reading: bool,
     damaged: bool,
@@ -326,15 +325,18 @@ pub(super) struct Page {
     storage: Storage,
     keys: Vec<KeyLine>,
 
-    filter: Filter,
-    sort: Sort,
-    query: Option<String>,
-    found: HashMap<CaptureId, Found>,
+    /// What is asked for, and the words of its query as they were typed.
+    view: View,
+    typed: String,
     counts: Counts,
+    /// The programs with a capture of the chosen kind, and all there are.
+    programs: Vec<Program>,
+    every_program: Vec<Program>,
+    /// By a program's key.
     colours: HashMap<String, Rgb>,
 
     /// The listed captures, and where they lie.
-    listed: Vec<CaptureId>,
+    listing: Listing,
     groups: Vec<Group>,
     grid: Rows,
     frame: Frame,
@@ -379,10 +381,10 @@ const SCROLL: &str = "library-scroll";
 const AHEAD: f32 = TILE_MAX + CAPTION_H;
 
 impl Page {
-    pub fn new(today: Date) -> Page {
+    pub fn new(today: Day) -> Page {
         Page {
-            items: Vec::new(),
-            places: HashMap::new(),
+            index: Index::new(),
+            hdr: HashSet::new(),
             today,
             reading: true,
             damaged: false,
@@ -390,13 +392,13 @@ impl Page {
             high_contrast: false,
             storage: Storage::default(),
             keys: Vec::new(),
-            filter: Filter::default(),
-            sort: Sort::default(),
-            query: None,
-            found: HashMap::new(),
+            view: View::default(),
+            typed: String::new(),
             counts: Counts::default(),
+            programs: Vec::new(),
+            every_program: Vec::new(),
             colours: HashMap::new(),
-            listed: Vec::new(),
+            listing: Listing::default(),
             groups: Vec::new(),
             grid: Rows::default(),
             frame: Frame::default(),
@@ -426,21 +428,28 @@ impl Page {
 
     // ---- What is listed ----------------------------------------------------------------------
 
-    /// The library as it is now, newest first, and today's date. The selection and the place
-    /// scrolled to stay with the captures they were on. Search results are the caller's to
-    /// renew afterwards ([`Page::set_results`]).
-    pub fn set_items(&mut self, items: Vec<Item>, today: Date) {
+    /// The library as it is now, which of its captures have an HDR original, and today's date.
+    /// The selection and the place scrolled to stay with the captures they were on.
+    pub fn set_items(&mut self, items: Vec<Item>, hdr: HashSet<CaptureId>, today: Day) {
         self.reading = false;
         self.today = today;
-        self.colours = parts::program_colours(items.iter().map(program).collect::<BTreeSet<_>>());
-        self.places = items.iter().enumerate().map(|(i, x)| (x.id, i)).collect();
-        self.items = items;
-        self.shown.keep(|id| self.places.contains_key(&id));
+        self.hdr = hdr;
+        self.index.refresh(items);
+        self.every_program = self.index.programs(Filter::All);
+        let keys = self
+            .every_program
+            .iter()
+            .map(|program| program.key.as_str());
+        self.colours = parts::program_colours(keys);
+        let index = &self.index;
+        self.shown.keep(|id| index.get(id).is_some());
+        // "today" is another day after midnight.
+        self.view.query = Query::parse(&self.typed, today);
         self.rearrange(true);
     }
 
-    pub fn items(&self) -> &[Item] {
-        &self.items
+    fn is_empty(&self) -> bool {
+        self.counts.of(Filter::All) == 0
     }
 
     /// The journal has lines that could not be read: the page says so and offers the repair.
@@ -453,7 +462,7 @@ impl Page {
         self.room = room;
     }
 
-    pub fn today(&self) -> Date {
+    pub fn today(&self) -> Day {
         self.today
     }
 
@@ -466,103 +475,110 @@ impl Page {
         self.keys = keys;
     }
 
-    /// Shows what a search found for `query`; `None` shows the library itself.
-    pub fn set_results(&mut self, query: &str, found: Option<Vec<Found>>) {
-        let query = found.is_some().then(|| query.trim().to_owned());
-        let same = self.query == query;
-        self.query = query;
-        self.found = found
-            .into_iter()
-            .flatten()
-            .map(|found| (found.id, found))
-            .collect();
-        self.rearrange(same);
+    /// Lists what `typed` finds; nothing typed shows the library itself.
+    pub fn set_search(&mut self, typed: &str) {
+        self.typed = typed.trim().into();
+        let query = Query::parse(typed, self.today);
+        if self.view.query != query {
+            self.view.query = query;
+            self.rearrange(false);
+        }
     }
 
-    pub fn set_filter(&mut self, filter: Filter) {
-        if self.filter != filter {
-            self.filter = filter;
+    fn searching(&self) -> bool {
+        !self.view.query.is_empty()
+    }
+
+    /// Lists a kind, narrowed to one program when one is given by its key.
+    pub fn set_filter(&mut self, filter: Filter, program: Option<String>) {
+        if self.view.filter != filter || self.view.program != program {
+            self.view.filter = filter;
+            self.view.program = program;
             self.rearrange(false);
         }
     }
 
     pub fn set_sort(&mut self, sort: Sort) {
-        if self.sort != sort {
-            self.sort = sort;
+        if self.view.sort != sort {
+            self.view.sort = sort;
             self.rearrange(false);
         }
     }
 
+    /// The header's title: the chosen program or kind.
+    fn title(&self) -> &str {
+        let program = self.view.program.as_ref();
+        program
+            .and_then(|key| self.every_program.iter().find(|other| other.key == *key))
+            .map_or(filter_label(self.view.filter), |program| &program.name)
+    }
+
     fn item(&self, id: CaptureId) -> Option<&Item> {
-        self.items.get(*self.places.get(&id)?)
+        self.index.get(id)
     }
 
     fn listed_item(&self, at: usize) -> Option<&Item> {
-        self.item(*self.listed.get(at)?)
+        self.item(*self.listing.ids.get(at)?)
     }
 
     /// Without day headings: search results, and an order that is not one of time.
     fn flat(&self) -> bool {
-        self.query.is_some() || self.sort == Sort::Largest
+        self.searching() || self.view.sort == Sort::Largest
     }
 
     /// Lists and places everything again. `stay` keeps the first tile in view where it is;
     /// without it the grid goes back to its top.
     fn rearrange(&mut self, stay: bool) {
-        let anchor = (stay && self.scroll.target() > 0.0)
+        let top = self.scroll.target();
+        let first = (stay && top > 0.0)
             .then(|| {
-                let top = self.scroll.target();
-                let first = self.grid.visible(top, top + 1.0e4).next()?;
-                Some((*self.listed.get(first)?, self.grid.tile(first)?.y - top))
+                let at = self.grid.visible(top, top + 1.0e4).next()?;
+                Some((*self.listing.ids.get(at)?, self.grid.tile(at)?.y - top))
             })
             .flatten();
-        self.counts = Counts::of(&self.items, self.filter.kind);
-        if let Some(name) = &self.filter.program
-            && !self.counts.programs.iter().any(|(other, _)| other == name)
-            && !self.items.iter().any(|item| program(item) == name)
-        {
-            // Its last capture is gone.
-            self.filter.program = None;
-        }
-        let mut order = self.filter.order(&self.items, self.sort);
-        if self.query.is_some() {
-            order.retain(|&i| self.found.contains_key(&self.items[i].id));
-        }
-        self.listed = order.iter().map(|&i| self.items[i].id).collect();
+        self.counts = self.index.counts();
+        let every = &self.every_program;
+        self.view
+            .program
+            // Its last capture may be gone.
+            .take_if(|key| !every.iter().any(|program| program.key == *key));
+        self.programs = self.index.programs(self.view.filter);
+        let listing = self.index.list(&self.view, self.today);
+        let old = std::mem::replace(&mut self.listing, listing);
         let cursor = self.choice.cursor();
-        self.choice.retain(&self.listed);
+        let anchor = first.map(|(id, _)| id);
+        let anchor = self.choice.carry(&old, &self.listing, anchor);
         if !stay && self.choice.cursor() != cursor {
             // Another list, without the capture the keyboard was on: it starts at the top.
-            self.choice.look_at(&self.listed, 0);
+            self.choice.look_at(&self.listing.ids, 0);
         }
         self.goal = None;
         if self.hot.is_some_and(Part::is_tile) {
             self.hot = None;
         }
-        if self.focus.is_some_and(|part| !part.is_tile()) && self.items.is_empty() {
+        if self.focus.is_some_and(|part| !part.is_tile()) && self.is_empty() {
             self.focus = None;
         }
-        let flat = self.flat();
-        self.measures = measures(self.frame.card.w, self.frame.pad(), flat);
-        self.groups = if flat {
-            Vec::new()
-        } else {
-            days::groups(order.iter().map(|&i| self.items[i].date), self.today)
-        };
-        self.place(&order);
+        self.measures = measures(self.frame.card.w, self.frame.pad(), self.flat());
+        self.groups = days::named(&self.listing.groups, self.today);
+        self.place();
         let view = self.body.h;
-        let to = anchor.map_or(0.0, |(id, under)| {
-            let at = self.listed.iter().position(|&other| other == id);
-            at.and_then(|at| self.grid.tile(at))
+        let to = first.map_or(0.0, |(_, under)| {
+            anchor
+                .and_then(|id| self.listing.position(id))
+                .and_then(|at| self.grid.tile(at))
                 .map_or(self.scroll.target(), |tile| tile.y - under)
         });
-        if anchor.is_some() || !stay {
+        if first.is_some() || !stay {
             self.scroll.jump_to(to, self.grid.height(), view);
         }
     }
 
-    fn place(&mut self, order: &[usize]) {
-        let shapes: Vec<f32> = order.iter().map(|&i| self.items[i].aspect()).collect();
+    fn place(&mut self) {
+        let listed = self.listing.ids.iter();
+        let shapes: Vec<f32> = listed
+            .map(|&id| self.item(id).map_or(1.6, Item::aspect))
+            .collect();
         let ranges: Vec<Range<usize>> = self.groups.iter().map(|g| g.range.clone()).collect();
         let groups = (!self.flat()).then_some(ranges.as_slice());
         self.grid = Rows::new(&shapes, groups, &self.measures);
@@ -572,27 +588,27 @@ impl Page {
 
     /// The selected captures as they are listed.
     pub fn selection(&self) -> Vec<CaptureId> {
-        self.choice.in_order(&self.listed)
+        self.choice.in_order(&self.listing.ids)
     }
 
     /// Selects these, as far as they are listed: what Undo brought back.
     pub fn select_all(&mut self, ids: &[CaptureId]) {
-        let places: Vec<usize> = (0..self.listed.len())
-            .filter(|&at| ids.contains(&self.listed[at]))
+        let places: Vec<usize> = (0..self.listing.ids.len())
+            .filter(|&at| ids.contains(&self.listing.ids[at]))
             .collect();
         let Some(&first) = places.first() else {
             return;
         };
-        self.choice.only(&self.listed, first);
+        self.choice.only(&self.listing.ids, first);
         let before = self.choice.clone();
-        self.choice.band(&self.listed, &before, &places);
+        self.choice.band(&self.listing.ids, &before, &places);
         self.reveal(first);
     }
 
     /// Puts the keyboard's place on a capture and scrolls to it, without selecting it.
     pub fn look_at(&mut self, id: CaptureId) {
-        if let Some(at) = self.listed.iter().position(|&other| other == id) {
-            self.choice.look_at(&self.listed, at);
+        if let Some(at) = self.listing.ids.iter().position(|&other| other == id) {
+            self.choice.look_at(&self.listing.ids, at);
             self.reveal(at);
             let to = self.scroll.target();
             self.scroll.jump_to(to, self.grid.height(), self.body.h);
@@ -668,35 +684,36 @@ impl Page {
         match menu {
             Menu::Capture => self.capture_menu(),
             Menu::Filter => {
-                let mut rows: Vec<MarkedItem<Pick>> = Kind::EVERY
+                let mut rows: Vec<MarkedItem<Pick>> = Filter::ALL
                     .iter()
                     .map(|&kind| {
-                        Row::new(Pick::Kind(kind), kind.label())
-                            .hint(self.counts.kind(kind).to_string())
-                            .radio(self.filter.program.is_none() && self.filter.kind == kind)
+                        Row::new(Pick::Kind(kind), filter_label(kind))
+                            .hint(self.counts.of(kind).to_string())
+                            .radio(self.view.program.is_none() && self.view.filter == kind)
                     })
                     .collect();
-                if !self.counts.programs.is_empty() {
+                if !self.programs.is_empty() {
                     rows.push(Row::new(Pick::Heading, "Programs").sep().heading());
-                    rows.extend(self.program_rows(0));
+                    rows.extend(self.program_rows());
                 }
                 rows
             }
-            Menu::Programs => self.program_rows(0),
-            Menu::Sort => Sort::EVERY
-                .iter()
-                .map(|&sort| Row::new(Pick::Sort(sort), sort.label()).radio(self.sort == sort))
-                .collect(),
+            Menu::Programs => self.program_rows(),
+            Menu::Sort => [Sort::Newest, Sort::Oldest, Sort::Largest]
+                .map(|sort| {
+                    Row::new(Pick::Sort(sort), sort_label(sort)).radio(self.view.sort == sort)
+                })
+                .into(),
         }
     }
 
-    fn program_rows(&self, from: usize) -> Vec<MarkedItem<Pick>> {
-        self.counts.programs[from..]
+    fn program_rows(&self) -> Vec<MarkedItem<Pick>> {
+        self.programs
             .iter()
-            .map(|(name, count)| {
-                let on = self.filter.program.as_ref() == Some(name);
-                Row::new(Pick::Program(Some(name.clone())), name.as_str())
-                    .hint(count.to_string())
+            .map(|program| {
+                let on = self.view.program.as_ref() == Some(&program.key);
+                Row::new(Pick::Program(Some(program.key.clone())), &*program.name)
+                    .hint(program.count.to_string())
                     .radio(on)
             })
             .collect()
@@ -723,17 +740,11 @@ impl Page {
             Pick::Do(Command::Star) => self.star(ids),
             Pick::Do(command) => self.command(command, ids),
             Pick::Kind(kind) => {
-                self.set_filter(Filter {
-                    kind,
-                    program: None,
-                });
+                self.set_filter(kind, None);
                 None
             }
             Pick::Program(program) => {
-                self.set_filter(Filter {
-                    kind: self.filter.kind,
-                    program,
-                });
+                self.set_filter(self.view.filter, program);
                 None
             }
             Pick::Sort(sort) => {
@@ -783,11 +794,11 @@ impl Page {
         }
         self.body = Rect::new(card.x, top, card.w, (card.bottom() - top).max(0.0));
         self.lay_list();
-        if self.items.is_empty() && !self.reading && self.query.is_none() {
+        if self.is_empty() && !self.reading && !self.searching() {
             self.lay_empty(p);
         } else {
             self.lay_header(p);
-            if self.query.is_some() && self.listed.is_empty() {
+            if self.searching() && self.listing.ids.is_empty() {
                 let w = button::width(p, "Clear search", button::Kind::Secondary);
                 let r = Rect::new(card.cx() - w / 2.0, self.middle() + 64.0, w, button::HEIGHT);
                 self.controls.push((Part::ClearSearch, r));
@@ -812,7 +823,7 @@ impl Page {
         };
         let room = side.bottom() - self.storage.height() - 8.0 - self.programs_top();
         let fits = (room / ROW_PITCH).floor().max(0.0) as usize;
-        let all = self.counts.programs.len();
+        let all = self.programs.len();
         if all <= fits {
             (all, false)
         } else {
@@ -821,20 +832,21 @@ impl Page {
     }
 
     fn programs_top(&self) -> f32 {
-        LIST_TOP + Kind::EVERY.len() as f32 * ROW_PITCH + 4.0 + 32.0
+        LIST_TOP + Filter::ALL.len() as f32 * ROW_PITCH + 4.0 + 32.0
     }
 
-    /// The programs in the list, by place in the counts: the first ones, with the chosen one in
+    /// The chosen program's place among those listed.
+    fn chosen_program(&self) -> Option<usize> {
+        let key = self.view.program.as_ref()?;
+        self.programs.iter().position(|other| other.key == *key)
+    }
+
+    /// The programs in the list, by their places: the first ones, with the chosen one in
     /// the last place when it is not among them.
     fn programs_listed(&self) -> Vec<usize> {
         let (n, _) = self.programs_shown();
         let mut listed: Vec<usize> = (0..n).collect();
-        let chosen = self.filter.program.as_ref().and_then(|name| {
-            self.counts
-                .programs
-                .iter()
-                .position(|(other, _)| other == name)
-        });
+        let chosen = self.chosen_program();
         if let (Some(chosen), Some(last)) = (chosen, listed.last_mut())
             && chosen >= n
         {
@@ -847,7 +859,7 @@ impl Page {
         let Some(side) = self.frame.side else {
             return;
         };
-        for (i, kind) in Kind::EVERY.into_iter().enumerate() {
+        for (i, kind) in Filter::ALL.into_iter().enumerate() {
             let r = shell::list_row(side, i);
             self.controls.push((Part::Kind(kind), r));
         }
@@ -874,11 +886,11 @@ impl Page {
         let square = |x: f32| Rect::new(x, cy - 16.0, 32.0, 32.0);
         let mut right = card.right() - 16.0;
 
-        let w = menu_button::menu_button_w(p, self.sort.label(), button::Kind::Subtle);
+        let w = menu_button::menu_button_w(p, sort_label(self.view.sort), button::Kind::Subtle);
         self.title_bar.clear();
         if self.title_is_menu() {
             let w = p
-                .measure(Face::Semibold, T_TITLE, self.filter.title())
+                .measure(Face::Semibold, T_TITLE, self.title())
                 .min(self.title_room());
             let x = card.x + self.frame.pad() - 8.0;
             let r = Rect::new(x, cy - 16.0, w + 8.0 + 26.0, 32.0);
@@ -917,7 +929,7 @@ impl Page {
 
     /// Where the list has no room its rows are a menu under the header's title.
     fn title_is_menu(&self) -> bool {
-        self.frame.side.is_none() && self.query.is_none() && !self.reading
+        self.frame.side.is_none() && !self.searching() && !self.reading
     }
 
     fn title_room(&self) -> f32 {
@@ -1047,7 +1059,7 @@ impl Page {
     /// What the page needs at this scale: the tiles in view first, then those a row beyond, and
     /// the picture on the drag chip.
     pub fn wanted(&self, scale: f32) -> Vec<Want> {
-        if self.reading || self.listed.is_empty() {
+        if self.reading || self.listing.ids.is_empty() {
             return Vec::new();
         }
         let (top, bottom) = (self.offset, self.offset + self.body.h);
@@ -1055,13 +1067,31 @@ impl Page {
         let near = self.grid.visible(top - AHEAD, bottom + AHEAD);
         let beyond = (seen.end..near.end).chain(near.start..seen.start);
         let chip = self.selection().first().copied();
-        let listed = seen.clone().chain(beyond).map(|at| self.listed[at]);
+        let listed = seen.clone().chain(beyond).map(|at| self.listing.ids[at]);
         listed
             .chain(chip)
             .filter_map(|id| self.item(id))
             .filter(|item| !item.missing)
             .map(|item| want(item.id, item.aspect(), scale))
             .collect()
+    }
+}
+
+pub(super) fn filter_label(filter: Filter) -> &'static str {
+    match filter {
+        Filter::All => "All captures",
+        Filter::Screenshots => "Screenshots",
+        Filter::Recordings => "Recordings",
+        Filter::Starred => "Starred",
+        Filter::Annotated => "Annotated",
+    }
+}
+
+fn sort_label(sort: Sort) -> &'static str {
+    match sort {
+        Sort::Newest => "Newest first",
+        Sort::Oldest => "Oldest first",
+        Sort::Largest => "Largest first",
     }
 }
 

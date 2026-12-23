@@ -1,18 +1,17 @@
 use super::super::look::Look;
 use super::input::Reply;
 use super::*;
-use mdcap_model::grid::find::find;
+use mdcap_model::search::Moment;
 use mdshared_text::bitmap::Bitmap;
 use mdshared_ui::anim::{Animator, Policy};
 use mdshared_ui::gfx::Gfx;
 use mdshared_ui::keys::{KeyName, Mods};
 use std::sync::{Mutex, MutexGuard};
 
-const TODAY: Date = Date {
-    year: 2026,
-    month: 12,
-    day: 23,
-};
+fn today() -> Day {
+    Day::new(2026, 12, 23).unwrap()
+}
+
 const SIZES: [(f32, f32); 4] = [
     (1120.0, 740.0),
     (1720.0, 960.0),
@@ -38,6 +37,12 @@ const NONE: Mods = Mods {
     control: false,
 };
 
+/// The captures of [`library`] with an HDR original.
+fn hdr(items: &[Item]) -> HashSet<CaptureId> {
+    let some = items.iter().skip(2).step_by(11);
+    some.map(|item| item.id).collect()
+}
+
 /// Captures of many shapes, `n` a day, newest first.
 fn library(count: usize, n: usize) -> Vec<Item> {
     let shapes = [
@@ -56,22 +61,24 @@ fn library(count: usize, n: usize) -> Vec<Item> {
         .map(|i| {
             let (width, height) = shapes[i % shapes.len()];
             let recording = i % 7 == 2;
+            let time_ms = 1_797_000_000_000 - i as u64 * 1_000;
             Item {
-                id: CaptureId::new(1_797_000_000_000 - i as u64 * 1_000, 1),
+                id: CaptureId::new(time_ms, 1),
+                time_ms,
                 recording,
                 title: format!("Weekly orders {i}"),
-                program: programs[i % programs.len()].into(),
-                date: Date::of_number(TODAY.number() - (i / n) as i64),
-                hour: 14,
-                minute: (59 - i % 60) as u32,
+                app: programs[i % programs.len()].into(),
+                taken: Moment {
+                    day: today().plus(-((i / n) as i32)),
+                    minute: 14 * 60 + (59 - i % 60) as u32,
+                },
                 width,
                 height,
-                length_ms: recording.then_some(41_000),
-                hdr: i % 11 == 2,
+                duration_ms: recording.then_some(41_000),
                 starred: i % 5 == 1,
                 annotated: i % 4 == 0,
                 missing: false,
-                bytes: 1_000 + i as u64,
+                bytes: Some(1_000 + i as u64),
             }
         })
         .collect()
@@ -101,8 +108,9 @@ impl Bench {
         let alone = alone();
         let mut anim = Animator::new();
         anim.set_policy(Policy::Never);
-        let mut page = Page::new(TODAY);
-        page.set_items(items, TODAY);
+        let mut page = Page::new(today());
+        let hdr = hdr(&items);
+        page.set_items(items, hdr, today());
         page.set_storage(Storage {
             bytes: Some(6_657_199_309),
             ..Storage::default()
@@ -159,8 +167,8 @@ impl Bench {
 
     fn selected(&self) -> Vec<usize> {
         let chosen = self.page.selection();
-        (0..self.page.listed.len())
-            .filter(|&at| chosen.contains(&self.page.listed[at]))
+        (0..self.page.listing.ids.len())
+            .filter(|&at| chosen.contains(&self.page.listing.ids[at]))
             .collect()
     }
 
@@ -209,15 +217,16 @@ fn the_page_draws_at_every_size_in_both_themes() {
             bench.draw();
             assert_ne!(empty, bench.bitmap.pixels);
             bench.save(&name("selected"));
-            let found = find(bench.page.items(), TODAY, "weekly fennel");
-            bench.page.set_results("weekly fennel", found);
+            bench.page.set_search("weekly fennel");
+            assert!(!bench.page.listing.ids.is_empty());
             bench.draw();
             bench.save(&name("search"));
-            bench.page.set_results("zebra", Some(Vec::new()));
+            bench.page.set_search("zebra");
+            assert!(bench.page.listing.ids.is_empty());
             bench.draw();
             bench.save(&name("nothing-found"));
-            bench.page.set_results("", None);
-            bench.page.set_items(Vec::new(), TODAY);
+            bench.page.set_search("");
+            bench.page.set_items(Vec::new(), HashSet::new(), today());
             bench.draw();
             bench.save(&name("empty"));
         }
@@ -230,13 +239,13 @@ fn controls_lie_in_the_window_and_never_on_each_other() {
     let mut bitmap = Bitmap::new(8, 8);
     let mut gfx = Gfx::new();
     let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
-    let mut page = Page::new(TODAY);
-    page.set_items(library(300, 9), TODAY);
+    let mut page = Page::new(today());
+    page.set_items(library(300, 9), HashSet::new(), today());
     page.set_damaged(true);
     for w in (560..1800).step_by(37) {
         for (h, selected) in [(360.0, false), (740.0, false), (360.0, true), (740.0, true)] {
             if selected {
-                page.choice.all(&page.listed);
+                page.choice.all(&page.listing.ids);
             } else {
                 page.choice.clear();
             }
@@ -322,7 +331,7 @@ fn a_click_selects_and_a_double_click_opens() {
     bench.click(3, NONE);
     assert_eq!(bench.selected(), [3]);
     let (x, y) = bench.middle(3);
-    let id = bench.page.listed[3];
+    let id = bench.page.listing.ids[3];
     let opened = bench.page.pressed(x, y, 2, NONE);
     assert_eq!(opened.action, Some(Action::Open(id)));
 }
@@ -351,7 +360,7 @@ fn a_drag_takes_the_whole_selection_out_or_the_tile_alone() {
     assert_eq!(drag, Some(Action::DragOut(ids)));
     bench.page.press_ended();
     let (x, y) = bench.middle(2);
-    let id = bench.page.listed[2];
+    let id = bench.page.listing.ids[2];
     bench.page.pressed(x, y, 1, NONE);
     let drag = bench.page.pointer_moved(x, y + 9.0).action;
     assert_eq!(drag, Some(Action::DragOut(vec![id])));
@@ -361,7 +370,7 @@ fn a_drag_takes_the_whole_selection_out_or_the_tile_alone() {
 fn the_quick_actions_act_on_their_own_tile_and_leave_the_selection() {
     let mut bench = Bench::new(library(20, 5), (1120.0, 740.0));
     bench.click(0, NONE);
-    let id = bench.page.listed[2];
+    let id = bench.page.listing.ids[2];
     let r = bench.page.tile_rect(2).unwrap();
     for (part, q) in quick_actions(r, 2) {
         bench.page.pointer_moved(q.cx(), q.cy());
@@ -450,7 +459,7 @@ fn keys_move_by_rows_and_run_the_commands() {
     // Escape clears first, then belongs to the window.
     assert!(bench.key(KeyName::Escape, NONE).used);
     assert!(!bench.key(KeyName::Escape, NONE).used);
-    bench.page.set_results("x", Some(Vec::new()));
+    bench.page.set_search("zebra");
     assert_eq!(
         does(&mut bench, KeyName::Escape, NONE),
         Some(Action::ClearSearch)
@@ -467,18 +476,19 @@ fn a_new_capture_leaves_the_view_and_the_selection_where_they_were() {
     bench.page.scroll.jump_to(600.0, height, bench.page.body.h);
     bench.draw();
     let first = bench.page.grid.visible(600.0, 601.0).start;
-    let first = bench.page.listed[first];
+    let first = bench.page.listing.ids[first];
     let place = |bench: &Bench| {
         let at = bench
             .page
-            .listed
+            .listing
+            .ids
             .iter()
             .position(|&id| id == first)
             .unwrap();
         bench.page.tile_rect(at).unwrap().y
     };
     let before = place(&bench);
-    bench.page.set_items(items, TODAY);
+    bench.page.set_items(items, HashSet::new(), today());
     bench.draw();
     assert_eq!(place(&bench), before);
     assert_eq!(bench.page.selection(), [id]);
@@ -488,7 +498,7 @@ fn a_new_capture_leaves_the_view_and_the_selection_where_they_were() {
 fn a_filter_starts_at_the_top_and_the_programs_that_do_not_fit_are_in_a_menu() {
     let mut items = library(120, 6);
     for (i, item) in items.iter_mut().enumerate() {
-        item.program = format!("Program {:02}", i % 20);
+        item.app = format!("Program {:02}", i % 20);
     }
     let mut bench = Bench::new(items, (1120.0, 740.0));
     assert!(bench.page.rect(Part::MorePrograms).is_some());
@@ -498,15 +508,13 @@ fn a_filter_starts_at_the_top_and_the_programs_that_do_not_fit_are_in_a_menu() {
     assert_eq!(bench.page.scroll.target(), 0.0);
     bench.page.pointer_moved(700.0, 400.0);
     assert!(bench.page.wheel(-900.0).used);
-    bench.page.pick(Pick::Program(Some("Program 19".into())));
+    bench.page.pick(Pick::Program(Some("program 19".into())));
     bench.draw();
     assert_eq!(bench.page.scroll.target(), 0.0);
-    assert_eq!(bench.page.listed.len(), 6);
+    assert_eq!(bench.page.listing.ids.len(), 6);
     // It takes a place in the list, though it is not among the first.
-    let at = bench.page.counts.programs.iter();
-    let at = at
-        .map(|(name, _)| name)
-        .position(|name| name == "Program 19");
+    assert_eq!(bench.page.title(), "Program 19");
+    let at = bench.page.chosen_program();
     assert!(bench.page.rect(Part::Program(at.unwrap())).is_some());
     // Without a list the title is the menu of the same rows.
     bench.size = (640.0, 520.0);
@@ -525,10 +533,10 @@ fn a_capture_without_files_can_only_be_starred_or_deleted() {
         bench
             .asked
             .iter()
-            .all(|want| want.id != bench.page.listed[1])
+            .all(|want| want.id != bench.page.listing.ids[1])
     );
     bench.click(1, NONE);
-    let id = bench.page.listed[1];
+    let id = bench.page.listing.ids[1];
     assert!(!bench.key(KeyName::Char('c'), CTRL).used);
     assert!(!bench.key(KeyName::Enter, NONE).used);
     assert_eq!(
@@ -539,7 +547,7 @@ fn a_capture_without_files_can_only_be_starred_or_deleted() {
     bench.click(0, CTRL);
     assert_eq!(
         bench.key(KeyName::Char('c'), CTRL).action,
-        Some(Action::Do(Command::Copy, vec![bench.page.listed[0]]))
+        Some(Action::Do(Command::Copy, vec![bench.page.listing.ids[0]]))
     );
 }
 
@@ -575,15 +583,15 @@ fn tab_stays_in_its_area_and_the_ring_follows_buttons_that_change() {
         [Region::List, Region::Header, Region::Tiles]
     );
     bench.page.enter(Region::List);
-    assert_eq!(bench.page.focus, Some(Part::Kind(Kind::All)));
+    assert_eq!(bench.page.focus, Some(Part::Kind(Filter::All)));
     bench.key(KeyName::Down, NONE);
     bench.key(KeyName::Enter, NONE);
-    assert_eq!(bench.page.filter.kind, Kind::Screenshots);
+    assert_eq!(bench.page.view.filter, Filter::Screenshots);
     bench.page.enter(Region::Header);
     assert_eq!(bench.page.focus, Some(Part::Sort));
     assert!(!bench.page.tab(false));
     // Selecting turns the header into the bar; the keyboard lands on its first button.
-    bench.page.choice.all(&bench.page.listed);
+    bench.page.choice.all(&bench.page.listing.ids);
     bench.draw();
     assert_eq!(bench.page.focus, Some(Part::Clear));
     bench.key(KeyName::Enter, NONE);
@@ -598,7 +606,7 @@ fn a_reader_hears_what_a_tile_is_and_finds_it_again() {
     items[0].title = "Weekly orders – Larkspur".into();
     let bench = Bench::new(items, (1120.0, 740.0));
     assert_eq!(
-        bench.page.words(&bench.page.items[0]),
+        bench.page.words(bench.page.listed_item(0).unwrap()),
         "Weekly orders – Larkspur, Fennel, today 14:59, screenshot, annotated"
     );
     let mut tree = Tree::new(a11y::id("window"));
@@ -613,7 +621,7 @@ fn a_reader_hears_what_a_tile_is_and_finds_it_again() {
         1 + nodes.len() + bench.page.told().count()
     );
     for at in [0, 29] {
-        let id = bench.page.listed[at];
+        let id = bench.page.listing.ids[at];
         let node = a11y::item_id(a11y::id("library-captures"), access::key(id));
         assert_eq!(bench.page.accessible_part(node), Some(Part::Tile(at)));
     }
@@ -634,12 +642,12 @@ fn only_what_is_in_view_is_asked_for_and_that_first() {
         .grid
         .visible(40_000.0, 40_000.0 + bench.page.body.h);
     let first: Vec<CaptureId> = wanted[..seen.len()].iter().map(|want| want.id).collect();
-    assert_eq!(first, bench.page.listed[seen]);
+    assert_eq!(first, bench.page.listing.ids[seen]);
     for want in &bench.asked {
         assert!(wanted.contains(want), "drawn but not asked for");
     }
     // The picture on the drag chip is wanted too, wherever its tile is.
-    bench.page.look_at(bench.page.listed[0]);
+    bench.page.look_at(bench.page.listing.ids[0]);
     bench.page.pressed(-10.0, -10.0, 1, NONE);
     bench.draw();
     bench.click(0, NONE);
@@ -653,7 +661,7 @@ fn only_what_is_in_view_is_asked_for_and_that_first() {
             .page
             .wanted(1.0)
             .iter()
-            .any(|w| w.id == bench.page.listed[0])
+            .any(|w| w.id == bench.page.listing.ids[0])
     );
 }
 
@@ -688,13 +696,38 @@ fn a_tree_of_thousands_names_the_tiles_near_the_view_and_the_one_with_the_keyboa
 fn another_list_starts_the_keyboard_at_its_top() {
     let mut bench = Bench::new(library(30, 12), SIZES[0]);
     bench.click(9, NONE);
-    let program = program(&bench.page.items[1]).to_owned();
+    let program = bench.page.programs[1].key.clone();
     bench.page.pick(Pick::Program(Some(program)));
     bench.draw();
-    assert_eq!(bench.page.choice.cursor_place(&bench.page.listed), Some(0));
+    assert_eq!(
+        bench.page.choice.cursor_place(&bench.page.listing.ids),
+        Some(0)
+    );
     // The list's own place is the row that is chosen.
     bench.page.enter(Region::List);
     assert!(matches!(bench.page.focus, Some(Part::Program(_))));
     bench.page.menu_key();
     assert_eq!(bench.page.region(), Region::Tiles);
+}
+
+/// "today" is settled when the page reads its words, so another day reads them again; the
+/// selection and the header follow what is found.
+#[test]
+fn a_search_reads_dates_and_accents_and_keeps_what_is_selected() {
+    let mut items = library(30, 6);
+    items[8].title = "\u{130}nvoice 2041".into();
+    let mut bench = Bench::new(items.clone(), SIZES[0]);
+    bench.page.set_search("today");
+    assert_eq!(bench.page.listing.ids.len(), 6);
+    assert_eq!(bench.page.listing.searched, 30);
+    bench.page.set_search("INVOICE");
+    bench.draw();
+    assert_eq!(bench.page.listing.ids, [items[8].id]);
+    bench.click(0, NONE);
+    bench.page.set_search("");
+    assert_eq!(bench.selected(), [8]);
+    bench.page.set_search("today");
+    let tomorrow = today().plus(1);
+    bench.page.set_items(items, HashSet::new(), tomorrow);
+    assert!(bench.page.listing.ids.is_empty());
 }

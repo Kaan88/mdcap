@@ -1,6 +1,5 @@
 //! The pointer and the keyboard on the library page.
 
-use mdcap_model::grid::filter::Filter;
 use mdcap_model::grid::rows::Move;
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::scroll::offset_for_thumb;
@@ -88,9 +87,9 @@ impl Page {
                 // Dragging a tile that is not selected takes that tile alone.
                 let at = *at;
                 self.press = Some(Press::Spent);
-                let id = self.listed.get(at).copied();
+                let id = self.listing.ids.get(at).copied();
                 if id.is_some_and(|id| !self.choice.contains(id)) {
-                    self.choice.only(&self.listed, at);
+                    self.choice.only(&self.listing.ids, at);
                 }
                 self.drag_out()
             }
@@ -142,21 +141,22 @@ impl Page {
                     self.press = Some(Press::Spent);
                     return Reply::with(self.open(at));
                 }
-                let id = self.listed.get(at).copied();
+                let id = self.listing.ids.get(at).copied();
                 let held = id.is_some_and(|id| self.choice.contains(id));
                 // A press on one of several keeps them all, for a drag; letting go selects it.
                 let alone = held && !mods.ctrl && !mods.shift;
                 if !alone {
-                    self.choice.click(&self.listed, at, mods.ctrl, mods.shift);
+                    self.choice
+                        .click(&self.listing.ids, at, mods.ctrl, mods.shift);
                 }
                 self.goal = None;
                 self.press = Some(Press::Tile { at, alone });
             }
             Part::Tick(at) => {
                 if mods.shift {
-                    self.choice.click(&self.listed, at, true, true);
+                    self.choice.click(&self.listing.ids, at, true, true);
                 } else {
-                    self.choice.toggle(&self.listed, at);
+                    self.choice.toggle(&self.listing.ids, at);
                 }
                 self.press = Some(Press::Spent);
             }
@@ -183,7 +183,7 @@ impl Page {
     }
 
     fn press_nothing(&mut self, x: f32, y: f32, mods: Mods) -> Reply {
-        if !self.body.contains(x, y) || self.listed.is_empty() {
+        if !self.body.contains(x, y) || self.listing.ids.is_empty() {
             return Reply::default();
         }
         self.focus = None;
@@ -209,7 +209,7 @@ impl Page {
             Press::Tile {
                 at, alone: true, ..
             } => {
-                self.choice.only(&self.listed, at);
+                self.choice.only(&self.listing.ids, at);
                 Reply::used()
             }
             _ => Reply::used(),
@@ -224,7 +224,7 @@ impl Page {
             return Reply::default();
         };
         self.focus = None;
-        self.choice.context(&self.listed, at);
+        self.choice.context(&self.listing.ids, at);
         self.opener = None;
         Reply::with(Some(Action::Menu(Menu::Capture, Anchor::Point(x, y))))
     }
@@ -270,7 +270,7 @@ impl Page {
             return false;
         }
         let over = self.grid.band(band.from, to);
-        self.choice.band(&self.listed, &band.before, &over);
+        self.choice.band(&self.listing.ids, &band.before, &over);
         let beyond = (y - self.body.bottom()).max(0.0) - (self.body.y - y).max(0.0);
         let step = beyond.clamp(-40.0, 40.0);
         step != 0.0 && self.scroll.scroll_by(step, self.grid.height(), self.body.h)
@@ -287,24 +287,18 @@ impl Page {
             let r = page.rect(part)?;
             Some(Action::Menu(menu, Anchor::Under(r, right)))
         };
-        let one = |page: &Page, at: usize| page.listed.get(at).copied().map(|id| vec![id]);
+        let one = |page: &Page, at: usize| page.listing.ids.get(at).copied().map(|id| vec![id]);
         self.opener = Some(part);
         match part {
             Part::Kind(kind) => {
-                self.set_filter(Filter {
-                    kind,
-                    program: None,
-                });
+                self.set_filter(kind, None);
                 None
             }
             Part::Program(at) => {
-                let name = self.counts.programs.get(at)?.0.clone();
+                let key = self.programs.get(at)?.key.clone();
                 // Pressed again it is let go, and the kind shows whole.
-                let on = self.filter.program.as_ref() == Some(&name);
-                self.set_filter(Filter {
-                    kind: self.filter.kind,
-                    program: (!on).then_some(name),
-                });
+                let on = self.view.program.as_ref() == Some(&key);
+                self.set_filter(self.view.filter, (!on).then_some(key));
                 None
             }
             Part::MorePrograms => under(self, Menu::Programs, false),
@@ -329,14 +323,14 @@ impl Page {
             Part::Scrollbar => None,
             Part::Tile(at) => self.open(at),
             Part::Tick(at) => {
-                self.choice.toggle(&self.listed, at);
+                self.choice.toggle(&self.listing.ids, at);
                 None
             }
             Part::TileCopy(at) => self.command(Command::Copy, one(self, at)?),
             Part::TileStar(at) => self.star(one(self, at)?),
             Part::TileMore(at) => {
                 let r = quick_actions(self.tile_rect(at)?, at).first()?.1;
-                self.choice.context(&self.listed, at);
+                self.choice.context(&self.listing.ids, at);
                 Some(Action::Menu(Menu::Capture, Anchor::Under(r, true)))
             }
         }
@@ -375,11 +369,8 @@ impl Page {
             }
             Region::Header => self.in_region(region).next(),
             Region::List => {
-                let program = self.filter.program.as_ref().and_then(|name| {
-                    let programs = &self.counts.programs;
-                    programs.iter().position(|(other, _)| other == name)
-                });
-                let chosen = program.map_or(Part::Kind(self.filter.kind), Part::Program);
+                let program = self.chosen_program();
+                let chosen = program.map_or(Part::Kind(self.view.filter), Part::Program);
                 let first = self.in_region(region).next();
                 self.in_region(region)
                     .find(|&part| part == chosen)
@@ -390,7 +381,7 @@ impl Page {
 
     fn look_at_first(&mut self) {
         if self.choice.cursor().is_none() {
-            self.choice.look_at(&self.listed, 0);
+            self.choice.look_at(&self.listing.ids, 0);
         }
     }
 
@@ -478,10 +469,10 @@ impl Page {
         let run = |page: &Page, command| page.command(command, page.acted());
         match (key, mods.ctrl, mods.shift) {
             (KeyName::Enter, false, false) => {
-                let at = self.choice.cursor_place(&self.listed);
+                let at = self.choice.cursor_place(&self.listing.ids);
                 let at = at.or_else(|| {
                     let first = self.selection().first().copied()?;
-                    self.listed.iter().position(|&id| id == first)
+                    self.listing.ids.iter().position(|&id| id == first)
                 });
                 let action = at.and_then(|at| self.open(at));
                 Reply {
@@ -492,15 +483,15 @@ impl Page {
             (KeyName::Space, _, false) => {
                 self.ring = true;
                 self.look_at_first();
-                if let Some(at) = self.choice.cursor_place(&self.listed) {
-                    self.choice.toggle(&self.listed, at);
+                if let Some(at) = self.choice.cursor_place(&self.listing.ids) {
+                    self.choice.toggle(&self.listing.ids, at);
                 }
                 Reply::used()
             }
             (KeyName::Escape, false, false) => {
                 if self.press.take().is_some() || self.clear_selection() {
                     Reply::used()
-                } else if self.query.is_some() {
+                } else if self.searching() {
                     Reply::with(Some(Action::ClearSearch))
                 } else {
                     // The window goes back to where it came from.
@@ -508,7 +499,7 @@ impl Page {
                 }
             }
             (KeyName::Char('a'), true, false) => {
-                self.choice.all(&self.listed);
+                self.choice.all(&self.listing.ids);
                 Reply::used()
             }
             (KeyName::Char('c'), true, false) => acted(self, Command::Copy, run),
@@ -530,13 +521,13 @@ impl Page {
     fn go(&mut self, go: Move, mods: Mods) -> Reply {
         self.ring = true;
         self.focus = None;
-        let from = self.choice.cursor_place(&self.listed);
+        let from = self.choice.cursor_place(&self.listing.ids);
         let mut goal = self.goal;
         if let Some(at) = self.grid.step(from, go, &mut goal) {
             if mods.ctrl {
-                self.choice.look_at(&self.listed, at);
+                self.choice.look_at(&self.listing.ids, at);
             } else {
-                self.choice.move_to(&self.listed, at, mods.shift);
+                self.choice.move_to(&self.listing.ids, at, mods.shift);
             }
             self.goal = goal;
             self.reveal(at);
@@ -549,10 +540,10 @@ impl Page {
         self.ring = true;
         self.focus = None;
         self.look_at_first();
-        let Some(at) = self.choice.cursor_place(&self.listed) else {
+        let Some(at) = self.choice.cursor_place(&self.listing.ids) else {
             return Reply::default();
         };
-        self.choice.context(&self.listed, at);
+        self.choice.context(&self.listing.ids, at);
         self.opener = None;
         self.reveal(at);
         let r = self.tile_rect(at).unwrap_or(self.body);

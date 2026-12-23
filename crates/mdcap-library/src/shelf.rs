@@ -4,23 +4,22 @@
 //! entry becomes an item, and the two things only the system knows are asked for: the local
 //! time and the size on disk.
 
-use std::{fs, io};
+use std::{fs, io, path::Path};
 
 use mdcap_model::{
     journal::CaptureKind,
     search::{Item, Moment},
 };
 
-use crate::{History, HistoryEntry, history::confirmed_size, is_reparse_point};
+use crate::{HistoryEntry, history::confirmed_size, is_reparse_point, owned};
 
-/// Every capture of the history as an item for [`mdcap_model::search::Index::refresh`].
+/// Every one of these captures as an item, in their order, for [`mdcap_model::search::Index::refresh`].
 ///
 /// `moment` turns a capture's Unix time in milliseconds into local time; on Windows that is
 /// `local_moment`. Sizes are not read here, because that opens every folder: measure captures
-/// one at a time with [`bytes_on_disk`] afterwards.
-pub fn search_items(history: &History, moment: impl Fn(u64) -> Moment) -> Vec<Item> {
-    history
-        .entries
+/// one at a time with [`on_disk`] afterwards.
+pub fn search_items(entries: &[HistoryEntry], moment: impl Fn(u64) -> Moment) -> Vec<Item> {
+    entries
         .iter()
         .map(|entry| {
             let capture = &entry.capture;
@@ -44,30 +43,42 @@ pub fn search_items(history: &History, moment: impl Fn(u64) -> Moment) -> Vec<It
         .collect()
 }
 
-/// The bytes of a capture's files. Opens its folder and none of its files; a capture with no
-/// folder takes nothing.
-pub fn bytes_on_disk(entry: &HistoryEntry) -> io::Result<u64> {
-    let Some(directory) = &entry.directory else {
-        return Ok(0);
+/// What only a capture's folder says of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OnDisk {
+    /// The bytes of its files.
+    pub bytes: u64,
+    /// An HDR original is kept beside the picture.
+    pub hdr: bool,
+}
+
+/// Measures a capture. Opens its folder and none of its files; a capture with no folder takes
+/// nothing.
+pub fn on_disk(directory: Option<&Path>) -> io::Result<OnDisk> {
+    let mut out = OnDisk::default();
+    let Some(directory) = directory else {
+        return Ok(out);
     };
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(out),
         Err(error) => return Err(error),
     };
-    let mut bytes = 0u64;
     for file in entries {
-        let metadata = match file?.metadata() {
+        let file = file?;
+        // The entry's own metadata: on Windows it comes with the listing, and follows no link.
+        let metadata = match file.metadata() {
             Ok(metadata) => metadata,
             // Replaced while the folder was listed.
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
         if metadata.is_file() && !is_reparse_point(&metadata) {
-            bytes = bytes.saturating_add(metadata.len());
+            out.bytes = out.bytes.saturating_add(metadata.len());
+            out.hdr |= file.file_name() == owned::ORIGINAL_HDR;
         }
     }
-    Ok(bytes)
+    Ok(out)
 }
 
 /// A Unix time in milliseconds on the clock on the wall. A time Windows cannot convert is
@@ -98,7 +109,7 @@ pub fn today() -> mdcap_model::search::Day {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{history, tests::test_root};
+    use crate::{History, history, tests::test_root};
     use mdcap_model::{
         geom::Rect,
         ids::CaptureId,
@@ -146,7 +157,7 @@ mod tests {
             damaged: 0,
             stamp: None,
         };
-        let items = search_items(&history, Moment::utc);
+        let items = search_items(&history.entries, Moment::utc);
         assert_eq!(items[0].taken.day.date(), (1970, 1, 2));
         // The picture's own size, not the desktop's it was cut from.
         assert_eq!((items[0].width, items[0].height), (812, 460));
@@ -171,8 +182,8 @@ mod tests {
         let second = crate::store_fast(&root, &shot, &[0]).unwrap();
         let read = history(&root).unwrap();
         let mut index = Index::new();
-        assert!(index.refresh(search_items(&read, Moment::utc)));
-        assert!(!index.refresh(search_items(&read, Moment::utc)));
+        assert!(index.refresh(search_items(&read.entries, Moment::utc)));
+        assert!(!index.refresh(search_items(&read.entries, Moment::utc)));
         let today = Moment::utc(0).day;
         assert_eq!(
             index.list(&View::default(), today).ids,
@@ -194,13 +205,28 @@ mod tests {
             .map(|file| file.unwrap().metadata().unwrap().len())
             .sum();
         assert!(expected > 0);
-        assert_eq!(bytes_on_disk(entry).unwrap(), expected);
+        let measured = || on_disk(entry.directory.as_deref()).unwrap();
+        assert_eq!(
+            measured(),
+            OnDisk {
+                bytes: expected,
+                hdr: false
+            }
+        );
+        fs::write(first.directory.join(owned::ORIGINAL_HDR), [0; 12]).unwrap();
+        assert_eq!(
+            measured(),
+            OnDisk {
+                bytes: expected + 12,
+                hdr: true
+            }
+        );
         index.set_bytes(first.id, expected);
         assert_eq!(index.storage().bytes, expected);
         fs::remove_dir_all(&first.directory).unwrap();
-        assert_eq!(bytes_on_disk(entry).unwrap(), 0);
+        assert_eq!(measured(), OnDisk::default());
         let read = history(&root).unwrap();
-        index.refresh(search_items(&read, Moment::utc));
+        index.refresh(search_items(&read.entries, Moment::utc));
         assert!(index.get(first.id).unwrap().missing);
         assert_eq!(index.counts().of(Filter::All), 2);
         fs::remove_dir_all(root).unwrap();
@@ -217,8 +243,9 @@ mod tests {
             .map(|_| crate::store_fast(&root, &shot, &[0]).unwrap().id)
             .collect();
         let mut index = Index::new();
-        let read =
-            |index: &mut Index| index.refresh(search_items(&history(&root).unwrap(), Moment::utc));
+        let read = |index: &mut Index| {
+            index.refresh(search_items(&history(&root).unwrap().entries, Moment::utc))
+        };
         read(&mut index);
         let write = |record: Record| {
             let mut text = fs::read_to_string(root.join("journal.txt")).unwrap();
@@ -265,7 +292,7 @@ mod tests {
             format!("{}{created}", journal::header()),
         )
         .unwrap();
-        assert!(search_items(&history(&root).unwrap(), Moment::utc).is_empty());
+        assert!(search_items(&history(&root).unwrap().entries, Moment::utc).is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -2710,13 +2710,13 @@ fn read_captures(root: &Path) -> io::Result<journal::Replayed> {
 }
 
 mod shelf;
-pub use shelf::{bytes_on_disk, search_items};
+pub use shelf::{OnDisk, on_disk, search_items};
 #[cfg(windows)]
 pub use shelf::{local_moment, today};
 mod history;
 pub use history::{
-    History, HistoryEntry, Output, ScreenshotSource, ViewOnly, history, history_entry,
-    load_screenshot, load_stored_screenshot, screenshot_picture, screenshot_source,
+    History, HistoryEntry, Output, ScreenshotSource, ViewOnly, confirmed_size, history,
+    history_entry, load_screenshot, load_stored_screenshot, screenshot_picture, screenshot_source,
     stored_screenshot_source, thumbnail_picture, verify_screenshot_output,
 };
 mod repair;

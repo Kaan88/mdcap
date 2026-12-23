@@ -1,9 +1,9 @@
 //! Drawing the library page: a function of the page's state and the rectangles its layout made.
 
 use mdcap_model::grid::days;
-use mdcap_model::grid::filter::{self, Kind};
 use mdcap_model::grid::rows::{Measures, Rows};
 use mdcap_model::ids::CaptureId;
+use mdcap_model::search::{Filter, Item, Marks};
 use mdshared_ui::anim::{Animator, Easing, Id, Motion, fluent};
 use mdshared_ui::check::{Tick, draw_tick};
 use mdshared_ui::controls::button;
@@ -23,7 +23,8 @@ use super::super::shell::{self, HEAD_CY, HEAD_H, LIST_W, Lead, ListRow};
 use super::commands::{self, Command};
 use super::parts::{ring, size_text};
 use super::{
-    AHEAD, CAPTION_H, Menu, Page, Part, Press, SCROLL, Thumb, Want, quick_actions, tick_rect, want,
+    AHEAD, CAPTION_H, Menu, Page, Part, Press, SCROLL, Thumb, Want, filter_label, quick_actions,
+    sort_label, tick_rect, want,
 };
 
 /// The header and the selection bar change places in this time.
@@ -78,7 +79,7 @@ impl Page {
                 _ => None,
             });
         self.draw_list(p, look);
-        if self.items.is_empty() && !self.reading && self.query.is_none() {
+        if self.is_empty() && !self.reading && !self.searching() {
             self.waiting = false;
             self.draw_empty(p, look);
             self.draw_repair(p, look);
@@ -87,7 +88,7 @@ impl Page {
         let old = p.clip(self.body);
         if self.reading {
             self.draw_skeleton(p, look);
-        } else if self.listed.is_empty() {
+        } else if self.listing.ids.is_empty() {
             self.waiting = false;
             self.draw_nothing(p, look);
         } else {
@@ -146,17 +147,17 @@ impl Page {
             let (icon, label, number, on) = match part {
                 Part::Kind(kind) => (
                     kind_icon(kind),
-                    kind.label(),
-                    count(self.counts.kind(kind)),
-                    self.filter.program.is_none() && self.filter.kind == kind,
+                    filter_label(kind),
+                    count(self.counts.of(kind)),
+                    self.view.program.is_none() && self.view.filter == kind,
                 ),
                 Part::Program(at) => {
                     programs.get_or_insert(r.y);
-                    let Some((name, n)) = self.counts.programs.get(at) else {
+                    let Some(program) = self.programs.get(at) else {
                         continue;
                     };
-                    let on = self.filter.program.as_ref() == Some(name);
-                    ("", name.as_str(), count(*n), on)
+                    let on = self.view.program.as_ref() == Some(&program.key);
+                    ("", program.name.as_str(), count(program.count), on)
                 }
                 Part::MorePrograms => {
                     programs.get_or_insert(r.y);
@@ -166,12 +167,13 @@ impl Page {
             };
             // With a program chosen its kind stays marked, more quietly: both hold.
             let under = matches!(part, Part::Kind(kind)
-                if self.filter.program.is_some() && kind == self.filter.kind && kind != Kind::All);
+                if self.view.program.is_some() && kind == self.view.filter && kind != Filter::All);
             let open = part == Part::MorePrograms && self.open == Some(Menu::Programs);
             let row = ListRow {
                 lead: match part {
-                    Part::Program(_) => {
-                        Lead::Dot(self.colours.get(label).copied().unwrap_or(pal.muted))
+                    Part::Program(at) => {
+                        let colour = self.programs.get(at).map(|p| self.colours.get(&p.key));
+                        Lead::Dot(colour.flatten().copied().unwrap_or(pal.muted))
                     }
                     _ => Lead::Icon(icon),
                 },
@@ -209,7 +211,7 @@ impl Page {
         }
         let px = p.px();
         p.fill(Rect::new(16.0, y, LIST_W - 32.0, px), pal.line);
-        let empty = self.items.is_empty() && !self.reading;
+        let empty = self.is_empty() && !self.reading;
         let used = match (self.storage.bytes, self.storage.limit) {
             _ if empty => "Empty".into(),
             (None, _) => String::new(),
@@ -293,10 +295,10 @@ impl Page {
         let card = self.frame.card;
         let cy = card.y + HEAD_CY;
         let x = card.x + self.frame.pad();
-        let title = if self.query.is_some() {
+        let title = if self.searching() {
             "Results"
         } else {
-            self.filter.title()
+            self.title()
         };
         let place = |part| {
             let found = self.title_bar.iter().find(|(other, _)| *other == part);
@@ -323,15 +325,12 @@ impl Page {
         }
         let sort = place(Part::Sort);
         let right = sort.map_or(card.right() - 16.0, |r| r.x);
-        let count = match &self.query {
+        let (found, searched) = (self.listing.ids.len(), self.listing.searched);
+        let count = match found {
             _ if self.reading => String::new(),
-            None => self.listed.len().to_string(),
-            Some(_) if self.listed.is_empty() => format!("0 of {}", self.items.len()),
-            Some(query) => format!(
-                "{} of {} for “{query}”",
-                self.listed.len(),
-                self.items.len()
-            ),
+            _ if !self.searching() => found.to_string(),
+            0 => format!("0 of {searched}"),
+            _ => format!("{found} of {searched} for “{}”", self.typed),
         };
         let room = (right - end - 12.0).max(0.0);
         p.text(Face::Ui, T_BODY, end, cy + 2.0, &count, pal.muted, room);
@@ -340,7 +339,8 @@ impl Page {
                 open: self.open == Some(Menu::Sort),
                 ..self.stand(Part::Sort)
             };
-            menu_button::draw(p, pal, r, self.sort.label(), button::Kind::Subtle, stand);
+            let label = sort_label(self.view.sort);
+            menu_button::draw(p, pal, r, label, button::Kind::Subtle, stand);
         }
     }
 
@@ -446,7 +446,7 @@ impl Page {
             self.draw_tile(p, look, at, r, pose, thumb);
         }
         if self.shown.len() > 2 * near.len() + 8 {
-            let keep = &self.listed[near];
+            let keep = &self.listing.ids[near];
             self.shown.keep(|id| keep.contains(&id));
         }
         self.draw_headings(p, look, top, bottom);
@@ -503,7 +503,7 @@ impl Page {
         thumb: Thumb,
     ) {
         let pal = &look.pal;
-        let Some(&id) = self.listed.get(at) else {
+        let Some(&id) = self.listing.ids.get(at) else {
             return;
         };
         let plate_r = Rect::new(r.x - 5.0, r.y - 5.0, r.w + 10.0, r.h + CAPTION_H + 8.0);
@@ -557,7 +557,7 @@ impl Page {
         if let Some(length) = item.length() {
             x += plate(p, x, r.bottom() - 4.0, Some(glyph::PLAY), &length) + 4.0;
         }
-        if item.hdr {
+        if self.hdr.contains(&id) {
             plate(p, x, r.bottom() - 4.0, None, "HDR");
         }
         let tick = tick_rect(r);
@@ -572,9 +572,10 @@ impl Page {
         // The two lines.
         let cy = r.bottom() + 13.0;
         let (x, mut room) = (r.x + 1.0, r.w - 2.0);
-        let found = self.query.as_ref().and_then(|_| self.found.get(&id));
-        let marks = |lines: Option<&Vec<std::ops::Range<usize>>>| {
-            lines.map(Vec::as_slice).unwrap_or_default().to_vec()
+        let marks = if self.searching() {
+            self.index.marks(id, &self.view.query)
+        } else {
+            Marks::default()
         };
         let (title, title_marks) = if item.title.trim().is_empty() {
             let kind = if item.recording {
@@ -584,12 +585,11 @@ impl Page {
             };
             (kind, Vec::new())
         } else {
-            (item.title.as_str(), marks(found.map(|f| &f.title)))
+            (item.title.as_str(), marks.title)
         };
-        let second = format!("{} · {}", filter::program(item), self.when(at, item));
-        let second_marks = marks(found.map(|f| &f.program));
+        let second = format!("{} · {}", item.app, self.when(at, item));
         let line = (x, cy + 17.0, room);
-        marked(p, look, T_META, line, &second, pal.muted, &second_marks);
+        marked(p, look, T_META, line, &second, pal.muted, &marks.app);
         if item.annotated && room > 90.0 {
             p.icon(icons::PEN_MARK, 12.0, r.right() - 7.0, cy, pal.faint);
             room -= 18.0;
@@ -606,11 +606,11 @@ impl Page {
     }
 
     /// The time alone where a heading names the day; otherwise the day with it.
-    fn when(&self, at: usize, item: &mdcap_model::grid::Item) -> String {
+    fn when(&self, at: usize, item: &Item) -> String {
         let group = self.groups.partition_point(|group| group.range.end <= at);
         match self.groups.get(group) {
-            Some(group) if !group.several => item.clock(),
-            _ => days::when(item.date, &item.clock(), self.today),
+            Some(group) if !group.several => item.taken.clock(),
+            _ => days::when(item.taken.day, &item.taken.clock(), self.today),
         }
     }
 
@@ -700,35 +700,31 @@ impl Page {
         let pal = &look.pal;
         let card = self.frame.card;
         let y = self.middle();
-        let (icon, title, line) = match &self.query {
-            Some(query) => (
+        let (icon, title, line) = if self.searching() {
+            (
                 glyph::SEARCH,
-                format!("No capture matches “{query}”"),
+                format!("No capture matches “{}”", self.typed),
                 "Search reads window titles, program names and dates.",
-            ),
-            None => {
-                let what = match self.filter.kind {
-                    Kind::All => "captures".into(),
-                    kind => kind.label().to_lowercase(),
-                };
-                let what = match self.filter.kind {
-                    Kind::Starred | Kind::Annotated => format!("{what} captures"),
-                    _ => what,
-                };
-                let from = self.filter.program.as_ref();
-                let line = match self.filter.kind {
-                    Kind::Starred => "Press S on a capture to keep it from cleaning.",
-                    Kind::Annotated => "Open a screenshot and draw on it.",
-                    _ => "",
-                };
-                (
-                    kind_icon(self.filter.kind),
-                    from.map_or(format!("No {what}"), |name| {
-                        format!("No {what} from {name}")
-                    }),
-                    line,
-                )
-            }
+            )
+        } else {
+            let kind = self.view.filter;
+            let what = match kind {
+                Filter::All => "captures".into(),
+                Filter::Starred | Filter::Annotated => {
+                    format!("{} captures", filter_label(kind).to_lowercase())
+                }
+                _ => filter_label(kind).to_lowercase(),
+            };
+            let line = match kind {
+                Filter::Starred => "Press S on a capture to keep it from cleaning.",
+                Filter::Annotated => "Open a screenshot and draw on it.",
+                _ => "",
+            };
+            let title = match &self.view.program {
+                Some(_) => format!("No {what} from {}", self.title()),
+                None => format!("No {what}"),
+            };
+            (kind_icon(kind), title, line)
         };
         dot(p, card.cx(), y - 44.0, 28.0, mix(pal.page, pal.text, 0.06));
         p.icon(icon, 24.0, card.cx(), y - 44.0, pal.muted);
@@ -805,13 +801,13 @@ fn whole(limit: &str) -> String {
     limit.replacen(".0 ", " ", 1)
 }
 
-fn kind_icon(kind: Kind) -> &'static str {
+fn kind_icon(kind: Filter) -> &'static str {
     match kind {
-        Kind::All => icons::APPS,
-        Kind::Screenshots => icons::CAMERA,
-        Kind::Recordings => icons::VIDEO,
-        Kind::Starred => icons::STAR,
-        Kind::Annotated => icons::PEN_MARK,
+        Filter::All => icons::APPS,
+        Filter::Screenshots => icons::CAMERA,
+        Filter::Recordings => icons::VIDEO,
+        Filter::Starred => icons::STAR,
+        Filter::Annotated => icons::PEN_MARK,
     }
 }
 
