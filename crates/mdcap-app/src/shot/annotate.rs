@@ -13,6 +13,11 @@ use mdshared_text::image::Image;
 use mdshared_ui::gfx::Rect as BoxRect;
 
 use super::{Action, Aim, ResultBox};
+use crate::recognise::Overlaid;
+
+#[path = "recognise.rs"]
+mod recognise;
+pub(super) use recognise::Woken;
 
 /// The panel's two rows, each with its device rectangle.
 type Rows = [(Rect, Strip<Command>); 2];
@@ -27,6 +32,10 @@ pub(super) struct Edit {
     /// A press on the panel's own surface that is not an item: it and its drag stay here.
     idle_press: bool,
     last_text: Option<(Pt, std::time::Instant)>,
+    /// The text mode, while it is on.
+    text: Option<recognise::Text>,
+    /// Text the user copied, for the worker that owns the clipboard.
+    clip: Option<String>,
 }
 
 pub(super) struct Snapshot {
@@ -129,6 +138,8 @@ pub(super) struct Layer<'a> {
     pub rect: Rect,
     pub image: &'a Image,
     pub dirty: Option<Rect>,
+    /// The text mode's boxes, over the picture.
+    marks: Option<&'a Overlaid>,
 }
 
 impl Layer<'_> {
@@ -136,6 +147,9 @@ impl Layer<'_> {
     pub fn row(&self, y: i32, x: i32, out: &mut [u8]) {
         let start = (y as usize * self.image.width as usize + x as usize) * 4;
         preview_bytes(&self.image.rgba[start..start + out.len()], out);
+        if let Some(marks) = self.marks {
+            marks.blend(y, x, out);
+        }
     }
 }
 
@@ -150,6 +164,8 @@ impl Edit {
             pending: None,
             idle_press: false,
             last_text: None,
+            text: None,
+            clip: None,
         }
     }
 
@@ -207,10 +223,17 @@ impl Edit {
     /// part: the next call reports only what changed after this one.
     pub fn layer(&self) -> Option<Layer<'_>> {
         let snapshot = self.snapshot.as_ref()?;
+        let image = match (self.cache.image(), &self.text) {
+            (Some(image), _) => image,
+            // Nothing is drawn yet: the frozen selection itself, for the text mode's boxes.
+            (None, Some(_)) => &snapshot.base,
+            (None, None) => return None,
+        };
         Some(Layer {
             rect: snapshot.rect,
-            image: self.cache.image()?,
+            image,
             dirty: self.dirty.take(),
+            marks: self.text.as_ref().and_then(|text| text.overlaid.as_ref()),
         })
     }
 
@@ -231,10 +254,10 @@ impl Edit {
         let (_, [options, tools], dpi) = Self::panel(aim)?;
         let scale = dpi as f32 / 96.;
         let local = |r: Rect| BoxRect::new(0., 0., r.w as f32 / scale, r.h as f32 / scale);
-        let options_row = Row {
+        let options_row = self.text_row().unwrap_or_else(|| Row {
             left: self.session.option_groups(),
             right: vec![self.session.selection_group(false)],
-        };
+        });
         let tools_row = Row {
             left: self.session.tool_groups(false),
             right: vec![Session::file_group()],
@@ -313,6 +336,7 @@ impl Edit {
                 );
             }
         }
+        sprites.extend(self.text_card_sprite(draw, aim));
         sprites
     }
 
@@ -339,6 +363,9 @@ impl Edit {
         if matches!(event, Event::Down(..)) {
             self.pending = None;
             self.idle_press = false;
+        }
+        if let Some(handled) = self.text_event(event, overlay, aim, coverage, rect)? {
+            return Ok(Some(handled));
         }
         let panel_hit = |at: Pt| self.panel_hit(aim, at);
         let command = match event {
@@ -406,6 +433,9 @@ impl Edit {
             _ => None,
         };
         if let Some(command) = command {
+            if self.text_command(command, overlay, aim, coverage)? {
+                return Ok(Some(None));
+            }
             if command == Command::File {
                 return Ok(Some(Some(Action::CopyFile)));
             }

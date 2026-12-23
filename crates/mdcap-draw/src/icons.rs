@@ -30,3 +30,5 @@ pub const COPY_FILE: &str =
 pub const DRAG: &str =
     "M8 1.5v13M1.5 8h13M6 3.5L8 1.5l2 2M6 12.5l2 2 2-2M3.5 6L1.5 8l2 2M12.5 6l2 2-2 2";
 pub const FIT: &str = "M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10";
+/// Lines of text inside the corners of a frame.
+pub const RECOGNISE: &str = "M2 5V2h3M11 2h3v3M14 11v3h-3M5 14H2v-3M5 6h6M5 8.5h6M5 11h3.5";

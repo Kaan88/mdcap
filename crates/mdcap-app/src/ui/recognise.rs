@@ -1,0 +1,359 @@
+//! The text mode in the screenshot editor: its events, its results, and where it stands on
+//! the canvas. The mode itself is [`crate::recognise`].
+
+use std::time::Instant;
+
+use mdshared_ui::{
+    gfx::{Painter, Rect},
+    host::{Button, Cx, Event},
+    keys::KeyName,
+    theme::Palette,
+};
+
+use super::{Msg, Shell, State, library, track_worker};
+use crate::{
+    annotation::{Command, Tool},
+    recognise::{
+        CardAsk, CardView, Finished, TextCommand, TextMode, draw_card, draw_marks, launch,
+    },
+};
+
+impl library::Viewer {
+    /// Where the picture that is shown starts in the document: the crop's corner.
+    fn text_origin(&self) -> [f32; 2] {
+        self.edit
+            .document
+            .crop
+            .map_or([0., 0.], |crop| [crop.x as f32, crop.y as f32])
+    }
+
+    /// A window point in the pixels of the picture that is shown.
+    fn text_point(&self, canvas: Rect, at: (f32, f32), clamp: bool) -> Option<[f32; 2]> {
+        let [x, y] = self.point(canvas, at, clamp)?;
+        let [left, top] = self.text_origin();
+        Some([x - left, y - top])
+    }
+
+    fn text_card(&self, canvas: Rect) -> Option<CardView> {
+        let placed = self.placed(canvas);
+        let scale = placed.w / self.rendered().width as f32;
+        self.text
+            .as_ref()?
+            .card(canvas, |p| (placed.x + p.x * scale, placed.y + p.y * scale))
+    }
+
+    /// Ends the mode. Its reading stops with it.
+    pub(super) fn leave_text(&mut self) {
+        self.text = None;
+    }
+
+    /// Draws the mode's boxes over the picture. The caller has clipped to the canvas.
+    pub(super) fn draw_text_marks(&self, p: &mut Painter, canvas: Rect) {
+        if let Some(text) = &self.text {
+            let placed = self.placed(canvas);
+            let scale = placed.w / self.rendered().width as f32;
+            draw_marks(p, &text.marks(), &text.outlines(), |at| {
+                (placed.x + at.x * scale, placed.y + at.y * scale)
+            });
+        }
+    }
+
+    pub(super) fn draw_text_card(
+        &self,
+        p: &mut Painter,
+        pal: &Palette,
+        canvas: Rect,
+        pointer: (f32, f32),
+    ) {
+        if let Some(view) = self.text_card(canvas) {
+            p.shadow(view.rect, 8., pal.dark);
+            p.frame(view.rect, 8., pal.popup, pal.popup_line);
+            draw_card(p, pal, &view, view.strip.hit(pointer.0, pointer.1));
+        }
+    }
+}
+
+impl Shell {
+    fn start_text(&mut self, cx: &Cx<'_, Msg>) {
+        let proxy = self.item_sender(cx);
+        let State::Screenshot(viewer) = &mut self.state else {
+            return;
+        };
+        viewer.edit.rest();
+        viewer.drag(None);
+        viewer.note.clear();
+        let picture = viewer.rendered().clone();
+        viewer.text = Some(TextMode::start(picture, &viewer.edit.document, move || {
+            proxy(Msg::TextRead)
+        }));
+    }
+
+    /// A worker has the text, or has none.
+    pub(super) fn text_read(&mut self) {
+        let State::Screenshot(viewer) = &mut self.state else {
+            return;
+        };
+        let Some(text) = &mut viewer.text else {
+            return;
+        };
+        match text.poll(&viewer.edit.document) {
+            None => {}
+            Some(Finished::Shown(note)) => viewer.note = note,
+            Some(Finished::Ended(note)) => {
+                viewer.leave_text();
+                viewer.note = note;
+            }
+        }
+    }
+
+    /// Puts text on the clipboard from a worker: another program can hold the clipboard for a
+    /// second.
+    fn copy_text(&mut self, cx: &Cx<'_, Msg>, text: Result<String, &'static str>) {
+        let proxy = self.item_sender(cx);
+        let State::Screenshot(viewer) = &mut self.state else {
+            return;
+        };
+        let text = match text {
+            Ok(text) => text,
+            Err(why) => {
+                viewer.note = why.into();
+                return;
+            }
+        };
+        track_worker(std::thread::spawn(move || {
+            let note = library::copy_text(&text).map_or_else(
+                |error| format!("The text could not be copied: {error}"),
+                |()| "Text copied".into(),
+            );
+            proxy(Msg::TextNote(note));
+        }));
+    }
+
+    fn text_command(&mut self, cx: &mut Cx<'_, Msg>, command: TextCommand) {
+        let State::Screenshot(viewer) = &mut self.state else {
+            return;
+        };
+        let origin = viewer.text_origin();
+        let Some(text) = &mut viewer.text else {
+            return;
+        };
+        match command {
+            TextCommand::Leave => {
+                viewer.leave_text();
+                viewer.note.clear();
+            }
+            TextCommand::Copy => {
+                let copied = text.copy_item();
+                self.copy_text(cx, copied);
+            }
+            TextCommand::Code(code) => text.show_code(code, Instant::now()),
+            TextCommand::RedactAll => {
+                let Some(covering) = text.redactions(&viewer.edit.document, origin) else {
+                    return;
+                };
+                viewer.leave_text();
+                let applied = viewer.edit.redact_all(&covering.boxes);
+                let _ = viewer.edit.take_error();
+                if applied {
+                    // What is left over is covered by hand, so the tool for it is ready.
+                    viewer.edit.command(Command::Tool(if covering.complete {
+                        Tool::Select
+                    } else {
+                        Tool::Redact
+                    }));
+                    viewer.discard_on_close = false;
+                }
+                viewer.note = covering.told(applied);
+                self.persist_annotations(cx);
+            }
+        }
+    }
+
+    /// Handles an event for the text mode. Answers whether it is dealt with. The caller has
+    /// checked that this picture may be edited, so a picture that cannot leave the tool, for
+    /// one whose redactions are not known, cannot have its text copied either.
+    pub(super) fn text_input(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let State::Screenshot(viewer) = &mut self.state else {
+            return false;
+        };
+        let (w, h) = cx.size();
+        let canvas = library::Viewer::canvas(w, h);
+        // Which command the event stands for: this mode's, another one, or none.
+        let command = match event {
+            Event::Press {
+                x,
+                y,
+                button: Button::Left,
+                ..
+            } if viewer
+                .text_card(canvas)
+                .is_none_or(|card| !card.rect.contains(*x, *y)) =>
+            {
+                match viewer.hit(w, h, *x, *y) {
+                    Some(library::Hit::Edit(command)) => {
+                        self.tip.press(Some(library::Hit::Edit(command)));
+                        Some(command)
+                    }
+                    _ => None,
+                }
+            }
+            Event::Key(k)
+                if k.name == Some(KeyName::Char('t'))
+                    && k.mods.ctrl
+                    && !k.mods.shift
+                    && !k.mods.alt =>
+            {
+                (!k.repeat).then_some(Command::Recognise)
+            }
+            _ => None,
+        };
+        match command {
+            Some(Command::Recognise) => {
+                if viewer.text.is_some() {
+                    self.text_command(cx, TextCommand::Leave);
+                } else if !viewer.edit.active() {
+                    self.start_text(cx);
+                }
+                return true;
+            }
+            Some(Command::Text(command)) => {
+                self.text_command(cx, command);
+                return true;
+            }
+            Some(_) => {
+                viewer.leave_text();
+                return false;
+            }
+            None => {}
+        }
+        if viewer.text.is_none() {
+            return false;
+        }
+        // One window pixel in the picture's: the tools' reach is seven of them.
+        let unit = viewer.tolerance(canvas) / 7.;
+        match event {
+            Event::Key(k) if k.name == Some(KeyName::Escape) => {
+                if let Some(text) = &mut viewer.text
+                    && !text.close_card()
+                {
+                    self.text_command(cx, TextCommand::Leave);
+                }
+                true
+            }
+            Event::Key(k)
+                if k.mods.ctrl
+                    && !k.mods.shift
+                    && !k.mods.alt
+                    && matches!(k.name, Some(KeyName::Char('a' | 'c'))) =>
+            {
+                if let Some(text) = &mut viewer.text
+                    && !k.repeat
+                {
+                    if k.name == Some(KeyName::Char('a')) {
+                        text.select_all();
+                        viewer.note.clear();
+                    } else {
+                        let copied = text.selected();
+                        self.copy_text(cx, copied);
+                    }
+                }
+                true
+            }
+            // Keys of the tools and of undo end the mode and do what they do.
+            Event::Key(k) if !k.mods.alt && is_edit_key(k.name.as_ref(), k.mods.ctrl) => {
+                viewer.leave_text();
+                false
+            }
+            Event::Press {
+                x,
+                y,
+                button: Button::Left,
+                ..
+            } if canvas.contains(*x, *y) => {
+                let card = viewer
+                    .text_card(canvas)
+                    .filter(|card| card.rect.contains(*x, *y));
+                if let Some(card) = card {
+                    if let Some(command) = card.strip.hit(*x, *y) {
+                        self.press_card(cx, &card, command);
+                    }
+                    return true;
+                }
+                let point = viewer.text_point(canvas, (*x, *y), true);
+                viewer.note.clear();
+                if let (Some(text), Some(point)) = (&mut viewer.text, point) {
+                    text.press(point, 4. * unit, Instant::now());
+                }
+                true
+            }
+            Event::PointerMove { x, y } => {
+                let point = viewer.text_point(canvas, (*x, *y), true);
+                if let (Some(text), Some(point)) = (&mut viewer.text, point)
+                    && text.dragging()
+                {
+                    text.drag(point, unit);
+                    return true;
+                }
+                // The card's buttons light up under the pointer.
+                if viewer.text_card(canvas).is_some() {
+                    cx.request_redraw_all();
+                }
+                false
+            }
+            Event::Release {
+                button: Button::Left,
+                ..
+            }
+            | Event::PressLost {
+                button: Button::Left,
+            } => {
+                if let Some(text) = &mut viewer.text
+                    && text.dragging()
+                {
+                    text.release();
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn press_card(
+        &mut self,
+        cx: &mut Cx<'_, Msg>,
+        card: &CardView,
+        command: crate::recognise::CardCommand,
+    ) {
+        let State::Screenshot(viewer) = &mut self.state else {
+            return;
+        };
+        let Some(text) = &mut viewer.text else {
+            return;
+        };
+        match text.card_press(card, command, Instant::now()) {
+            CardAsk::Nothing => {}
+            CardAsk::Refused(why) => viewer.note = why.into(),
+            CardAsk::Copy(value) => self.copy_text(cx, Ok(value)),
+            CardAsk::Open(target) => {
+                viewer.note = "Opening the link…".into();
+                let proxy = self.item_sender(cx);
+                launch(target, move |result| {
+                    proxy(Msg::TextNote(
+                        result.map_or_else(|error| error, |()| "Link opened".into()),
+                    ));
+                });
+            }
+        }
+    }
+}
+
+/// Whether a key is one the editor changes the picture or picks a tool with.
+fn is_edit_key(name: Option<&KeyName>, ctrl: bool) -> bool {
+    match name {
+        Some(KeyName::Delete) => !ctrl,
+        Some(KeyName::Char(c)) if ctrl => matches!(c, 'z' | 'y' | 'd'),
+        Some(KeyName::Char(c)) => matches!(c, '[' | ']') || Tool::key(*c, false).is_some(),
+        _ => false,
+    }
+}

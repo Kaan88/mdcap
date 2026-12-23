@@ -93,3 +93,4 @@
 "docs/live-batch.md","","","main-window-annotation-interrupted-save","1","","0","","main-window-hand"
 "docs/live-batch.md","","","main-window-annotation-pen-large-selection","1","","0","","main-window-hand"
 "docs/live-batch.md","","","main-window-annotation-hotkey-during-handoff","1","","0","","main-window-hand"
+"crates/mdcap-app/tests/recognise.rs","mdcap-app","--test recognise","live_windows_reads_interface_text_and_finds_what_is_sensitive","1","","0","",""

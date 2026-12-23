@@ -274,6 +274,10 @@ pub(crate) enum Command {
     Backward,
     File,
     Drag,
+    /// Read the text of the picture as it is shown, or leave that mode again.
+    Recognise,
+    /// An item of the text mode's options row.
+    Text(crate::recognise::TextCommand),
 }
 
 const TOOLS: [(Tool, &str); 16] = [
@@ -530,9 +534,36 @@ impl Session {
                     self.selected = Some(next);
                 }
             }
-            Command::File | Command::Drag => {}
+            Command::File | Command::Drag | Command::Recognise | Command::Text(_) => {}
         }
         self.record(old);
+    }
+
+    /// Nothing selected and no stroke under way: what the picture shows is what is drawn.
+    pub(crate) fn rest(&mut self) {
+        self.cancel();
+        self.selected = None;
+    }
+
+    /// Puts a solid redaction over each box, all in one undo step. Answers whether every one
+    /// was added; when not, none was. Each is an ordinary object from then on.
+    pub(crate) fn redact_all(&mut self, boxes: &[(Point, Point)]) -> bool {
+        self.rest();
+        let old = self.document.clone();
+        let count = old.objects.len() + boxes.len();
+        self.document
+            .objects
+            .extend(boxes.iter().map(|&(from, to)| Object {
+                colour: COLOURS[5],
+                shape: Geometry::Redact {
+                    from,
+                    to,
+                    block: BLOCKS[1],
+                    style: Redaction::ALL[0],
+                },
+            }));
+        self.record(old);
+        !boxes.is_empty() && self.document.objects.len() == count
     }
 
     fn record(&mut self, previous: Document) {
@@ -895,6 +926,11 @@ impl Session {
         if editor {
             first.extend([item(Tool::Crop), item(Tool::Eyedropper)]);
         }
+        first.push(Item::icon(
+            Command::Recognise,
+            icons::RECOGNISE,
+            "Select text · Ctrl+T",
+        ));
         vec![
             Group::new(first),
             Group::new(

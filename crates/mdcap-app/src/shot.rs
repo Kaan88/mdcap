@@ -356,6 +356,7 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
         mdcap_capture::terminate_shot_process(status as u32);
     }
     warm_start::remove_live_markers();
+    crate::recognise::finish_opening();
     status
 }
 
@@ -681,6 +682,10 @@ fn failed_line(reason: String, id: Option<&str>) -> String {
     line
 }
 
+/// What the worker answers about recognised text it was given for the clipboard.
+const TEXT_COPIED: &str = "Text copied";
+const TEXT_NOT_COPIED: &str = "The text could not be copied: the clipboard is in use";
+
 type ResultBox<T> = Result<T, Box<dyn std::error::Error>>;
 
 struct Pick {
@@ -711,6 +716,8 @@ enum Request {
     Log(String),
     Interest(hdr::Interest),
     Colour(String),
+    /// Recognised text the user copied. It goes to the clipboard and nowhere else.
+    Text(String),
     GpuReady,
     Pick(Pick, Instant),
 }
@@ -1820,12 +1827,14 @@ fn interact(
         let epoch = if script_from_key { key } else { visible };
         let elapsed = clock.ms(epoch, clock.now());
         if let Ok((message, _)) = deliveries.try_recv() {
-            aim.hint = Some(if message == "Colour copy failed" {
-                "Colour copy failed"
-            } else {
-                "Colour copied"
-            });
-            hint_until = Some(elapsed.saturating_add(850));
+            if !edit.delivered(&message) {
+                aim.hint = Some(if message == "Colour copy failed" {
+                    "Colour copy failed"
+                } else {
+                    "Colour copied"
+                });
+                hint_until = Some(elapsed.saturating_add(850));
+            }
             paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
         }
         if live_enabled && !edit.locked() {
@@ -1930,8 +1939,21 @@ fn interact(
             for line in aim.take_element_log() {
                 request.log(line);
             }
-            continue;
+            match edit.wake() {
+                annotate::Woken::Nothing => continue,
+                annotate::Woken::Paint => {
+                    paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+                    continue;
+                }
+                annotate::Woken::Close => {}
+            }
         }
+        // A wake that gets here closes the overlay, as the user's own close key does.
+        let event = if matches!(event, Event::Wake) {
+            Event::Key(mdcap_capture::Key::Close)
+        } else {
+            event
+        };
         aim.stamp((!from_script).then(input_tick));
         let event = if from_script
             && matches!(event, Event::Down(at, _) | Event::Up(at, _) if at.x == i32::MIN)
@@ -1958,6 +1980,9 @@ fn interact(
         } else {
             None
         };
+        if let Some(text) = edit.take_clip() {
+            let _ = request.sender.send(Request::Text(text));
+        }
         let action = if let Some(action) = editing {
             action
         } else if from_script {
@@ -3260,6 +3285,21 @@ fn write_shot(
                                     delivery.send(("Colour copy failed".into(), Instant::now()));
                             }
                         }
+                        wake.post();
+                    }
+                }
+                Request::Text(text) => {
+                    if !options.no_clipboard {
+                        let copied = publish_clipboard(&Formats::text(&text));
+                        if let Err(error) = &copied {
+                            logs.push(format!("Text clipboard: {error}"));
+                        }
+                        let told = if copied.is_ok() {
+                            TEXT_COPIED
+                        } else {
+                            TEXT_NOT_COPIED
+                        };
+                        let _ = delivery.send((told.into(), Instant::now()));
                         wake.post();
                     }
                 }

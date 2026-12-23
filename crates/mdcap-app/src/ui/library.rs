@@ -482,6 +482,8 @@ pub(super) struct Viewer {
     pub discard_on_close: bool,
     annotation_error: Option<String>,
     preview: mdcap_library::annotations::PreviewCache,
+    /// The text mode, while it is on.
+    pub text: Option<crate::recognise::TextMode>,
 }
 
 impl Viewer {
@@ -502,6 +504,7 @@ impl Viewer {
             discard_on_close: false,
             annotation_error,
             preview: Default::default(),
+            text: None,
         };
         if let Err(error) = viewer.render() {
             viewer.annotation_error = Some(error.to_string());
@@ -594,6 +597,7 @@ impl Viewer {
 
     /// Gives up the unsaved edits: the viewer shows the last revision it saved or loaded.
     pub fn abandon_edits(&mut self) {
+        self.text = None;
         self.edit = crate::annotation::Session::new(self.saved.clone());
         self.save_failure = None;
         self.discard_on_close = false;
@@ -657,6 +661,17 @@ impl Viewer {
         let rect = Rect::new(WIDTH, TOP, (w - WIDTH - 4.).max(0.), toolbar::ROW);
         if !self.can_edit() {
             return Strip::layout(rect, Row::default());
+        }
+        if let Some(text) = &self.text {
+            let (left, right) = text.groups();
+            let row = |groups: Vec<_>| groups.into_iter().map(|g| edits(g, true)).collect();
+            return Strip::layout(
+                rect,
+                Row {
+                    left: row(left),
+                    right: row(right),
+                },
+            );
         }
         let mut left: Vec<Group<Hit>> =
             vec![Group::new(vec![Item::caption(self.edit.options_caption())])];
@@ -740,6 +755,11 @@ impl Viewer {
             ((y - r.y) * image.height as f32 / r.h).clamp(0., image.height as f32)
                 + crop.map_or(0., |c| c.y as f32),
         ])
+    }
+
+    /// Where the picture is in the window.
+    pub fn placed(&self, canvas: Rect) -> Rect {
+        self.viewport.image_rect(canvas, self.rendered())
     }
 
     pub fn tolerance(&self, canvas: Rect) -> f32 {
@@ -855,6 +875,7 @@ impl Viewer {
             );
             p.rbox(Rect::new(right - 4., bottom - 4., 8., 8.), 1., pal.accent);
         }
+        self.draw_text_marks(p, canvas);
         p.restore(clip);
         // The options row continues the tool row's band; a line closes both off the canvas.
         p.fill(Rect::new(WIDTH, TOP, w - WIDTH, toolbar::ROW), pal.bar);
@@ -906,6 +927,10 @@ pub(super) fn output_pixels(
 
 pub(super) fn copy_colour(value: &str) -> Result<(), String> {
     mdcap_capture::publish_clipboard(&mdcap_clip::Formats::text(value)).map_err(|e| e.to_string())
+}
+
+pub(super) fn copy_text(text: &str) -> Result<(), String> {
+    mdcap_capture::publish_clipboard(&mdcap_clip::Formats::text(text)).map_err(|e| e.to_string())
 }
 
 /// Stages the outgoing file in the library's handoff area and offers it. The file is

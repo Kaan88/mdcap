@@ -1,0 +1,48 @@
+name: Regenerate notices (temporary)
+
+# Temporary: writes THIRD-PARTY-NOTICES.txt from the locked dependencies on Windows, where the
+# script's paths work, and commits it to the branch. Removed once the file is committed.
+on:
+  push:
+    branches: ['claude/text-recognition']
+
+permissions:
+  contents: write
+
+jobs:
+  notices:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: claude/text-recognition
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo fetch --locked
+      - shell: pwsh
+        env:
+          CARGO_TERM_COLOR: never
+        run: ./scripts/third-party-notices.ps1
+      - shell: pwsh
+        continue-on-error: true
+        env:
+          CARGO_TERM_COLOR: never
+        run: ./scripts/test-source-notices.ps1
+      - run: git diff --stat
+      - name: which languages Windows can read here
+        shell: powershell
+        continue-on-error: true
+        run: |
+          $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+          "max dimension: $([Windows.Media.Ocr.OcrEngine]::MaxImageDimension)"
+          "languages: $([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | ForEach-Object LanguageTag)"
+          Get-WindowsCapability -Online -Name 'Language.OCR*' | Where-Object { $_.State -eq 'Installed' -or $_.Name -like '*en-US*' } | Format-Table -AutoSize
+      - shell: pwsh
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add THIRD-PARTY-NOTICES.txt
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m 'Regenerate THIRD-PARTY-NOTICES.txt for text recognition'
+            git push origin HEAD:claude/text-recognition
+          }
