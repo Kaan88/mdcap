@@ -33,12 +33,14 @@ The runner's desktop is interactive, so the strict list really captures the scre
 - `mdcap-capture --test screenshot`: shows two topmost windows of known colours, copies
   the virtual desktop with `Capture::take` (GDI BitBlt), and checks every pixel under each
   window. The copy is uploaded as the `ci-screenshot-and-logs` artifact.
-- The live window-centre rule, two recorder reservation tests, the retarget-after-close
-  window test, the missing-encoder error on WARP, export and the six FFprobe tests in
-  `mdcap-mux`, and the symbolic-link retention test (the runner is elevated).
+- The live window-centre rule, the desktop snapshot at a given pointer place, two recorder
+  reservation tests, the retarget-after-close window test, the missing-encoder error on
+  WARP, export and the six FFprobe tests in `mdcap-mux`, and the symbolic-link retention
+  test (the runner is elevated).
 
 - `mdcap-app --test capture_modes` runs the program itself on that desktop with a scripted
-  overlay: a two-second delay, a preset from its digit and from a key row, a freeform outline,
+  overlay: a two-second delay, a preset from its digit and from a key row (also quiet, placed
+  with `Enter`), a freeform outline,
   and the pointer shown with `P` (a stand-in picture, because the runner has no mouse and shows
   no pointer; reading the system's own is not proved there). Each test reads the library's picture and the exported file
   back. They run without the GPU, the clipboard and any registered key, so they prove the

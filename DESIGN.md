@@ -452,6 +452,13 @@ live mode is cut from the live frame by the window's outline at that moment.
 - Any other capture key is a newer wish: it replaces the delayed capture, at once and in the same
   child, and the countdown is over. Another delay starts its own countdown. **Record** during a
   countdown is ignored, as it is while a screenshot is being aimed.
+- When the computer goes to sleep the countdown is cancelled, because its picture would be of
+  whatever is there on waking. Nothing is taken, and it does not count as a failure.
+- **Quit** cancels it too: there is no picture yet, so nothing is lost. This holds for the tray
+  menu and for a request from another program, such as an update. A quit that a recording, a
+  recovery or a finishing capture refuses leaves the countdown running.
+- The main window may open during a countdown, because the user is arranging the screen. From the
+  moment the picture is taken it waits again, as during any capture.
 - When the time is up the capture is an ordinary press of the key at that moment, in the mode
   select. Its times are measured from there.
 
@@ -463,10 +470,14 @@ live mode is cut from the live frame by the window's outline at that moment.
   under the pointer is not cut or scaled to fit: the overlay says so and nothing is placed.
 - A ratio has no size of its own. A click places half of the largest frame of that shape that the
   display holds; a drag draws one of the shape instead, and its handles keep the shape.
+- `Enter` places the preset at the pointer, as a click does.
+- A digit can also begin a typed size. `1` picks the first preset, and `12` typed without moving
+  the mouse is a size. Once the pointer has moved, the digit of another preset picks that preset;
+  a digit without a preset, or `x`, still goes on with the size.
 - `preset:Name` as a key's mode opens the overlay with that preset in hand. When no preset has
   the name, the row is marked in Settings, and the key opens the ordinary aiming with a notice
   that says so, because the picture is already taken. `preset:Name` with *quiet* finishes when the
-  preset has been placed.
+  preset has been placed, by the click, the drag or `Enter`.
 
 #### Freeform
 
@@ -523,7 +534,8 @@ so they are not on the bar.
 - **Text** (`Ctrl+T`): recognised text of the selection, see below.
 - **Edit** (`Ctrl+E`): the main window opens with this capture.
 - Dragging from the selection's grip drops the picture into another program as a file.
-- `Esc`: closes. An annotated selection is kept for editing. An unused capture stays in the
+- `Esc`: closes. An annotated selection is kept for editing; the pointer shown with `P` and
+  nothing else is not an annotation. An unused capture stays in the
   library and is cleaned sooner. `Shift+Esc` discards it at once. A `Deleted` record is written to the journal
   and flushed first (its id stays used), then the original and the capture's other files are
   removed; if removing fails, a marker lets the next recovery finish it.
@@ -565,8 +577,14 @@ its item on the panel, shows it where it was and hides it again, on the overlay 
   becomes an object when the picture is confirmed or annotation begins. It is hidden again for
   every new capture. In the recording picker `P` keeps its own meaning.
 - It lies under every other object, so a redaction hides it as it hides the picture. It can be
-  selected, moved, duplicated and deleted. It has no colour and no size to change: it is as large
-  as it was on the screen.
+  selected, moved, duplicated and deleted. It has no colour and no size to change: it has the size
+  of the cursor picture that Windows gives out. That should be its size on the screen; it has not
+  been compared yet on a scaled display or with an enlarged pointer.
+- A pointer that inverts the screen under it, such as the ordinary text caret, cannot be kept as
+  a picture that does the same. Its inverting pixels become black with a white edge of one pixel,
+  so it shows on light and on dark. `pointer.png` holds this form, a pixel larger on every side.
+- The pointer's place is read once, right after the picture is held. `meta.txt`, the overlay and
+  the window found under the pointer all go by that reading.
 - The object holds the pointer's pixels and not the name of `pointer.png`, so the content digest
   in the journal covers them. The original stays without it, as it does without any object.
 - It belongs to the picture taken at the key. A picture frozen from the live desktop has none.
