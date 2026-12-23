@@ -2468,7 +2468,7 @@ lists windows:
 | Recording picker | `mdcap recording: select what to record`, `: selected …`, `: starts in 3`; the mode bar, then `mdcap recording options: Sound: System sound, …` |
 | Recording bar | `mdcap recording controls: Pause, Stop, Discard`, then `Paused` and what is wrong; `Discard recording? Discard, Keep recording` |
 | Delay pill | `mdcap: screenshot in 5 seconds. Esc cancels` |
-| Scrolling | `mdcap scrolling capture controls: Auto, Done, Cancel`, then what to do; the plate `mdcap: the page so far is 780 × 3,400`; the result `mdcap scrolled page: ready …` and `mdcap scrolled page actions: …` |
+| Scrolling | `mdcap scrolling capture controls: Let mdcap turn the wheel: Auto, Done, Cancel`, then what to do; the plate `mdcap: the page so far is 780 × 3,400`; the result `mdcap scrolled page: ready …` and `mdcap scrolled page actions: …` |
 | Pin | `mdcap pin: <title>, 780 × 352 at 50 %`, then how it is closed, or that the tray unlocks it |
 | Notice | its words, as a status |
 | Quiet flow's card | `mdcap: Copied. Edit, Pin to the screen, Delete, Close`, or `mdcap: Deleted. Undo` |

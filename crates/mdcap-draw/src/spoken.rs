@@ -273,4 +273,15 @@ mod tests {
             format!("{SCROLLING}: Done")
         );
     }
+
+    #[test]
+    fn the_bars_of_a_scrolling_capture_say_what_they_show() {
+        let measure = |_, _, text: &str| 7. * text.chars().count() as f32;
+        assert_eq!(
+            bar(PAGE, &crate::scroll::page_bar(false, measure)),
+            "mdcap scrolled page actions: Edit in the main window, Copy text, Save, Copy, More, \
+             Close"
+        );
+        assert_eq!(crate::scroll::size(480, 1800), "480 \u{d7} 1,800");
+    }
 }

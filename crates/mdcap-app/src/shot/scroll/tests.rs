@@ -602,7 +602,8 @@ fn live_scrolling_joins_the_screen_without_taking_focus() {
                 hand.scrolls();
                 Ok(if hand.window.top() >= 240 {
                     let names = mdcap_capture::window_names();
-                    let bar = "mdcap scrolling capture controls: Auto, Done, Cancel. ";
+                    let bar = "mdcap scrolling capture controls: Let mdcap turn the wheel: Auto, Done, \
+                               Cancel. ";
                     assert!(names.iter().any(|name| name.starts_with(bar)), "{names:?}");
                     let size = format!("mdcap: the page so far is {width} \u{d7} ");
                     assert!(
@@ -628,10 +629,11 @@ fn live_scrolling_joins_the_screen_without_taking_focus() {
                     let names = mdcap_capture::window_names();
                     for name in [
                         &format!(
-                            "mdcap scrolled page: ready {width} \u{d7} {rows}. In the library"
+                            "mdcap scrolled page: ready {}. In the library",
+                            mdcap_draw::scroll::size(width as i64, rows as i64)
                         ),
-                        "mdcap scrolled page actions: Edit, Copy the text, Pin to the screen, \
-                         Save, Copy, Close",
+                        "mdcap scrolled page actions: Edit in the main window, Copy text, Save, Copy, \
+                         More, Close",
                     ] {
                         assert!(
                             names.iter().any(|shown| shown == name),
