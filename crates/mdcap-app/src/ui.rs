@@ -1231,13 +1231,8 @@ impl App for Shell {
         if name == TIP && self.tip.tick(Instant::now()) {
             cx.request_redraw_all();
         }
-        if name == TOAST
-            && let Some(toast) = &mut self.toast
-        {
-            toast.until = None;
-            self.finish_leaving(cx);
-            cx.accessibility_changed();
-            cx.request_redraw_all();
+        if name == TOAST {
+            self.toast_over(cx);
         }
         if name == "settings-hotkeys" && self.settings.shown {
             self.settings.refresh_hotkeys(self.instance.as_deref());

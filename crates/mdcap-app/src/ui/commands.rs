@@ -551,8 +551,6 @@ impl Shell {
             rest.get(index).map(|entry| entry.capture.id)
         });
         self.history.replace(rest);
-        let count = gone.len();
-        let now = cx.now();
         let due = self.leaving.put(
             gone.iter().map(|entry| entry.capture.id).collect(),
             self.clock.elapsed().as_millis() as u64,
@@ -565,12 +563,32 @@ impl Shell {
                 None => self.nothing_open(),
             }
         }
-        let words = match count {
+        self.offer_undo(cx);
+    }
+
+    /// Shows the toast that takes the last deletion back, for as long as that can be done.
+    fn offer_undo(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(until) = self.leaving.until() else {
+            return;
+        };
+        let words = match self.gone.len() {
             1 => "Deleted".into(),
             n => format!("Deleted {n} captures"),
         };
-        let until = now + Duration::from_millis(mdcap_model::grid::leaving::UNDO_MS);
-        self.show_toast(cx, Said::new(words, now).link(Link::Undo, until));
+        let until = self.clock + Duration::from_millis(until);
+        self.show_toast(cx, Said::new(words, cx.now()).link(Link::Undo, until));
+    }
+
+    /// The toast's time is over. When it was another one that came after a deletion, the offer
+    /// to undo that comes back for the rest of its time.
+    pub(super) fn toast_over(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some(toast) = &mut self.toast {
+            toast.until = None;
+        }
+        self.finish_leaving(cx);
+        self.offer_undo(cx);
+        cx.accessibility_changed();
+        cx.request_redraw_all();
     }
 
     /// The library is empty now, or everything in it is on its way out.
@@ -608,7 +626,7 @@ impl Shell {
     }
 
     /// The time to undo a deletion may be over.
-    pub(super) fn finish_leaving(&mut self, cx: &mut Cx<'_, Msg>) {
+    fn finish_leaving(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = self.clock.elapsed().as_millis() as u64;
         let due = self.leaving.due(now);
         if !due.is_empty() {
