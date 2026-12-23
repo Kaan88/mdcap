@@ -750,8 +750,8 @@ features (all symbologies, the multi-code readers and `encoding_rs` for codes th
 encoding; no image formats, no encoders, no client parsers), `url`, `idna`, `percent-encoding` and
 `unicode-security` for links, and `regex`, `base64` and `serde_json` for sensitive text. Writing a
 decoder for twenty symbologies or a URL parser by hand is not a bounded job. Together they add
-4.22 MB to `mdcap-app.exe` and nothing to `mdcap.exe`, and neither imports a DLL it did not
-import before.
+4.22 MB to `mdcap-app.exe` and nothing to `mdcap.exe`, and both pass the release import check
+with its list unchanged.
 
 ## Pins
 
