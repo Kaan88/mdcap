@@ -1,4 +1,6 @@
 //! The library window and recording editor. Media loads and preview decoding run off the window thread.
+#[path = "ui/access.rs"]
+mod access;
 #[path = "ui/bar.rs"]
 #[allow(dead_code)] // The Recording view takes the rest.
 mod bar;
@@ -543,7 +545,12 @@ impl Shell {
             Event::Theme { dark } => return self.apply_appearance(cx, *dark),
             Event::Contrast(_) => return self.apply_appearance(cx, platform::system_is_dark()),
             Event::CloseRequested => return self.request_close(cx),
-            Event::Action(action) if self.shell_action(cx, action) => return,
+            Event::Action(action)
+                if self.shell_action(cx, action) || self.capture_action(cx, action) =>
+            {
+                cx.accessibility_changed();
+                return;
+            }
             // Coming to the front re-reads the library only when the journal changed since the
             // snapshot: one stat instead of a replay and a walk of every capture directory.
             Event::Focus(true)
@@ -1207,7 +1214,13 @@ impl App for Shell {
     }
 
     fn message(&mut self, cx: &mut Cx<'_, Msg>, msg: Msg) {
+        // The pictures of a playing recording change nothing a screen reader reads.
+        let picture = matches!(&msg, Msg::Item(_, msg)
+            if matches!(**msg, Msg::Preview(_) | Msg::Thumb(_) | Msg::ThumbStopped));
         self.receive(cx, msg);
+        if !picture {
+            cx.accessibility_changed();
+        }
         self.settle(cx);
     }
     fn presented(&mut self, _: &mut Cx<'_, Msg>, report: &Presented) {
@@ -1269,6 +1282,15 @@ impl App for Shell {
         } else {
             root
         };
+        let s = self.rects(cx);
+        if self.view().of_capture() {
+            children.extend(self.capture_nodes(&s, tree));
+            if let Some(at) = self.ring_node().filter(|_| !self.search_focused) {
+                focus = at;
+            }
+        }
+        children.extend(self.toast_nodes(tree));
+        children.extend(self.menu_nodes(tree));
         if self.settings.shown {
             let (page, at) = self.settings.accessibility(tree);
             children.extend(page);

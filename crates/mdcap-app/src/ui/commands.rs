@@ -690,6 +690,7 @@ impl Shell {
             Event::Key(k) if !self.closing.requested => k,
             _ => return false,
         };
+        self.hide_tip(cx);
         let plain = !k.mods.ctrl && !k.mods.alt && !k.mods.shift;
         let alt = k.mods.alt && !k.mods.ctrl && !k.mods.shift;
         match k.name {
@@ -732,7 +733,7 @@ impl Shell {
             vec![library, Hit::Strip(captures::Hit::Capture(id))]
         });
         let (mut bar, mut dock) = (Vec::new(), Vec::new());
-        for (hit, ..) in self.desk.laid.iter().flat_map(viewer::Laid::items) {
+        for (hit, ..) in self.desk.laid.iter().flat_map(|laid| laid.items()) {
             if matches!(hit, Hit::Dock(_)) {
                 dock.push(hit);
             } else {

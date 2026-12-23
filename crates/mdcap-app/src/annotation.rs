@@ -686,21 +686,22 @@ impl Session {
     /// The frame drawn round a selected object whose own shape does not show where its corners
     /// are, and round a crop that is being drawn.
     pub(crate) fn outline(&self) -> Option<Frame> {
-        let framed = self
-            .selected
-            .and_then(|i| self.document.objects.get(i))
-            .is_some_and(|object| {
-                matches!(
-                    object.shape,
-                    Geometry::Pen { .. }
-                        | Geometry::Highlighter { .. }
-                        | Geometry::Text { .. }
-                        | Geometry::Step { .. }
-                        | Geometry::Ellipse { .. }
-                )
-            });
-        let cropping = matches!(self.gesture, Some(Gesture::Crop(..)));
-        self.handle().filter(|_| framed || cropping)
+        if let Some(Gesture::Crop(a, b)) = self.gesture {
+            return Some(sorted(a, b));
+        }
+        let shape = &self.document.objects.get(self.selected?)?.shape;
+        let (low, high) = shape.bounds();
+        match shape {
+            // The bounds are of the points: the ink reaches half its width further.
+            Geometry::Pen { width, .. } | Geometry::Highlighter { width, .. } => {
+                let r = width / 2.;
+                Some(([low[0] - r, low[1] - r], [high[0] + r, high[1] + r]))
+            }
+            // The bounds have room for the widest letters; most text fills about 0.6 of it.
+            Geometry::Text { .. } => Some((low, [low[0] + (high[0] - low[0]) * 0.6, high[1]])),
+            Geometry::Step { .. } | Geometry::Ellipse { .. } => Some((low, high)),
+            _ => None,
+        }
     }
 
     /// The colour the options show: the selected object's, or the next one's.

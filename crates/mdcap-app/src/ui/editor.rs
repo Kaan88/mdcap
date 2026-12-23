@@ -18,12 +18,13 @@ use mdshared_ui::{
     slider,
     tooltip::Over,
 };
+use std::rc::Rc;
 
 /// What of the editor is open or laid out now, beside the capture itself.
 #[derive(Default)]
 pub(super) struct Desk {
     /// The view as it is drawn and hit. `None` while another view is open.
-    pub laid: Option<Laid>,
+    pub laid: Option<Rc<Laid>>,
     /// The dock's options have their flyout open.
     pub flyout: bool,
     /// In a window too low for the options' row, a second press on the tool shows it.
@@ -260,7 +261,7 @@ impl Shell {
         if laid.dock.is_none() {
             self.desk.picker = None;
         }
-        self.desk.laid = Some(laid);
+        self.desk.laid = Some(Rc::new(laid));
     }
 
     /// What the command bar holds for the open capture.
@@ -409,23 +410,14 @@ impl Shell {
             event,
             Event::Key(_) | Event::Wheel { .. } | Event::Resize { .. } | Event::Scale(_)
         ) {
-            // A waiting tip goes too: it would show the old item's words at its old place.
-            let shown = self.tip.shown().is_some();
-            self.tip.hide();
-            if shown {
-                cx.request_redraw_all();
-            }
+            self.hide_tip(cx);
         }
         if self.picker_event(cx, event) || self.details_event(cx, event) {
             return;
         }
-        let Some(laid) = self.desk.laid.take() else {
-            return;
-        };
-        self.desk_event(cx, event, &laid);
-        // Laid out anew when the event is over, unless it opened another view.
-        if self.desk.laid.is_none() && self.view() == View::Editor {
-            self.desk.laid = Some(laid);
+        // The layout stays in place: a menu hangs from its button while the event is handled.
+        if let Some(laid) = self.desk.laid.clone() {
+            self.desk_event(cx, event, &laid);
         }
     }
 
@@ -711,6 +703,17 @@ impl Shell {
             viewer.edit.use_sample = shift;
         }
         self.persist_annotations(cx);
+        cx.accessibility_changed();
+    }
+
+    /// Takes the tip away. A waiting one goes too: it would show the old item's words at its
+    /// old place.
+    pub(super) fn hide_tip(&mut self, cx: &mut Cx<'_, Msg>) {
+        let shown = self.tip.shown().is_some();
+        self.tip.hide();
+        if shown {
+            cx.request_redraw_all();
+        }
     }
 
     /// Nothing in the view is under the pointer any more.
@@ -1128,7 +1131,7 @@ impl Shell {
 
     /// Where the Details card is, under the More button that opened it.
     fn details_rect(&self) -> Option<Rect> {
-        const W: f32 = 340.;
+        const W: f32 = 372.;
         let laid = self.desk.laid.as_ref()?;
         let more = laid.bar.part(Command::More)?;
         let stage = laid.at.stage;

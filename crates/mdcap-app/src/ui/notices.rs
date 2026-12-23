@@ -394,6 +394,15 @@ impl Said {
         placed.hit(x, y).map(|hit| hit == ToastHit::Action)
     }
 
+    /// Where it is, and its link.
+    pub fn places(&self) -> (Rect, Option<Rect>) {
+        self.placed
+            .as_ref()
+            .map_or((Rect::default(), None), |placed| {
+                (placed.rect, placed.action)
+            })
+    }
+
     /// The pointer moved or left. Whether the link's look changed.
     pub fn pointer(&mut self, at: Option<(f32, f32)>) -> bool {
         let placed = self.placed.as_ref();

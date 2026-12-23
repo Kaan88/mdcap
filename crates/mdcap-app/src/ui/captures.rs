@@ -352,6 +352,32 @@ impl Strip {
     }
 }
 
+/// A capture in one line, for a screen reader: "Weekly orders, Fennel, Today 14:02, screenshot,
+/// annotated".
+pub(super) fn words(entry: &HistoryEntry, today: Date) -> String {
+    let about = About::of(entry, today);
+    let capture = &entry.capture;
+    let mut all = vec![
+        about.title,
+        about.program,
+        format!("{} {}", about.day, about.clock),
+    ];
+    all.push(match capture.kind {
+        CaptureKind::Recording => "recording".into(),
+        _ => "screenshot".into(),
+    });
+    for (mark, word) in [
+        (capture.annotated, "annotated"),
+        (capture.starred, "starred"),
+    ] {
+        if mark {
+            all.push(word.into());
+        }
+    }
+    all.retain(|word| !word.is_empty());
+    all.join(", ")
+}
+
 /// The tooltip of a thumbnail.
 pub(super) fn tip(entry: &HistoryEntry, today: Date) -> String {
     let mut tip = About::of(entry, today).tip();

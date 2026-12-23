@@ -2710,13 +2710,13 @@ fn everything_the_title_row_used_to_say_has_an_info_bar_and_none_hides_another()
     ];
     assert_eq!(topics(&shell), all);
     let history = |shell: &Shell| shell.wanted_notices().pop().unwrap();
-    assert_eq!(history(&shell).act, Some(Act::Repair));
+    assert_eq!(history(&shell).acts, [Act::Repair]);
     assert!(!history(&shell).closable, "the library is empty");
     shell.state = State::Loading { slow: false };
     assert!(history(&shell).closable, "over a capture");
     // While the repair runs it cannot be asked for again.
     shell.repairing = true;
-    assert_eq!(history(&shell).act, None);
+    assert!(history(&shell).acts.is_empty());
     shell.settings.shown = true;
     assert_eq!(topics(&shell), all);
 }

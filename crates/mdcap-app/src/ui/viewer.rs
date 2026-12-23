@@ -759,7 +759,10 @@ fn draw_zoom(
 mod tests {
     use super::super::deliver::{output_pixels, save};
     use super::super::library::{DECODE_GATE, thumbnail};
-    use super::super::shell::{View, Words};
+    use super::super::{
+        editor::view_only_words,
+        shell::{View, Words},
+    };
     use super::*;
     use std::sync::atomic::AtomicBool;
 
@@ -853,28 +856,17 @@ mod tests {
         assert!(mine.dirty() && mine.conflicted());
         // The same save is not started again, whatever asks for it.
         assert!(!mine.may_save());
-        assert!(mine.note.contains("Discard my changes and reload"));
-        // The explicit way out is offered where the pointer can reach it.
-        let window = shell::shell(1200., 800., View::Editor, Words::default());
-        let at = layout(&window, 0.);
-        let (_, button) = mine
-            .options_row(at.options)
-            .item(Hit::View(Tool::Reload))
-            .unwrap();
-        assert_eq!(
-            mine.hit(&at, button.cx(), button.cy()),
-            Some(Hit::View(Tool::Reload))
-        );
-        assert!(!matches!(
-            theirs.hit(&at, button.cx(), button.cy()),
-            Some(Hit::View(Tool::Reload))
-        ));
+        assert!(mine.save_words().unwrap().contains("Another window"));
+        assert_eq!(theirs.save_words(), None);
+        // What was asked for and has to wait for the decision is said with it.
+        mine.held_up = Some("Discard them before you open another capture.");
+        assert!(mine.save_words().unwrap().ends_with("another capture."));
         // Closing: told once, then it closes without the edits and without another save.
         assert!(!mine.close_requested());
-        assert!(mine.note.contains("Close again"));
+        assert!(mine.save_words().unwrap().contains("Close again"));
         assert_eq!(mine.edit.document, edits);
         assert!(mine.close_requested());
-        assert!(!mine.dirty() && mine.save_failure.is_none());
+        assert!(!mine.dirty() && mine.save_words().is_none());
         assert_ne!(mine.edit.document, edits);
 
         // The other way out: discard and reload shows the other window's revision.
@@ -890,10 +882,16 @@ mod tests {
         // A failure that is not a conflict is tried again; one that fails a close is not
         // repeated behind the user's back either.
         draw(&mut mine, [8., 12.]);
-        mine.save_failed(false, "disk full", false);
+        mine.save_failed(false, "The disk is full.", false);
+        let words = mine.save_words().unwrap();
+        assert!(words.starts_with("The disk is full. Your annotations are still here"));
         assert!(mine.may_save() && mine.close_requested() && mine.dirty());
         mine.save_failed(false, "disk full", true);
-        assert!(mine.note.contains("Close again to discard"));
+        assert!(
+            mine.save_words()
+                .unwrap()
+                .contains("Close again to discard")
+        );
         assert!(mine.close_requested() && !mine.dirty());
     }
 
@@ -1039,44 +1037,165 @@ mod tests {
             Viewer::new(image, source)
         };
         // Not confirmed yet: the whole original, to look at only.
-        let mut unused = load();
-        unused.note = "Copied".into();
+        let unused = load();
         assert!(matches!(unused.output(), Output::ViewOnly(_)));
-        assert_eq!(
-            unused.status(),
-            "View only: no selection was confirmed for this screenshot."
-        );
+        assert!(!unused.can_edit());
+        let words = view_only_words(unused.output(), false, false);
+        let (words, act) = words.unwrap();
+        assert!(words.starts_with("The selection was never finished"));
+        assert_eq!(act, None);
         let rounding = ["selection_rounding=none".to_string()];
         let crop = Area::new(1, 0, 1, 1);
         mdcap_library::finish(&root, &stored, Some(crop), "copied", None, "sdr", &rounding)
             .unwrap();
-        let mut confirmed = load();
+        let confirmed = load();
         assert_eq!(confirmed.output(), Output::Allowed);
         assert_eq!(confirmed.image.rgba, [4, 5, 6, 255]);
-        confirmed.note = "Copied".into();
-        assert_eq!(confirmed.status(), "Copied");
+        assert_eq!(view_only_words(confirmed.output(), false, false), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    fn words(_: Face, size: f32, s: &str) -> f32 {
+        s.chars().count() as f32 * size * 0.54
+    }
+
+    const SIZES: [(f32, f32); 6] = [
+        (560., 360.),
+        (640., 520.),
+        (720., 640.),
+        (888., 740.),
+        (1120., 740.),
+        (1720., 960.),
+    ];
+
+    /// The editor with `tool` chosen, laid out in a window of this size.
+    fn laid(w: f32, h: f32, notices: f32, tool: crate::annotation::Tool) -> Laid {
+        let mut session = crate::annotation::Session::new(Default::default());
+        session.command(crate::annotation::Command::Tool(tool));
+        let s = shell::shell(w, h, View::Editor, Words::default());
+        let content = bar::Content {
+            title: "Weekly orders".into(),
+            meta: "Fennel".into(),
+            state: "Saved".into(),
+            parts: vec![Command::Star.part(), Command::More.part()],
+        };
+        let dock = Some(session.dock(h >= TALL, None));
+        Laid::new(&s, notices, content, dock, true, &mut words)
+    }
+
     #[test]
-    fn the_editors_parts_follow_each_other_down_the_card() {
-        for (w, h) in [(560., 360.), (720., 520.), (1120., 740.), (1720., 960.)] {
-            let s = shell::shell(w, h, View::Editor, Words::default());
-            for notices in [0., 70., 2000.] {
-                let at = layout(&s, notices);
-                assert_eq!(at.tools.cy(), shell::bar(s.card).cy());
-                assert!(at.tools.x >= s.back.map_or(s.card.x, Rect::right));
-                assert!(at.options.y >= shell::bar(s.card).bottom());
-                assert!(at.content.y >= at.options.bottom());
-                assert!(at.canvas.y >= at.content.y && at.canvas.h >= 0.);
-                assert_eq!(at.canvas.bottom(), at.status.y);
-                assert_eq!(at.status.bottom(), h);
-                for r in [at.tools, at.options, at.canvas, at.status] {
-                    assert!(r.x >= s.card.x && r.right() <= w && r.w > 0.);
+    fn a_fitted_picture_is_never_under_the_dock_or_over_100_per_cent() {
+        use crate::annotation::Tool;
+        for (w, h) in SIZES {
+            for notices in [0., 70.] {
+                let laid = laid(w, h, notices, Tool::Arrow);
+                let (at, dock) = (&laid.at, laid.dock.as_ref().unwrap());
+                for size in [(1624, 920), (300, 200), (200, 4000), (6000, 100), (1, 1)] {
+                    let r = fit(at.room, size, 1.);
+                    assert!(r.bottom() <= dock.rect().y, "{w}x{h} {size:?}");
+                    assert!(r.y >= at.stage.y + notices + S4 - 1.);
+                    assert!(r.x >= at.stage.x + S6 - 1. && r.right() <= w - S6 + 1.);
+                    assert!(r.w <= size.0 as f32 && r.h <= size.1 as f32);
+                    for side in [r.x, r.y, r.w, r.h] {
+                        assert_eq!(side, side.round(), "whole pixels");
+                    }
                 }
+                let moved = laid.at.room.y - layout_of(w, h, Tool::Arrow).room.y;
+                assert_eq!(moved, if notices > 0. { notices + S4 - S6 } else { 0. });
+                assert!(at.room.w > 0. && at.room.h > 0. || notices > 0.);
             }
-            let moved = layout(&s, 70.).canvas.y - layout(&s, 0.).canvas.y;
-            assert_eq!(moved, 70., "the picture is fitted under the info bars");
         }
+    }
+
+    fn layout_of(w: f32, h: f32, tool: crate::annotation::Tool) -> EditorRects {
+        laid(w, h, 0., tool).at
+    }
+
+    #[test]
+    fn choosing_a_tool_moves_neither_the_picture_nor_the_tools() {
+        use crate::annotation::{Command as Edit, Tool};
+        for (w, h) in SIZES {
+            let (rest, arrow) = (laid(w, h, 0., Tool::Select), laid(w, h, 0., Tool::Arrow));
+            assert_eq!(rest.at, arrow.at);
+            let of = |laid: &Laid| {
+                let key = DockKey::Do(Edit::Tool(Tool::Select));
+                laid.dock.as_ref().unwrap().item(key).unwrap().1
+            };
+            assert_eq!(of(&rest), of(&arrow));
+        }
+    }
+
+    #[test]
+    fn a_picture_at_100_per_cent_has_a_pixel_for_each_of_the_screens() {
+        for px in [1., 1. / 1.25, 1. / 1.5, 0.5] {
+            let room = Rect::new(153., 113., 943., 511.);
+            let r = fit(room, (301, 203), px);
+            assert!((r.w / px - 301.).abs() < 0.01 && (r.h / px - 203.).abs() < 0.01);
+            for edge in [r.x / px, r.y / px] {
+                assert!((edge - edge.round()).abs() < 0.01, "on a device pixel");
+            }
+        }
+    }
+
+    #[test]
+    fn the_zoom_control_goes_before_it_touches_the_dock() {
+        use crate::annotation::Tool;
+        for w in (560..1720).step_by(20) {
+            let laid = laid(w as f32, 740., 0., Tool::Select);
+            let dock = laid.dock.as_ref().unwrap().rect();
+            let fits = laid.at.stage.w >= dock.w + 248.;
+            assert_eq!(laid.zoom.is_some(), fits, "{w}");
+            for (command, r) in laid.zoom.iter().flatten() {
+                assert!(r.x > dock.right() + S2, "{w}");
+                assert_eq!(laid.hit(r.cx(), r.cy()), Some(Hit::Do(*command)));
+                assert_eq!(r.cy(), dock.bottom() - dock::TOOLS_H / 2.);
+            }
+        }
+        // With no dock there is always room for it.
+        let stage = Rect::new(1., 89., 559., 271.);
+        assert!(zoom_rects(stage, None).is_some());
+    }
+
+    #[test]
+    fn everything_drawn_is_hit_where_it_is_and_has_a_name() {
+        use crate::annotation::Tool;
+        for (w, h) in SIZES {
+            let laid = laid(w, h, 0., Tool::Arrow);
+            for (hit, name, r) in laid.items() {
+                assert_eq!(laid.hit(r.cx(), r.cy()), Some(hit), "{w}x{h}");
+                assert!(!name.is_empty(), "{hit:?}");
+                assert!(!laid.on_stage(r.cx(), r.cy()));
+                assert_eq!(laid.over(r.cx(), r.cy()).map(|over| over.key), Some(hit));
+            }
+            let room = laid.at.room;
+            assert!(laid.on_stage(room.cx(), room.cy()));
+            // The dock's ground between two tools is not the picture's.
+            let dock = laid.dock.as_ref().unwrap().rect();
+            assert!(!laid.on_stage(dock.x + 1., dock.cy()));
+        }
+    }
+
+    #[test]
+    fn a_card_too_low_for_anything_still_lays_out() {
+        for (w, h) in [(560., 90.), (560., 200.), (10., 10.)] {
+            let laid = laid(w, h, 2000., crate::annotation::Tool::Arrow);
+            assert!(laid.at.room.h >= 0. && laid.at.room.w >= 0.);
+            assert!(fit(laid.at.room, (1624, 920), 1.).w >= 1.);
+        }
+    }
+
+    #[test]
+    fn a_picture_zooms_about_the_pointer_and_stays_on_the_stage() {
+        let image = Image::new(400, 200, vec![90; 400 * 200 * 4]).unwrap();
+        let at = layout_of(1120., 740., crate::annotation::Tool::Select);
+        let mut view = Viewport {
+            zoom: Some(1.),
+            ..Viewport::default()
+        };
+        let before = view.image_rect(&at, &image);
+        assert_eq!((before.w, before.h), (400., 200.));
+        view.pan = (30., -10.);
+        let moved = view.image_rect(&at, &image);
+        assert_eq!((moved.x - before.x, moved.y - before.y), (30., -10.));
     }
 }
