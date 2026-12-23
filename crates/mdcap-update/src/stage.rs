@@ -161,13 +161,20 @@ impl Stage {
             .create_new(true)
             .open(&path)
             .map_err(|error| cannot("create", &path, &error))?;
-        transport.get(
-            &setup.url,
-            setup.size,
-            Instant::now() + DOWNLOAD_LIMIT,
-            &mut file,
-            more,
-        )?;
+        transport
+            .get(
+                &setup.url,
+                setup.size,
+                Instant::now() + DOWNLOAD_LIMIT,
+                &mut file,
+                more,
+            )
+            .map_err(|failure| match failure {
+                Failure::Status(404) => {
+                    Failure::Local("That release's Setup is no longer there. Check again".into())
+                }
+                other => other,
+            })?;
         file.sync_all()
             .map_err(|error| cannot("write", &path, &error))?;
         drop(file);
@@ -393,14 +400,15 @@ pub(crate) mod tests {
             (Ok(bytes[..4999].to_vec()), true),
             (Ok([bytes.clone(), vec![0]].concat()), true),
             (Err(Failure::Offline), true),
+            (Err(Failure::Status(404)), true),
             (Ok(bytes.clone()), false),
         ] {
             let fake = Fake::with(answer);
-            assert!(
-                stage
-                    .prepare(&lock, &fake, manifest.as_bytes(), &program, &mut |_| more)
-                    .is_err()
-            );
+            let failure = stage
+                .prepare(&lock, &fake, manifest.as_bytes(), &program, &mut |_| more)
+                .unwrap_err();
+            // 404 means another thing here than for the manifest.
+            assert!(!failure.text().contains("update information"));
             assert!(!stage.setup_dir().exists());
         }
         // A release without a Setup, and a program that is gone.
