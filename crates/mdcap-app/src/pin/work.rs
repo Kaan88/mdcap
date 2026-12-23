@@ -52,6 +52,8 @@ pub(super) enum Done {
     Restored(Result<Back, String>),
     /// Something to tell the user.
     Said(String),
+    /// A Copy or a Save as has ended, with what to say of it; the user may have cancelled it.
+    Output(Option<Result<String, String>>),
     /// The saved state could not be changed. Said once until a change succeeds.
     NotKept(String),
     /// A pin's bitmap, without what needs a font; `None` when drawing failed.
@@ -66,6 +68,8 @@ pub(super) enum Done {
 /// anywhere waits for it.
 pub(super) struct Drawing {
     pub serial: u32,
+    /// The pin as it was when this was asked for.
+    pub pin: Pin,
     pub image: Arc<Image>,
     /// Where the picture is to be shown, and at what size.
     pub rect: Rect,
@@ -94,6 +98,8 @@ pub(super) struct Workers {
     out: Out,
     results: mpsc::Receiver<Done>,
     pending: usize,
+    /// How many of them are pictures on their way to the clipboard or to a file.
+    outputs: usize,
 }
 
 #[derive(Clone)]
@@ -133,6 +139,7 @@ impl Workers {
             out,
             results,
             pending: 0,
+            outputs: 0,
         }
     }
 
@@ -143,7 +150,15 @@ impl Workers {
         if !matches!(done, Done::Settings(_) | Done::NotKept(_) | Done::Drawn(..)) {
             self.pending = self.pending.saturating_sub(1);
         }
+        if matches!(done, Done::Output(_)) {
+            self.outputs = self.outputs.saturating_sub(1);
+        }
         Some(done)
+    }
+
+    /// Whether a Copy or a Save as is under way, its question about the file included.
+    pub fn giving_out(&self) -> bool {
+        self.outputs != 0
     }
 
     /// Whether no result is awaited.
@@ -188,6 +203,15 @@ impl Workers {
         })
     }
 
+    fn give_out(&mut self, work: impl FnOnce() -> Option<Result<String, String>> + Send + 'static) {
+        self.outputs += 1;
+        self.run(move || {
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let wrong = |_| Some(Err("Something went wrong".into()));
+            Some(Done::Output(ended.unwrap_or_else(wrong)))
+        });
+    }
+
     fn run(&mut self, work: impl FnOnce() -> Option<Done> + Send + 'static) {
         self.pending += 1;
         let out = self.out.clone();
@@ -209,22 +233,23 @@ impl Workers {
     }
 
     pub fn copy(&mut self, image: Arc<Image>) {
-        self.run(move || Some(Done::Said(copy(&image))));
+        self.give_out(move || Some(copy(&image)));
     }
 
     pub fn save(&mut self, id: CaptureId, library: PathBuf, image: Arc<Image>) {
-        self.run(move || {
-            let said = match crate::ui::choose_path_alone(id) {
+        self.give_out(move || {
+            let saved = match crate::ui::choose_path_alone(id) {
                 Ok(None) => return None,
                 Ok(Some((path, replace))) => {
-                    match crate::ui::save_picture(&image, &path, &library, replace) {
-                        Ok(()) => "Saved".into(),
-                        Err(error) => format!("Not saved: {error}"),
-                    }
+                    crate::ui::save_picture(&image, &path, &library, replace)
+                        .map_err(|error| error.to_string())
                 }
-                Err(error) => format!("Not saved: {error}"),
+                Err(error) => Err(error.to_string()),
             };
-            Some(Done::Said(said))
+            Some(match saved {
+                Ok(()) => Ok("Saved".into()),
+                Err(error) => Err(format!("Not saved: {error}")),
+            })
         });
     }
 
@@ -237,7 +262,7 @@ impl Workers {
     }
 }
 
-fn copy(image: &Image) -> String {
+fn copy(image: &Image) -> Result<String, String> {
     let copied = mdcap_library::png(image)
         .map_err(|error| error.to_string())
         .and_then(|png| crate::annotation::picture_formats(image, png))
@@ -248,8 +273,8 @@ fn copy(image: &Image) -> String {
             })
         });
     match copied {
-        Ok(()) => format!("Copied {} \u{d7} {}", image.width, image.height),
-        Err(error) => format!("Not copied: {error}"),
+        Ok(()) => Ok(format!("Copied {} \u{d7} {}", image.width, image.height)),
+        Err(error) => Err(format!("Not copied: {error}")),
     }
 }
 
@@ -396,6 +421,40 @@ mod tests {
         std::fs::write(root.join("pins"), b"").unwrap();
         assert!(change(&mut store, &Keep::Clear, &mut told).is_some());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_output_counts_until_its_end_was_heard_also_when_it_breaks() {
+        let root = std::env::temp_dir().join(format!("mdcap-pin-output-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("settings")).unwrap();
+        let class = format!("mdcap pin output test {}", std::process::id());
+        let host = mdcap_capture::PinHost::open(&class, "output", 0x8050, 64, |_, _| 0).unwrap();
+        let store = mdcap_settings::Store::for_run(Some(&root), Some("t")).unwrap();
+        let mut workers = Workers::start(&root, store, host.waker());
+        let (go, wait) = mpsc::channel::<()>();
+        workers.give_out(move || {
+            wait.recv().unwrap();
+            None
+        });
+        workers.give_out(|| panic!("a save that breaks"));
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let next = |workers: &mut Workers| {
+            loop {
+                assert!(std::time::Instant::now() < until);
+                if let Some(Done::Output(said)) = workers.done() {
+                    return said;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(matches!(next(&mut workers), Some(Err(_))));
+        assert!(workers.giving_out() && !workers.quiet());
+        go.send(()).unwrap();
+        assert!(next(&mut workers).is_none());
+        assert!(!workers.giving_out() && workers.quiet());
+        assert_eq!(workers.finish(), None);
+        // The folder stays: its settings are watched until the process ends.
     }
 
     #[test]

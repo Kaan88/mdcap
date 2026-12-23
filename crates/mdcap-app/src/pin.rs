@@ -7,7 +7,7 @@
 //! The interface thread owns the windows and never touches a file or scales a picture. One worker
 //! reads captures and keeps the saved state, in order, and one makes the bitmaps; Copy, Save as
 //! and Open run on threads of their own. The process stays until they are done, also when the
-//! last pin is closed meanwhile.
+//! last pin is closed meanwhile; asked to quit, it still finishes a Copy or a Save as.
 //!
 //! No clock runs at rest: the thread sleeps until there is input, a request, a worker's result,
 //! a change of the settings or of the displays. Problems are said on a small plate at the
@@ -193,6 +193,8 @@ struct Held {
     zoom: Notches,
     fade: Notches,
     dirty: bool,
+    /// How it was when Windows last showed it.
+    last: Option<Pin>,
 }
 
 impl Held {
@@ -302,6 +304,8 @@ struct Board {
     /// How many captures are being read.
     loading: usize,
     quit: bool,
+    /// Why something that was still going out at the quit failed.
+    unsaid: Option<String>,
 }
 
 fn hold(args: Args) -> Result<(), String> {
@@ -341,6 +345,7 @@ fn hold(args: Args) -> Result<(), String> {
         restoring: false,
         loading: 0,
         quit: false,
+        unsaid: None,
     };
     // What the last run left comes first: with the setting on it is shown, and with it off
     // it is forgotten.
@@ -359,7 +364,7 @@ fn hold(args: Args) -> Result<(), String> {
             board.done(done);
         }
         board.refresh();
-        if inbox.borrow().is_empty() && (board.quit && board.saved() || board.idle()) {
+        if inbox.borrow().is_empty() && (board.quit && board.settled() || board.idle()) {
             break;
         }
         for event in pin_events().map_err(|error| error.message().to_string())? {
@@ -369,7 +374,8 @@ fn hold(args: Args) -> Result<(), String> {
     // From here on a sender finds no window, and becomes the holder when this process is gone.
     drop(host);
     board.pins.clear();
-    if let Some(text) = board.workers.finish() {
+    let unsaid = board.unsaid.take();
+    for text in unsaid.into_iter().chain(board.workers.finish()) {
         say_alone(&text);
     }
     Ok(())
@@ -380,10 +386,13 @@ impl Board {
         self.pins.is_empty() && self.workers.quiet() && !pin_key_down()
     }
 
-    /// Whether everything that is to come back is on its way to the disk. A capture that was
-    /// accepted just before the end is still among it.
-    fn saved(&self) -> bool {
-        !self.restoring && (self.loading == 0 || self.options.restore != Some(true))
+    /// Whether a quit costs nothing: what was asked for is copied or saved, and everything that
+    /// is to come back is on its way to the disk. A capture that was accepted just before the
+    /// end is still among it.
+    fn settled(&self) -> bool {
+        !self.workers.giving_out()
+            && !self.restoring
+            && (self.loading == 0 || self.options.restore != Some(true))
     }
 
     /// Asks for the pins of the last run, once.
@@ -444,6 +453,12 @@ impl Board {
             Done::NotKept(text) => self.say(&text),
             Done::Drawn(drawing, sprite) => self.drawn(&drawing, sprite),
             Done::Said(text) => self.say(&text),
+            Done::Output(Some(Err(text))) if self.quit => self.unsaid = Some(text),
+            Done::Output(said) => {
+                if let Some(Ok(text) | Err(text)) = said {
+                    self.say(&text);
+                }
+            }
             Done::Settings(options) => self.settings(options),
             Done::NoticeOver(number) => {
                 if self
@@ -464,7 +479,7 @@ impl Board {
     fn restored(&mut self, back: mdcap_library::Back) {
         self.restoring = false;
         // What came back is on disk as it is shown.
-        let mut changed = self.state_changed || back.deleted != 0;
+        let mut changed = self.state_changed || back.stale;
         let mut missing = back.failed;
         for restored in back.pins {
             let (mut pin, image) = (restored.pin, Arc::new(restored.image));
@@ -487,9 +502,17 @@ impl Board {
             }
         }
         self.state_changed = changed;
+        if back.lost != 0 {
+            eprintln!(
+                "Pins forgotten, their saved pictures are gone: {}",
+                back.lost
+            );
+        }
         if !missing.is_empty() {
             eprintln!("Pins not restored: {}", missing.join("; "));
-            self.say("Some pins could not be brought back. They stay saved for the next start");
+        }
+        if let Some(text) = not_restored(!missing.is_empty(), back.repair, back.lost != 0) {
+            self.say(text);
         }
     }
 
@@ -519,6 +542,7 @@ impl Board {
             zoom: Notches::default(),
             fade: Notches::default(),
             dirty: true,
+            last: None,
         };
         held.place(&self.displays);
         self.exclude(&held);
@@ -573,7 +597,7 @@ impl Board {
         };
         let Some(mut sprite) = sprite else {
             eprintln!("Pin {} could not be drawn", made.serial);
-            self.say("A pin could not be drawn");
+            self.not_shown(made);
             return;
         };
         if made.look != PinLook::Rest {
@@ -595,8 +619,27 @@ impl Board {
             rect: sprite.rect,
             bgra: &sprite.bgra,
         };
-        if let Err(error) = held.window.show(&tile, held.pin.alpha()) {
-            eprintln!("Pin {}: {error}", held.pin.serial);
+        match held.window.show(&tile, held.pin.alpha()) {
+            Ok(()) => held.last = Some(made.pin.clone()),
+            Err(error) => {
+                eprintln!("Pin {}: {error}", made.serial);
+                self.not_shown(made);
+            }
+        }
+    }
+
+    /// A bitmap was not made, or Windows did not take it. The pin goes back to the size it is
+    /// still shown at, unless the wheel has gone on to another since.
+    fn not_shown(&mut self, made: &Drawing) {
+        let back = self.at(made.serial).is_some_and(|held| {
+            let last = held.last.clone();
+            held.pin.zoom() == made.pin.zoom() && last.is_some_and(|last| held.pin.back_to(&last))
+        });
+        if back {
+            self.changed(made.serial);
+            self.say("This pin cannot be shown at that size");
+        } else {
+            self.say("A pin could not be shown");
         }
     }
 
@@ -611,6 +654,7 @@ impl Board {
             self.drawing = true;
             self.workers.draw(Drawing {
                 serial: held.pin.serial,
+                pin: held.pin.clone(),
                 image: Arc::clone(&held.image),
                 rect: held.shown,
                 dpi: held.dpi,
@@ -881,7 +925,12 @@ impl Board {
             Ok(OPEN) => self.workers.open(id, library, self.instance.clone()),
             Ok(THROUGH) => self.through(serial, true),
             Ok(ACTUAL) => {
-                if let Some(held) = self.at(serial) {
+                if self
+                    .at(serial)
+                    .is_some_and(|held| !held.pin.has_actual_size())
+                {
+                    self.say("This picture is too long to be shown at its actual size");
+                } else if let Some(held) = self.at(serial) {
                     held.settle();
                     if held.pin.actual_size(at) {
                         self.changed(serial);
@@ -934,6 +983,21 @@ impl Board {
 
     fn pointer_now(&self) -> Pt {
         mdcap_capture::pointer_position().unwrap_or(self.pointer)
+    }
+}
+
+/// What is said of saved pins that did not come back, with the way out: `kept` ones stay saved
+/// and are told of again at the next start, `lost` ones are forgotten.
+fn not_restored(kept: bool, repair: bool, lost: bool) -> Option<&'static str> {
+    if repair {
+        Some("Some pins could not be brought back: use Repair library in the mdcap window")
+    } else if kept {
+        Some(
+            "Some pins could not be brought back. To forget them, turn \"Restore pins at \
+             startup\" off and on",
+        )
+    } else {
+        lost.then_some("Some pins could not be brought back: their saved pictures are gone")
     }
 }
 
@@ -1080,6 +1144,15 @@ mod tests {
         assert_eq!(now, 1_766_500_000);
         assert!(first_serial(at(1_766_500_030)) > now + 24);
         assert_eq!(first_serial(SystemTime::UNIX_EPOCH), 1);
+    }
+
+    #[test]
+    fn pins_that_did_not_come_back_are_told_with_the_way_out() {
+        assert_eq!(not_restored(false, false, false), None);
+        let said = |kept, repair, lost| not_restored(kept, repair, lost).unwrap();
+        assert!(said(true, true, true).contains("Repair library"));
+        assert!(said(true, false, true).contains("off and on"));
+        assert!(said(false, false, true).contains("gone"));
     }
 
     #[test]
