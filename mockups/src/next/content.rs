@@ -80,6 +80,24 @@ pub const ENTRIES: [Entry; 16] = [
     e("Release checklist", "Fennel", "10:20", 3, (1400, 900), (700.0, 450.0), checklist),
 ];
 
+/// Writes the captures themselves, and the frames of a short clip, to fill a trial library with.
+pub fn write_samples(dir: &std::path::Path, gfx: &mut Gfx) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut save = |name: String, (w, h): (f32, f32), draw: &dyn Fn(&mut Painter, f32, f32)| {
+        let mut bmp = Bitmap::new((w * 2.0) as u32, (h * 2.0) as u32);
+        draw(&mut Painter::new(&mut bmp, gfx, 2.0), w, h);
+        bmp.write_png(&dir.join(name))
+    };
+    for (i, e) in ENTRIES.iter().enumerate() {
+        save(format!("{i:02}.png"), e.size, &e.draw)?;
+    }
+    for i in 0..120 {
+        let sun = 0.2 + 0.6 * i as f32 / 120.0;
+        save(format!("frame{i:03}.png"), (640.0, 360.0), &|p, w, h| video_at(p, w, h, sun))?;
+    }
+    Ok(())
+}
+
 /// The captures drawn to pixels.
 pub struct Shots {
     pics: Vec<(Vec<u8>, u32, u32)>,

@@ -70,6 +70,9 @@ fn main() -> std::io::Result<()> {
     if args.iter().any(|a| a == "--old") {
         return old(&dir, &mut gfx);
     }
+    if args.iter().any(|a| a == "--samples") {
+        return next::content::write_samples(&dir.join("samples"), &mut gfx);
+    }
     let scale: f32 = value("--scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
     let scale = scale.clamp(1.0, 3.0);
     let only = value("--only");
