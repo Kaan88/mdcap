@@ -1,11 +1,13 @@
-//! What a press on the picture does instead of selecting: placing a size preset.
+//! What a press on the picture does instead of selecting: placing a size preset, or drawing a
+//! freeform outline.
 //!
 //! While something is armed there is no selection. The one that was up is kept, and `Esc`
 //! brings it back.
 
-use mdcap_capture::{Event, Key};
+use mdcap_capture::{Event, HINT_FREEFORM, Key};
 use mdcap_model::{
-    geom::Rect,
+    geom::{Pt, Rect},
+    outline::{Outline, Stroke},
     presets::{by_digit, by_name},
     settings::Preset,
 };
@@ -17,6 +19,8 @@ pub(super) enum Tool {
     /// A preset that follows the pointer until a click places it. `digit` is the key that
     /// picked it, which may still turn out to be the first digit of a typed size.
     Preset { preset: Preset, digit: Option<char> },
+    /// A line drawn round what to capture.
+    Outline(Stroke),
 }
 
 pub(super) struct Armed {
@@ -56,12 +60,23 @@ impl Aim<'_> {
         true
     }
 
+    /// Arms the freeform outline. The live desktop has no shade that could show the line, so
+    /// there it only says what to do first.
+    pub(super) fn arm_outline(&mut self) {
+        if self.showing_live() {
+            self.note = Some("Freeze the picture with Tab before drawing an outline".into());
+        } else {
+            self.arm(Tool::Outline(Stroke::default()));
+        }
+    }
+
     fn arm(&mut self, tool: Tool) {
         let before = self.state();
         self.selection.clear();
         self.rounded = None;
         self.window = None;
         self.repeat = None;
+        self.freeform = None;
         self.full = false;
         self.wants_last = false;
         self.size.clear();
@@ -82,6 +97,19 @@ impl Aim<'_> {
         self.down = None;
     }
 
+    /// Puts an outline away that was still to be drawn when the live desktop came up.
+    pub(super) fn outline_cannot_be_drawn(&mut self) {
+        if matches!(
+            &self.armed,
+            Some(Armed {
+                tool: Tool::Outline(_),
+                ..
+            })
+        ) {
+            self.disarm();
+        }
+    }
+
     /// Whether a press uses a tool now, and no outline or selection is offered.
     pub fn armed(&self) -> bool {
         self.armed.is_some()
@@ -90,10 +118,25 @@ impl Aim<'_> {
     /// Where a click would place the armed preset; `None` where it does not fit, and while a
     /// drag draws one of its shape instead.
     pub fn armed_frame(&self) -> Option<Rect> {
-        let Tool::Preset { preset, .. } = &self.armed.as_ref()?.tool;
+        let Tool::Preset { preset, .. } = &self.armed.as_ref()?.tool else {
+            return None;
+        };
         (!self.moved || self.down.is_none())
             .then(|| preset.frame(self.pointer, self.display_at(self.pointer)))
             .flatten()
+    }
+
+    /// The freeform line drawn so far, while the button is held.
+    pub fn stroke(&self) -> Option<&[Pt]> {
+        match &self.armed.as_ref()?.tool {
+            Tool::Outline(stroke) if self.down.is_some() => Some(stroke.points()),
+            _ => None,
+        }
+    }
+
+    /// The outline that cuts the selection, moved and resized with it.
+    pub fn cut(&self) -> Option<Outline> {
+        Some(self.freeform.as_ref()?.fitted(self.selection.rect()?))
     }
 
     /// What the overlay says beside the pointer about a key row or the armed tool.
@@ -101,48 +144,63 @@ impl Aim<'_> {
         if self.note.is_some() {
             return self.note.clone();
         }
-        let Tool::Preset { preset, .. } = &self.armed.as_ref()?.tool;
-        preset
-            .frame(self.pointer, self.display_at(self.pointer))
-            .is_none()
-            .then(|| format!("{} is larger than this display", preset.measure()))
+        match &self.armed.as_ref()?.tool {
+            Tool::Preset { preset, .. } => preset
+                .frame(self.pointer, self.display_at(self.pointer))
+                .is_none()
+                .then(|| format!("{} is larger than this display", preset.measure())),
+            Tool::Outline(_) => self
+                .down
+                .is_none()
+                .then(|| "Draw round what to capture".into()),
+        }
     }
 
     /// Gives an event to the armed tool. `None` means the event is not the tool's.
     pub(super) fn armed_event(&mut self, event: Event) -> Option<Option<Action>> {
-        let Tool::Preset { preset, digit } = &self.armed.as_ref()?.tool;
-        let (preset, digit) = (preset.clone(), *digit);
+        let tool = &self.armed.as_ref()?.tool;
+        let digit = match tool {
+            Tool::Preset { digit, .. } => *digit,
+            Tool::Outline(_) => None,
+        };
+        let drawing = matches!(tool, Tool::Outline(_));
         match event {
             Event::Down(at, _) => {
                 self.pointer = at;
                 self.moved = false;
                 self.down = Some(at);
-                if let Some(aspect) = preset.aspect() {
-                    self.selection.begin_shaped_drag(at, aspect);
-                }
+                self.press();
             }
             Event::Move(at, _, held) => {
                 self.pointer = at;
                 self.hover = self.target_at(at);
                 if held {
-                    self.drag_shape(&preset);
+                    self.pull();
                 } else if self.down.is_some() {
                     // The release was lost. What was drawn stays; an unmoved press did nothing.
-                    self.release(None);
+                    self.release(false);
                 }
             }
             Event::Up(at, _) => {
                 self.pointer = at;
                 if self.down.is_some() {
-                    self.drag_shape(&preset);
-                    self.release(Some(&preset));
+                    self.pull();
+                    self.release(true);
                 }
             }
             Event::Key(Key::Enter) => {
-                self.release(Some(&preset));
+                if !drawing {
+                    self.release(true);
+                }
             }
             Event::Right | Event::Key(Key::Escape | Key::Backspace) => self.disarm(),
             Event::Key(Key::Discard) if self.down.is_some() => self.disarm(),
+            Event::Key(Key::Unavailable(HINT_FREEFORM)) => {
+                self.disarm();
+                if !drawing {
+                    self.arm_outline();
+                }
+            }
             // The digit began a size after all: the selection that was up gets it.
             Event::Key(Key::Size(next)) if digit.is_some() => {
                 self.disarm();
@@ -165,34 +223,71 @@ impl Aim<'_> {
         Some(None)
     }
 
-    /// Draws a rectangle of an aspect preset's shape once the press has moved. A size has only
-    /// one rectangle, which keeps following the pointer.
-    fn drag_shape(&mut self, preset: &Preset) {
-        let Some(down) = self.down.filter(|_| preset.aspect().is_some()) else {
-            return;
-        };
-        if self.moved || !click_distance(down, self.pointer) {
-            self.moved = true;
-            self.selection.drag_to(self.pointer, Default::default());
+    /// Begins what a press at the pointer does with the tool.
+    fn press(&mut self) {
+        let at = self.pointer;
+        match self.armed.as_mut().map(|armed| &mut armed.tool) {
+            Some(Tool::Preset { preset, .. }) => {
+                if let Some(aspect) = preset.aspect() {
+                    self.selection.begin_shaped_drag(at, aspect);
+                }
+            }
+            Some(Tool::Outline(stroke)) => {
+                *stroke = Stroke::default();
+                stroke.push(at);
+            }
+            None => {}
         }
     }
 
-    /// Ends a press: keeps what a drag drew, or places the preset where the pointer is. Where
-    /// it does not fit it stays armed, and the overlay says why.
-    fn release(&mut self, click: Option<&Preset>) {
-        let drawn = self.down.is_some() && self.moved;
-        self.down = None;
-        self.selection.end_drag();
-        if drawn && self.selection.rect().is_some() {
-            self.made();
-            return;
-        }
-        let Some(preset) = click.filter(|_| !drawn) else {
+    /// Follows the pointer with the button held. A line gets longer. An aspect preset draws a
+    /// rectangle of its shape once the press has moved; a size has only one rectangle, which
+    /// keeps following the pointer.
+    fn pull(&mut self) {
+        let (at, Some(down)) = (self.pointer, self.down) else {
             return;
         };
-        if let Some(frame) = preset.frame(self.pointer, self.display_at(self.pointer)) {
-            self.selection.place(frame, preset.aspect());
-            self.made();
+        match self.armed.as_mut().map(|armed| &mut armed.tool) {
+            Some(Tool::Outline(stroke)) => stroke.push(at),
+            Some(Tool::Preset { preset, .. })
+                if preset.aspect().is_some() && (self.moved || !click_distance(down, at)) =>
+            {
+                self.moved = true;
+                self.selection.drag_to(at, Default::default());
+            }
+            _ => {}
+        }
+    }
+
+    /// Ends a press: keeps what was drawn, or on a click places the preset where the pointer
+    /// is. A preset that does not fit there and a line that went round nothing stay armed.
+    fn release(&mut self, click: bool) {
+        let drawn = self.down.take().is_some() && self.moved;
+        self.selection.end_drag();
+        let Some(armed) = &self.armed else {
+            return;
+        };
+        match &armed.tool {
+            Tool::Outline(stroke) => {
+                if let Some(outline) = stroke.close() {
+                    self.selection.set_rect(Some(outline.bounds()));
+                    self.freeform = Some(outline);
+                    self.made();
+                }
+            }
+            Tool::Preset { .. } if drawn => {
+                if self.selection.rect().is_some() {
+                    self.made();
+                }
+            }
+            Tool::Preset { preset, .. } if click => {
+                let display = self.display_at(self.pointer);
+                if let Some(frame) = preset.frame(self.pointer, display) {
+                    self.selection.place(frame, preset.aspect());
+                    self.made();
+                }
+            }
+            Tool::Preset { .. } => {}
         }
     }
 }
@@ -200,7 +295,7 @@ impl Aim<'_> {
 #[cfg(test)]
 mod tests {
     use mdcap_capture::{Display, Modifiers};
-    use mdcap_model::{geom::Pt, keytable::Mode, presets::parse_list};
+    use mdcap_model::{keytable::Mode, presets::parse_list};
 
     use super::*;
 
@@ -394,5 +489,131 @@ mod tests {
         assert_eq!(aim.caption().unwrap(), "No size preset is called \"Gone\"");
         key(&mut aim, Key::Full);
         assert_eq!(aim.caption(), None);
+    }
+
+    const O: Key = Key::Unavailable(HINT_FREEFORM);
+
+    fn draw(aim: &mut Aim<'_>, points: &[(i32, i32)]) {
+        let points: Vec<_> = points.iter().map(|&(x, y)| Pt::new(x, y)).collect();
+        aim.event(Event::Down(points[0], MODS));
+        for &at in &points[1..] {
+            aim.event(Event::Move(at, MODS, true));
+        }
+        aim.event(Event::Up(points[points.len() - 1], MODS));
+    }
+
+    const TRIANGLE: [(i32, i32); 4] = [(100, 100), (300, 100), (200, 250), (110, 110)];
+
+    #[test]
+    fn a_line_round_something_selects_its_box_and_keeps_the_outline() {
+        let displays = displays();
+        let mut aim = aim(&displays, "");
+        key(&mut aim, O);
+        assert_eq!(aim.caption().unwrap(), "Draw round what to capture");
+        assert_eq!(aim.stroke(), None);
+        aim.event(Event::Down(Pt::new(100, 100), MODS));
+        aim.event(Event::Move(Pt::new(300, 100), MODS, true));
+        assert!(aim.dragging());
+        assert_eq!(aim.stroke().unwrap().len(), 2);
+        assert_eq!(aim.caption(), None);
+        key(&mut aim, Key::Escape);
+        assert!(!aim.armed() && aim.cut().is_none());
+
+        key(&mut aim, O);
+        draw(&mut aim, &TRIANGLE);
+        assert!(!aim.armed() && !aim.dragging());
+        assert_eq!(aim.selection.rect(), Some(Rect::new(100, 100, 201, 151)));
+        assert_eq!(aim.cut().unwrap().bounds(), Rect::new(100, 100, 201, 151));
+        assert_eq!(key(&mut aim, Key::Enter), Some(Action::Copy));
+    }
+
+    #[test]
+    fn a_line_round_nothing_leaves_the_tool_ready_and_o_puts_it_away() {
+        let displays = displays();
+        let mut aim = aim(&displays, "");
+        let up = Rect::new(10, 20, 30, 40);
+        aim.selection.set_rect(Some(up));
+        key(&mut aim, O);
+        click(&mut aim, 50, 50);
+        draw(&mut aim, &[(0, 0), (60, 60), (120, 120)]);
+        assert!(aim.armed() && aim.selection.rect().is_none());
+        assert_eq!(key(&mut aim, Key::Enter), None);
+        assert!(aim.armed());
+        key(&mut aim, O);
+        assert!(!aim.armed());
+        assert_eq!(aim.selection.rect(), Some(up));
+        // From a preset, O changes the tool and not the selection kept behind it.
+        aim.offer_presets(parse_list("Banner 1200x630").unwrap());
+        key(&mut aim, Key::Size('1'));
+        key(&mut aim, O);
+        assert_eq!(aim.armed_frame(), None);
+        key(&mut aim, Key::Escape);
+        assert_eq!(aim.selection.rect(), Some(up));
+    }
+
+    #[test]
+    fn the_outline_follows_moves_and_resizes_and_ends_with_its_selection() {
+        let displays = displays();
+        let mut aim = aim(&displays, "");
+        key(&mut aim, O);
+        draw(&mut aim, &TRIANGLE);
+        let drawn = aim.cut().unwrap();
+        key(&mut aim, Key::Nudge(5, 0, false));
+        key(&mut aim, Key::Nudge(0, 10, true));
+        assert_eq!(aim.cut().unwrap().bounds(), Rect::new(105, 100, 201, 161));
+        // A handle stretches it, and Esc during the drag brings the shape back.
+        aim.event(Event::Down(Pt::new(306, 261), MODS));
+        aim.event(Event::Move(Pt::new(506, 461), MODS, true));
+        assert_eq!(aim.cut().unwrap().bounds(), Rect::new(105, 100, 401, 361));
+        key(&mut aim, Key::Escape);
+        assert_eq!(aim.cut().unwrap().bounds(), Rect::new(105, 100, 201, 161));
+        // Space moves it whole.
+        let space = Modifiers {
+            space: true,
+            ..MODS
+        };
+        aim.event(Event::Down(Pt::new(200, 150), space));
+        aim.event(Event::Up(Pt::new(250, 150), space));
+        assert_eq!(aim.cut().unwrap().bounds(), Rect::new(155, 100, 201, 161));
+        // Back at the first size it is exactly what was drawn.
+        aim.selection.set_rect(Some(drawn.bounds()));
+        assert_eq!(aim.cut().unwrap(), drawn);
+
+        for end in [
+            Event::Key(Key::Full),
+            Event::Key(Key::Window),
+            Event::Key(Key::Escape),
+        ] {
+            let mut aim = self::aim(&displays, "");
+            key(&mut aim, O);
+            draw(&mut aim, &TRIANGLE);
+            aim.event(end);
+            assert_eq!(aim.cut(), None, "{end:?}");
+        }
+        // A new rectangle is a rectangle.
+        aim.event(Event::Down(Pt::new(900, 900), MODS));
+        aim.event(Event::Up(Pt::new(950, 960), MODS));
+        assert_eq!(aim.selection.rect(), Some(Rect::new(900, 900, 50, 60)));
+        assert_eq!(aim.cut(), None);
+    }
+
+    #[test]
+    fn the_live_desktop_has_no_outline_to_draw() {
+        let displays = displays();
+        let mut aim = aim(&displays, "");
+        key(&mut aim, O);
+        aim.picture_live();
+        assert!(!aim.armed());
+        key(&mut aim, O);
+        assert!(!aim.armed());
+        assert!(aim.caption().unwrap().contains("Tab"));
+    }
+
+    #[test]
+    fn the_recording_picker_ignores_the_key() {
+        let displays = displays();
+        let mut aim = Aim::new(LARGE, Pt::new(5, 5), &[], &displays, &Mode::Select);
+        key(&mut aim, O);
+        assert!(!aim.armed());
     }
 }

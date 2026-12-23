@@ -7,6 +7,7 @@ use mdcap_draw::{
 use mdcap_library::annotations::{Document, PreviewCache};
 use mdcap_model::{
     geom::{Pt, Rect},
+    outline::Outline,
     overlay::{RepeatRegion, Rounded},
 };
 use mdshared_text::image::Image;
@@ -32,6 +33,7 @@ pub(super) struct Edit {
 pub(super) struct Snapshot {
     pub rect: Rect,
     pub rounded: Option<Rounded>,
+    pub outline: Option<Outline>,
     pub repeat: Option<RepeatRegion>,
     pub coverage: Vec<Rect>,
     pub base: Image,
@@ -112,9 +114,14 @@ impl Snapshot {
         if let Some(rounded) = aim.rounded {
             rounded.apply(rect, &mut base.rgba);
         }
+        let outline = aim.cut();
+        if let Some(outline) = &outline {
+            outline.apply(rect, &mut base.rgba);
+        }
         Ok(Self {
             rect,
             rounded: aim.rounded,
+            outline,
             repeat,
             coverage,
             base,
@@ -538,6 +545,7 @@ mod tests {
         Snapshot {
             rect,
             rounded: None,
+            outline: None,
             repeat: None,
             coverage: vec![rect],
             base,

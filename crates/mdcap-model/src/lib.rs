@@ -20,6 +20,7 @@ pub mod image_export;
 pub mod journal;
 pub mod keytable;
 pub mod names;
+pub mod outline;
 pub mod overlay;
 pub mod pacing;
 pub mod picker;

@@ -701,6 +701,8 @@ struct Pick {
     user_cancel: bool,
     rect: Option<Rect>,
     rounded: Option<mdcap_model::overlay::Rounded>,
+    /// The line a freeform selection keeps the inside of.
+    outline: Option<mdcap_model::outline::Outline>,
     window: Option<(usize, u32)>,
     repeat: Option<RepeatRegion>,
     picture: live::PickedPicture,
@@ -712,6 +714,7 @@ impl Pick {
     fn freeze(&mut self, snapshot: annotate::Snapshot) {
         self.rect = Some(snapshot.rect);
         self.rounded = snapshot.rounded;
+        self.outline.clone_from(&snapshot.outline);
         self.repeat.clone_from(&snapshot.repeat);
         self.snapshot = Some(Box::new(snapshot));
     }
@@ -777,6 +780,7 @@ fn lost_pick() -> Pick {
         user_cancel: false,
         rect: None,
         rounded: None,
+        outline: None,
         window: None,
         repeat: None,
         picture: live::PickedPicture::Key,
@@ -806,6 +810,7 @@ fn quiet_pick(rect: Option<Rect>) -> Pick {
         user_cancel: false,
         rect,
         rounded: None,
+        outline: None,
         window: None,
         repeat: None,
         picture: live::PickedPicture::Key,
@@ -1540,6 +1545,7 @@ fn take(
                     user_cancel: false,
                     rect: Some(capture.rect),
                     rounded: None,
+                    outline: None,
                     window: None,
                     repeat: None,
                     picture: live::PickedPicture::Key,
@@ -2249,6 +2255,7 @@ fn picked(
         user_cancel,
         rect,
         rounded: aim.rounded,
+        outline: aim.cut(),
         window: aim.window,
         repeat,
         picture,
@@ -2322,7 +2329,14 @@ fn paint(
     };
     let pieces = aim.repeat.as_ref().map(|region| region.pieces.as_slice());
     if !live.transparent() {
-        overlay.selection_pieces(pieces.unwrap_or(selected.or(proposed).as_slice()), rounded)?;
+        if let Some(stroke) = aim.stroke() {
+            overlay.selection_outline(stroke, true)?;
+        } else if let Some(cut) = aim.cut() {
+            overlay.selection_outline(cut.points(), false)?;
+        } else {
+            overlay
+                .selection_pieces(pieces.unwrap_or(selected.or(proposed).as_slice()), rounded)?;
+        }
     }
     let annotation = live.accepts_key_preview();
     let bar = toolbar(aim, quiet || live.transparent(), annotation);
@@ -3456,6 +3470,7 @@ fn write_shot(
         let saving = destination.is_some();
         let mut notified = None;
         let mut rounded = pick.rounded;
+        let outline = pick.outline;
         let key_rect = rect;
         let repeat = pick.repeat.as_ref().map(|region| region.pieces.as_slice());
         let key_pieces = repeat.unwrap_or(std::slice::from_ref(&key_rect));
@@ -3521,7 +3536,9 @@ fn write_shot(
             "{information} held={held_kind} {held_source} durable_ms={durable_ms} gpu_frame_ms={gpu_frame_ms:?} gpu_frame_us={gpu_frame_us:?} gpu_after_store_us={started:?} confirm_to_decision_ms={}",
             confirmed.elapsed().as_millis()
         );
-        if let Some(rounded) = rounded {
+        if let Some(outline) = &outline {
+            provenance_update.extend(outline.record_lines(rect));
+        } else if let Some(rounded) = rounded {
             let r = rounded.frame;
             provenance_update.push(format!(
                 "selection_rounding={},{},{},{},{}",
@@ -3554,10 +3571,18 @@ fn write_shot(
             if let Some(mark) = mdcap_library::annotations::stage_initial(stored, &pick.objects)? {
                 provenance_update.push(mark);
             }
-            if let Some(exact) = &mut exact
-                && let Some(rounded) = rounded
-            {
-                rounded.apply(rect, &mut exact.image.rgba);
+            // What the selection leaves out of its rectangle, alike in the SDR picture and in
+            // the HDR original beside it.
+            let shaped = rounded.is_some() || outline.is_some();
+            let cut = |rgba: &mut [u8]| {
+                if let Some(outline) = &outline {
+                    outline.apply(rect, rgba);
+                } else if let Some(rounded) = rounded {
+                    rounded.apply(rect, rgba);
+                }
+            };
+            if let Some(exact) = exact.as_mut().filter(|_| shaped) {
+                cut(&mut exact.image.rgba);
                 if let Some(words) = &mut exact.hdr {
                     for (rgba, half) in exact
                         .image
@@ -3582,9 +3607,7 @@ fn write_shot(
             } else {
                 let mut base =
                     mdcap_library::picture(pixels, bounds, rect, repeat.unwrap_or(coverage))?;
-                if let Some(rounded) = rounded {
-                    rounded.apply(rect, &mut base.rgba);
-                }
+                cut(&mut base.rgba);
                 (base, None)
             };
             let installed = has_exact
@@ -4063,12 +4086,17 @@ mod tests {
     fn write_shot_delivers_the_verified_annotation_preview_to_each_outbound_route() {
         use mdcap_clip::{FormatId, Pixels};
         use mdcap_library::annotations::{self, Document, Geometry, Object};
-        for action in [
-            Action::Copy,
-            Action::CopyFile,
-            Action::Save,
-            Action::Quiet,
-            Action::Drag,
+        for (action, freeform) in [
+            (Action::Copy, false),
+            (Action::CopyFile, false),
+            (Action::Quiet, false),
+            (Action::Drag, false),
+            // A freeform selection goes out by the same routes, cut along its outline.
+            (Action::Copy, true),
+            (Action::CopyFile, true),
+            (Action::Drag, true),
+            (Action::Save, false),
+            (Action::Save, true),
         ] {
             let directory = crate::annotation::TestDirectory::new("write-shot");
             let root = directory.path().join("library");
@@ -4108,8 +4136,14 @@ mod tests {
                 cursor: None,
                 windows: vec![],
             };
-            let base =
+            let mut base =
                 mdcap_library::picture(frozen.pixels.as_ref(), bounds, rect, &[rect]).unwrap();
+            let outline = freeform.then(|| {
+                mdcap_model::outline::Outline::parse("v1;0,0;43,0;43,35;4,30", rect).unwrap()
+            });
+            if let Some(outline) = &outline {
+                outline.apply(rect, &mut base.rgba);
+            }
             let objects = Document {
                 crop: None,
                 objects: vec![Object {
@@ -4122,6 +4156,9 @@ mod tests {
                 }],
             };
             let flat = annotations::composite(base.clone(), &objects).unwrap();
+            // The arrow is drawn over the cut picture, whose lower left corner stays clear.
+            let corner = (rect.h as usize - 1) * rect.w as usize * 4 + 3;
+            assert_eq!(flat.rgba[corner], if freeform { 0 } else { 255 });
             let want_png = mdcap_library::png(&flat).unwrap();
             let now = Instant::now();
             let clock = Clock::new().unwrap();
@@ -4151,15 +4188,17 @@ mod tests {
                 user_cancel: false,
                 rect: Some(bounds),
                 rounded: None,
+                outline: None,
                 window: None,
                 repeat: None,
                 picture,
-                objects,
+                objects: objects.clone(),
                 snapshot: None,
             };
             pick.freeze(annotate::Snapshot {
                 rect,
                 rounded: None,
+                outline,
                 repeat: None,
                 coverage: vec![rect],
                 base,
@@ -4213,6 +4252,11 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(entry.capture.annotated);
+            // Reopened, the picture under the annotations is the same cut one.
+            let (reopened, source) = mdcap_library::load_screenshot(&entry, &|| Ok(())).unwrap();
+            assert_eq!(source.output(), mdcap_library::Output::Allowed);
+            assert_eq!(reopened.rgba[corner], if freeform { 0 } else { 255 });
+            assert_eq!(annotations::load(&entry).unwrap(), objects);
             if hdr {
                 assert!(commit.stored.directory.join("original.jxr").is_file());
                 assert!(commit.stored.directory.join("exact.png").is_file());
@@ -4371,6 +4415,7 @@ mod tests {
             user_cancel: false,
             rect: Some(rect),
             rounded: None,
+            outline: None,
             window: None,
             repeat: None,
             picture: live::PickedPicture::Key,
@@ -4380,6 +4425,7 @@ mod tests {
         pick.freeze(annotate::Snapshot {
             rect,
             rounded: None,
+            outline: None,
             repeat: None,
             coverage: vec![rect],
             base,

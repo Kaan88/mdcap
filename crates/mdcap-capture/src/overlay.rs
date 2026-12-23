@@ -907,6 +907,29 @@ impl<'a> Overlay<'a> {
         Ok(())
     }
 
+    /// Cuts the inside of a line round some pixels out of the shade. `drawing` also cuts the
+    /// line itself, so a stroke shows from its first pixels, before it goes round anything.
+    pub fn selection_outline(&self, points: &[Pt], drawing: bool) -> Result<()> {
+        for surface in &self.surfaces {
+            let local: Vec<_> = points
+                .iter()
+                .map(|p| POINT {
+                    x: p.x - surface.rect.x,
+                    y: p.y - surface.rect.y,
+                })
+                .collect();
+            // SAFETY: Regions remain local to this thread, or transfer to the HWND on success.
+            unsafe {
+                let line = drawing.then(|| line_region(&local)).flatten();
+                let inside = (local.len() >= 3)
+                    .then(|| CreatePolygonRgn(&local, WINDING))
+                    .filter(|region| !region.is_invalid());
+                cut_shade(surface, [line, inside].into_iter().flatten())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Reads back, from the shade windows themselves, the rectangles cut out of the shade,
     /// in desktop pixels. A rounded cut comes back as several rectangles.
     #[cfg(feature = "test-hooks")]
@@ -1248,26 +1271,67 @@ unsafe fn shade_region(
     holes: impl Iterator<Item = Rect>,
     rounded: Option<mdcap_model::overlay::Rounded>,
 ) -> Result<()> {
-    // SAFETY: Created regions are checked before use. USER owns the outer region only on success.
+    // SAFETY: The regions are created here and handed over at once.
+    unsafe {
+        cut_shade(
+            surface,
+            holes.map(|hole| {
+                if let Some(rounded) = rounded {
+                    let r = rounded.frame.translate(-surface.rect.x, -surface.rect.y);
+                    CreateRoundRectRgn(
+                        r.x,
+                        r.y,
+                        r.right() + 1,
+                        r.bottom() + 1,
+                        2 * rounded.radius,
+                        2 * rounded.radius,
+                    )
+                } else {
+                    CreateRectRgn(hole.x, hole.y, hole.right(), hole.bottom())
+                }
+            }),
+        )
+    }
+}
+
+/// The region a thin line through the points covers, or none when GDI cannot make one: the
+/// line only helps the eye, and the selection does not depend on it.
+unsafe fn line_region(points: &[POINT]) -> Option<HRGN> {
+    if points.len() < 2 {
+        return None;
+    }
+    // SAFETY: The objects are created and released here, with the DC's own pen put back first.
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+        let pen = CreatePen(PS_SOLID, 3, COLORREF(0));
+        let old = SelectObject(dc, pen.into());
+        SetPolyFillMode(dc, WINDING);
+        let widened = BeginPath(dc).as_bool()
+            && Polyline(dc, points).as_bool()
+            && EndPath(dc).as_bool()
+            && WidenPath(dc).as_bool();
+        let region = widened
+            .then(|| PathToRegion(dc))
+            .filter(|region| !region.is_invalid());
+        SelectObject(dc, old);
+        let _ = DeleteObject(pen.into());
+        let _ = DeleteDC(dc);
+        region
+    }
+}
+
+/// Gives the shade window everything but these regions, and deletes them.
+unsafe fn cut_shade(surface: &Surface, holes: impl IntoIterator<Item = HRGN>) -> Result<()> {
+    // SAFETY: Regions are checked before use. USER owns the outer region only on success.
     unsafe {
         let outer = CreateRectRgn(0, 0, surface.rect.w, surface.rect.h);
         if outer.is_invalid() {
             return Err(Error::from_thread());
         }
-        for hole in holes {
-            let inner = if let Some(rounded) = rounded {
-                let r = rounded.frame.translate(-surface.rect.x, -surface.rect.y);
-                CreateRoundRectRgn(
-                    r.x,
-                    r.y,
-                    r.right() + 1,
-                    r.bottom() + 1,
-                    2 * rounded.radius,
-                    2 * rounded.radius,
-                )
-            } else {
-                CreateRectRgn(hole.x, hole.y, hole.right(), hole.bottom())
-            };
+        for inner in holes {
             if inner.is_invalid() {
                 let _ = DeleteObject(outer.into());
                 return Err(Error::from_thread());
@@ -1409,6 +1473,8 @@ pub const HINT_SOUND: &str = "Scrolling";
 pub const HINT_POINTER: &str = "Pointer layer";
 pub const HINT_RATE: &str = "Rectangle annotation";
 pub const HINT_COUNTDOWN: &str = "Text annotation";
+/// `O`, which the screenshot overlay reads and the recording picker leaves alone.
+pub const HINT_FREEFORM: &str = "Freeform";
 
 const BINDINGS: &[(u16, u32, Key)] = &[
     (VK_ESCAPE.0, 0, Key::Escape),
@@ -1459,7 +1525,7 @@ const BINDINGS: &[(u16, u32, Key)] = &[
     (VK_ESCAPE.0, MOD_SHIFT.0, Key::Discard),
     (VK_TAB.0, 0, Key::Live),
     (VK_L.0, 0, Key::LastRegion),
-    (VK_O.0, 0, Key::Unavailable("Freeform")),
+    (VK_O.0, 0, Key::Unavailable(HINT_FREEFORM)),
     (VK_S.0, 0, Key::Unavailable(HINT_SOUND)),
     (VK_P.0, 0, Key::Unavailable(HINT_POINTER)),
     (VK_A.0, 0, Key::Unavailable("Window alone and arrow")),

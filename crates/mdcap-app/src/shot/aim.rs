@@ -5,12 +5,13 @@ mod arm;
 use std::{borrow::Cow, sync::mpsc::TryRecvError};
 
 use mdcap_capture::{
-    Display, Event, Key, Modifiers, Wake, Window,
+    Display, Event, HINT_FREEFORM, Key, Modifiers, Wake, Window,
     elements::{ElementFreeze, ElementIndex, ElementScan, ScanEvent, ScanLimits, WindowGeometry},
 };
 use mdcap_model::{
     geom::{Pt, Rect},
     keytable::Mode,
+    outline::Outline,
     overlay::RepeatRegion,
     select::{DragMods, Hit, Selection, parse_size},
     settings::Preset,
@@ -58,6 +59,9 @@ pub(super) struct Aim<'a> {
     pub window: Option<(usize, u32)>,
     pub last: Option<RepeatRegion>,
     pub repeat: Option<RepeatRegion>,
+    /// The line a freeform selection was drawn as, where it was drawn. [`Aim::cut`] is the
+    /// line as the selection has it now.
+    freeform: Option<Outline>,
     pub wants_last: bool,
     /// The window picks of the picture on screen: the first freeze's, or after a refreeze
     /// the list read with it.
@@ -147,6 +151,7 @@ struct DragStart {
     window: Option<(usize, u32)>,
     full: bool,
     repeat: Option<RepeatRegion>,
+    freeform: Option<Outline>,
 }
 
 impl<'a> Aim<'a> {
@@ -166,6 +171,7 @@ impl<'a> Aim<'a> {
             window: None,
             last: None,
             repeat: None,
+            freeform: None,
             wants_last: false,
             windows: Cow::Borrowed(windows),
             displays,
@@ -312,6 +318,7 @@ impl<'a> Aim<'a> {
         self.close_elements();
         self.geometry = None;
         self.live = true;
+        self.outline_cannot_be_drawn();
         self.seen = None;
         self.cancel_press();
         self.hover = self.listed_target_at(self.pointer);
@@ -542,6 +549,7 @@ impl<'a> Aim<'a> {
     fn pick_target(&mut self, target: Option<HoverTarget>) {
         self.full = false;
         self.repeat = None;
+        self.freeform = None;
         self.window = target.and_then(|target| target.window);
         self.rounded = target.and_then(|target| target.rounded);
         self.selection.set_rect(target.map(|target| target.rect));
@@ -551,6 +559,7 @@ impl<'a> Aim<'a> {
         if let Some(region) = &self.last {
             self.rounded = None;
             self.window = None;
+            self.freeform = None;
             self.full = false;
             self.selection.set_rect(Some(region.bounds));
             self.repeat = Some(region.clone());
@@ -606,6 +615,7 @@ impl<'a> Aim<'a> {
 
     fn pick_display(&mut self) {
         self.repeat = None;
+        self.freeform = None;
         self.rounded = None;
         self.window = None;
         let rect = if self.full {
@@ -703,6 +713,7 @@ impl<'a> Aim<'a> {
                 } else if self.selection.rect().is_some() {
                     self.selection.clear();
                     self.repeat = None;
+                    self.freeform = None;
                     self.rounded = None;
                     self.window = None;
                     self.full = false;
@@ -720,6 +731,7 @@ impl<'a> Aim<'a> {
             Event::Key(Key::Colour) => return Some(Action::Colour),
             Event::Key(Key::LastRegion) => self.pick_last(),
             Event::Key(Key::Swallow) => {}
+            Event::Key(Key::Unavailable(HINT_FREEFORM)) if self.frozen => self.arm_outline(),
             // Keys reserved for features this version does not have do nothing in the
             // screenshot overlay (the recording picker reads S, R, P and T before this point).
             Event::Key(Key::Unavailable(_)) => {}
@@ -802,6 +814,7 @@ impl<'a> Aim<'a> {
             window: self.window,
             full: self.full,
             repeat: self.repeat.clone(),
+            freeform: self.freeform.clone(),
         }
     }
 
@@ -811,6 +824,7 @@ impl<'a> Aim<'a> {
         self.window = before.window;
         self.full = before.full;
         self.repeat = before.repeat;
+        self.freeform = before.freeform;
     }
 
     fn drag(&mut self, mut at: Pt, mods: Modifiers) {
@@ -823,6 +837,11 @@ impl<'a> Aim<'a> {
         self.rounded = None;
         self.window = None;
         self.repeat = None;
+        // A handle stretches a freeform selection and Space moves it. Anything else draws a
+        // new rectangle.
+        if !self.handle && !mods.space {
+            self.freeform = None;
+        }
         self.moved = true;
         self.full = false;
         if !mods.ctrl && !mods.space {
