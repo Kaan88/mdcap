@@ -7,6 +7,7 @@ use mdshared_ui::gfx::Gfx;
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::theme::{DARK, LIGHT, Palette};
 use mdshared_ui::tokens;
+use std::sync::{Mutex, MutexGuard};
 
 const TODAY: Date = Date {
     year: 2026,
@@ -77,6 +78,13 @@ fn library(count: usize, n: usize) -> Vec<Item> {
         .collect()
 }
 
+/// One painter at a time: these tests make many, and the font interfaces some systems have do
+/// not bear that from several threads (wine's do not).
+fn alone() -> MutexGuard<'static, ()> {
+    static GATE: Mutex<()> = Mutex::new(());
+    GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 struct Bench {
     page: Page,
     gfx: Gfx,
@@ -85,10 +93,13 @@ struct Bench {
     pal: Palette,
     bitmap: Bitmap,
     asked: Vec<Want>,
+    // Last, so that it opens once the painter's fonts are gone.
+    _alone: MutexGuard<'static, ()>,
 }
 
 impl Bench {
     fn new(items: Vec<Item>, size: (f32, f32)) -> Bench {
+        let alone = alone();
         let mut anim = Animator::new();
         anim.set_policy(Policy::Never);
         let mut page = Page::new(TODAY);
@@ -105,6 +116,7 @@ impl Bench {
             pal: tokens::accented(&LIGHT, [0x13, 0x6F, 0x84]),
             bitmap: Bitmap::new(size.0 as u32, size.1 as u32),
             asked: Vec::new(),
+            _alone: alone,
         };
         bench.draw();
         bench
@@ -218,6 +230,7 @@ fn the_page_draws_at_every_size_in_both_themes() {
 
 #[test]
 fn controls_lie_in_the_window_and_never_on_each_other() {
+    let _alone = alone();
     let mut bitmap = Bitmap::new(8, 8);
     let mut gfx = Gfx::new();
     let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
