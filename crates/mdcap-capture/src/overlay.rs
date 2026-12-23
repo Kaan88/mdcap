@@ -199,6 +199,7 @@ pub struct Tile<'a> {
 pub(crate) struct Hwnd(pub(crate) HWND);
 impl Drop for Hwnd {
     fn drop(&mut self) {
+        crate::spoken::forget(self.0);
         // SAFETY: The handle belongs to this interface thread and is destroyed once.
         unsafe {
             let _ = DestroyWindow(self.0);

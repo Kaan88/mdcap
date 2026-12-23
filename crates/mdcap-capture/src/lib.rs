@@ -59,5 +59,5 @@ pub use scroll::ScrollingWindow;
 pub use scroll::{RegionCopy, WheelError, WheelTarget};
 #[cfg(feature = "test-hooks")]
 pub use spoken::window_names;
-pub use spoken::{Spoken, window_says};
+pub use spoken::{Spoken, window_goes, window_says};
 pub use warm::{KeyFrame, KeyFrameError, Unproven, Warm, fp16_fixture};

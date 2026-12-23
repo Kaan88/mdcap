@@ -39,14 +39,13 @@ pub(super) fn words(status: &Status, confirm: bool, pause: Option<Action>) -> St
     words
 }
 
-/// Whether a new name is spoken. The first ones, while the recording starts, are not: the picker
-/// has said that it starts, and the speech would be in a recording with sound.
-pub(super) fn aloud(before: &str, words: &str) -> bool {
-    let quiet = |name: &str| {
-        name.strip_prefix(BAR)
-            .is_some_and(|rest| matches!(rest, "" | ": Stop, Discard"))
-    };
-    !quiet(before) || !words.ends_with(", Discard")
+/// Whether a new name is spoken. Speech would be in a recording with sound (`sound`), so then
+/// only a paused one speaks. That a recording simply runs, or starts, is not said at all: the
+/// picker has said that it starts, and after a pause the user has just asked for it. The name
+/// is there for a reader that looks.
+pub(super) fn aloud(words: &str, status: &Status, sound: bool) -> bool {
+    let heard = sound && status.phase != Phase::Paused;
+    !heard && !words.ends_with(", Discard")
 }
 
 #[cfg(test)]
@@ -88,15 +87,26 @@ mod tests {
     }
 
     #[test]
-    fn only_the_start_is_not_spoken() {
-        let running = "mdcap recording controls: Pause, Stop, Discard";
+    fn nothing_is_spoken_into_a_recording_with_sound() {
+        let mut status = status();
         let paused = "mdcap recording controls: Resume, Stop, Discard. Paused";
+        let running = "mdcap recording controls: Pause, Stop, Discard";
         let question = "mdcap recording controls: Discard recording? Discard, Keep recording";
-        assert!(!aloud(BAR, "mdcap recording controls: Stop, Discard"));
-        assert!(!aloud("mdcap recording controls: Stop, Discard", running));
-        assert!(aloud(running, paused) && aloud(paused, running));
-        assert!(aloud(running, question) && aloud(question, running));
-        // Something is wrong from the first moment on.
-        assert!(aloud(BAR, &format!("{running}. Sound warning")));
+        let wrong = "mdcap recording controls: Pause, Stop, Discard. Sound warning";
+        let starting = "mdcap recording controls: Stop, Discard";
+        for phase in [Phase::Starting, Phase::Running] {
+            status.phase = phase;
+            for words in [starting, running, question, wrong] {
+                assert!(!aloud(words, &status, true), "{words}");
+            }
+            // Without sound what is new is said, but not that it runs.
+            assert!(!aloud(starting, &status, false) && !aloud(running, &status, false));
+            assert!(aloud(question, &status, false) && aloud(wrong, &status, false));
+        }
+        // Nothing is recorded in a pause.
+        status.phase = Phase::Paused;
+        for sound in [false, true] {
+            assert!(aloud(paused, &status, sound) && aloud(question, &status, sound));
+        }
     }
 }

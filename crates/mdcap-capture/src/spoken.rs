@@ -9,12 +9,15 @@
 //! Names are set on the window's own thread and cost one call when nothing changed. The mark
 //! is an annotation on the window (`IAccPropServices`), which needs COM, so it and the event are
 //! left to a thread of their own: the overlay never waits for either. The thread starts with
-//! the first announcement and then sleeps in Windows. The resident has none of this; what it
-//! says are Windows' own notifications and menus.
+//! the first announcement that somebody listens for, and then sleeps in Windows; without a
+//! reader there is no thread and no COM. The marks are taken off before their window goes, as
+//! Windows asks. The resident has none of this; what it says are Windows' own notifications and
+//! menus.
 
 use std::{
     iter::once,
-    sync::{OnceLock, mpsc},
+    sync::{Mutex, OnceLock, PoisonError, mpsc},
+    time::Duration,
 };
 
 use mdcap_model::geom::Rect;
@@ -26,8 +29,8 @@ use windows::Win32::{
     },
     UI::{
         Accessibility::{
-            CAccPropServices, IAccPropServices, LiveSetting_Property_GUID, NotifyWinEvent,
-            PROPID_ACC_ROLE, Polite, ROLE_SYSTEM_STATUSBAR,
+            CAccPropServices, IAccPropServices, IsWinEventHookInstalled, LiveSetting_Property_GUID,
+            NotifyWinEvent, PROPID_ACC_ROLE, Polite, ROLE_SYSTEM_STATUSBAR,
         },
         WindowsAndMessaging::{
             CHILDID_SELF, EVENT_OBJECT_LIVEREGIONCHANGED, GetWindowRect, GetWindowTextLengthW,
@@ -76,23 +79,69 @@ enum As {
     Panel,
 }
 
-/// Has readers speak the window's name. Does not wait.
+enum Order {
+    Say(isize, As),
+    /// Take the marks off, and then say so.
+    Clear(isize, mpsc::Sender<()>),
+}
+
+static ANNOUNCER: OnceLock<Option<mpsc::Sender<Order>>> = OnceLock::new();
+/// The windows of this process that may have marks.
+static MARKED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+/// How long the end of a window waits for its marks to go. It takes well under a millisecond;
+/// this is for a thread that is not scheduled.
+const CLEARED: Duration = Duration::from_millis(100);
+
+/// Whether any program wants to hear of announcements. Every reader does it with a hook,
+/// UI Automation's clients too, since these windows are no providers of their own; without one
+/// Windows drops the event.
+fn listened_to() -> bool {
+    // SAFETY: a query without arguments to keep alive.
+    unsafe { IsWinEventHookInstalled(EVENT_OBJECT_LIVEREGIONCHANGED) }.as_bool()
+}
+
+/// Has readers speak the window's name, if there are any. Does not wait.
 fn announce(hwnd: HWND, how: As) {
-    static ANNOUNCER: OnceLock<Option<mpsc::Sender<(isize, As)>>> = OnceLock::new();
+    if !listened_to() {
+        return;
+    }
     let announcer = ANNOUNCER.get_or_init(|| {
-        let (sender, windows) = mpsc::channel();
+        let (sender, orders) = mpsc::channel();
         std::thread::Builder::new()
             .name("announcer".into())
-            .spawn(move || serve(&windows))
+            .spawn(move || serve(&orders))
             .ok()
             .map(|_| sender)
     });
     if let Some(announcer) = announcer {
-        let _ = announcer.send((hwnd.0 as isize, how));
+        let window = hwnd.0 as isize;
+        let mut marked = MARKED.lock().unwrap_or_else(PoisonError::into_inner);
+        if !marked.contains(&window) {
+            marked.push(window);
+        }
+        let _ = announcer.send(Order::Say(window, how));
     }
 }
 
-fn serve(windows: &mpsc::Receiver<(isize, As)>) {
+/// Takes the marks off a window that is about to go. Costs nothing for one without any.
+pub(crate) fn forget(hwnd: HWND) {
+    let window = hwnd.0 as isize;
+    {
+        let mut marked = MARKED.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(at) = marked.iter().position(|marked| *marked == window) else {
+            return;
+        };
+        marked.swap_remove(at);
+    }
+    if let Some(Some(announcer)) = ANNOUNCER.get() {
+        let (done, cleared) = mpsc::channel();
+        if announcer.send(Order::Clear(window, done)).is_ok() {
+            let _ = cleared.recv_timeout(CLEARED);
+        }
+    }
+}
+
+fn serve(orders: &mpsc::Receiver<Order>) {
     // SAFETY: this thread's own apartment, for as long as the process lives. The calls accept
     // the handle of a window that has gone.
     unsafe {
@@ -101,20 +150,32 @@ fn serve(windows: &mpsc::Receiver<(isize, As)>) {
             CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER)
                 .inspect_err(|error| eprintln!("Announcements: {error}"))
                 .ok();
-        for (window, how) in windows {
-            let hwnd = HWND(window as *mut _);
-            let (object, child) = (OBJID_CLIENT.0, CHILDID_SELF);
-            if let Some(marks) = &marks {
-                let mark = |what, value: i32| {
-                    let value = VARIANT::from(value);
-                    let _ = marks.SetHwndProp(hwnd, object as u32, child, what, &value);
-                };
-                mark(LiveSetting_Property_GUID, Polite.0);
-                if how == As::Status {
-                    mark(PROPID_ACC_ROLE, ROLE_SYSTEM_STATUSBAR as i32);
+        let (object, child) = (OBJID_CLIENT.0, CHILDID_SELF);
+        for order in orders {
+            match order {
+                Order::Say(window, how) => {
+                    let hwnd = HWND(window as *mut _);
+                    if let Some(marks) = &marks {
+                        let mark = |what, value: i32| {
+                            let value = VARIANT::from(value);
+                            let _ = marks.SetHwndProp(hwnd, object as u32, child, what, &value);
+                        };
+                        mark(LiveSetting_Property_GUID, Polite.0);
+                        if how == As::Status {
+                            mark(PROPID_ACC_ROLE, ROLE_SYSTEM_STATUSBAR as i32);
+                        }
+                    }
+                    NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, hwnd, object, child as i32);
+                }
+                Order::Clear(window, done) => {
+                    if let Some(marks) = &marks {
+                        let both = [LiveSetting_Property_GUID, PROPID_ACC_ROLE];
+                        let hwnd = HWND(window as *mut _);
+                        let _ = marks.ClearHwndProps(hwnd, object as u32, child, &both);
+                    }
+                    let _ = done.send(());
                 }
             }
-            NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, hwnd, object, child as i32);
         }
     }
 }
@@ -127,6 +188,11 @@ pub fn window_says(hwnd: isize, words: &str, aloud: impl FnOnce(&str) -> bool) {
     if name(hwnd, words) && aloud(&before) {
         announce(hwnd, As::Panel);
     }
+}
+
+/// A window that [`window_says`] spoke for is about to be destroyed by its thread.
+pub fn window_goes(hwnd: isize) {
+    forget(HWND(hwnd as *mut _));
 }
 
 impl Notice {
@@ -315,6 +381,21 @@ mod tests {
         notice.called("", |_| panic!("asked about a name that did not change"));
     }
 
+    /// Runs in a process of its own: another test's window would start the thread.
+    #[test]
+    #[ignore = "needs a desktop without a screen reader"]
+    fn without_a_reader_no_thread_is_started() {
+        if listened_to() {
+            println!("SKIP: something listens on this desktop");
+            return;
+        }
+        let notice = Notice::new(&tile(Rect::new(-9000, -9000, 40, 20))).unwrap();
+        notice.says("Copied");
+        assert_eq!(title(notice.0.0), "Copied");
+        assert!(ANNOUNCER.get().is_none());
+        assert!(MARKED.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn a_pin_answers_to_its_name() {
         let pin = PinWindow::open(3, "Orders").unwrap();
@@ -449,17 +530,11 @@ mod tests {
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
             let element = automation.ElementFromHandle(hwnd).unwrap();
             assert_eq!(element.CurrentName().unwrap().to_string(), "Copied");
-            let until = Instant::now() + Duration::from_secs(10);
             let live = || {
                 let value = element.GetCurrentPropertyValue(UIA_LiveSettingPropertyId);
                 value.ok().and_then(|value| i32::try_from(&value).ok())
             };
-            while live() != Some(Polite.0) {
-                assert!(Instant::now() < until, "live setting {:?}", live());
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let kind = element.CurrentControlType().unwrap();
-            println!("control type {}", kind.0);
+            println!("listened to before the client: {}", listened_to());
             let (send, heard) = mpsc::channel();
             let handler: IUIAutomationEventHandler = Heard(send).into();
             automation
@@ -471,12 +546,24 @@ mod tests {
                     &handler,
                 )
                 .unwrap();
+            let until = Instant::now() + Duration::from_secs(10);
+            while !listened_to() {
+                assert!(Instant::now() < until, "a client listens and is not seen");
+                std::thread::sleep(Duration::from_millis(20));
+            }
             let renamed = RENAMED.load(Ordering::Relaxed);
             say.send("Colour copied").unwrap();
             let name = heard.recv_timeout(Duration::from_secs(20)).unwrap();
             assert_eq!(name, "Colour copied");
             assert!(RENAMED.load(Ordering::Relaxed) > renamed, "no name change");
+            assert_eq!(live(), Some(Polite.0));
+            let kind = element.CurrentControlType().unwrap();
             assert_eq!(kind, UIA_StatusBarControlTypeId);
+            // The marks go before the window does.
+            assert!(MARKED.lock().unwrap().contains(&(hwnd.0 as isize)));
+            forget(hwnd);
+            assert!(MARKED.lock().unwrap().is_empty());
+            assert_ne!(live(), Some(Polite.0));
             automation
                 .RemoveAutomationEventHandler(UIA_LiveRegionChangedEventId, &element, &handler)
                 .unwrap();

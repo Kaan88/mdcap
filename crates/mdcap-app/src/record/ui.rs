@@ -612,6 +612,7 @@ unsafe fn run(
                         for edge in edges {
                             let _ = DestroyWindow(edge);
                         }
+                        mdcap_capture::window_goes(bar.0 as isize);
                         let _ = DestroyWindow(bar);
                         return Err(e);
                     }
@@ -726,6 +727,7 @@ unsafe fn cleanup() {
                 for edge in s.edges {
                     let _ = DestroyWindow(edge);
                 }
+                mdcap_capture::window_goes(s.bar.0 as isize);
                 let _ = DestroyWindow(s.bar);
             }
         });
@@ -1211,8 +1213,8 @@ unsafe fn paint(hwnd: HWND) {
                 }
                 if presented {
                     let words = spoken::words(&status, confirm.is_some(), pause);
-                    mdcap_capture::window_says(hwnd.0 as isize, &words, |before| {
-                        spoken::aloud(before, &words)
+                    mdcap_capture::window_says(hwnd.0 as isize, &words, |_| {
+                        spoken::aloud(&words, &status, s.sound_enabled)
                     });
                 }
             }
