@@ -281,16 +281,20 @@ pub fn library_side(p: &mut Painter, cx: &Cx, selected: usize) {
     for (i, t) in tints.iter().take(fits).enumerate() {
         app_dot(p, S2 + 20.0, top + i as f32 * 32.0 + 15.0, mdshared_ui::gfx::rgb(*t));
     }
-    storage(p, cx, "6.2 of 20 GB", 0.31);
+    storage(p, cx, "6.2 GB", None);
 }
 
-/// How full the library is, at the foot of the list: where cleaning by age and size shows.
-pub fn storage(p: &mut Painter, cx: &Cx, used: &str, share: f32) {
+/// How big the library is, at the foot of the list. Cleaning is off until the user chooses a limit
+/// in Settings, and then this is one line; with a limit, `cleaning` has the share of it that is used
+/// and what is cleaned.
+pub fn storage(p: &mut Painter, cx: &Cx, used: &str, cleaning: Option<(f32, &str)>) {
     let pal = cx.pal;
-    let fy = cx.h - 64.0;
+    let fy = cx.h - if cleaning.is_some() { 64.0 } else { 44.0 };
     hline(p, pal.line, S4, fy, SIDE_W - 2.0 * S4);
     p.text(Face::Ui, T_META, S4 + 4.0, fy + 22.0, "Library", pal.text, 80.0);
     p.text_right(Face::Ui, T_META, SIDE_W - S4 - 4.0, fy + 22.0, used, pal.muted);
-    draw_progress(p, pal, Rect::new(S4 + 4.0, fy + 36.0, SIDE_W - 2.0 * S4 - 8.0, 4.0), share);
-    p.text(Face::Ui, T_MICRO, S4 + 4.0, fy + 52.0, "Cleans after 90 days", pal.muted, SIDE_W - 2.0 * S4);
+    if let Some((share, rule)) = cleaning {
+        draw_progress(p, pal, Rect::new(S4 + 4.0, fy + 36.0, SIDE_W - 2.0 * S4 - 8.0, 4.0), share);
+        p.text(Face::Ui, T_MICRO, S4 + 4.0, fy + 52.0, rule, pal.muted, SIDE_W - 2.0 * S4);
+    }
 }

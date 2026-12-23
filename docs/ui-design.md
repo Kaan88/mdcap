@@ -381,7 +381,7 @@ Mockups: `02-library` (three selected, one hovered), `03-library-rest`, `25-libr
 | Kinds | 30 high rows on a 32 pitch from y 57 (the first row's centre is the header title's): All captures, Screenshots, Recordings, Starred, Annotated; counts at the right | One is always chosen |
 | Heading "Programs" | 11 Semibold muted, 32 high | |
 | Programs | one row a source program, most captures first, a 12 px rounded square in a colour derived from the name; as many as fit above the storage block, the rest under "More…" | Chosen together with a kind (program narrows the kind) |
-| Storage | the bottom 64: a line, "Library" and "6.2 of 20 GB", a 4 px progress bar, "Cleans after 90 days" (11 muted) | A press opens Settings › Library. This is where cleaning by age and size shows itself |
+| Storage | the bottom 44: a line, "Library" and "6.2 GB". Cleaning is off until the user chooses a limit in Settings, and nothing here suggests otherwise. With a limit it is 64: "6.2 of 20 GB" over a 4 px bar when there is a size limit, and the rule in 11 muted ("Cleans after 90 days") when there is an age limit | A press opens Settings › Library. This is where cleaning by age and size shows itself |
 
 Rows are the toolkit's `rail` rows (chosen: fill and a 3 px accent bar; hover: 5 % fill). Under
 820 the list goes and the header's title becomes a menu of the same rows (`21-library-narrow`).
@@ -532,7 +532,7 @@ of choices only the switches carry the accent. Changes apply at once; there is n
 | Keys | The **key table** (below). All keys: Take these keys from Windows · Delay for a timed capture (3 s, 5 s, 10 s) · Size presets (Edit…) · Pause all keys |
 | Screenshots | After a screenshot (Annotate in place, Open in mdcap, Copy and save) · Pointer (hidden, shown) · Window shots (as seen, window alone) · Scrolling capture (speed) |
 | Recording | Picture: Codec (H.264, HEVC, AV1) · Frames a second (30, 60, 120, Display) · Record HDR as HDR10 · Show the pointer. Sound: Record (System sound, One program, Nothing). Start: Count down from 3 · After stopping |
-| Library | Cleaning: Remove captures older than · Keep the library under · "6.2 GB in 214 captures" (Clean now). Folder copy: Also save each capture to a folder · the folder (Change…) · Format |
+| Library | Cleaning: Remove captures older than (Never, the default, 30 days, 90 days, 1 year) · Keep the library under (No limit, the default, 10, 20, 50 GB) · "6.2 GB in 214 captures" (Clean now; disabled with "Choose an age or a size first." while both are off). Folder copy: Also save each capture to a folder · the folder (Change…) · Format |
 | Text recognition | Language · What counts as sensitive (e-mail, telephone, card, IBAN, IP address, keys) · Your own patterns |
 | Appearance | Theme (the toolkit's theme cards: Light, Dark, Windows) · Accent (mdcap, Windows) · Transparency |
 | Updates | Version, Check now, Update automatically, what changed |
@@ -636,7 +636,8 @@ Short, plain, specific; no full stops on labels; sentences only in help lines an
 | Build mismatch | **mdcap was updated** Restart it to carry on. [Restart] |
 | Toasts | Copied 1624 × 920 · Saved to Screenshots · Deleted · Undo · Exported · Show in the folder · Clipboard busy, try again |
 | Recording summary | Keeps 0:31.4 of 0:41.0 · 1 piece cut |
-| Storage | Library 6.2 of 20 GB · Cleans after 90 days |
+| Storage | cleaning off (the default): Library 6.2 GB. On: Library 6.2 of 20 GB · Cleans after 90 days |
+| Take these keys from Windows | Also turns off Win+S and Win+R. Applies after you sign in again. (Turning it off gives them back, after the same step; quitting mdcap does not.) |
 | Tooltips | Name · key: "Redact · X", "Drag out", "Text · Ctrl+T", "Fit to the window · Ctrl+0" |
 
 ## Narrow and wide

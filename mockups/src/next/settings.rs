@@ -68,12 +68,20 @@ fn style(cx: &Cx) -> Style {
 }
 
 fn form(p: &mut Painter, cx: &Cx, area: Rect, rows: Vec<Row>, segments: &[u32], dropdowns: &[u32]) {
+    form_with(p, cx, area, rows, segments, dropdowns, None);
+}
+
+/// The same with one row that cannot be used now, and why.
+fn form_with(p: &mut Painter, cx: &Cx, area: Rect, rows: Vec<Row>, segments: &[u32], dropdowns: &[u32], off: Option<(u32, &str)>) {
     let mut f = Form::new("", rows).inline(area.w).style(style(cx));
     for id in segments {
         f.show_as_segments(*id);
     }
     for id in dropdowns {
         f.show_as_dropdown(*id);
+    }
+    if let Some((id, why)) = off {
+        f.set_disabled(id, Some(why.into()));
     }
     f.layout(p, area);
     f.draw(p, cx.pal, area, false);
@@ -135,7 +143,7 @@ pub fn keys_page(p: &mut Painter, cx: &Cx) {
         rest,
         vec![
             Row::header("All keys"),
-            Row::toggle(1, "Take these keys from Windows", true).help("Snipping Tool gets them back when mdcap quits."),
+            Row::toggle(1, "Take these keys from Windows", true).help("Also turns off Win+S and Win+R. Applies after you sign in again."),
             Row::choice(2, "Delay for a timed capture", &["3 s", "5 s", "10 s"], 0),
             Row::action(3, "Size presets", "Edit…"),
             Row::toggle(4, "Pause all keys", false).help("Also in the tray menu."),
@@ -173,14 +181,14 @@ pub fn recording_page(p: &mut Painter, cx: &Cx) {
 /// Library: cleaning by age and size, and the folder copy.
 pub fn library_page(p: &mut Painter, cx: &Cx) {
     let area = page(p, cx, 3, "Library");
-    form(
+    form_with(
         p,
         cx,
         area,
         vec![
             Row::header("Cleaning"),
-            Row::choice(1, "Remove captures older than", &["30 days", "90 days", "1 year", "Never"], 1).help("Starred captures are never removed."),
-            Row::choice(2, "Keep the library under", &["5 GB", "10 GB", "20 GB", "50 GB"], 2).help("The oldest go first."),
+            Row::choice(1, "Remove captures older than", &["Never", "30 days", "90 days", "1 year"], 0).help("Starred captures are never removed."),
+            Row::choice(2, "Keep the library under", &["No limit", "10 GB", "20 GB", "50 GB"], 0).help("The oldest go first."),
             Row::action(3, "6.2 GB in 214 captures", "Clean now"),
             Row::header("Folder copy"),
             Row::toggle(4, "Also save each capture to a folder", true).help("A flat picture, with its annotations burned in."),
@@ -189,5 +197,6 @@ pub fn library_page(p: &mut Painter, cx: &Cx) {
         ],
         &[],
         &[1, 2, 6],
+        Some((3, "Choose an age or a size first.")),
     );
 }

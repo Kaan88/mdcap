@@ -31,7 +31,7 @@ pub fn empty(p: &mut Painter, cx: &Cx) {
             row(shell::I_PEN_MARK, "Annotated", "0"),
         ];
         shell::rows(p, cx, shell::LIST_TOP, &kinds, Some(0), None);
-        shell::storage(p, cx, "0 of 20 GB", 0.0);
+        shell::storage(p, cx, "Empty", None);
     }
     let card = shell::card(p, cx, if wide { SIDE_W } else { 0.0 });
     let ground = super::ds::card(pal);
