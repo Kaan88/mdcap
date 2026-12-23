@@ -39,7 +39,8 @@ The runner's desktop is interactive, so the strict list really captures the scre
 
 - Text recognition: the runner's Windows has the English (en-US) recognition language, measured
   on 2026-12-23. `mdcap-app --test recognise` draws interface text, reads it through the real
-  helper process and checks the words, their places and the one e-mail address in it;
+  helper process and checks the words, their places and the one e-mail address in it, and does the
+  same with selections one text line (20, 24 and 30 pixels) high;
   `mdcap-recognize` reads its own fixture in the process; and a third opens the real overlay
   over the runner's desktop with a page of its own, reads it with the overlay's `Ctrl+T` event,
   copies a dragged range, covers the address and checks that no window of ours was activated.

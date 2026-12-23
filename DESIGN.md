@@ -719,13 +719,36 @@ Built 2026-12-23. The two sections above are what it does; these are the choices
   with the host, and a sentence for each flag. **Open link** is offered only when all of the
   target fits on the card and is plain ASCII, works only 0.7 seconds after the card appeared (so
   the second half of a double-click does nothing), and passes the target through link inspection
-  again on its way to the shell. A target too long for the card can only be copied. On the
+  again on its way to the shell. A long host goes on as many rows as it needs, filled from its
+  end and broken at dots, because the end says whose it is. A target too long for the card can
+  only be copied, and there the start of the host is what gives way. On the
   overlay the shell gets the link while the overlay stays; it closes, as `Esc` would, once the
   shell has taken it, and stays with the reason when it has not.
 - **Redact all** adds solid black redactions with 2 pixels of room round each word box, on top of
   the other objects, in one undo step. With nothing left over, Select becomes the tool. With
-  something left over the note says what and Redact becomes the tool. The note never says that
-  everything is covered, only what was, and that reading can miss text.
+  something left over the note says what, first, because a long note is cut at its end, and Redact
+  becomes the tool. The lines that hold what is left (a match with no certain place, a line that
+  could not be checked) keep their amber boxes, on screen only, until a redaction holds each of
+  them, the crop changes, the redactions are taken back or the text is read again. The note never
+  says that everything is covered, only what was, and that reading can miss text. Text turned by
+  half a degree or more counts as something left over: its boxes are worked out from the angle,
+  not measured.
+- **Items broken over lines.** Each line is checked by itself, then joined with the next line of
+  its column (under it, overlapping it, of a like height and within about a line and a half), and
+  on through lines that are one unbroken run or groups of figures. A match over the break is
+  covered on every line it is on. Keys of a fixed length, IBANs, card numbers and tokens with a readable header prove
+  themselves; a token's signature is whole when it has its algorithm's length. A random string
+  has to fill its line to the edge, and its remainder has to look like more of it (a figure, a
+  capital inside, or 20 characters). If the remainder is a whole line that could be a word, that
+  line is a gap. Columns of names or figures of one length are not joined. Not found: a first
+  name broken inside before the rest of an e-mail address, which looks like a word above an
+  address, and the user's own patterns, which are checked line by line.
+- **Addresses and numbers.** E-mail addresses take letters of any alphabet on both sides of the @.
+  Telephone numbers are found from an international prefix, from a label before them (telefon,
+  tel, gsm, cep, phone, mobile, fax, also with "no" or "number"), or from their shape: the ones
+  there were, and Turkey's with the trunk 0 (`0532 123 45 67`, `0 532 123 45 67`, `0532 1234567`,
+  and a mobile number in one piece). The shapes are exact, so dates, prices, version numbers and
+  the figures along an axis stay out.
 - **Editor.** The picture read is the editor's preview, so text under a redaction is not in it. A
   view-only picture cannot be read: which redactions belong to it may not be known.
 - **Overlay.** `Ctrl+T` freezes the selection as a drawing tool does, from the overlay's record of
@@ -736,9 +759,15 @@ Built 2026-12-23. The two sections above are what it does; these are the choices
 - **Large pictures.** Windows reads up to 10,000 pixels a side. A larger one is read from a
   smaller copy and the boxes are put back; the mode says that small text may be missing, and
   Redact all counts that as a reason it is not everything.
+- **Small pictures.** A picture under 100 pixels high or wide, as a selection round one line of
+  text is, gets a border up to that size in the colour most of its edge has before Windows reads
+  it, and the boxes are put back. Only the short side gets one.
+- **No copy on the interface's thread.** The picture is shared with the worker, which makes the
+  luminance from it. Drawing on it while the worker still holds it works on a copy.
 - **Language.** Windows' own order for the user's profile decides. Where several recognition
   languages are installed, the options row offers up to four, and a pick reads again and lasts
-  for that window or overlay. There is no setting for it yet.
+  for that window or overlay. A pick whose reading finds nothing is forgotten, since the mode ends
+  and takes the row to change it with it. There is no setting for it yet.
 - **Not offered:** the user's own patterns for sensitive text. The detector takes them; there is
   no setting to write them in.
 - **Privacy.** What was read is only in the mode's memory and, when copied, on the clipboard. It is

@@ -785,6 +785,10 @@ link, other languages, HDR and real pages have not been tried, and nobody has us
   link opens the browser and the overlay closes.
 - [ ] **Redact all.** On a page with an e-mail address and a card number: the boxes cover the whole
   words, one undo takes them back, and the pasted picture shows nothing of them.
+- [ ] **Broken over lines.** In a narrow terminal, a long token that goes over two or three lines:
+  every line of it is framed, and the prompt under it is not.
+- [ ] **One line.** A selection drawn tightly round one line of text is read, and its boxes are on
+  the words.
 - [ ] **Editor.** The same on a stored capture, cropped and zoomed. After a restart the redactions
   are still there and can be moved.
 - [ ] **HDR display.** `Ctrl+T` on an HDR window reads the picture that is shown.
