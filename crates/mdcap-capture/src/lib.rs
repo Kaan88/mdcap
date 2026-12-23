@@ -47,6 +47,6 @@ pub use overlay::{
     PreviewLayer, Raster, Shown, Tile, Wake, Witness, activation_count, close_requested, drag_file,
     input_tick, next_event, tick_now, wait_for_composition, work_area,
 };
-pub use pins::{PinEvent, PinHost, PinMenuItem, PinWaker, PinWindow, pin_events};
+pub use pins::{PinEvent, PinHost, PinMenuItem, PinWaker, PinWindow, pin_events, pin_key_down};
 pub use rebuild::{Counts, Distortion, Rebuilt, TileHashes, rebuild, tile_hashes};
 pub use warm::{KeyFrame, KeyFrameError, Unproven, Warm, fp16_fixture};

@@ -48,14 +48,17 @@ The runner's desktop is interactive, so the strict list really captures the scre
   a hand on the mouse.
 
 - `mdcap-app --test pins` runs the pin process on that desktop with drawn pictures and synthetic
-  input (`SetCursorPos`, `SendInput`): a pin lies exactly over its capture, two commands share
-  one process, drag, wheel, the button that lets the mouse through and the tray's order that takes
-  it back (by Windows' own hit test), `Esc` for the pin under the pointer only, a double click that
-  ends the process with its last pin, and the active window unchanged by all of it. Screen copies
-  prove the exclusion and that the setting switches it live. Restarts prove what comes back, and
-  that a closed pin and a deleted capture do not. The menu closes on `Esc` and on a press elsewhere,
-  and its last item closes the pins. A scripted overlay pins with `Ctrl+P`. The other menu items,
-  Save as, more than one display and other scalings are not covered.
+  input (`SetCursorPos`, `SendInput`): a pin lies exactly over its capture, two commands share one
+  process, drag, wheel, the button that lets the mouse through and the tray's order that takes it
+  back (by Windows' own hit test), `Esc` for the pin under the pointer only, a double click that
+  ends the process with its last pin when its button comes up, and the active window unchanged by
+  all of it. A keyboard hook installed before the pin's proves that nothing of an `Esc` that
+  closed a pin gets past it. Screen copies prove the exclusion and that the setting switches it
+  live, and the overlay's own window edges that an excluded pin hides none. Restarts prove what
+  comes back, also after a run whose settings could not be read, and that a closed pin and a
+  deleted capture do not. The menu closes on `Esc` and on a press elsewhere, and its last item
+  closes the pins. A scripted overlay pins with `Ctrl+P`. The other menu items, Save as, more than
+  one display and other scalings are not covered.
 
 - Text recognition: the runner's Windows has the English (en-US) recognition language, measured
   on 2026-12-23. `mdcap-app --test recognise` draws interface text, reads it through the real

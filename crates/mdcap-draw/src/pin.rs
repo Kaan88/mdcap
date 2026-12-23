@@ -228,11 +228,12 @@ pub fn pin_picture(picture: &Image, w: i32, h: i32, dpi: u32, look: PinLook) -> 
 }
 
 impl Draw {
-    /// A pin's whole bitmap: [`pin_picture`] and what lies on the picture in this look.
-    pub fn pin(&mut self, picture: &Image, w: i32, h: i32, dpi: u32, look: PinLook) -> Sprite {
-        let mut sprite = pin_picture(picture, w, h, dpi, look);
+    /// Lays what this look has on the picture (buttons, the zoom, a lock) over a bitmap that
+    /// [`pin_picture`] made with the same dpi and look. Quick at any size, unlike that.
+    pub fn pin_marks(&mut self, sprite: &mut Sprite, dpi: u32, look: PinLook) {
         let m = pin_margin(dpi);
-        let area = Rect::new(m, m, w.max(1), h.max(1));
+        let (w, h) = (sprite.rect.w - 2 * m, sprite.rect.h - 2 * m);
+        let area = Rect::new(m, m, w, h);
         let px = |v: f32| (v * scale(dpi)).round() as i32;
         match look {
             PinLook::Rest => {}
@@ -252,23 +253,22 @@ impl Draw {
                                 PLATE
                             },
                         );
-                        self.pin_plate(&mut sprite, area, at.translate(m, m), dpi, plate, icon);
+                        self.pin_plate(sprite, area, at.translate(m, m), dpi, plate, icon);
                     }
                 }
                 if zoom != 100 {
                     let text = format!("{zoom} %");
                     let width = px(12. * 4.2 + 14.);
                     let at = Rect::new(m + px(6.), m + h - px(30.), width, px(24.));
-                    self.pin_words(&mut sprite, area, at, dpi, &text);
+                    self.pin_words(sprite, area, at, dpi, &text);
                 }
             }
             PinLook::Through => {
                 let side = px(24.);
                 let at = Rect::new(m + w - px(6.) - side, m + px(6.), side, side);
-                self.pin_plate(&mut sprite, area, at, dpi, PLATE, glyph::LOCK);
+                self.pin_plate(sprite, area, at, dpi, PLATE, glyph::LOCK);
             }
         }
-        sprite
     }
 
     fn pin_plate(
@@ -316,6 +316,13 @@ impl Draw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pin's whole bitmap.
+    fn whole(draw: &mut Draw, source: &Image, (w, h): (i32, i32), look: PinLook) -> Sprite {
+        let mut sprite = pin_picture(source, w, h, 96, look);
+        draw.pin_marks(&mut sprite, 96, look);
+        sprite
+    }
 
     fn picture(w: u32, h: u32, paint: impl Fn(u32, u32) -> [u8; 4]) -> Image {
         let rgba = (0..h)
@@ -436,9 +443,9 @@ mod tests {
         let source = picture(200, 120, |_, _| [128, 128, 128, 255]);
         let mut draw = Draw::new(true);
         let m = pin_margin(96);
-        let rest = draw.pin(&source, 200, 120, 96, PinLook::Rest);
+        let rest = whole(&mut draw, &source, (200, 120), PinLook::Rest);
         let over = |tool, zoom| PinLook::Over { tool, zoom };
-        let shown = draw.pin(&source, 200, 120, 96, over(None, 100));
+        let shown = whole(&mut draw, &source, (200, 120), over(None, 100));
         let places = tools(200, 120, 96).unwrap();
         for r in places {
             let (x, y) = (r.x + m + 3, r.y + m + 13);
@@ -446,7 +453,7 @@ mod tests {
             assert!(at(&shown, x, y)[0] < 60, "a plate lies under each button");
         }
         // The one under the pointer is lighter, and only that one.
-        let hot = draw.pin(&source, 200, 120, 96, over(Some(Tool::Close), 100));
+        let hot = whole(&mut draw, &source, (200, 120), over(Some(Tool::Close), 100));
         let plate =
             |sprite: &Sprite, i: usize| at(sprite, places[i].x + m + 3, places[i].y + m + 13);
         assert!(plate(&hot, 3)[0] > plate(&shown, 3)[0]);
@@ -454,12 +461,12 @@ mod tests {
         // The zoom is written only when there is one.
         let (x, y) = (m + 9, m + 120 - 18);
         assert_eq!(at(&shown, x, y), [128, 128, 128, 255]);
-        let zoomed = draw.pin(&source, 200, 120, 96, over(None, 125));
+        let zoomed = whole(&mut draw, &source, (200, 120), over(None, 125));
         assert!(at(&zoomed, x, y)[0] < 60);
         // The lock shows on one the mouse passes through, and nothing on one too small.
-        let locked = draw.pin(&source, 200, 120, 96, PinLook::Through);
+        let locked = whole(&mut draw, &source, (200, 120), PinLook::Through);
         assert!(at(&locked, m + 200 - 27, m + 18)[0] < 60);
-        let small = draw.pin(&source, 20, 12, 96, PinLook::Through);
+        let small = whole(&mut draw, &source, (20, 12), PinLook::Through);
         assert!(small.bgra == pin_picture(&source, 20, 12, 96, PinLook::Through).bgra);
         // The picture stays opaque under all of it.
         assert!((m..m + 200).all(|x| at(&shown, x, m + 18)[3] == 255));

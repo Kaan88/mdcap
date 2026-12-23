@@ -807,12 +807,16 @@ CI proves these on one display at 100 % with drawn pictures; nothing here was tr
 - [ ] **In place.** `Ctrl+P` over text on a display at 125 or 150 %: the pin lies on the pixels it
   came from, not a pixel off, and the text is as sharp. The active program stays active.
 - [ ] **By hand.** Drag, wheel, `Ctrl`+wheel, double click, and the four buttons. The wheel is smooth
-  on a large pin, and a precision touchpad moves one step at a time.
+  on a large pin, and a precision touchpad moves one step at a time. Tap and drag on the touchpad
+  moves the pin and does not close it.
+- [ ] **Typing.** With the pointer on a pin of a whole 4K screen, turn the wheel and type in the
+  active program at once: no letter comes late.
 - [ ] **Esc.** With the pointer on a pin `Esc` closes it and nothing else happens in the active
-  program. With the pointer beside it `Esc` goes to the program. With an administrator's
+  program, also when the key is held. With the pointer beside it `Esc` goes to the program. With an administrator's
   window active the pin's Close button still works.
 - [ ] **Capture over a pin.** Rest the pointer on a pin and press Print Screen: the overlay shows
-  what is under the pin, `Esc` closes the overlay, and the pin is still there.
+  what is under the pin, controls under it are offered, `Esc` closes the overlay, and the pin is
+  still there.
 - [ ] **Recording.** A pin over the recorded region is not in the file; with "Exclude pins from
   captures" off it is.
 - [ ] **Menu.** Right click: every item, a press elsewhere and `Esc` close it. Save as opens in front.
@@ -824,9 +828,10 @@ CI proves these on one display at 100 % with drawn pictures; nothing here was tr
   full-screen game: the pin stays above the first two and does not disturb the third.
 - [ ] **Coming back.** With "Restore pins at startup" on: sign out and in, and quit and start mdcap.
   Place, zoom and opacity are the same. A pin that was closed, and one whose capture was deleted,
-  are not there, and `<library>\pins` is gone after the last is closed.
+  are not there, and `<library>\pins` is gone after the last is closed. A capture cropped in the
+  editor is pinned over the cropped part and comes back like the others.
 - [ ] **Memory.** Private memory of `mdcap-app.exe pin` with one pin, ten pins and a whole 4K screen,
-  at rest and after the pointer was over one.
+  at rest and after the pointer was over one, and with a few zoomed in as far as they go.
 
 ### Text recognition hand checks
 

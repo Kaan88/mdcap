@@ -13,7 +13,8 @@ use crate::ids::CaptureId;
 /// The most pins at a time. Every one is a topmost window and a line in the tray menu.
 pub const MAX_PINS: usize = 24;
 /// The most picture pixels all pins hold together: 256 MiB at four bytes each. It is also the
-/// largest selection the library decodes, so any one capture can be pinned.
+/// largest selection the library decodes, so any one capture can be pinned. The windows of all
+/// pins that are zoomed in hold at most as many again.
 pub const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 /// Zooming in stops where the window would have more pixels than this, unless the picture at
 /// its own size already has: the window's bitmap is made anew on every step.
@@ -96,8 +97,9 @@ impl Pin {
     }
 
     /// Zooms by whole wheel notches, in for positive ones, keeping the picture's point under
-    /// `at` where it is. `false` when the last step is reached and nothing changed.
-    pub fn zoom_by(&mut self, notches: i32, at: Pt) -> bool {
+    /// `at` where it is. `others` is what [`zoomed_in`] says of the other pins. `false` when
+    /// the last step is reached and nothing changed.
+    pub fn zoom_by(&mut self, notches: i32, at: Pt, others: u64) -> bool {
         let mut to = self.zoom;
         for _ in 0..notches.unsigned_abs().min(ZOOMS.len() as u32) {
             let next = if notches > 0 {
@@ -105,7 +107,7 @@ impl Pin {
             } else {
                 ZOOMS.iter().rev().copied().find(|&step| step < to)
             };
-            match next.filter(|&step| self.allows(step)) {
+            match next.filter(|&step| self.allows(step, others)) {
                 Some(step) => to = step,
                 None => break,
             }
@@ -143,12 +145,16 @@ impl Pin {
         (side(self.natural.0), side(self.natural.1))
     }
 
-    fn allows(&self, zoom: u16) -> bool {
+    fn allows(&self, zoom: u16, others: u64) -> bool {
         let (w, h) = self.size_at(zoom);
         let (w, h) = (i64::from(w), i64::from(h));
+        let surface = (w * h) as u64;
         zoom == 100
             || if zoom > 100 {
-                w.max(h) <= MAX_SIDE && (w * h) as u64 <= MAX_SURFACE
+                w.max(h) <= MAX_SIDE
+                    && surface <= MAX_SURFACE
+                    // Zooming out by a step that is still an enlargement is always possible.
+                    && (zoom < self.zoom || others.saturating_add(surface) <= MAX_PIXELS)
             } else {
                 w.max(h) >= MIN_SIDE
             }
@@ -223,13 +229,27 @@ impl Full {
     }
 }
 
-/// Whether a picture of `w` by `h` can join these pins.
-pub fn room(pins: &[Pin], w: i32, h: i32) -> Result<(), Full> {
-    let pixels = |w: i32, h: i32| u64::from(w.unsigned_abs()) * u64::from(h.unsigned_abs());
+fn pixels(w: i32, h: i32) -> u64 {
+    u64::from(w.unsigned_abs()) * u64::from(h.unsigned_abs())
+}
+
+/// The window pixels of the pins that are larger than their pictures. The others together are
+/// bounded by the pictures, which [`room`] counts.
+pub fn zoomed_in<'a>(pins: impl IntoIterator<Item = &'a Pin>) -> u64 {
+    pins.into_iter()
+        .filter(|pin| pin.zoom > 100)
+        .map(|pin| pixels(pin.rect.w, pin.rect.h))
+        .sum()
+}
+
+/// Whether this pin can join these.
+pub fn room(pins: &[Pin], pin: &Pin) -> Result<(), Full> {
     let held: u64 = pins.iter().map(|p| pixels(p.natural.0, p.natural.1)).sum();
     if pins.len() >= MAX_PINS {
         Err(Full::Count)
-    } else if held + pixels(w, h) > MAX_PIXELS {
+    } else if held + pixels(pin.natural.0, pin.natural.1) > MAX_PIXELS
+        || pin.zoom > 100 && zoomed_in(pins) + zoomed_in([pin]) > MAX_PIXELS
+    {
         Err(Full::Pixels)
     } else {
         Ok(())
@@ -238,9 +258,10 @@ pub fn room(pins: &[Pin], w: i32, h: i32) -> Result<(), Full> {
 
 const HEADER: &str = "mdcap-pins=1";
 
-/// The pins as the text of the saved state, one line each. It names captures by id only, so it
-/// holds nothing of what a picture shows or of its window's title.
-pub fn to_text(pins: &[Pin]) -> String {
+/// The pins as the text of the saved state, one line each, and after them the lines `left` from
+/// an earlier state as they were. It names captures by id only, so it holds nothing of what a
+/// picture shows or of its window's title.
+pub fn to_text(pins: &[Pin], left: &[String]) -> String {
     use std::fmt::Write as _;
     let mut text = format!("{HEADER}\n");
     for pin in pins {
@@ -259,7 +280,28 @@ pub fn to_text(pins: &[Pin]) -> String {
             if pin.through { "through" } else { "solid" }
         );
     }
+    for line in left {
+        text.push_str(line);
+        text.push('\n');
+    }
     text
+}
+
+/// The line of a saved state for one pin.
+pub fn line(pin: &Pin) -> String {
+    let text = to_text(std::slice::from_ref(pin), &[]);
+    text.lines().nth(1).unwrap_or_default().to_owned()
+}
+
+/// The capture and the number a line begins with, also when the rest of it cannot be read or
+/// it is past the limits. They name the pin's picture file.
+pub fn named(line: &str) -> Option<(CaptureId, u32)> {
+    let mut fields = line.split('\t');
+    let serial = fields.next()?;
+    let number: u32 = serial.parse().ok()?;
+    let id = fields.next()?;
+    let parsed = CaptureId::parse(id)?;
+    (number.to_string() == serial && parsed.to_text() == id).then_some((parsed, number))
 }
 
 /// A saved state as it was read.
@@ -267,9 +309,9 @@ pub fn to_text(pins: &[Pin]) -> String {
 pub struct Saved {
     /// The pins of the readable lines, oldest first, within the limits.
     pub pins: Vec<Pin>,
-    /// Lines that could not be read or were past the limits. While there are any, no picture
-    /// may be removed as belonging to no pin.
-    pub damaged: usize,
+    /// The lines that could not be read or were past the limits, as they are. The next state
+    /// keeps them.
+    pub left: Vec<String>,
 }
 
 /// Reads a saved state; `None` for text that is not one, or is one of a later version.
@@ -282,10 +324,10 @@ pub fn from_text(text: &str) -> Option<Saved> {
     for line in lines.filter(|line| !line.is_empty()) {
         match read_line(line).filter(|pin| {
             saved.pins.iter().all(|other| other.serial != pin.serial)
-                && room(&saved.pins, pin.natural.0, pin.natural.1).is_ok()
+                && room(&saved.pins, pin).is_ok()
         }) {
             Some(pin) => saved.pins.push(pin),
-            None => saved.damaged += 1,
+            None => saved.left.push(line.to_owned()),
         }
     }
     Some(saved)
@@ -316,7 +358,7 @@ fn read_line(line: &str) -> Option<Pin> {
         return None;
     }
     let mut pin = Pin::new(serial, id, Rect::new(x, y, w, h));
-    if !ZOOMS.contains(&zoom) || !pin.allows(zoom) {
+    if !ZOOMS.contains(&zoom) || !pin.allows(zoom, 0) {
         return None;
     }
     pin.zoom_to(zoom, Pt::new(x, y));
@@ -404,13 +446,13 @@ mod tests {
     fn zooming_keeps_the_point_under_the_pointer_and_comes_back_to_the_same_size() {
         let mut p = pin(Rect::new(100, 200, 400, 300));
         let at = Pt::new(300, 350);
-        assert!(p.zoom_by(5, at));
+        assert!(p.zoom_by(5, at, 0));
         assert_eq!(p.zoom(), 200);
         assert_eq!(p.rect(), Rect::new(-100, 50, 800, 600));
-        assert!(p.zoom_by(-5, at));
+        assert!(p.zoom_by(-5, at, 0));
         assert_eq!(p.rect(), Rect::new(100, 200, 400, 300));
         // A pointer at the corner holds the corner.
-        p.zoom_by(1, Pt::new(100, 200));
+        p.zoom_by(1, Pt::new(100, 200), 0);
         assert_eq!((p.rect().x, p.rect().y), (100, 200));
         assert!(p.actual_size(Pt::new(100, 200)));
         assert!(!p.actual_size(Pt::new(100, 200)));
@@ -422,29 +464,29 @@ mod tests {
     fn zoom_stops_at_its_ends_and_at_the_largest_window() {
         let at = Pt::new(0, 0);
         let mut p = pin(Rect::new(0, 0, 400, 300));
-        assert!(p.zoom_by(i32::MAX, at));
+        assert!(p.zoom_by(i32::MAX, at, 0));
         assert_eq!(p.zoom(), 800);
-        assert!(!p.zoom_by(1, at));
-        p.zoom_by(i32::MIN, at);
+        assert!(!p.zoom_by(1, at, 0));
+        p.zoom_by(i32::MIN, at, 0);
         assert_eq!(p.zoom(), 10);
-        assert!(!p.zoom_by(-1, at));
+        assert!(!p.zoom_by(-1, at, 0));
         // A whole 4K screen has 8.3 million pixels: 125 % fits the limit, 150 % does not.
         let mut screen = pin(Rect::new(0, 0, 3840, 2160));
-        screen.zoom_by(20, at);
+        screen.zoom_by(20, at, 0);
         assert_eq!(screen.zoom(), 125);
         // One larger than the limit at its own size is shown, zooms out and comes back.
         let mut wide = pin(Rect::new(0, 0, 11_520, 2160));
-        assert!(!wide.zoom_by(1, at));
-        assert!(wide.zoom_by(-1, at));
-        assert!(wide.zoom_by(1, at));
+        assert!(!wide.zoom_by(1, at, 0));
+        assert!(wide.zoom_by(-1, at, 0));
+        assert!(wide.zoom_by(1, at, 0));
         assert_eq!(wide.zoom(), 100);
         // A small one never shrinks below what a hand can take.
         let mut small = pin(Rect::new(0, 0, 40, 12));
-        small.zoom_by(-20, at);
+        small.zoom_by(-20, at, 0);
         assert_eq!(small.rect().w, 32);
         let mut dot = pin(Rect::new(0, 0, 3, 3));
-        assert!(!dot.zoom_by(-1, at));
-        assert!(dot.zoom_by(20, at));
+        assert!(!dot.zoom_by(-1, at, 0));
+        assert!(dot.zoom_by(20, at, 0));
     }
 
     #[test]
@@ -486,33 +528,68 @@ mod tests {
     #[test]
     fn the_count_and_the_pixels_are_bounded() {
         let small = pin(Rect::new(0, 0, 10, 10));
+        let large = pin(Rect::new(0, 0, 8192, 8192));
         let pins = vec![small.clone(); MAX_PINS];
-        assert_eq!(room(&pins, 1, 1), Err(Full::Count));
-        assert_eq!(room(&pins[..1], 10, 10), Ok(()));
-        assert_eq!(room(&[], 8192, 8192), Ok(()));
-        assert_eq!(room(&pins[..1], 8192, 8192), Err(Full::Pixels));
+        assert_eq!(room(&pins, &small), Err(Full::Count));
+        assert_eq!(room(&pins[..1], &small), Ok(()));
+        assert_eq!(room(&[], &large), Ok(()));
+        assert_eq!(room(&pins[..1], &large), Err(Full::Pixels));
         assert!(Full::Count.text().contains(&MAX_PINS.to_string()));
         assert_ne!(Full::Count.text(), Full::Pixels.text());
     }
 
     #[test]
+    fn the_windows_of_all_zoomed_pins_are_bounded_together() {
+        let at = Pt::new(0, 0);
+        // At 800 % each is a window of 16 million pixels.
+        let mut pins: Vec<_> = (1..=6)
+            .map(|serial| Pin::new(serial, id(), Rect::new(0, 0, 512, 512)))
+            .collect();
+        for i in 0..pins.len() {
+            let others = zoomed_in(pins.iter().filter(|p| p.serial != i as u32 + 1));
+            pins[i].zoom_by(20, at, others);
+        }
+        assert_eq!(pins[3].zoom(), 800);
+        // Four such windows use the whole of it; a smaller one gives some back.
+        assert_eq!((pins[4].zoom(), pins[5].zoom()), (100, 100));
+        assert_eq!(zoomed_in(&pins), MAX_PIXELS);
+        let others = zoomed_in(&pins[1..]);
+        assert!(pins[0].zoom_by(-1, at, others));
+        assert_eq!(pins[0].zoom(), 600);
+        assert!(zoomed_in(&pins) < MAX_PIXELS);
+        // Even when there is no room at all a step back is.
+        assert!(pins[0].zoom_by(-1, at, MAX_PIXELS));
+        assert_eq!(pins[0].zoom(), 400);
+        assert!(!pins[0].zoom_by(1, at, MAX_PIXELS));
+        // A saved state cannot ask for more either.
+        let full = pins[3].clone();
+        assert_eq!(room(&vec![full.clone(); 4], &full), Err(Full::Pixels));
+        assert_eq!(room(&vec![full; 4], &pins[4]), Ok(()));
+    }
+
+    #[test]
     fn the_saved_state_comes_back_as_it_was() {
         let mut first = pin(Rect::new(-1500, 20, 400, 300));
-        first.zoom_by(3, Pt::new(-1400, 100));
+        first.zoom_by(3, Pt::new(-1400, 100), 0);
         first.set_opacity(55);
         let mut second = Pin::new(7, id(), Rect::new(1, 2, 3, 4));
         second.through = true;
         let pins = vec![first, second];
-        let text = to_text(&pins);
-        assert_eq!(from_text(&text), Some(Saved { pins, damaged: 0 }));
-        assert_eq!(from_text(&to_text(&[])), Some(Saved::default()));
+        let text = to_text(&pins, &[]);
+        assert_eq!(
+            text,
+            format!("{HEADER}\n{}\n{}\n", line(&pins[0]), line(&pins[1]))
+        );
+        assert_eq!(named(&line(&pins[1])), Some((pins[1].id, 7)));
+        let left = Vec::new();
+        assert_eq!(from_text(&text), Some(Saved { pins, left }));
+        assert_eq!(from_text(&to_text(&[], &[])), Some(Saved::default()));
     }
 
     #[test]
     fn damage_drops_its_line_only_and_another_version_is_not_read() {
         let good = pin(Rect::new(5, 6, 70, 80));
-        let line = to_text(std::slice::from_ref(&good));
-        let line = line.lines().nth(1).unwrap();
+        let line = &line(&good);
         let bad = [
             line.replace("solid", "maybe"),
             line.replace("70,80", "0,80"),
@@ -526,15 +603,31 @@ mod tests {
         ];
         for bad in &bad {
             let saved = from_text(&format!("{HEADER}\n{line}\n{bad}\n")).unwrap();
-            assert_eq!((saved.pins.len(), saved.damaged), (1, 1), "{bad}");
-            assert_eq!(saved.pins[0], good);
+            assert_eq!(saved.pins, std::slice::from_ref(&good));
+            assert_eq!(saved.left, std::slice::from_ref(bad));
+            // Written with other pins and read again, it is still there.
+            let again = from_text(&to_text(&saved.pins, &saved.left)).unwrap();
+            assert_eq!(again, saved);
         }
+        // What names the picture is read as long as it is whole.
+        assert_eq!(named(&bad[0]), Some((good.id, 1)));
+        for bad in [
+            "",
+            "1",
+            "01\tx",
+            "nonsense",
+            &line.replace('\t', " "),
+            &line[1..],
+        ] {
+            assert_eq!(named(bad), None, "{bad}");
+        }
+        assert_eq!(named(&format!("0{line}")), None);
         let mut many = format!("{HEADER}\n");
         for serial in 0..MAX_PINS + 3 {
             many.push_str(&format!("{serial}{}\n", &line[1..]));
         }
         let saved = from_text(&many).unwrap();
-        assert_eq!((saved.pins.len(), saved.damaged), (MAX_PINS, 3));
+        assert_eq!((saved.pins.len(), saved.left.len()), (MAX_PINS, 3));
         assert_eq!(from_text(&format!("mdcap-pins=2\n{line}\n")), None);
         assert_eq!(from_text(""), None);
     }

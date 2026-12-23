@@ -796,6 +796,18 @@ pub struct VerifiedOutput {
 pub struct BaseDigest(u32, u32, [u8; 32]);
 
 impl VerifiedOutput {
+    /// The desktop rectangle the picture shows: the selection, or what the crop left of it.
+    pub fn place(&self) -> Rect {
+        let selection = self.source.selection();
+        let crop = self.document.crop.map_or((0, 0), |crop| (crop.x, crop.y));
+        Rect::new(
+            selection.x + crop.0 as i32,
+            selection.y + crop.1 as i32,
+            self.image.width as i32,
+            self.image.height as i32,
+        )
+    }
+
     pub fn image(&self) -> &Image {
         &self.image
     }

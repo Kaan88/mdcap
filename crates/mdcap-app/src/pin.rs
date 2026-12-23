@@ -4,12 +4,14 @@
 //! a later one hands its request over ([`mdcap_proto::pins`]) and exits. It ends with its last
 //! pin, or when the tray program quits. Without a pin nothing of this exists.
 //!
-//! The interface thread owns the windows and never touches a file. One worker reads captures and
-//! keeps the saved state, in order; Copy, Save as and Open run on threads of their own. The
-//! process stays until they are done, also when the last pin is closed meanwhile.
+//! The interface thread owns the windows and never touches a file or scales a picture. One worker
+//! reads captures and keeps the saved state, in order, and one makes the bitmaps; Copy, Save as
+//! and Open run on threads of their own. The process stays until they are done, also when the
+//! last pin is closed meanwhile.
 //!
-//! No clock runs: the thread sleeps until there is input, a request, a worker's result, a change
-//! of the settings or of the displays. Problems are said on a small plate at the pointer.
+//! No clock runs at rest: the thread sleeps until there is input, a request, a worker's result,
+//! a change of the settings or of the displays. Problems are said on a small plate at the
+//! pointer.
 //!
 //! Where the pins are and what zoom and opacity may be is in [`mdcap_model::pins`]; the pixels
 //! are drawn by [`mdcap_draw::pin_picture`].
@@ -24,18 +26,19 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use mdcap::{args::reply, sys::pins as edge};
 use mdcap_capture::{
     Display, Notice, PinEvent, PinHost, PinMenuItem, PinWindow, Tile, displays, pin_events,
+    pin_key_down,
 };
-use mdcap_draw::{Draw, PinLook, pin_margin, pin_picture};
+use mdcap_draw::{Draw, PinLook, Sprite, pin_margin};
 use mdcap_model::{
     geom::{Pt, Rect},
     ids::CaptureId,
-    pins::{Notches, Pin, Tool, room, tool_at},
+    pins::{Notches, Pin, Tool, room, tool_at, zoomed_in},
 };
 use mdcap_proto::{
     exit,
@@ -43,7 +46,7 @@ use mdcap_proto::{
 };
 use mdshared_text::image::Image;
 use mdshared_ui::platform::system_is_dark;
-use work::{Done, Keep, Options, Workers};
+use work::{Done, Drawing, Keep, Options, Workers};
 
 /// How long a command tries to reach or become the process that holds the pins.
 const WAIT: Duration = Duration::from_secs(5);
@@ -159,7 +162,14 @@ fn claim(args: &Args) -> Result<Option<mdcap::sys::Owned>, String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Press {
     Tool(Tool),
-    Drag { from: Pt, origin: Pt, moved: bool },
+    Drag {
+        from: Pt,
+        origin: Pt,
+        moved: bool,
+        /// The second press of a double click: it closes the pin when it comes up where it
+        /// went down. Closing on the press would give the release to the window below.
+        second: bool,
+    },
 }
 
 /// One pin on the screen.
@@ -173,6 +183,8 @@ struct Held {
     /// away.
     shown: Rect,
     dpi: u32,
+    /// The dpi its present bitmap was made for, which says how wide the frame in it is.
+    drawn: u32,
     over: bool,
     tool: Option<Tool>,
     press: Option<Press>,
@@ -206,13 +218,18 @@ impl Held {
         self.pin.move_to(self.shown.x, self.shown.y);
     }
 
+    fn dragged(&self) -> bool {
+        matches!(self.press, Some(Press::Drag { moved: true, .. }))
+    }
+
     fn tool_at(&self, at: Pt) -> Option<Tool> {
         let r = self.shown;
         tool_at(r.w, r.h, self.dpi, Pt::new(at.x - r.x, at.y - r.y))
     }
 
+    /// Where the window's corner goes for the picture to be at its place.
     fn corner(&self) -> Pt {
-        let m = pin_margin(self.dpi);
+        let m = pin_margin(self.drawn);
         Pt::new(self.shown.x - m, self.shown.y - m)
     }
 }
@@ -247,8 +264,18 @@ fn accept(inbox: &Inbox, kind: usize, bytes: &[u8], now: u64) -> usize {
     }
 }
 
+/// The number of the first pin of this run. It counts from the time, so a pin never has the
+/// number of one that an earlier run saved, not even while nobody could read what it saved.
+fn first_serial(now: SystemTime) -> u32 {
+    now.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(1, |time| time.as_secs() as u32)
+        .max(1)
+}
+
 struct Board {
     pins: Vec<Held>,
+    /// Pins of the last run that found no place on the screen in this one. They stay saved.
+    unshown: Vec<Pin>,
     next: u32,
     displays: Vec<Display>,
     options: Options,
@@ -263,6 +290,15 @@ struct Board {
     /// The list or the state on disk is behind.
     list_changed: bool,
     state_changed: bool,
+    /// A bitmap is being made.
+    drawing: bool,
+    /// The pins of the last run were neither asked for nor forgotten yet.
+    unrestored: bool,
+    /// They were asked for and are not here yet. Until then nothing may be saved: it would
+    /// take them for closed.
+    restoring: bool,
+    /// How many captures are being read.
+    loading: usize,
     quit: bool,
 }
 
@@ -284,7 +320,8 @@ fn hold(args: Args) -> Result<(), String> {
     let workers = Workers::start(&args.library, store, host.waker());
     let mut board = Board {
         pins: Vec::new(),
-        next: 1,
+        unshown: Vec::new(),
+        next: first_serial(SystemTime::now()),
         displays: displays().map_err(|error| error.message().to_string())?,
         options,
         library: args.library.clone(),
@@ -297,13 +334,17 @@ fn hold(args: Args) -> Result<(), String> {
         pointer: Pt::default(),
         list_changed: false,
         state_changed: false,
+        drawing: false,
+        unrestored: true,
+        restoring: false,
+        loading: 0,
         quit: false,
     };
     // What the last run left comes first: with the setting on it is shown, and with it off
     // it is forgotten.
     match options.restore {
-        Some(true) => board.workers.restore(),
-        Some(false) => board.workers.keep(Keep::Clear),
+        Some(true) => board.restore(),
+        Some(false) => board.forget(),
         None => {}
     }
     inbox.borrow_mut().push_back(args.request);
@@ -316,7 +357,7 @@ fn hold(args: Args) -> Result<(), String> {
             board.done(done);
         }
         board.refresh();
-        if board.quit || board.idle() && inbox.borrow().is_empty() {
+        if inbox.borrow().is_empty() && (board.quit && board.saved() || board.idle()) {
             break;
         }
         for event in pin_events().map_err(|error| error.message().to_string())? {
@@ -326,18 +367,43 @@ fn hold(args: Args) -> Result<(), String> {
     // From here on a sender finds no window, and becomes the holder when this process is gone.
     drop(host);
     board.pins.clear();
-    board.workers.finish();
+    if let Some(text) = board.workers.finish() {
+        say_alone(&text);
+    }
     Ok(())
 }
 
 impl Board {
     fn idle(&self) -> bool {
-        self.pins.is_empty() && self.workers.quiet()
+        self.pins.is_empty() && self.workers.quiet() && !pin_key_down()
+    }
+
+    /// Whether everything that is to come back is on its way to the disk. A capture that was
+    /// accepted just before the end is still among it.
+    fn saved(&self) -> bool {
+        !self.restoring && (self.loading == 0 || self.options.restore != Some(true))
+    }
+
+    /// Asks for the pins of the last run, once.
+    fn restore(&mut self) {
+        if std::mem::take(&mut self.unrestored) {
+            self.restoring = true;
+            self.workers.restore();
+        }
+    }
+
+    fn forget(&mut self) {
+        self.unrestored = false;
+        self.unshown.clear();
+        self.workers.keep(Keep::Clear);
     }
 
     fn request(&mut self, request: Request) {
         match request {
-            Request::Add { id, library } => self.workers.load(id, PathBuf::from(library)),
+            Request::Add { id, library } => {
+                self.loading += 1;
+                self.workers.load(id, PathBuf::from(library));
+            }
             // Done at the start, if it is to be done at all.
             Request::Restore => {}
         }
@@ -345,45 +411,35 @@ impl Board {
 
     fn done(&mut self, done: Done) {
         match done {
-            Done::Loaded(library, id, loaded) => match loaded {
-                Ok(picture) => {
-                    let pins: Vec<_> = self.pins.iter().map(|held| held.pin.clone()).collect();
-                    let r = picture.rect;
-                    if let Err(full) = room(&pins, r.w, r.h) {
-                        self.say(full.text());
-                        return;
+            Done::Loaded(library, id, loaded) => {
+                self.loading = self.loading.saturating_sub(1);
+                match loaded {
+                    Ok(picture) => {
+                        let pin = Pin::new(self.next, id, picture.rect);
+                        if let Err(full) = room(&self.models(), &pin) {
+                            self.say(full.text());
+                            return;
+                        }
+                        let image = Arc::new(picture.image);
+                        if self.options.restore == Some(true) && library == self.library {
+                            self.workers
+                                .keep(Keep::Picture(pin.clone(), Arc::clone(&image)));
+                        }
+                        if let Err(error) = self.add(pin, image, picture.title, library) {
+                            self.say(&format!("Not pinned: {error}"));
+                        }
                     }
-                    let pin = Pin::new(self.next, id, r);
-                    let image = Arc::new(picture.image);
-                    if self.options.restore == Some(true) && library == self.library {
-                        self.workers
-                            .keep(Keep::Picture(pin.clone(), Arc::clone(&image)));
-                    }
-                    self.add(pin, image, picture.title, library);
+                    Err(error) => self.say(&format!("Not pinned: {error}")),
                 }
-                Err(error) => self.say(&format!("Not pinned: {error}")),
-            },
-            Done::Restored(Ok(back)) => {
-                if !back.failed.is_empty() {
-                    eprintln!("Pins not restored: {}", back.failed.join("; "));
-                    self.say("Some pins could not be brought back");
-                }
-                for restored in back.pins {
-                    let library = self.library.clone();
-                    self.add(
-                        restored.pin,
-                        Arc::new(restored.image),
-                        restored.title,
-                        library,
-                    );
-                }
-                // They are on disk as they are shown.
-                self.state_changed = false;
             }
+            Done::Restored(Ok(back)) => self.restored(back),
             Done::Restored(Err(error)) => {
+                self.restoring = false;
                 eprintln!("Pins not restored: {error}");
-                self.say("The pins could not be brought back");
+                self.say(&format!("The pins could not be brought back: {error}"));
             }
+            Done::NotKept(text) => self.say(&text),
+            Done::Drawn(drawing, sprite) => self.drawn(&drawing, sprite),
             Done::Said(text) => self.say(&text),
             Done::Settings(options) => self.settings(options),
             Done::NoticeOver(number) => {
@@ -398,14 +454,51 @@ impl Board {
         }
     }
 
-    fn add(&mut self, pin: Pin, image: Arc<Image>, title: String, library: PathBuf) {
-        let window = match PinWindow::open(pin.serial, &title) {
-            Ok(window) => window,
-            Err(error) => {
-                self.say(&format!("Not pinned: {}", error.message()));
-                return;
+    fn models(&self) -> Vec<Pin> {
+        self.pins.iter().map(|held| held.pin.clone()).collect()
+    }
+
+    fn restored(&mut self, back: mdcap_library::Back) {
+        self.restoring = false;
+        // What came back is on disk as it is shown.
+        let mut changed = self.state_changed || back.deleted != 0;
+        let mut missing = back.failed;
+        for restored in back.pins {
+            let (mut pin, image) = (restored.pin, Arc::new(restored.image));
+            if self.at(pin.serial).is_some() {
+                // The clock was set back since.
+                pin.serial = self.next;
+                self.workers
+                    .keep(Keep::Picture(pin.clone(), Arc::clone(&image)));
+                changed = true;
             }
-        };
+            let shown = room(&self.models(), &pin)
+                .map_err(|full| full.text().to_owned())
+                .and_then(|()| {
+                    let library = self.library.clone();
+                    self.add(pin.clone(), image, restored.title, library)
+                });
+            if let Err(error) = shown {
+                missing.push(error);
+                self.unshown.push(pin);
+            }
+        }
+        self.state_changed = changed;
+        if !missing.is_empty() {
+            eprintln!("Pins not restored: {}", missing.join("; "));
+            self.say("Some pins could not be brought back. They stay saved for the next start");
+        }
+    }
+
+    fn add(
+        &mut self,
+        pin: Pin,
+        image: Arc<Image>,
+        title: String,
+        library: PathBuf,
+    ) -> Result<(), String> {
+        let window =
+            PinWindow::open(pin.serial, &title).map_err(|error| error.message().to_string())?;
         window.through(pin.through);
         self.next = self.next.max(pin.serial.saturating_add(1));
         let mut held = Held {
@@ -416,6 +509,7 @@ impl Board {
             library,
             shown: Rect::default(),
             dpi: 96,
+            drawn: 96,
             over: false,
             tool: None,
             press: None,
@@ -428,6 +522,7 @@ impl Board {
         self.pins.push(held);
         self.list_changed = true;
         self.state_changed = true;
+        Ok(())
     }
 
     fn exclude(&mut self, held: &Held) {
@@ -451,42 +546,72 @@ impl Board {
         if before.restore != options.restore {
             match options.restore {
                 Some(true) => {
+                    // What an earlier run saved comes first, when nobody could tell until now
+                    // whether it is wanted.
+                    self.restore();
                     for held in self.pins.iter().filter(|held| held.library == self.library) {
                         self.workers
                             .keep(Keep::Picture(held.pin.clone(), Arc::clone(&held.image)));
                     }
                     self.state_changed = true;
                 }
-                Some(false) => self.workers.keep(Keep::Clear),
+                Some(false) => self.forget(),
                 // Not readable: nothing is written and nothing is forgotten.
                 None => {}
             }
         }
     }
 
-    /// Draws what changed and brings the tray's list and the saved state up to date.
+    /// Shows the bitmap of a pin.
+    fn drawn(&mut self, made: &Drawing, sprite: Option<Sprite>) {
+        self.drawing = false;
+        let Some(i) = self.pins.iter().position(|h| h.pin.serial == made.serial) else {
+            return;
+        };
+        let Some(mut sprite) = sprite else {
+            eprintln!("Pin {} could not be drawn", made.serial);
+            self.say("A pin could not be drawn");
+            return;
+        };
+        if made.look != PinLook::Rest {
+            // The first time the pointer is over a pin loads the font.
+            self.draw
+                .get_or_insert_with(|| Draw::new(system_is_dark()))
+                .pin_marks(&mut sprite, made.dpi, made.look);
+        }
+        let held = &mut self.pins[i];
+        // It may have been dragged on since. When its size is another by now, this step of the
+        // zoom is shown where it belongs until the next is made.
+        let same = (held.shown.w, held.shown.h) == (made.rect.w, made.rect.h);
+        let at = if same { held.shown } else { made.rect };
+        let m = pin_margin(made.dpi);
+        sprite.rect.x = at.x - m;
+        sprite.rect.y = at.y - m;
+        held.drawn = made.dpi;
+        let tile = Tile {
+            rect: sprite.rect,
+            bgra: &sprite.bgra,
+        };
+        if let Err(error) = held.window.show(&tile, held.pin.alpha()) {
+            eprintln!("Pin {}: {error}", held.pin.serial);
+        }
+    }
+
+    /// Has the next changed pin drawn, and brings the tray's list and the saved state up to
+    /// date.
     fn refresh(&mut self) {
-        for held in self.pins.iter_mut().filter(|held| held.dirty) {
+        if !self.drawing
+            && let Some(held) = self.pins.iter_mut().find(|held| held.dirty)
+        {
             held.dirty = false;
-            let (r, look) = (held.shown, held.look());
-            let mut sprite = if look == PinLook::Rest {
-                pin_picture(&held.image, r.w, r.h, held.dpi, look)
-            } else {
-                // The first time the pointer is over a pin loads the font.
-                self.draw
-                    .get_or_insert_with(|| Draw::new(system_is_dark()))
-                    .pin(&held.image, r.w, r.h, held.dpi, look)
-            };
-            let corner = held.corner();
-            sprite.rect.x = corner.x;
-            sprite.rect.y = corner.y;
-            let tile = Tile {
-                rect: sprite.rect,
-                bgra: &sprite.bgra,
-            };
-            if let Err(error) = held.window.show(&tile, held.pin.alpha()) {
-                eprintln!("Pin {}: {error}", held.pin.serial);
-            }
+            self.drawing = true;
+            self.workers.draw(Drawing {
+                serial: held.pin.serial,
+                image: Arc::clone(&held.image),
+                rect: held.shown,
+                dpi: held.dpi,
+                look: held.look(),
+            });
         }
         if std::mem::take(&mut self.list_changed) {
             let list: Vec<_> = self
@@ -505,14 +630,16 @@ impl Board {
             .pins
             .iter()
             .any(|held| held.press.is_some() || held.over);
-        if self.state_changed && (!busy || self.quit) {
+        if self.state_changed && !self.restoring && (!busy || self.quit) {
             self.state_changed = false;
             if self.options.restore == Some(true) {
                 let pins = self
                     .pins
                     .iter()
                     .filter(|held| held.library == self.library)
-                    .map(|held| held.pin.clone())
+                    .map(|held| &held.pin)
+                    .chain(&self.unshown)
+                    .cloned()
                     .collect();
                 self.workers.keep(Keep::State(pins));
             }
@@ -533,18 +660,9 @@ impl Board {
                     held.dirty = true;
                 }
             }
-            PinEvent::Down(serial, at) => self.down(serial, at),
-            PinEvent::Double(serial, at) => {
-                if self
-                    .at(serial)
-                    .is_some_and(|held| held.tool_at(at).is_some())
-                {
-                    // Two quick presses on a button are two presses.
-                    self.down(serial, at);
-                } else {
-                    self.close(serial);
-                }
-            }
+            PinEvent::Down(serial, at) => self.down(serial, at, false),
+            // On a button, two quick presses are two presses.
+            PinEvent::Double(serial, at) => self.down(serial, at, true),
             PinEvent::Up(serial, at) => {
                 let Some(held) = self.at(serial) else { return };
                 match held.press.take() {
@@ -553,6 +671,7 @@ impl Board {
                         self.act(serial, tool, at);
                     }
                     Some(Press::Drag { moved: true, .. }) => self.dropped(serial),
+                    Some(Press::Drag { second: true, .. }) => self.close(serial),
                     _ => {}
                 }
             }
@@ -568,6 +687,12 @@ impl Board {
                 self.menu(serial, at);
             }
             PinEvent::Wheel(serial, delta, fade, at) => {
+                let others = zoomed_in(
+                    self.pins
+                        .iter()
+                        .map(|held| &held.pin)
+                        .filter(|pin| pin.serial != serial),
+                );
                 let Some(held) = self.at(serial).filter(|held| held.press.is_none()) else {
                     return;
                 };
@@ -579,24 +704,15 @@ impl Board {
                     if notches != 0 {
                         held.settle();
                     }
-                    held.pin.zoom_by(notches, at)
+                    held.pin.zoom_by(notches, at, others)
                 };
                 if changed {
                     self.changed(serial);
                 }
             }
             PinEvent::Escape(serial) => self.close(serial),
-            PinEvent::Displays => {
-                match displays() {
-                    Ok(now) => self.displays = now,
-                    Err(error) => eprintln!("Pins: the displays could not be read: {error}"),
-                }
-                for held in &mut self.pins {
-                    held.place(&self.displays);
-                    held.window.raise();
-                    held.dirty = true;
-                }
-            }
+            PinEvent::Displays => self.displays_changed(true),
+            PinEvent::Scale(_) => self.displays_changed(false),
             PinEvent::Order(kind, value) => match Order::decode(kind, value) {
                 Some(Order::UnlockAll) => {
                     let all: Vec<_> = self.pins.iter().map(|held| held.pin.serial).collect();
@@ -615,6 +731,28 @@ impl Board {
             },
             PinEvent::Quit => self.quit = true,
             PinEvent::Wake => {}
+        }
+    }
+
+    /// Puts the pins where they belong on the displays as they are now. `all` when more than the
+    /// scaling may have changed: then every pin is drawn and put in front again.
+    fn displays_changed(&mut self, all: bool) {
+        match displays() {
+            Ok(now) => self.displays = now,
+            Err(error) => eprintln!("Pins: the displays could not be read: {error}"),
+        }
+        for held in &mut self.pins {
+            let before = (held.shown, held.dpi);
+            if held.dragged() {
+                // It is where the hand holds it, on its way to a display of another scaling.
+                held.dpi = dpi_at(&self.displays, held.shown);
+            } else {
+                held.place(&self.displays);
+            }
+            if all {
+                held.window.raise();
+            }
+            held.dirty |= all || before != (held.shown, held.dpi);
         }
     }
 
@@ -639,6 +777,7 @@ impl Board {
                 from,
                 origin,
                 moved,
+                ..
             }) => {
                 let by = Pt::new(at.x - from.x, at.y - from.y);
                 *moved |= by.x.abs().max(by.y.abs()) * 96 >= DRAG * held.dpi as i32;
@@ -662,7 +801,7 @@ impl Board {
         }
     }
 
-    fn down(&mut self, serial: u32, at: Pt) {
+    fn down(&mut self, serial: u32, at: Pt, second: bool) {
         self.pointer = at;
         if let Some(held) = self.at(serial) {
             held.window.raise();
@@ -672,6 +811,7 @@ impl Board {
                     from: at,
                     origin: Pt::new(held.shown.x, held.shown.y),
                     moved: false,
+                    second,
                 },
             });
         }
@@ -920,6 +1060,15 @@ mod tests {
             reply::VERSION_MISMATCH
         );
         assert_eq!(inbox.borrow().len(), 1);
+    }
+
+    #[test]
+    fn the_first_number_of_a_run_is_above_those_of_the_runs_before() {
+        let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let now = first_serial(at(1_766_500_000));
+        assert_eq!(now, 1_766_500_000);
+        assert!(first_serial(at(1_766_500_030)) > now + 24);
+        assert_eq!(first_serial(SystemTime::UNIX_EPOCH), 1);
     }
 
     #[test]

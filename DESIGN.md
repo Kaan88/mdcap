@@ -902,7 +902,8 @@ the overlay design (`docs/ui-design-overlay.md`, section j), except where this s
 - **The picture** is the one Copy gives: annotations and redactions are burned in, and what a
   freeform outline or a window's corners cut away is transparent and lets the mouse through. The
   capture is committed first (rule 3). The pin then holds its own copy in memory, so deleting the
-  capture leaves the pin on the screen. A view-only capture cannot be pinned.
+  capture leaves the pin on the screen. A view-only capture cannot be pinned. One that was cropped
+  in the editor lies over the part the crop left.
 - **Under the pointer** the frame takes the accent and four buttons show at the top right: Copy, Let
   the mouse through, More, Close. A picture too small for them has the right click only. The menu
   has Copy, Save as (PNG, the system's dialog, which takes focus as every Save as does), Open in
@@ -910,7 +911,8 @@ the overlay design (`docs/ui-design-overlay.md`, section j), except where this s
   design's soft shadow is not drawn: a shadow that is part of the window would catch the mouse.
 - **Zoom** goes in fixed steps from 10 to 800 %, so 100 % is always passed, and keeps the point
   under the pointer. It scales by the area each pixel covers: smooth when smaller, square pixels
-  when larger. **Opacity** goes from 25 to 100 % in steps of 5.
+  when larger. A large picture takes a quarter of a second to scale, so a thread of its own does
+  it and typing elsewhere does not wait. **Opacity** goes from 25 to 100 % in steps of 5.
 - **`Esc` without focus.** While the pointer is over a pin, and only then, the pin process has a
   low-level keyboard hook that takes a plain `Esc`. A registered hotkey would work over an elevated
   window too, but the overlay registers the same key: with the pointer resting on a pin when
@@ -918,6 +920,11 @@ the overlay design (`docs/ui-design-overlay.md`, section j), except where this s
   which window is under the pointer, so an overlay in front of the pin is closed and not the pin.
   Over an elevated active window Windows does not call the hook; the button and the menu still
   close. While a delayed capture counts down, `Esc` with the pointer on a pin closes the pin.
+  The whole key is the pin's: its repeats and its release do not reach the program either, and the
+  process stays for them after its last pin. A release that never comes (the lock screen took it)
+  is given up after a second and a half without a sign of the key.
+- **A double click** closes the pin when its second press comes up, so the release does not go to
+  the window below. A second press that moves on is a drag.
   With Windows' "Scroll inactive windows when hovering over them" off, a mouse hook with the same
   short life brings the wheel to the pin.
 - **The menu** belongs to a window that is not active, so Windows would not close it on a press
@@ -926,7 +933,8 @@ the overlay design (`docs/ui-design-overlay.md`, section j), except where this s
   is kept apart from the place it is shown at: when its display goes away it is shown on the
   nearest one, and when the display comes back so does the pin. It stays above a borderless
   full-screen program and is covered by an exclusive one. Sleep and an Explorer restart change
-  nothing; its topmost place is asserted again after both kinds of change.
+  nothing; its topmost place is asserted again after both kinds of change. When the scaling of its
+  display changes, or it is dragged to one with another, its frame and buttons are drawn anew.
 - **The tray.** Pins ▸ Unlock all, Close all, and each pin by its window's title, ticked while the
   mouse passes through it. Choosing one makes it take the mouse again and brings it to the front.
   The pin process publishes its list in named shared memory, which goes with the process; the
@@ -935,20 +943,27 @@ the overlay design (`docs/ui-design-overlay.md`, section j), except where this s
 - **Left out of captures.** The windows carry Windows' own exclusion, so screenshots, recordings
   and other programs' captures show what is under them. With the setting off they are captured; a
   change applies to the pins on the screen at once. If Windows refuses the exclusion, a line at the
-  pointer says so. Settings that cannot be read count as on. A pin is never offered as a
-  window to capture.
+  pointer says so. Settings that cannot be read count as on. A pin is never offered as a window to
+  capture, and one that is left out hides no edge and no control under it from the overlay.
 - **Coming back.** With "Restore pins at startup" on (off by default) `<library>\pins` holds one PNG
   for each pin and `pins.txt` with place, zoom, opacity and whether the mouse passes through; no
   titles. It is written when a pin is made, closed, or left by the pointer after a change. The
   resident starts `mdcap-app pin --restore` once, after its first reading of the settings, and only
   with the setting on. A capture the journal no longer has is not brought back, whoever deleted it,
   and its PNG goes then; until that start the PNG of a deleted capture stays in the folder.
-  Closing a pin or turning the setting off removes what was kept. Damage is told and removes
-  nothing by itself. This folder is not counted in the library's size limit.
+  Closing a pin or turning the setting off removes what was kept. This folder is not counted in
+  the library's size limit.
+  What could not be brought back is told and stays saved, beside the pins made since, until it can
+  be read or the setting is turned off. The same holds for pins of an earlier run while the
+  settings cannot be read; they come back when they can. A `pins.txt` that is damaged as a whole or
+  of a later version is not written over: a line says that new pins are not kept, and that turning
+  the setting off and on starts anew. Every failure to save is told, once until a save succeeds.
 - **Limits.** 24 pins, and 64 million picture pixels in all (256 MiB); one more is refused with
-  the reason. Zooming in stops at a window of 16 million pixels.
+  the reason. Zooming in stops at a window of 16 million pixels, and where the windows of all
+  zoomed-in pins together would pass 64 million (256 MiB).
 - **Quit.** Quitting mdcap closes the pins, and Setup asks them to close when no tray program is
-  running. After a crash of the tray program they stay, and the next one finds them.
+  running. From then on the process takes no more requests; one it has taken is still saved when
+  pins are to come back. After a crash of the tray program they stay, and the next one finds them.
 - **Cleanup** makes way for every announced role, and pins are one: while a pin is on the screen no
   library cleanup runs, "Clean now" included.
 
@@ -2315,7 +2330,7 @@ GPU is not needed.
 | Idle: processor | zero processor time over ten idle minutes | 0 ms over 60 s, resident and standby child (S1). Ten minutes on the CI runner (release, no-GPU standby child, 2026-12-23): resident 0 ms, standby child 15.6 ms (one clock tick); private memory resident -4 KiB, child +136 KiB (+56 KiB each on 2026-12-16). The warm standby (held device) over ten minutes not measured |
 | Idle: memory | under 10 MB private memory; no GPU device, no window bitmap, no fonts held | about 2.5 MiB resident with icon, about 1.5 MiB standby child without a GPU device (S1). With the held device and duplication (owner's decision of 2026-12-05) the standby child is 52.4 to 54.3 MiB private; with the standby-start copy 91.2 to 93.3 MiB private (about 95 MiB with the resident) and about +79 MiB local graphics memory per 3440 x 1440 HDR output (release, one output, 170 standbys). The copy's cost awaits the owner's acceptance |
 | Recording at 3440 x 1440, 143 frames a second | no dropped frames; under 5 % of one core outside the encoder | one minute: AV1 and H.264 no drops, HEVC 360 dropped; 5.44 % and 5.47 % (S4); ten minutes not measured |
-| Pins: memory | the pictures (4 bytes for each pixel, 256 MiB at most for all) plus what the windows hold; no GPU device, and no font before the pointer is over a pin; no process without a pin | not measured |
+| Pins: memory | the pictures (4 bytes for each pixel, 256 MiB at most for all) plus what the windows hold (as much again at 100 % or less, and at most 256 MiB for all that are zoomed in) and one bitmap in the making; no GPU device, and no font before the pointer is over a pin; no process without a pin | not measured |
 | Pins: processor at rest | none: no timer; the thread and its settings watch sleep in Windows | not measured |
 | Pins: `Ctrl+P` to the pin on the screen | none set. The overlay closes first, then a process starts and reads the capture back | not measured |
 | Start at sign-in to hotkeys live | under 300 ms | not measured |
