@@ -1142,7 +1142,13 @@ impl Laid {
     /// The name of a thing for a screen reader.
     pub fn name(&self, panel: &Panel, spot: Spot) -> String {
         let found = &panel.found;
-        let code = |i: usize| found.codes[i].card.title;
+        let code = |i: usize| {
+            let title = found.codes[i].card.title;
+            match found.codes.len() {
+                1 => title.to_owned(),
+                _ => format!("{title} {}", i + 1),
+            }
+        };
         match spot {
             Spot::Language => format!("Read in {}", found.language),
             Spot::SelectAll => "Select all of the text".into(),
@@ -1493,7 +1499,7 @@ fn draw_block(
             let tick = Tick {
                 on: panel.ticks[*i],
                 enabled: true,
-                focused,
+                focused: false,
             };
             let at = Rect::new(x, r.cy() - TICK / 2., TICK, TICK);
             draw_tick(p, pal, at, tick);

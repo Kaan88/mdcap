@@ -29,7 +29,9 @@ The shot role serves one capture. In standby it prints Ready and waits on stdin 
 | `library.rs`, `thumbnails.rs` | The snapshot (`History`), hidden captures and the decode gate; the thumbnails for the page and the strip |
 | `outgoing.rs` | Copy, Copy as a file, Copy path, Markdown link, Save as, Show in the folder and the file drag, for one capture or many: `Shell::take_out`, `Shell::drag_out`. The open screenshot's picture leaves through `editor.rs`, which checks it against what is on the screen |
 | `removal.rs` | `Shell::star_captures`, `Shell::delete_captures`, Undo, and the toasts of the window (`Shell::say`) |
-| `recognise.rs` | Text recognition over the open screenshot: the mode's keys, its results as toasts and notes. The mode itself is `crate::recognise` |
+| `text.rs` | The text mode as it is shown: `split` shares the card between the stage and the review, `Found` is what a reading came to (plain data), `Panel` how the user stands on it (ticks, tab, scrolling, since when things have stood still), `Laid::new` places the review and the bar without a painter; the marks on the picture |
+| `recognise.rs` | The text mode's events and what it does to the picture: `Reading` is the mode, the panel and the redactions made from it (`follows`, `refresh`). The reading itself is `crate::recognise`, which the overlay shares; what only the editor needs of it is `recognise/review.rs` |
+| `dialog.rs` | A question over the window: `dialog::ask` blocks the worker that asks, and a window that closes answers no |
 | `settings.rs` | The state of the settings: drafts, saving, workers, what Windows says about the keys. It draws nothing |
 | `cleanup.rs` | The question before cleaning starts, and what is saved with the answer: the decision and the limits together, never one alone |
 | `settings/rows.rs` | The pages in the left list and their rows. A row for a feature that is not offered yet has its place here |
@@ -60,6 +62,8 @@ A view is added or rebuilt in five places, all reading one rectangle struct:
 Wine's own limits here: a capture's folder cannot be held for deletion, so a deletion ends as "Another program is using its files"; `SHDoDragDrop` needs a drop source; and a recording cannot be opened without the stub named below. `mdcap-app`'s tests want `--test-threads=1` there.
 
 Under wine, set `Managed` and `Decorated` to `N` in `HKCU\Software\Wine\X11 Driver`, or the title row is cut off the picture.
+
+`cargo test -p mdcap-app specimen_of_the_text_mode -- --ignored` draws the text mode in every state and size, since the engine cannot run under wine: `MDCAP_SAMPLES` is a folder with `invoice-880x1152.rgba`, a picture's bare pixels, and `specimen_of_the_question` a question.
 
 `cargo test -p mdcap-app specimen_of_the_recording_view -- --ignored` draws the whole recording view into PNGs. `MDCAP_SPECIMEN` is the folder for them, `MDCAP_SAMPLES` one with `frame*.png`, and `MDCAP_ONLY` picks by name. Opening a recording ends the app under wine at `RoOriginateErrorW`, which wine lacks; with a stub for it video and sound play.
 

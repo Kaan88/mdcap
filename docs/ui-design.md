@@ -257,7 +257,7 @@ Capture menu (`18-capture-menu`):
 | Last region again | Ctrl+Shift+PrtSc |
 | Record a region | Win+Shift+R |
 | Record the whole screen | |
-| After 3 seconds (a check row: the delay timer for the next capture) | |
+| Region after 3 seconds (an action, not a check: only a region can wait; the seconds are those of the first key with a delay) | |
 
 Hints show the keys set in Settings. Size presets and freeform are choices of the overlay
 (phase two); they need no row here.
@@ -571,12 +571,24 @@ nothing is read in the background.
 | Words | not marked until used: the pointer becomes a text cursor over a word; a drag selects in reading order (`pal.selection` at 38 %); `Ctrl+A` selects all; `Ctrl+C` copies the selection with its line breaks (the bar's Copy, a secondary now, still copies the picture) |
 | Sensitive pieces | a deep amber outline (1.5 px, radius 3) with a 16 % amber fill; 34 % while its row in the panel is pointed at |
 | Codes | a 2 px accent outline 5 round the code with a tag ("QR", "Barcode") above its left corner; a click chooses its row in the panel |
-| Text bar | takes the dock's place: text glyph, the language (a menu of the installed ones), **Select all**, **Copy text** (the screen's **primary** while the mode is on: the selection, or everything when nothing is selected), close |
-| Panel | 288 wide at the card's right, on the card, 16 padding, a hairline between sections with 16 each side. **Looks sensitive** (count): 44 high rows with a tick, the kind and the text found (Mono 11); 8 under them **Redact 3** (secondary, the count of ticked rows; its tooltip: "Each can be removed again"). **Codes** (count): the kind and its content in full (never opened unseen), **Copy** and, for a link, **Open link**. **Text** (the word count at the right): the words in reading order down to the card's bottom, scrolling, the selection shown as on the picture. No section leaves the panel's rest empty |
-| Narrow | under 760 of card width (`29-text-mode-narrow`) the panel is a sheet across the stage's bottom, 46 % of the stage and between 180 and 238 high: a 42 high row of underline tabs (Sensitive 3 · Codes 1 · Text, toolkit `draw_segments_underline`) with **Copy text** (primary) and Close at its right, then the chosen section. There is no floating text bar then; the language is the Text tab's first row |
-| After Redact | each ticked piece gets a redaction object (solid, as the default); text mode stays on, the rows show "Redacted" with an Undo button |
+| Text bar | takes the dock's place: text glyph, the language (a menu of the installed ones; its name alone where there is one), **Select all**, **Copy text** (the screen's **primary** while the mode is on: the selection, or everything when nothing is selected), close |
+| Panel | 288 wide at the card's right, on the card, 16 padding, a hairline between sections with 16 each side. **Looks sensitive** (count): 44 high rows with a tick, the kind and the text found (Mono 11); 8 under them **Redact 3** (secondary, the count of ticked rows; its tooltip: "Each can be removed again"), and under that, when a part could not be checked, one sentence that says which. **Codes** (count): the kind and its content in full, on as many lines as it needs (never opened unseen), for a link "Goes to" with the host and a sentence for each warning, **Copy** and **Open link**. **Text** (the word count at the right): the words in reading order, the selection shown as on the picture; a wide gap on the picture is an empty line. The three scroll as one |
+| A line that could not be checked | the same amber, dashed, 8 % fill: it asks to be looked at |
+| Narrow | under 760 of card width (`29-text-mode-narrow`) the panel is a sheet across the stage's bottom, 46 % of the stage and between 180 and 238 high: a 42 high row of underline tabs (Sensitive 3 · Codes 1 · Text, as toolkit `draw_segments_underline`) with **Copy text** (primary) and Close at its right, then the chosen section. There is no floating text bar and no zoom control then; the Text tab's first row is the language and Select all |
+| After Redact | each ticked piece gets a redaction object (solid, as the default); text mode stays on, the rows show "Redacted" with an Undo button. Covered words read "[redacted]" in the list and on the clipboard. `Ctrl+Z` and `Ctrl+Y` keep the mode on while they only take these redactions back or bring them again. When something could not be found for certain, the mode ends with the Redact tool in hand and those lines marked, as DESIGN.md has it |
+| Reading | headings with still grey bars under them; the bar's buttons wait |
 | Nothing found | the panel's sections say "No text found", "No codes", "Nothing looks sensitive" in 13 muted |
-| Errors | recognition stopped or failed: an error info bar "Could not read this capture" with **Try again**; codes found are still listed |
+| Errors | recognition stopped or failed: an error info bar "Could not read this capture" with **Try again**; codes found are still listed. The sheet's Text tab repeats the reason |
+| Keyboard | `F6` reaches the bar and then the panel; `Tab` or the arrows go through the rows and buttons, `Space` ticks; `Page Up`, `Page Down` scroll; `Esc` lets go of the words, then leaves |
+
+## Questions
+
+What has to be answered before anything else is a card in the window's middle, 460 wide, over a
+dimmed window: the question (16 Semibold), what a yes means (13), and two buttons at the right of
+the footer, the yes named for what it does (red where it deletes) and **Cancel**, which has the
+keyboard. `Esc`, a press beside the card and closing the window are a no. The window's own three
+buttons go on working. Asked this way: the cleaning limits, a repair that deletes captures, and
+whether the clock is right.
 
 ## Context menus
 
@@ -585,7 +597,7 @@ nothing is read in the background.
 | A tile, a strip thumbnail | the capture menu |
 | The picture in the Editor, nothing selected | Copy · Save as… · Copy text (enters text mode) · Fit to the window · Actual size |
 | A selected object | Duplicate · Send backward · Bring forward · Delete |
-| Selected recognised text | Copy · Select all |
+| Recognised text, on the picture or in the list | Copy text · Select all |
 | A row of the key table | Change the key · Remove |
 | The timeline | Mark from here `Shift+I` · Mark to here `Shift+O` · Cut out `X` · Put back `Shift+X` |
 | A text field | the toolkit's edit menu |
@@ -711,7 +723,7 @@ directly over a card), which the key table follows rather than fights.
 | AV1, HEVC, HDR recording | Settings › Recording › Picture; the recording's meta line names codec and HDR; an HDR plate on tiles |
 | Cleaning by age and size | Settings › Library › Cleaning; the list's storage block; a toast after a cleaning ("Cleaned 1.4 GB") |
 | Scrolling capture | Capture menu; Settings › Screenshots; a tall tile keeps its top in the grid and scrolls in the Editor |
-| Delay timer | Capture menu's check row; Settings › Keys |
+| Delay timer | Capture menu's last row; Settings › Keys |
 | Size presets, freeform | Settings › Keys › Size presets; the overlay (phase two) |
 | Pins | "Pin to the screen" in More and the capture menu, `P`; a "Pinned" kind in the list once pins persist |
 | Pointer as its own layer | Settings › Screenshots and Recording; in the Editor the pointer is an object (select, move, delete) named "Pointer" in the options row |
@@ -783,4 +795,5 @@ without the application's state so that it can be moved as it is.
 
 The overlay and its toolbars, the recording frame and bar, pins, the notice pill, the tray menu,
 the Details panel's layout (a toolkit `propgrid` in a flyout from More), the Appearance,
-Updates, Text recognition and About pages' exact rows, and the dialogs (repair, delete several).
+Updates, Text recognition and About pages' exact rows, and the text box of an annotation, which is
+still the system's.

@@ -801,7 +801,18 @@ Built 2026-12-23. The two sections above are what it does; these are the choices
   A press on a word selects it and a drag extends the range. The options row has Copy (the
   selection, or all text without one), Redact all with the number of items, an item for each code
   that could not be placed, the other installed languages, and Done. `Esc` closes a code's card,
-  then the mode. Any drawing tool, undo, delete or `P` ends the mode and does what it does.
+  then the mode. Any drawing tool, undo, delete or `P` ends the mode and does what it does. This
+  is the overlay; the main window's editor has the same rules in the form of its own design
+  ([Text mode](docs/ui-design.md#text-mode-recognised-text-codes-sensitive-text)), below.
+- **The mode in the main window.** Words are not tinted, sensitive items are framed amber with a
+  row and a tick each in a panel, and **Redact** covers the ticked ones. The mode then stays on:
+  the rows say "Redacted" with an Undo each, and covered words are gone from the list and from
+  what is copied ("[redacted]"), because the reading is older than the redaction. Undo and Redo
+  keep the mode while only these redactions come and go; any other change ends it. With something
+  left over it ends as on the overlay. It also stays on when nothing was found or the reading
+  failed, so that another language can be picked. A code's row is its card: the whole link, its
+  host and warnings; **Open link** works only when all of that is in view and has stood still for
+  0.7 seconds, and a link too long for the panel can only be copied.
 - **The pointer and the outline.** What is read is what shows: with the pointer shown, a word
   under it is read as far as it can be seen, so hide the pointer first when Redact all must find
   everything. Outside a freeform outline there is nothing to read. Leaving the mode without a
@@ -860,8 +871,8 @@ Built 2026-12-23. The two sections above are what it does; these are the choices
   luminance from it. Drawing on it while the worker still holds it works on a copy.
 - **Language.** Windows' own order for the user's profile decides. Where several recognition
   languages are installed, the options row offers up to four, and a pick reads again and lasts
-  for that window or overlay. A pick whose reading finds nothing is forgotten, since the mode ends
-  and takes the row to change it with it. There is no setting for it yet.
+  for that window or overlay. On the overlay a pick whose reading finds nothing is forgotten,
+  since the mode ends and takes the row to change it with it. There is no setting for it yet.
 - **Not offered:** the user's own patterns for sensitive text. The detector takes them; there is
   no setting to write them in.
 - **Privacy.** What was read is only in the mode's memory and, when copied, on the clipboard. It is

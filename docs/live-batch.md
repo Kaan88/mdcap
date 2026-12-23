@@ -845,6 +845,9 @@ link, other languages, HDR and real pages have not been tried, and nobody has us
   the words.
 - [ ] **Editor.** The same on a stored capture, cropped and zoomed. After a restart the redactions
   are still there and can be moved.
+- [ ] **Editor, the panel.** Untick a row, press Redact, then Undo on a row and `Ctrl+Z`. Copy text
+  after a redaction: the covered words are "[redacted]". A drag through the panel's text selects
+  the same words on the picture. Under 890 wide the panel is a sheet with tabs.
 - [ ] **HDR display.** `Ctrl+T` on an HDR window reads the picture that is shown.
 
 ### Element detection hand checks

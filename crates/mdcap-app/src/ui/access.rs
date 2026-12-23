@@ -292,4 +292,56 @@ mod tests {
             }
         }
     }
+
+    /// The text mode has its own bar and review; each thing in them can be found by its name,
+    /// and what was read is said.
+    #[test]
+    fn the_text_mode_is_named_where_it_is_drawn() {
+        use crate::recognise::{TextMode, tests::sample};
+        let directory = TestDirectory::new("text-names");
+        let mut viewer = viewer::tests::stored_viewer(&directory);
+        let mode = TextMode::shown(sample(), (40, 30), &viewer.edit.document);
+        viewer.text = Some(recognise::Reading::new(mode));
+        let id = CaptureId::new(3, 0);
+        let mut shell = Shell::new(id, Ok(PathBuf::new()), Look::new(false));
+        shell.state = State::Screenshot(Box::new(viewer));
+        for (w, h) in [(560., 360.), (1120., 740.)] {
+            let s = shell::shell(w, h, shell.view(), Words::default());
+            shell.lay_editor(&s, 1., &mut |_, size, text| size * 0.5 * text.len() as f32);
+            let root = a11y::id("window");
+            let mut tree = Tree::new(root);
+            tree.begin();
+            let children = shell.capture_nodes(&s, &mut tree);
+            tree.add(root, a11y::window("mdcap", 1., children));
+            let update = tree.end(root);
+            let find = |id: NodeId| {
+                update
+                    .nodes
+                    .iter()
+                    .find(|(at, _)| *at == id)
+                    .map(|(_, n)| n)
+            };
+            let laid = shell.desk.laid.as_ref().unwrap();
+            let mut names = Vec::new();
+            for (hit, _, r) in laid.items() {
+                let Hit::Text(spot) = hit else { continue };
+                let found = find(node(hit)).unwrap_or_else(|| panic!("{hit:?}"));
+                let name = found.label().unwrap_or_default().to_owned();
+                assert!(!name.is_empty() && !names.contains(&name), "{name}");
+                names.push(name);
+                let review = laid.text.as_ref().unwrap();
+                if !review.scrolls(spot) || review.view.contains(r.cx(), r.cy()) {
+                    assert!(found.bounds().is_some(), "{hit:?}");
+                }
+            }
+            let has = |name: &str| names.iter().any(|n| n == name);
+            assert!(has("Copy text") && has("E-mail address, a@example.test"));
+            assert_eq!(
+                has("Open the link of the QR code 1 to example.test"),
+                w > 1000.
+            );
+            let said = find(a11y::id("text-status")).unwrap().value().unwrap();
+            assert_eq!(said, "3 words. 2 codes. 1 place looks sensitive");
+        }
+    }
 }
