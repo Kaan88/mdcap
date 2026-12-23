@@ -663,6 +663,25 @@ enum DecodeAttempt {
     },
 }
 
+/// Why a decoded picture was not shown. Only a failure of Media Foundation is worth another
+/// decoder. What the display adapter cannot do, no other decoder can, and trying one would
+/// end in "no decoder" and hide the real reason.
+fn picture_failure(error: PictureError) -> Failure {
+    match error {
+        PictureError::MediaFoundation(error) => Failure::transform(error),
+        PictureError::HdrInMemory => {
+            Failure::playback("This decoder does not decode HDR recordings on the display adapter")
+        }
+        PictureError::HdrAdapter => {
+            Failure::playback("This display adapter cannot show an HDR recording in the preview")
+        }
+        PictureError::InvalidRaster => {
+            Failure::playback("Invalid decoded NV12 raster or clean aperture")
+        }
+        PictureError::Cancelled => Failure::Cancelled,
+    }
+}
+
 const MAX_DAMAGED_GOP_RETRIES: usize = 2;
 
 /// Bound recovery between output pictures, then give the backend fallback a chance.
@@ -1075,25 +1094,12 @@ impl<'a> Preview<'a> {
         #[cfg_attr(not(test), allow(unused_variables))]
         let path = match conversion {
             Ok(path) if current() => path,
-            Err(PictureError::MediaFoundation(error)) if current() => {
+            result => {
                 let _ = self.recycle.try_send(pixels);
-                return Err(Failure::transform(error));
-            }
-            Err(PictureError::HdrInMemory) if current() => {
-                let _ = self.recycle.try_send(pixels);
-                return Err(Failure::playback(
-                    "This decoder does not decode HDR recordings on the display adapter",
-                ));
-            }
-            Err(PictureError::InvalidRaster) if current() => {
-                let _ = self.recycle.try_send(pixels);
-                return Err(Failure::playback(
-                    "Invalid decoded NV12 raster or clean aperture",
-                ));
-            }
-            _ => {
-                let _ = self.recycle.try_send(pixels);
-                return Err(Failure::Cancelled);
+                return Err(match result {
+                    Err(error) if current() => picture_failure(error),
+                    _ => Failure::Cancelled,
+                });
             }
         };
         let run = self.run.as_mut().expect("active run");
@@ -1267,6 +1273,26 @@ mod tests {
             })
         });
         assert!(matches!(result, Err(Failure::Transform(_))));
+    }
+
+    /// Only `Failure::Transform` tries the other decoders, whose last word for an HDR clip is
+    /// that there is none: the adapter's refusal must be shown as it is.
+    #[test]
+    fn an_adapter_that_cannot_show_hdr_is_said_and_no_other_decoder_is_tried() {
+        for (error, said) in [
+            (PictureError::HdrAdapter, "display adapter cannot show"),
+            (PictureError::HdrInMemory, "does not decode HDR"),
+        ] {
+            assert!(matches!(
+                picture_failure(error),
+                Failure::Playback(text) if text.contains(said)
+            ));
+        }
+        let failed = windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL);
+        assert!(matches!(
+            picture_failure(PictureError::MediaFoundation(failed)),
+            Failure::Transform(_)
+        ));
     }
 
     #[test]

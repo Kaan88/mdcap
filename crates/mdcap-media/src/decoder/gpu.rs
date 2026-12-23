@@ -32,7 +32,11 @@ impl Gpu {
         &self.device == device && self.geometry == geometry && self.hdr10 == hdr10
     }
 
-    pub(super) fn new(device: ID3D11Device, geometry: Geometry, hdr10: bool) -> Result<Self> {
+    pub(super) fn new(
+        device: ID3D11Device,
+        geometry: Geometry,
+        hdr10: bool,
+    ) -> std::result::Result<Self, PictureError> {
         // SAFETY: The device and immediate context own all views, state and textures.
         unsafe {
             let context = device.GetImmediateContext()?;
@@ -67,10 +71,7 @@ impl Gpu {
                     )?
                     .as_bool()
             {
-                return Err(Error::new(
-                    E_FAIL,
-                    "This display adapter cannot show an HDR recording in the preview",
-                ));
+                return Err(PictureError::HdrAdapter);
             }
             let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
             let mut desc = D3D11_TEXTURE2D_DESC {

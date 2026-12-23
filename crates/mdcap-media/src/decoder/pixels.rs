@@ -48,6 +48,9 @@ pub enum PictureError {
     InvalidRaster,
     /// A ten-bit picture the decoder did not leave on the GPU.
     HdrInMemory,
+    /// The display adapter's video processor does not convert HDR10 to an SDR picture. No
+    /// other decoder changes that: they all hand their pictures to the same adapter.
+    HdrAdapter,
     Cancelled,
 }
 
