@@ -2709,6 +2709,8 @@ fn read_captures(root: &Path) -> io::Result<journal::Replayed> {
     Ok(replay)
 }
 
+mod pins;
+pub use pins::{PinStore, Pinned, Restored, pinned_picture};
 mod shelf;
 pub use shelf::{bytes_on_disk, search_items};
 #[cfg(windows)]

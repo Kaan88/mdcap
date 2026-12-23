@@ -111,6 +111,11 @@ fn quit_and_wait(title: &str, installed: Option<&Path>) -> Result<(i32, bool), (
         0
     };
     while state.any {
+        // The resident closes the pins as it ends. Without one (it was ended in Task Manager)
+        // they would keep Setup waiting, so they are asked here.
+        if state.local_residents.is_empty() {
+            super::pins::close(None);
+        }
         if Instant::now() >= until {
             return Ok((restart_code, true));
         }

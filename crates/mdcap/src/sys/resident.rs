@@ -928,6 +928,10 @@ impl App {
         let first = !std::mem::replace(&mut self.settings_loaded, true);
         let effective = loaded.effective(self.settings_loaded.then_some(&self.settings));
         let previous = std::mem::replace(&mut self.settings, effective);
+        // Once, at the start, and only on a setting that was read as on.
+        if first && loaded.trusted("restore_pins") && self.settings.restore_pins {
+            self.start_role(Role::RestorePins);
+        }
         // Whatever changed, the worker reads the decisions from the file itself and brings
         // Windows to them; the capture keys follow its verified report (`poll_windows`).
         if let Some(worker) = &self.windows {
@@ -1195,7 +1199,7 @@ impl App {
     }
 
     fn start_role(&mut self, role: Role) {
-        if matches!(role, Role::Pin(_)) {
+        if role.pins() {
             self.launch_role(role);
         } else {
             queue_editor(&mut self.pending_editors, role);
@@ -1219,15 +1223,13 @@ impl App {
 
     fn launch_role(&mut self, role: Role) {
         let mut args = role.args();
-        if !matches!(role, Role::Pin(_)) {
-            if !matches!(role, Role::LibraryEditor(..))
-                && let Some(root) = self.recovery.library()
-            {
-                args.extend(["--library".into(), root.to_string_lossy().into_owned()]);
-            }
-            if let Some(instance) = &self.instance {
-                args.extend(["--instance".into(), instance.clone()]);
-            }
+        if !matches!(role, Role::LibraryEditor(..))
+            && let Some(root) = self.recovery.library()
+        {
+            args.extend(["--library".into(), root.to_string_lossy().into_owned()]);
+        }
+        if let Some(instance) = &self.instance {
+            args.extend(["--instance".into(), instance.clone()]);
         }
         match super::child::start_role(&self.app, &args) {
             Ok(pid) => self
@@ -2170,6 +2172,8 @@ impl App {
                 ));
             }
         }
+        // Pins live until mdcap exits. Their process saves what is to come back and ends.
+        super::pins::close(self.instance.as_deref());
         self.log.line("quit");
         self.log.finish();
     }
@@ -2293,6 +2297,17 @@ impl Resident {
             );
             items.insert(index.map_or(0, |index| index + 1), submenu);
         }
+        // Read now, from memory: the pin process is not asked and nothing is kept.
+        let instance = with_app(|a| a.instance.clone()).flatten();
+        let pins = match super::pins::listed(instance.as_deref()) {
+            super::pins::Shown::Pins(pins) => pins,
+            super::pins::Shown::None => Vec::new(),
+            super::pins::Shown::OtherBuild => {
+                with_app(|a| a.version_mismatch("the pins"));
+                Vec::new()
+            }
+        };
+        crate::pins::insert(&mut items, &pins);
         // SAFETY: a popup menu we build, show and destroy; the app is not borrowed meanwhile,
         // because the menu runs its own message loop.
         let (chosen, shown_ms) = unsafe {
@@ -2334,6 +2349,10 @@ impl Resident {
             .and_then(|index| recovered.get(index as usize))
         {
             with_app(|a| a.open_recovered(*id));
+            return;
+        }
+        if let Some(order) = crate::pins::chosen(chosen, &pins) {
+            super::pins::order(instance.as_deref(), order);
             return;
         }
         let Some(command) = Command::from_id(chosen) else {

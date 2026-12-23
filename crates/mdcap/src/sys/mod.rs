@@ -11,6 +11,7 @@ pub mod child;
 pub mod cleanup;
 pub mod log;
 pub mod maintenance;
+pub mod pins;
 pub mod recording;
 pub mod recovery;
 pub mod registry;
