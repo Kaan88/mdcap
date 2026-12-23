@@ -129,7 +129,7 @@ the standby child 15.6 ms; private memory went from 1852 to 1848 KiB and from 28
 also fails on a missing standby child or a process that starts or exits while idle.
 Without them the script only reports, and it fails only when it cannot measure.
 
-## Flaky tests, fixed on 2026-12-16
+## Flaky tests, fixed on 2026-12-16 and 2026-12-23
 
 Recorder tests failed now and then on the hosted runner. Each had a cause, and each is
 fixed without retries or longer waits. Fifty runs of the `mdcap-app` unit suite on the
@@ -161,7 +161,12 @@ runner gave these failures on `main` before the fix and none after it:
   test now waits for the lease to be released before it runs recovery. It failed in
   earlier CI runs, not in these fifty.
 - `a_broken_pipe_during_discard_confirmation_keeps_the_recording` failed once in the fifty
-  runs on `main`, with no message kept, and passed all fifty after. Its cause is not
-  established; if it fails again, keep the log.
+  runs on `main`, with no message kept, and passed all fifty after. Cause found on 2026-12-23:
+  its second client sent only snapshot requests until a new fragment appeared, and the recorder
+  lets a client go that has sent nothing else for 5 seconds, 300 ms in the test build. The
+  fixture's fragments sometimes took longer. The client now watches first, as the tray does.
+- Sound tests of the recorder (`record::audio`) could fail with "prepare sound" (found on
+  2026-12-23): the setup thread has one second, and a busy runner may not schedule it in that
+  time. The tests now give it ten. The shipped limit is unchanged and has its own test.
 
 A failure in any of them is now worth reading, not rerunning.

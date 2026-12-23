@@ -1706,6 +1706,9 @@ fn a_broken_pipe_during_discard_confirmation_keeps_the_recording() {
             assert_eq!(reply.result, Ok(()));
             reply.status
         };
+        // The tray watches first. A client that only ever asks for snapshots is let go after
+        // INITIAL_COMMAND_TIMEOUT, which the wait below can pass.
+        exchange(Command::Watch);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let running = exchange(Command::Snapshot);
