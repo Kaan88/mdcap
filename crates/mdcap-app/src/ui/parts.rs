@@ -8,6 +8,7 @@ use mdshared_ui::{
         button::{self, IconTint, Kind},
         icon_button,
     },
+    focus,
     gfx::{Face, Painter, Path, Rect, Rgb, Shade, mix},
     glyph,
 };
@@ -20,7 +21,6 @@ pub(super) mod icons {
     /// The library.
     pub const APPS: &str =
         "M2.5 2.5h4.5v4.5H2.5zM9 2.5h4.5v4.5H9zM2.5 9h4.5v4.5H2.5zM9 9h4.5v4.5H9z";
-    pub const TEXT_SCAN: &str = "M2.5 5V3a.5 .5 0 0 1 .5-.5h2M11 2.5h2a.5 .5 0 0 1 .5 .5v2M13.5 11v2a.5 .5 0 0 1-.5 .5h-2M5 13.5H3a.5 .5 0 0 1-.5-.5v-2M5.5 6h5M8 6v4.5";
     /// Annotated.
     pub const PEN_MARK: &str =
         "M3 13l.6-2.8 7-7a1.2 1.2 0 0 1 1.7 0l.5 .5a1.2 1.2 0 0 1 0 1.7l-7 7z";
@@ -103,6 +103,16 @@ pub(super) fn button_w(p: &mut Painter, icon: Option<&str>, label: &str, kind: K
     }
 }
 
+fn keycap_w(p: &mut Painter, label: &str) -> f32 {
+    (p.measure(Face::Ui, T_META, label) + 14.).max(24.)
+}
+
+/// How wide [`keycaps`] are.
+pub(super) fn keycaps_w(p: &mut Painter, labels: &[&str]) -> f32 {
+    let caps: f32 = labels.iter().map(|label| keycap_w(p, label)).sum();
+    caps + S1 * labels.len().saturating_sub(1) as f32
+}
+
 /// A key cap. Returns its width.
 pub(super) fn keycap(
     p: &mut Painter,
@@ -113,7 +123,7 @@ pub(super) fn keycap(
     ground: Rgb,
 ) -> f32 {
     let pal = &look.pal;
-    let w = (p.measure(Face::Ui, T_META, label) + 14.).max(24.);
+    let w = keycap_w(p, label);
     let r = Rect::new(x, cy - 11., w, 22.);
     let edge = if look.high_contrast {
         pal.line
@@ -286,6 +296,9 @@ pub(super) fn drag_chip(
     }
     if off {
         p.fill_a(sheet.inset(-px), ground, 0.62);
+    }
+    if state.focused {
+        focus::draw_ring(p, pal, r, R_CONTROL);
     }
 }
 

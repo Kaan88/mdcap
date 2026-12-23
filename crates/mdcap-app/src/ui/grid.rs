@@ -13,13 +13,10 @@
 //! `find::find` is the plain one. Rectangles come from [`Page::layout`]; drawing, hit tests and the accessibility
 //! tree all read those.
 
-#![allow(dead_code)] // The window calls it once its views are split.
-
 #[path = "grid/access.rs"]
 mod access;
 #[path = "grid/draw.rs"]
 mod draw;
-#[cfg(windows)]
 #[path = "grid/entry.rs"]
 pub(super) mod entry;
 #[path = "grid/input.rs"]
@@ -30,6 +27,11 @@ mod parts;
 #[path = "grid/tests.rs"]
 mod tests;
 
+use super::commands::{self, Can, Command};
+use super::look::{R_SMALL, T_TITLE};
+use super::notices::WIDEST;
+use super::parts::DRAG_W;
+use super::shell::{self, HEAD_CY, HEAD_H, LIST_FROM, LIST_TOP, LIST_W, TITLE_H};
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
@@ -48,22 +50,14 @@ use mdshared_ui::infobar::{ActionKind, InfoBar, Severity};
 use mdshared_ui::menu::{Item as Row, MarkedItem};
 use mdshared_ui::picture::Picture;
 use mdshared_ui::scroll::{SmoothScroll, scrollbar};
-use mdshared_ui::{glyph, tooltip::Over};
+use mdshared_ui::tooltip::Over;
 
-pub(super) use parts::size_text;
+pub(super) use input::Reply;
 
-/// The window's title row; the page starts under it.
-pub(super) const TITLE_H: f32 = 40.0;
-/// The list at the left, in a window at least [`SIDE_FROM`] wide.
-pub(super) const SIDE_W: f32 = 208.0;
-pub(super) const SIDE_FROM: f32 = 820.0;
-/// The header, and its title's middle in it.
-const HEAD_H: f32 = 60.0;
-const HEAD_CY: f32 = 32.0;
-const ROW_H: f32 = 30.0;
-const ROW_PITCH: f32 = 32.0;
 /// The room under a picture for its two lines.
 const CAPTION_H: f32 = 40.0;
+/// From one row of the list to the next.
+const ROW_PITCH: f32 = 32.0;
 /// The highest a tile's picture gets, in the widest card. Thumbnails are asked for at this
 /// height whatever the card's, so a window that changes its width loads nothing again.
 const TILE_MAX: f32 = 156.0;
@@ -109,19 +103,6 @@ pub(super) enum Action {
     Repair,
 }
 
-/// What can be done with captures, from the bar, the menu or a key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Command {
-    Copy,
-    CopyFile,
-    CopyPath,
-    CopyLink,
-    SaveAs,
-    Pin,
-    ShowInFolder,
-    Delete,
-}
-
 /// Where a menu hangs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Anchor {
@@ -144,8 +125,6 @@ pub(super) enum Menu {
 /// A row of one of the page's menus.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Pick {
-    Open,
-    Star,
     Do(Command),
     Kind(Kind),
     Program(Option<String>),
@@ -232,7 +211,7 @@ struct Frame {
 
 impl Frame {
     fn of(w: f32, h: f32) -> Frame {
-        let left = if w >= SIDE_FROM { SIDE_W } else { 0.0 };
+        let left = if w >= LIST_FROM { LIST_W } else { 0.0 };
         let h = h.max(TITLE_H);
         Frame {
             w,
@@ -274,6 +253,45 @@ struct Shown {
     picture: Picture,
 }
 
+/// The thumbnails as they are drawn, by capture: cut to their places once, and again only for
+/// another picture or another size.
+#[derive(Default)]
+pub(super) struct Cuts(HashMap<CaptureId, Shown>);
+
+impl Cuts {
+    /// Draws `image` cut to fill `r`, with its corners rounded. False when it cannot be.
+    pub fn draw(&mut self, p: &mut Painter, id: CaptureId, image: &Arc<Image>, r: Rect) -> bool {
+        let (x0, y0, x1, y1) = p.dev_rect(r);
+        let size = ((x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32);
+        let shown = self.0.get(&id);
+        if !shown.is_some_and(|shown| shown.size == size && Arc::ptr_eq(&shown.from, image)) {
+            let Some(part) = cut(image, size.0 as f32 / size.1 as f32) else {
+                return false;
+            };
+            let shown = Shown {
+                from: Arc::clone(image),
+                size,
+                picture: Picture::new(part),
+            };
+            self.0.insert(id, shown);
+        }
+        if let Some(shown) = self.0.get_mut(&id) {
+            shown.picture.draw(p, r, R_SMALL, 1.0);
+        }
+        true
+    }
+
+    /// How many are kept.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Lets go of all others.
+    pub fn keep(&mut self, keep: impl Fn(CaptureId) -> bool) {
+        self.0.retain(|id, _| keep(*id));
+    }
+}
+
 struct Band {
     /// Where it began, in the grid's own coordinates.
     from: (f32, f32),
@@ -302,6 +320,9 @@ pub(super) struct Page {
     /// The library has not been read yet.
     reading: bool,
     damaged: bool,
+    /// The height the window's own info bars take under the header.
+    room: f32,
+    high_contrast: bool,
     storage: Storage,
     keys: Vec<KeyLine>,
 
@@ -343,8 +364,10 @@ pub(super) struct Page {
     /// The keyboard was used last, so its place shows.
     ring: bool,
     open: Option<Menu>,
+    /// The button the open menu hangs from; a menu at the pointer has none.
+    opener: Option<Part>,
 
-    shown: HashMap<CaptureId, Shown>,
+    shown: Cuts,
     /// A tile in view waits for its thumbnail.
     waiting: bool,
 }
@@ -363,6 +386,8 @@ impl Page {
             today,
             reading: true,
             damaged: false,
+            room: 0.0,
+            high_contrast: false,
             storage: Storage::default(),
             keys: Vec::new(),
             filter: Filter::default(),
@@ -393,7 +418,8 @@ impl Page {
             focus: None,
             ring: false,
             open: None,
-            shown: HashMap::new(),
+            opener: None,
+            shown: Cuts::default(),
             waiting: false,
         }
     }
@@ -409,7 +435,7 @@ impl Page {
         self.colours = parts::program_colours(items.iter().map(program).collect::<BTreeSet<_>>());
         self.places = items.iter().enumerate().map(|(i, x)| (x.id, i)).collect();
         self.items = items;
-        self.shown.retain(|id, _| self.places.contains_key(id));
+        self.shown.keep(|id| self.places.contains_key(&id));
         self.rearrange(true);
     }
 
@@ -420,6 +446,15 @@ impl Page {
     /// The journal has lines that could not be read: the page says so and offers the repair.
     pub fn set_damaged(&mut self, damaged: bool) {
         self.damaged = damaged;
+    }
+
+    /// The room the window's info bars take under the header; the page starts below it.
+    pub fn set_room(&mut self, room: f32) {
+        self.room = room;
+    }
+
+    pub fn today(&self) -> Date {
+        self.today
     }
 
     pub fn set_storage(&mut self, storage: Storage) {
@@ -442,15 +477,6 @@ impl Page {
             .map(|found| (found.id, found))
             .collect();
         self.rearrange(same);
-    }
-
-    /// The query whose results are shown.
-    pub fn query(&self) -> Option<&str> {
-        self.query.as_deref()
-    }
-
-    pub fn filter(&self) -> &Filter {
-        &self.filter
     }
 
     pub fn set_filter(&mut self, filter: Filter) {
@@ -503,7 +529,12 @@ impl Page {
             order.retain(|&i| self.found.contains_key(&self.items[i].id));
         }
         self.listed = order.iter().map(|&i| self.items[i].id).collect();
+        let cursor = self.choice.cursor();
         self.choice.retain(&self.listed);
+        if !stay && self.choice.cursor() != cursor {
+            // Another list, without the capture the keyboard was on: it starts at the top.
+            self.choice.look_at(&self.listed, 0);
+        }
         self.goal = None;
         if self.hot.is_some_and(Part::is_tile) {
             self.hot = None;
@@ -544,12 +575,34 @@ impl Page {
         self.choice.in_order(&self.listed)
     }
 
-    /// Selects one capture and scrolls it into view: the page was opened from it.
-    pub fn select(&mut self, id: CaptureId) {
+    /// Selects these, as far as they are listed: what Undo brought back.
+    pub fn select_all(&mut self, ids: &[CaptureId]) {
+        let places: Vec<usize> = (0..self.listed.len())
+            .filter(|&at| ids.contains(&self.listed[at]))
+            .collect();
+        let Some(&first) = places.first() else {
+            return;
+        };
+        self.choice.only(&self.listed, first);
+        let before = self.choice.clone();
+        self.choice.band(&self.listed, &before, &places);
+        self.reveal(first);
+    }
+
+    /// Puts the keyboard's place on a capture and scrolls to it, without selecting it.
+    pub fn look_at(&mut self, id: CaptureId) {
         if let Some(at) = self.listed.iter().position(|&other| other == id) {
-            self.choice.only(&self.listed, at);
+            self.choice.look_at(&self.listed, at);
             self.reveal(at);
+            let to = self.scroll.target();
+            self.scroll.jump_to(to, self.grid.height(), self.body.h);
         }
+    }
+
+    /// The keyboard went elsewhere: its place no longer shows.
+    pub fn blur(&mut self) {
+        self.ring = false;
+        self.focus = None;
     }
 
     pub fn clear_selection(&mut self) -> bool {
@@ -649,61 +702,25 @@ impl Page {
             .collect()
     }
 
+    /// The menu of what is selected: opening one, then what every menu of captures has.
     fn capture_menu(&self) -> Vec<MarkedItem<Pick>> {
         let ids = self.acted();
         let files = !self.present(ids.clone()).is_empty();
-        let star = if self.all_starred(&ids) {
-            "Remove the star"
-        } else {
-            "Star"
+        let can = Can {
+            deliver: files,
+            files,
+            starred: self.all_starred(&ids),
+            recording: false,
         };
-        let row = |command, label: &str| Row::new(Pick::Do(command), label).enabled(files);
-        vec![
-            Row::new(Pick::Open, "Open")
-                .hint("Enter")
-                .icon(glyph::OPEN)
-                .enabled(files && ids.len() == 1)
-                .into(),
-            row(Command::Copy, "Copy")
-                .hint("Ctrl+C")
-                .icon(glyph::COPY)
-                .sep()
-                .into(),
-            row(Command::CopyFile, "Copy as a file")
-                .hint("Ctrl+Shift+C")
-                .into(),
-            row(Command::CopyPath, "Copy path").into(),
-            row(Command::CopyLink, "Copy Markdown link").into(),
-            row(Command::SaveAs, "Save as…")
-                .hint("Ctrl+S")
-                .icon(glyph::SAVE_AS)
-                .sep()
-                .into(),
-            row(Command::Pin, "Pin to the screen")
-                .hint("P")
-                .icon(glyph::PIN)
-                .into(),
-            Row::new(Pick::Star, star)
-                .hint("S")
-                .icon(parts::I_STAR)
-                .into(),
-            row(Command::ShowInFolder, "Show in the folder")
-                .icon(glyph::FOLDER_OPEN)
-                .into(),
-            Row::new(Pick::Do(Command::Delete), "Delete")
-                .hint("Del")
-                .icon(glyph::DELETE)
-                .sep()
-                .danger(),
-        ]
+        commands::capture_rows(can, Some(files && ids.len() == 1), Pick::Do)
     }
 
     /// Does what a row of [`Page::menu`] stands for.
     pub fn pick(&mut self, pick: Pick) -> Option<Action> {
         let ids = self.acted();
         match pick {
-            Pick::Open => ids.first().copied().map(Action::Open),
-            Pick::Star => self.star(ids),
+            Pick::Do(Command::Open) => ids.first().copied().map(Action::Open),
+            Pick::Do(Command::Star) => self.star(ids),
             Pick::Do(command) => self.command(command, ids),
             Pick::Kind(kind) => {
                 self.set_filter(Filter {
@@ -730,6 +747,9 @@ impl Page {
     /// Which of the page's menus is open now, so that its button stays lit.
     pub fn set_open(&mut self, menu: Option<Menu>) {
         self.open = menu;
+        if menu.is_none() {
+            self.opener = None;
+        }
     }
 
     // ---- Layout ------------------------------------------------------------------------------
@@ -749,6 +769,12 @@ impl Page {
         self.controls.clear();
         self.repair = self.damaged.then(|| repair_bar(p, card));
         let mut top = card.y + HEAD_H;
+        if self.room > 0.0 {
+            top += self.room + 8.0;
+            if let Some((_, r)) = &mut self.repair {
+                r.y = top;
+            }
+        }
         if let Some((bar, r)) = &self.repair {
             if let Some(action) = bar.action_rect(p, *r, 1) {
                 self.controls.push((Part::Repair, action));
@@ -795,7 +821,7 @@ impl Page {
     }
 
     fn programs_top(&self) -> f32 {
-        TITLE_H + HEAD_CY - ROW_H / 2.0 + 5.0 * ROW_PITCH + 4.0 + 32.0
+        LIST_TOP + Kind::EVERY.len() as f32 * ROW_PITCH + 4.0 + 32.0
     }
 
     /// The programs in the list, by place in the counts: the first ones, with the chosen one in
@@ -821,12 +847,12 @@ impl Page {
         let Some(side) = self.frame.side else {
             return;
         };
-        let row = |y: f32| Rect::new(8.0, y, SIDE_W - 16.0, ROW_H);
-        let top = TITLE_H + HEAD_CY - ROW_H / 2.0;
         for (i, kind) in Kind::EVERY.into_iter().enumerate() {
-            let r = row(top + i as f32 * ROW_PITCH);
+            let r = shell::list_row(side, i);
             self.controls.push((Part::Kind(kind), r));
         }
+        let first = shell::list_row(side, 0);
+        let row = |y: f32| Rect { y, ..first };
         let mut y = self.programs_top();
         for at in self.programs_listed() {
             self.controls.push((Part::Program(at), row(y)));
@@ -838,7 +864,7 @@ impl Page {
         let foot = self.storage.height();
         self.controls.push((
             Part::Storage,
-            Rect::new(8.0, side.bottom() - foot + 4.0, SIDE_W - 16.0, foot - 8.0),
+            Rect::new(8.0, side.bottom() - foot + 4.0, LIST_W - 16.0, foot - 8.0),
         ));
     }
 
@@ -852,7 +878,7 @@ impl Page {
         self.title_bar.clear();
         if self.title_is_menu() {
             let w = p
-                .measure(Face::Semibold, parts::T_TITLE, self.filter.title())
+                .measure(Face::Semibold, T_TITLE, self.filter.title())
                 .min(self.title_room());
             let x = card.x + self.frame.pad() - 8.0;
             let r = Rect::new(x, cy - 16.0, w + 8.0 + 26.0, 32.0);
@@ -873,7 +899,7 @@ impl Page {
             Rect::new(right - w, cy - 16.0, w, 32.0)
         });
         right = save.map_or(right, |r| r.x - 8.0);
-        let drag = Rect::new(right - parts::DRAG_W, cy - 16.0, parts::DRAG_W, 32.0);
+        let drag = Rect::new(right - DRAG_W, cy - 16.0, DRAG_W, 32.0);
         // From left to right: the way Tab goes.
         bar.push((Part::Star, square(drag.x - 8.0 - 64.0)));
         bar.push((Part::Delete, square(drag.x - 8.0 - 32.0)));
@@ -972,19 +998,21 @@ impl Page {
     pub fn tip(&self) -> Option<Over<Part>> {
         let part = self.hot?;
         let text = match part {
-            Part::Clear => "Clear the selection · Esc",
-            Part::Star if self.all_starred(&self.selection()) => "Remove the star · S",
-            Part::Star => "Star · S",
-            Part::Delete => "Delete · Del",
-            Part::Drag => "Drag out",
-            Part::SaveAs => "Ctrl+S",
-            Part::Copy => "Ctrl+C",
-            Part::More | Part::TileMore(_) => "More",
-            Part::TileCopy(_) => "Copy",
-            Part::TileStar(at) if self.listed_item(at).is_some_and(|item| item.starred) => {
-                "Remove the star"
+            Part::Clear => "Clear the selection · Esc".into(),
+            Part::Star => {
+                Command::Star.tip_as(commands::star_words(self.all_starred(&self.selection())))
             }
-            Part::TileStar(_) => "Star",
+            Part::Delete => Command::Delete.tip(),
+            Part::Drag => Command::DragOut.tip(),
+            Part::SaveAs => Command::SaveAs.tip(),
+            Part::Copy => Command::Copy.tip(),
+            Part::More | Part::TileMore(_) => Command::More.tip(),
+            // The keys act on the selection, which this tile may not be in.
+            Part::TileCopy(_) => Command::Copy.face().label.into(),
+            Part::TileStar(at) => {
+                let on = self.listed_item(at).is_some_and(|item| item.starred);
+                commands::star_words(on).into()
+            }
             _ => return None,
         };
         let anchor = match part {
@@ -999,14 +1027,41 @@ impl Page {
         };
         Some(Over {
             key: part,
-            text: text.into(),
+            text,
             anchor,
         })
+    }
+
+    /// What the pointer is on.
+    pub fn under(&self) -> Option<Part> {
+        self.hot
     }
 
     /// Whether the pointer is on something that is dragged out: the cursor is the open hand.
     pub fn grabs(&self) -> bool {
         self.hot == Some(Part::Drag)
+    }
+}
+
+impl Page {
+    /// What the page needs at this scale: the tiles in view first, then those a row beyond, and
+    /// the picture on the drag chip.
+    pub fn wanted(&self, scale: f32) -> Vec<Want> {
+        if self.reading || self.listed.is_empty() {
+            return Vec::new();
+        }
+        let (top, bottom) = (self.offset, self.offset + self.body.h);
+        let seen = self.grid.visible(top, bottom);
+        let near = self.grid.visible(top - AHEAD, bottom + AHEAD);
+        let beyond = (seen.end..near.end).chain(near.start..seen.start);
+        let chip = self.selection().first().copied();
+        let listed = seen.clone().chain(beyond).map(|at| self.listed[at]);
+        listed
+            .chain(chip)
+            .filter_map(|id| self.item(id))
+            .filter(|item| !item.missing)
+            .map(|item| want(item.id, item.aspect(), scale))
+            .collect()
     }
 }
 
@@ -1065,20 +1120,22 @@ fn repair_bar(p: &mut Painter, card: Rect) -> (InfoBar, Rect) {
     .action_with(1, "Repair library", ActionKind::Secondary)
     .side_actions(true)
     .closable(false);
-    let pad = if card.w < 600.0 { 16.0 } else { 24.0 };
-    let w = card.w - 2.0 * pad;
+    // Where and as wide as the window's own info bars.
+    let w = (card.w - 24.0).min(WIDEST);
     let h = bar.height(p, w);
-    (bar, Rect::new(card.x + pad, card.y + HEAD_H, w, h))
+    let x = (card.cx() - w / 2.0).round();
+    (bar, Rect::new(x, card.y + HEAD_H, w, h))
 }
 
 /// The thumbnail a capture is asked for with, on a screen of this scale: whole, unless its shape
-/// is one no tile has.
-fn want(item: &Item, scale: f32) -> Want {
+/// is one no tile has. It is also what the strip at a capture's left cuts its pictures from: they
+/// are 104 wide and no higher than that, and nothing here is narrower.
+pub(super) fn want(id: CaptureId, aspect: f32, scale: f32) -> Want {
     let height = (TILE_MAX * scale).ceil();
     let shapes = (SHAPES.0 * (1.0 - FILL), SHAPES.1 * (1.0 + FILL));
     Want {
-        id: item.id,
-        width: (height * item.aspect().clamp(shapes.0, shapes.1)).ceil() as u32,
+        id,
+        width: (height * aspect.clamp(shapes.0, shapes.1)).ceil() as u32,
         height: height as u32,
     }
 }

@@ -1,6 +1,6 @@
 //! What a screen reader finds in a view of one capture: the strip as a list, the command bar,
-//! the picture, the dock as a toolbar with its tools as radio buttons, the zoom control, the
-//! toast and an open menu. The rectangles are those that are drawn and hit; the names are the
+//! the picture, the dock as a toolbar with its tools as radio buttons, the zoom control and an
+//! open menu. The rectangles are those that are drawn and hit; the names are the
 //! commands' and the tools' own.
 
 use super::*;
@@ -12,7 +12,6 @@ use mdshared_ui::a11y::{
 use viewer::Hit;
 
 const STRIP: &str = "captures";
-const UNDO: &str = "toast-link";
 
 /// The node of a thing of the view.
 fn node(hit: Hit) -> NodeId {
@@ -142,24 +141,7 @@ impl Shell {
         list
     }
 
-    /// The toast, whichever view is under it.
-    pub(super) fn toast_nodes(&self, tree: &mut Tree) -> Vec<NodeId> {
-        let Some(toast) = self.toast.as_ref().filter(|toast| toast.live()) else {
-            return Vec::new();
-        };
-        let (r, link) = toast.places();
-        let words = a11y::id("toast");
-        tree.add(words, a11y::live_text(toast.text(), "toast", r));
-        let mut all = vec![words];
-        if let Some(r) = link {
-            let id = a11y::id(UNDO);
-            tree.add(id, a11y::link("Undo", UNDO, r, false));
-            all.push(id);
-        }
-        all
-    }
-
-    /// A screen reader acted on a node of the view, the toast or the open menu. Returns whether
+    /// A screen reader acted on a node of the view or the open menu. Returns whether
     /// it was one. Only a click presses something.
     pub(super) fn capture_action(&mut self, cx: &mut Cx<'_, Msg>, request: &ActionRequest) -> bool {
         if request.action != Action::Click {
@@ -169,10 +151,6 @@ impl Shell {
         if let Some((pick, on)) = self.menu_row(target) {
             self.close_command_menu(cx);
             self.pick(cx, pick, on);
-            return true;
-        }
-        if target == a11y::id(UNDO) {
-            self.follow_link(cx);
             return true;
         }
         if !self.view().of_capture() {

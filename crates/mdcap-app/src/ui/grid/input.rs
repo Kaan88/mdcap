@@ -1,10 +1,7 @@
 //! The pointer and the keyboard on the library page.
 
-use mdcap_model::grid::choice::Choice;
 use mdcap_model::grid::filter::Filter;
 use mdcap_model::grid::rows::Move;
-use mdcap_model::ids::CaptureId;
-use mdshared_ui::gfx::Rect;
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::scroll::offset_for_thumb;
 
@@ -228,12 +225,18 @@ impl Page {
         };
         self.focus = None;
         self.choice.context(&self.listed, at);
+        self.opener = None;
         Reply::with(Some(Action::Menu(Menu::Capture, Anchor::Point(x, y))))
     }
 
     /// The press was taken away: a drag that Windows ran, or a menu, ended it.
     pub fn press_ended(&mut self) {
         self.press = None;
+    }
+
+    /// Whether a press on the page is held.
+    pub fn held(&self) -> bool {
+        self.press.is_some()
     }
 
     /// The wheel over the page; `dy` is the toolkit's, positive when the content moves down.
@@ -285,6 +288,7 @@ impl Page {
             Some(Action::Menu(menu, Anchor::Under(r, right)))
         };
         let one = |page: &Page, at: usize| page.listed.get(at).copied().map(|id| vec![id]);
+        self.opener = Some(part);
         match part {
             Part::Kind(kind) => {
                 self.set_filter(Filter {
@@ -371,7 +375,11 @@ impl Page {
             }
             Region::Header => self.in_region(region).next(),
             Region::List => {
-                let chosen = Part::Kind(self.filter.kind);
+                let program = self.filter.program.as_ref().and_then(|name| {
+                    let programs = &self.counts.programs;
+                    programs.iter().position(|(other, _)| other == name)
+                });
+                let chosen = program.map_or(Part::Kind(self.filter.kind), Part::Program);
                 let first = self.in_region(region).next();
                 self.in_region(region)
                     .find(|&part| part == chosen)
@@ -506,7 +514,6 @@ impl Page {
             (KeyName::Char('c'), true, false) => acted(self, Command::Copy, run),
             (KeyName::Char('c'), true, true) => acted(self, Command::CopyFile, run),
             (KeyName::Char('s'), true, false) => acted(self, Command::SaveAs, run),
-            (KeyName::Char('p'), false, false) => acted(self, Command::Pin, run),
             (KeyName::Delete, false, false) => acted(self, Command::Delete, run),
             (KeyName::Char('s'), false, false) => {
                 let action = self.star(self.acted());
@@ -540,37 +547,19 @@ impl Page {
     /// The Menu key or `Shift+F10` (`mdshared_ui::keys::opens_context_menu`).
     pub fn menu_key(&mut self) -> Reply {
         self.ring = true;
+        self.focus = None;
         self.look_at_first();
         let Some(at) = self.choice.cursor_place(&self.listed) else {
             return Reply::default();
         };
         self.choice.context(&self.listed, at);
+        self.opener = None;
         self.reveal(at);
         let r = self.tile_rect(at).unwrap_or(self.body);
         // The tile may still be scrolling into view: the menu keeps to the page.
         let x = (r.x + r.w * 0.5).clamp(self.body.x, self.body.right());
         let y = (r.y + r.h * 0.5).clamp(self.body.y, self.body.bottom());
         Reply::with(Some(Action::Menu(Menu::Capture, Anchor::Point(x, y))))
-    }
-
-    /// The selection as it is, for a caller that wants to put it back after Undo.
-    pub fn choice(&self) -> &Choice {
-        &self.choice
-    }
-
-    /// The middle of a listed capture's picture.
-    pub fn point(&self, id: CaptureId) -> (f32, f32) {
-        let at = self.listed.iter().position(|&other| other == id);
-        at.and_then(|at| self.tile_rect(at))
-            .map_or((0.0, 0.0), |r| (r.cx(), r.cy()))
-    }
-
-    /// Where a part is, for a menu or a tip to hang from.
-    pub fn place_of(&self, part: Part) -> Option<Rect> {
-        match part {
-            Part::Tile(at) => self.tile_rect(at),
-            _ => self.rect(part),
-        }
     }
 }
 

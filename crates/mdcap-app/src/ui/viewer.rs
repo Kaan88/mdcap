@@ -113,7 +113,8 @@ pub(super) fn zoom_rects(stage: Rect, dock: Option<Rect>) -> Option<[(Command, R
     ])
 }
 
-/// Something in a view of one capture that the pointer or the keyboard can be on.
+/// Something of the window's views that the pointer or the keyboard can be on. The Library page
+/// keeps its own keyboard; here it only has tooltips.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Hit {
     /// A button of the command bar or of the zoom control.
@@ -124,6 +125,8 @@ pub(super) enum Hit {
     Strip(captures::Hit),
     /// Something of a recording's timeline.
     Time(super::recording::Spot),
+    /// Something of the Library page.
+    Page(super::grid::Part),
 }
 
 /// The editor laid out for what it shows now.
@@ -758,13 +761,15 @@ fn draw_zoom(
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::deliver::{output_pixels, save};
-    use super::super::library::{DECODE_GATE, thumbnail};
     use super::super::{
         editor::view_only_words,
+        grid,
+        library::DECODE_GATE,
+        outgoing,
         shell::{View, Words},
+        thumbnails,
     };
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     /// A screenshot of 40 x 30 pixels, stored and opened.
     pub fn stored_viewer(directory: &crate::annotation::TestDirectory) -> Viewer {
@@ -1026,12 +1031,18 @@ pub(super) mod tests {
         let path = String::from_utf16(&words).unwrap();
         assert_eq!(fs::read(path).unwrap(), png);
         assert_eq!(fs::read(prepared).unwrap(), png);
-        let cancel = AtomicBool::new(false);
-        let thumb = thumbnail(&library, viewer.source.entry(), &DECODE_GATE, &cancel).unwrap();
-        assert_eq!(
-            thumb.image.rgba,
-            expected.scaled_to_fit(248, 144).unwrap().rgba
-        );
+        let entry = viewer.source.entry();
+        let aspect = expected.width as f32 / expected.height as f32;
+        let want = grid::want(entry.capture.id, aspect, 1.);
+        let job = thumbnails::Job::new(entry.clone(), want);
+        let mut thumb = thumbnails::make(&job, &DECODE_GATE).unwrap();
+        let cut = grid::cut_thumbnail(&expected, want).unwrap();
+        assert_eq!(thumb.image.rgba, cut.rgba);
+        // The file a drag offers is refused once its pixels are not the thumbnail's.
+        let now = output_pixels(&library, &viewer.source, None).unwrap();
+        assert!(outgoing::is_seen(&now, &thumb).unwrap());
+        thumb.image = std::sync::Arc::new(viewer.image.scaled(1, 1).unwrap());
+        assert!(!outgoing::is_seen(&now, &thumb).unwrap());
         let quiet = note_thumbnail(outbound).unwrap();
         assert_eq!(quiet.rgba, expected.scaled_to_fit(308, 171).unwrap().rgba);
         drop(viewer);

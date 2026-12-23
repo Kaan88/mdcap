@@ -2724,11 +2724,12 @@ fn everything_the_title_row_used_to_say_has_an_info_bar_and_none_hides_another()
         Topic::Restart,
         Topic::History,
     ];
+    // The Library says of a damaged history itself, with the button on its own page.
+    assert_eq!(topics(&shell), all[..3]);
+    shell.state = State::Loading { slow: false };
     assert_eq!(topics(&shell), all);
     let history = |shell: &Shell| shell.wanted_notices().pop().unwrap();
     assert_eq!(history(&shell).acts, [Act::Repair]);
-    assert!(!history(&shell).closable, "the library is empty");
-    shell.state = State::Loading { slow: false };
     assert!(history(&shell).closable, "over a capture");
     // While the repair runs it cannot be asked for again.
     shell.repairing = true;
@@ -2746,14 +2747,14 @@ fn every_view_draws_at_every_size_and_keeps_to_the_card() {
         let mut entry = history_entry(id, true);
         entry.capture.title = format!("Capture {n}");
         if n == 3 {
-            // The open one: a recording, whose timeline is laid out while it opens.
+            // Opened second: a recording, whose timeline is laid out while it opens.
             entry.capture.kind = CaptureKind::Recording;
             entry.capture.finished = Some(mdcap_model::journal::Finished::new(41_000, 1000));
         }
         library.push(entry);
     }
     for look in [Look::new(false), Look::new(true)] {
-        let mut shell = Shell::new(CaptureId::new(3, 0), Ok(PathBuf::new()), look);
+        let mut shell = Shell::new(CaptureId::new(4, 0), Ok(PathBuf::new()), look);
         shell.history.replace(library.clone());
         for state in [
             State::Screenshot(Box::new(viewer::tests::stored_viewer(&directory))),
@@ -2776,6 +2777,7 @@ fn every_view_draws_at_every_size_and_keeps_to_the_card() {
                 assert_eq!(laid.zoom.is_some(), shell.docked() && w > 1000.);
             }
         }
+        shell.id = Some(CaptureId::new(3, 0));
         shell.state = State::Loading { slow: false };
         for (w, h) in [(560., 360.), (720., 520.), (1120., 740.), (1720., 960.)] {
             for in_library in [false, true] {
@@ -2787,7 +2789,9 @@ fn every_view_draws_at_every_size_and_keeps_to_the_card() {
                 let mut p = Painter::new(&mut bitmap, &mut gfx, 1.);
                 shell::draw_card(&mut p, &look, &s);
                 if in_library {
-                    shell.draw_library(&mut p, &s);
+                    let mut anim = mdshared_ui::anim::Animator::new();
+                    shell.list_captures();
+                    shell.draw_library(&mut p, &mut anim, (w, h));
                 } else {
                     shell.lay_recording(&s, &mut |face, size, words| p.measure(face, size, words));
                     shell.draw_recording(&mut p, None);

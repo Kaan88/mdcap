@@ -51,8 +51,6 @@ pub(super) struct Part<K> {
     /// The tooltip; an empty one shows none.
     pub tip: String,
     pub enabled: bool,
-    /// Chosen, as a mode that is on: the accent's tint.
-    pub on: bool,
     /// What it opened is open.
     pub open: bool,
     /// A line stands before it, closing off the group.
@@ -67,7 +65,6 @@ impl<K> Part<K> {
             name: name.into(),
             tip: tip.into(),
             enabled: true,
-            on: false,
             open: false,
             line: false,
         }
@@ -75,11 +72,6 @@ impl<K> Part<K> {
 
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
-        self
-    }
-
-    pub fn on(mut self, on: bool) -> Self {
-        self.on = on;
         self
     }
 
@@ -456,19 +448,8 @@ impl<K: Copy + PartialEq> Bar<K> {
                 parts::star(p, r.cx(), r.cy());
             }
             Art::Star(_) => parts::icon_btn(p, look, r, parts::icons::STAR, pose),
-            Art::Icon(icon) if part.on => {
-                parts::icon_on(p, look, r, icon, ground);
-                if pose.focused {
-                    mdshared_ui::focus::draw_ring(p, &look.pal, r, R_CONTROL);
-                }
-            }
             Art::Icon(icon) => parts::icon_btn(p, look, r, icon, pose),
-            Art::Drag => {
-                parts::drag_chip(p, look, r, state.picture, ground, false, pose);
-                if pose.focused {
-                    mdshared_ui::focus::draw_ring(p, &look.pal, r, R_CONTROL);
-                }
-            }
+            Art::Drag => parts::drag_chip(p, look, r, state.picture, ground, false, pose),
             Art::Button { icon, kind, .. } => {
                 if part.worded(self.folded) {
                     let pal = &look.pal;

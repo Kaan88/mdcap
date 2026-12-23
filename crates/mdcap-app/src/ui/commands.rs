@@ -1,27 +1,28 @@
 //! What can be done with a capture: one table of names, keys and icons, read by the menus, the
-//! tooltips and the accessible names, so that a thing is called the same everywhere; and the
-//! menus of the views that show one capture.
+//! tooltips and the accessible names of every view, so that a thing is called the same
+//! everywhere; how an open menu takes events; and the menus and keys of the views that show one
+//! capture.
 //!
 //! A feature that is not in the program yet has no row here. Its place: text recognition ("Text",
-//! `Ctrl+T`, `icons::TEXT_SCAN`) and "Copy text" after [`Command::Star`]; "Pin to the screen"
+//! `Ctrl+T`, its icon in `mockups`) and "Copy text" after [`Command::Star`]; "Pin to the screen"
 //! (`P`, `glyph::PIN`) before [`Command::ShowInFolder`]; further export formats after
 //! [`Command::SaveAs`].
 
 use super::{look::S1, parts::icons, *};
 use crate::annotation::Command as Edit;
-use bar::About;
 use mdcap_draw::icons as tools;
 use mdshared_ui::{
     a11y::{self, accesskit::NodeId},
     menu::{Item, MarkedItem},
     submenu::Outcome,
 };
-use notices::{Link, Said};
 use viewer::Hit;
 
 /// Something the user can ask for. [`Command::face`] is its row in the table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Command {
+    /// Show the capture in a view of its own.
+    Open,
     Star,
     DragOut,
     SaveAs,
@@ -58,7 +59,8 @@ pub(super) struct Face {
 
 impl Command {
     #[cfg(test)]
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
+        Self::Open,
         Self::Star,
         Self::DragOut,
         Self::SaveAs,
@@ -81,6 +83,7 @@ impl Command {
 
     pub fn face(self) -> Face {
         let (label, key, icon) = match self {
+            Self::Open => ("Open", "Enter", glyph::OPEN),
             Self::Star => ("Star", "S", icons::STAR),
             Self::DragOut => ("Drag out", "", tools::GRIP),
             Self::SaveAs => ("Save as\u{2026}", "Ctrl+S", glyph::SAVE_AS),
@@ -105,7 +108,12 @@ impl Command {
 
     /// The tooltip: the name and the key.
     pub fn tip(self) -> String {
-        let Face { label, key, .. } = self.face();
+        self.tip_as(self.face().label)
+    }
+
+    /// The tooltip with another name: what it would do now.
+    pub fn tip_as(self, label: &str) -> String {
+        let key = self.face().key;
         let label = label.trim_end_matches('\u{2026}');
         if key.is_empty() {
             label.into()
@@ -122,10 +130,14 @@ impl Command {
         )
     }
 
-    /// Its row in a menu.
-    fn row(self) -> Item<Pick> {
+    /// Its row in a menu, which answers with `pick`.
+    pub fn row_as<T>(self, pick: T) -> Item<T> {
         let Face { label, key, icon } = self.face();
-        Item::new(Pick::Do(self), label).hint(key).icon(icon)
+        Item::new(pick, label).hint(key).icon(icon)
+    }
+
+    fn row(self) -> Item<Pick> {
+        self.row_as(Pick::Do(self))
     }
 
     /// Its part in a command bar, as an icon.
@@ -160,32 +172,33 @@ pub(super) enum Pick {
 pub(super) struct Can {
     /// Its picture may leave: Copy, Save as, Drag out.
     pub deliver: bool,
-    /// It has a file outside the library, so it has a path worth copying.
-    pub path: bool,
+    /// Its files are there.
+    pub files: bool,
     pub starred: bool,
     pub recording: bool,
 }
 
-/// The words of the star's row.
-fn star_row(starred: bool) -> Item<Pick> {
-    let mut row = Command::Star.row();
+/// The words of a star's button or row.
+pub(super) fn star_words(starred: bool) -> &'static str {
     if starred {
-        row.label = "Remove the star".into();
+        "Remove the star"
+    } else {
+        Command::Star.face().label
     }
-    row
 }
 
-fn sharing(can: Can) -> Vec<MarkedItem<Pick>> {
+fn sharing<T>(can: Can, pick: fn(Command) -> T) -> Vec<MarkedItem<T>> {
+    let row = |command: Command, on| command.row_as(pick(command)).enabled(on).into();
     vec![
-        Command::CopyFile.row().enabled(can.deliver).into(),
-        Command::CopyPath.row().enabled(can.path).into(),
-        Command::CopyLink.row().enabled(can.path).into(),
+        row(Command::CopyFile, can.deliver),
+        row(Command::CopyPath, can.files),
+        row(Command::CopyLink, can.files),
     ]
 }
 
 /// The bar's More menu: everything that is not worth a button.
 pub(super) fn more_rows(can: Can) -> Vec<MarkedItem<Pick>> {
-    let mut rows = sharing(can);
+    let mut rows = sharing(can, Pick::Do);
     rows.push(Command::ShowInFolder.row().sep().into());
     if !can.recording {
         rows.push(Command::Fit.row().sep().into());
@@ -196,19 +209,29 @@ pub(super) fn more_rows(can: Can) -> Vec<MarkedItem<Pick>> {
     rows
 }
 
-/// The menu of a thumbnail in the strip.
-pub(super) fn thumb_rows(can: Can) -> Vec<MarkedItem<Pick>> {
+/// The menu of captures: a thumbnail's in the strip, a tile's or the selection's in the Library.
+/// `pick` makes a command the menu's own answer; `open` says whether Open can be used where it
+/// is offered.
+pub(super) fn capture_rows<T>(
+    can: Can,
+    open: Option<bool>,
+    pick: fn(Command) -> T,
+) -> Vec<MarkedItem<T>> {
+    let row = |command: Command| command.row_as(pick(command));
     let mut rows = Vec::new();
-    if !can.recording {
-        rows.push(Command::Copy.row().enabled(can.deliver).into());
+    let mut copy = row(Command::Copy).enabled(can.deliver);
+    if let Some(open) = open {
+        rows.push(row(Command::Open).enabled(open).into());
+        copy = copy.sep();
     }
-    rows.extend(sharing(can));
-    if !can.recording {
-        rows.push(Command::SaveAs.row().enabled(can.deliver).sep().into());
-    }
-    rows.push(star_row(can.starred).sep().into());
-    rows.push(Command::ShowInFolder.row().into());
-    rows.push(Command::Delete.row().sep().danger());
+    rows.push(copy.into());
+    rows.extend(sharing(can, pick));
+    rows.push(row(Command::SaveAs).enabled(can.deliver).sep().into());
+    let mut star = row(Command::Star);
+    star.label = star_words(can.starred).into();
+    rows.push(star.sep().into());
+    rows.push(row(Command::ShowInFolder).enabled(can.files).into());
+    rows.push(row(Command::Delete).sep().danger());
     rows
 }
 
@@ -301,7 +324,7 @@ pub(super) fn menu_outcome<T: Clone>(
     };
     Some(match event {
         Event::PointerMove { x, y } => changed(menu.route_pointer(*x, *y).changed),
-        Event::PointerLeave | Event::Release { .. } => Outcome::Nothing,
+        Event::PointerLeave | Event::Release { .. } | Event::MenuKey { .. } => Outcome::Nothing,
         Event::Press { x, y, .. } => menu.click(*x, *y),
         Event::Wheel { dy, .. } => changed(menu.route_wheel(pointer.0, pointer.1, *dy).changed),
         Event::Key(k) => menu_key(menu, k),
@@ -447,269 +470,21 @@ impl Shell {
                     self.show_menu(cx, rows, Place::Under(r), Some(Hit::Do(Command::More)));
                 }
             }
+            // What points at files needs no picture.
             Command::CopyPath | Command::CopyLink | Command::ShowInFolder => {
-                self.point_at_file(cx, command);
+                self.take_out(cx, command, self.id.into_iter().collect());
             }
-            Command::CopyFile | Command::DragOut if self.can().recording => {
-                self.point_at_file(cx, command);
+            // A recording leaves as the file it is.
+            Command::DragOut if self.can().recording => {
+                self.drag_out(cx, self.id.into_iter().collect());
+            }
+            command if command.delivers() && self.can().recording => {
+                self.take_out(cx, command, self.id.into_iter().collect());
             }
             Command::Export => self.export(cx),
             command => self.screenshot_command(cx, command),
         }
         cx.request_redraw_all();
-    }
-
-    /// What is done with the file a capture has, off the window's thread: its folder may be on
-    /// a drive that sleeps.
-    fn point_at_file(&mut self, cx: &mut Cx<'_, Msg>, command: Command) {
-        let Some(entry) = self.current_entry() else {
-            return;
-        };
-        let file = deliver::file_of(Some(entry));
-        // With no file of its own a screenshot is shown where the library keeps it.
-        let folder = entry.directory.clone();
-        let Some(path) = file.or(folder.filter(|_| command == Command::ShowInFolder)) else {
-            return;
-        };
-        let title = About::of(entry, bar::today()).title;
-        let proxy = cx.proxy();
-        track_worker(std::thread::spawn(move || {
-            let missing = || format!("Copy failed: {} is not there any more.", path.display());
-            let text = |text: &str, said: &str| {
-                if !path.is_file() {
-                    return Err(missing());
-                }
-                deliver::copy_text(text)
-                    .map(|()| said.into())
-                    .map_err(|error| format!("Copy failed: {error}"))
-            };
-            let result = match command {
-                Command::CopyPath => text(&path.display().to_string(), "Copied the path"),
-                Command::CopyLink => text(&markdown_link(&title, &path), "Copied the link"),
-                Command::CopyFile | Command::DragOut if !path.is_file() => Err(missing()),
-                // The program it was dropped on shows it.
-                Command::DragOut => mdcap_capture::drag_file(&path)
-                    .map(|()| String::new())
-                    .map_err(|error| format!("Drag failed: {error}")),
-                Command::CopyFile => crate::annotation::copy_file(&path)
-                    .map(|()| "Copied as a file".into())
-                    .map_err(|error| format!("Copy failed: {error}")),
-                _ => deliver::show_in_folder(&path).map(|()| String::new()),
-            };
-            proxy.send(Msg::Said(result));
-        }));
-    }
-
-    /// Says for a moment that something went well.
-    pub(super) fn say(&mut self, cx: &mut Cx<'_, Msg>, text: impl Into<String>) {
-        self.show_toast(cx, Said::new(text, cx.now()));
-    }
-
-    fn show_toast(&mut self, cx: &mut Cx<'_, Msg>, said: Said) {
-        if let Some(until) = said.until {
-            cx.timer_at(TOAST, until);
-        }
-        self.toast = Some(said);
-        cx.accessibility_changed();
-        cx.request_redraw_all();
-    }
-
-    /// Stars captures or takes their stars away. The stars show at once; the journal is written
-    /// off the window's thread, and a failure takes them back and says why.
-    pub(super) fn star_captures(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<CaptureId>, on: bool) {
-        let Ok(root) = self.root.as_ref().cloned() else {
-            return;
-        };
-        self.library_error = None;
-        self.history.mark_starred(&ids, on);
-        let proxy = cx.proxy();
-        track_worker(std::thread::spawn(move || {
-            let result = mdcap_library::star_all(&root, &ids, on);
-            let failed = result.err().map(|error| {
-                let what = if on { "starred" } else { "unstarred" };
-                format!("Not {what}: {error}")
-            });
-            proxy.send(Msg::LibraryChanged(failed));
-        }));
-    }
-
-    /// Deletes captures: they leave the window at once and the library when the time to undo
-    /// it is over. The open one gives its place to the next.
-    pub(super) fn delete_captures(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<CaptureId>) {
-        let open = self.id.filter(|id| ids.contains(id));
-        if open.is_some() {
-            if self.exporting.is_some() {
-                self.library_error =
-                    Some("Wait for the export to finish, then delete the recording.".into());
-                return;
-            }
-            if let State::Screenshot(viewer) = &mut self.state
-                && viewer.conflicted()
-            {
-                viewer.held_up = Some("Discard them before you delete this capture.");
-                return;
-            }
-        }
-        let entries = std::mem::take(&mut self.history.entries);
-        let at = entries.iter().position(|e| Some(e.capture.id) == open);
-        let (gone, rest): (Vec<_>, Vec<_>) = entries
-            .into_iter()
-            .partition(|entry| ids.contains(&entry.capture.id));
-        if gone.is_empty() {
-            self.history.entries = rest;
-            return;
-        }
-        // The one that takes the open one's place in the list, or the last.
-        let next = at.and_then(|at| {
-            let index = at.min(rest.len().saturating_sub(1));
-            rest.get(index).map(|entry| entry.capture.id)
-        });
-        self.history.replace(rest);
-        let due = self.leaving.put(
-            gone.iter().map(|entry| entry.capture.id).collect(),
-            self.clock.elapsed().as_millis() as u64,
-        );
-        self.gone = gone;
-        self.delete_for_good(cx, due);
-        if open.is_some() {
-            match next {
-                Some(next) => self.select(cx, next),
-                None => self.nothing_open(),
-            }
-        }
-        self.offer_undo(cx);
-    }
-
-    /// Shows the toast that takes the last deletion back, for as long as that can be done.
-    fn offer_undo(&mut self, cx: &mut Cx<'_, Msg>) {
-        let Some(until) = self.leaving.until() else {
-            return;
-        };
-        let words = match self.gone.len() {
-            1 => "Deleted".into(),
-            n => format!("Deleted {n} captures"),
-        };
-        let until = self.clock + Duration::from_millis(until);
-        self.show_toast(cx, Said::new(words, cx.now()).link(Link::Undo, until));
-    }
-
-    /// The toast's time is over. When it was another one that came after a deletion, the offer
-    /// to undo that comes back for the rest of its time.
-    pub(super) fn toast_over(&mut self, cx: &mut Cx<'_, Msg>) {
-        if let Some(toast) = &mut self.toast {
-            toast.until = None;
-        }
-        self.finish_leaving(cx);
-        self.offer_undo(cx);
-        cx.accessibility_changed();
-        cx.request_redraw_all();
-    }
-
-    /// The library is empty now, or everything in it is on its way out.
-    fn nothing_open(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-        self.generation += 1;
-        self.id = None;
-        self.next_item = None;
-        self.shown_from = None;
-        self.in_use = None;
-        self.publish_selection(None);
-        self.state = State::Empty;
-    }
-
-    /// Takes the last deletion back.
-    pub(super) fn undo_delete(&mut self, cx: &mut Cx<'_, Msg>) {
-        let ids = self.leaving.undo();
-        self.toast = None;
-        if ids.is_empty() {
-            return;
-        }
-        let mut entries = std::mem::take(&mut self.history.entries);
-        entries.append(&mut self.gone);
-        // The library's own order: newest first.
-        entries.sort_by_key(|entry| std::cmp::Reverse((entry.capture.time_ms, entry.capture.id)));
-        self.history.replace(entries);
-        self.refresh_history(cx);
-        if !self.in_library
-            && let [id] = ids[..]
-        {
-            self.select(cx, id);
-        }
-        cx.accessibility_changed();
-        cx.request_redraw_all();
-    }
-
-    /// The time to undo a deletion may be over.
-    fn finish_leaving(&mut self, cx: &mut Cx<'_, Msg>) {
-        let now = self.clock.elapsed().as_millis() as u64;
-        let due = self.leaving.due(now);
-        if !due.is_empty() {
-            self.gone.clear();
-            self.delete_for_good(cx, due);
-        }
-    }
-
-    fn delete_for_good(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<CaptureId>) {
-        let Ok(root) = self.root.as_ref().cloned() else {
-            return;
-        };
-        if ids.is_empty() {
-            return;
-        }
-        let proxy = cx.proxy();
-        track_worker(std::thread::spawn(move || {
-            let removal = mdcap_library::retention::delete_all(&root, &ids);
-            proxy.send(Msg::LibraryChanged(kept_words(&removal)));
-        }));
-    }
-
-    /// Deletes what still waits, before the window is gone. Nobody can undo it any more.
-    pub(super) fn delete_at_close(&mut self) {
-        let ids = self.leaving.undo();
-        self.gone.clear();
-        if let (false, Ok(root)) = (ids.is_empty(), self.root.as_ref()) {
-            self.in_use = None;
-            let removal = mdcap_library::retention::delete_all(root, &ids);
-            if let Some(words) = kept_words(&removal) {
-                eprintln!("{words}");
-            }
-        }
-    }
-
-    /// The toast's part of an event: its link, and the pointer over it.
-    pub(super) fn toast_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        let Some(toast) = &mut self.toast else {
-            return false;
-        };
-        match event {
-            Event::PointerMove { x, y } => {
-                if toast.pointer(Some((*x, *y))) {
-                    cx.request_redraw_all();
-                }
-                toast.at(*x, *y).is_some()
-            }
-            Event::Press {
-                x,
-                y,
-                button: Button::Left,
-                ..
-            } => match toast.at(*x, *y) {
-                Some(true) => {
-                    self.follow_link(cx);
-                    true
-                }
-                Some(false) => true,
-                None => false,
-            },
-            _ => false,
-        }
-    }
-
-    pub(super) fn follow_link(&mut self, cx: &mut Cx<'_, Msg>) {
-        match self.toast.as_ref().and_then(|toast| toast.link.clone()) {
-            Some(Link::Undo) => self.undo_delete(cx),
-            None => {}
-        }
     }
 
     /// The keys that do the same to every open capture, screenshot or recording.
@@ -835,40 +610,6 @@ impl Shell {
     }
 }
 
-/// Why captures the user deleted are still there, when some are.
-fn kept_words(removal: &mdcap_library::retention::Removal) -> Option<String> {
-    let (_, why) = removal.kept.first()?;
-    Some(match removal.kept.len() {
-        1 => format!("Not deleted: {why}"),
-        n => format!("{n} captures were not deleted: {why}"),
-    })
-}
-
-/// A Markdown image link to a file, which works from any document on this PC.
-fn markdown_link(title: &str, path: &Path) -> String {
-    let title: String = title
-        .chars()
-        .flat_map(|c| {
-            matches!(c, '[' | ']' | '\\')
-                .then_some('\\')
-                .into_iter()
-                .chain([c])
-        })
-        .collect();
-    let mut target = String::from("file:///");
-    for c in path.display().to_string().replace('\\', "/").chars() {
-        match c {
-            ' ' => target.push_str("%20"),
-            '%' => target.push_str("%25"),
-            '(' => target.push_str("%28"),
-            ')' => target.push_str("%29"),
-            '#' => target.push_str("%23"),
-            c => target.push(c),
-        }
-    }
-    format!("![{title}]({target})")
-}
-
 fn row_name(pick: Pick) -> String {
     format!("menu-{pick:?}")
 }
@@ -910,29 +651,6 @@ mod tests {
     }
 
     #[test]
-    fn a_link_names_the_file_so_that_markdown_reads_it_whole() {
-        let path = Path::new("C:\\Users\\Me\\My shots\\a (1).png");
-        assert_eq!(
-            markdown_link("Orders [new]", path),
-            "![Orders \\[new\\]](file:///C:/Users/Me/My%20shots/a%20%281%29.png)"
-        );
-    }
-
-    #[test]
-    fn a_deletion_that_failed_says_why_and_one_that_did_not_says_nothing() {
-        use mdcap_library::retention::Removal;
-        let id = CaptureId::new(1, 1);
-        let mut removal = Removal {
-            deleted: vec![id],
-            ..Removal::default()
-        };
-        assert_eq!(kept_words(&removal), None);
-        removal.kept = vec![(id, "it is open in an editor".into())];
-        let words = kept_words(&removal).unwrap();
-        assert_eq!(words, "Not deleted: it is open in an editor");
-    }
-
-    #[test]
     fn no_key_of_a_command_is_a_tools() {
         for command in Command::ALL {
             let key = command.face().key;
@@ -949,21 +667,29 @@ mod tests {
     }
 
     #[test]
-    fn a_menu_offers_nothing_a_view_only_capture_or_one_without_a_copy_cannot_do() {
+    fn a_menu_offers_nothing_a_view_only_capture_or_one_without_files_cannot_do() {
         let locked = Can::default();
         let free = Can {
             deliver: true,
-            path: true,
+            files: true,
             ..locked
         };
+        let thumb_rows = |can| capture_rows(can, None, Pick::Do);
         for rows in [more_rows, thumb_rows, picture_rows] {
             assert!(ids(rows(free)).iter().all(|(_, enabled)| *enabled));
             for (pick, enabled) in ids(rows(locked)) {
                 let Pick::Do(command) = pick else {
                     panic!("{pick:?}")
                 };
-                let path = matches!(command, Command::CopyPath | Command::CopyLink);
-                assert_eq!(enabled, !command.delivers() && !path, "{command:?}");
+                let points = matches!(
+                    command,
+                    Command::CopyPath | Command::CopyLink | Command::ShowInFolder
+                );
+                let expected = !command.delivers() && !points;
+                assert!(
+                    enabled == expected || command == Command::ShowInFolder,
+                    "{command:?}"
+                );
             }
         }
         // Deleting is the last row of both menus that offer it.

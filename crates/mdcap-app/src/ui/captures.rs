@@ -12,6 +12,7 @@ use super::{
     look::*,
     parts,
     shell::{self, BAR_H},
+    thumbnails::State,
 };
 use mdcap_library::HistoryEntry;
 use mdcap_model::{
@@ -22,10 +23,9 @@ use mdshared_ui::{
     anim::Animator,
     focus,
     gfx::{Face, Painter, Rect},
-    picture::Picture,
     scroll::{SmoothScroll, draw_scrollbar_animated, offset_for_thumb, scrollbar},
 };
-use std::{collections::HashMap, ops::Range};
+use std::ops::Range;
 
 /// A thumbnail's least and greatest height.
 const THUMB_H: (f32, f32) = (44., 104.);
@@ -114,7 +114,7 @@ pub(super) struct Strip {
     /// The offset the last frame drew: what a point is on.
     offset: f32,
     /// Thumbnails cut to their places.
-    cut: HashMap<CaptureId, Picture>,
+    cut: grid::Cuts,
     /// The pointer is over the strip, so its scrollbar shows.
     over: bool,
     /// The scrollbar's thumb is held, this far under its top.
@@ -135,12 +135,6 @@ impl Strip {
             .map(|entry| (shape(entry), bar::date(entry.capture.time_ms).0))
             .collect();
         (self.rows, self.height) = strip_rows(&captures, shell::STRIP_W - 2. * S3, today);
-        self.new_pictures();
-    }
-
-    /// Some thumbnails were made anew: they are cut again when they are drawn.
-    pub fn new_pictures(&mut self) {
-        self.cut.clear();
     }
 
     /// The thumbnail in place `index` where it is scrolled to.
@@ -297,7 +291,7 @@ impl Strip {
         if self.cut.len() > 2 * shown.len() + 8 {
             let near = history.entries.get(shown).unwrap_or_default();
             self.cut
-                .retain(|id, _| near.iter().any(|entry| entry.capture.id == *id));
+                .keep(|id| near.iter().any(|entry| entry.capture.id == id));
         }
     }
 
@@ -322,19 +316,15 @@ impl Strip {
     ) {
         let capture = &entry.capture;
         let id = capture.id;
-        if !self.cut.contains_key(&id)
-            && let Some(part) = history
-                .picture(id)
-                .and_then(|image| grid::cut(image, r.w / r.h))
-        {
-            self.cut.insert(id, Picture::new(part));
-        }
-        if let Some(picture) = self.cut.get_mut(&id) {
-            picture.draw(p, r, R_SMALL, 1.);
-        } else {
+        let state = history.thumbnails.state(id);
+        let drawn = match &state {
+            State::Ready(made) => self.cut.draw(p, id, &made.image, r),
+            _ => false,
+        };
+        if !drawn {
             p.rbox(r, R_SMALL, look.blank(look.chrome()));
-            // One that was tried and cannot be shown says what it is.
-            if history.thumbnails.contains_key(&id) {
+            // One that cannot be shown says what it is.
+            if entry.directory.is_none() || matches!(state, State::Failed) {
                 let icon = match capture.kind {
                     CaptureKind::Recording => parts::icons::VIDEO,
                     _ => parts::icons::CAMERA,
@@ -385,54 +375,6 @@ pub(super) fn tip(entry: &HistoryEntry, today: Date) -> String {
         tip.push_str("\nIts files are missing");
     }
     tip
-}
-
-impl History {
-    /// Shows captures as starred or not before the journal says so. Their thumbnails stay.
-    pub fn mark_starred(&mut self, ids: &[CaptureId], on: bool) {
-        for entry in &mut self.entries {
-            if ids.contains(&entry.capture.id) {
-                entry.capture.starred = on;
-            }
-        }
-        for (entry, _) in self.thumbnails.values_mut() {
-            if ids.contains(&entry.capture.id) {
-                entry.capture.starred = on;
-            }
-        }
-    }
-
-    /// Draws a capture's thumbnail cut to fill `r`, with its marks, or says what is missing.
-    pub fn draw_picture(&self, p: &mut Painter, look: &Look, r: Rect, entry: &HistoryEntry) {
-        let pal = &look.pal;
-        let capture = &entry.capture;
-        if let Some(image) = self.picture(capture.id) {
-            parts::cover(p, image, r);
-        } else {
-            p.fill(r, pal.field);
-            let label = match (&entry.directory, &capture.kind) {
-                (None, _) => "Missing files",
-                (_, CaptureKind::Recording) => "Recording",
-                _ => "Screenshot",
-            };
-            p.text_center(Face::Ui, T_MICRO, r, label, pal.muted);
-        }
-        parts::thumb_edge(p, look, r);
-        if let Some(finished) = &capture.finished {
-            parts::length_plate(p, r.x + S1, r.bottom() - S1, finished.duration_ms);
-        }
-        if capture.starred {
-            parts::star_mark(p, r.right() - 13., r.y + 13.);
-        }
-    }
-}
-
-/// A capture's date and time.
-pub(super) fn when(entry: &HistoryEntry) -> String {
-    mdcap_library::local_fields(entry.capture.time_ms).map_or_else(
-        |_| entry.capture.id.to_text(),
-        |f| format!("{:02}/{:02}  {:02}:{:02}", f.day, f.month, f.hour, f.minute),
-    )
 }
 
 #[cfg(test)]

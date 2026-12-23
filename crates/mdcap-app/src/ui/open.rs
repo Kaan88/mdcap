@@ -9,6 +9,11 @@ impl Shell {
             return;
         }
         self.history.reading = true;
+        self.history.reading_from = self
+            .root
+            .as_ref()
+            .ok()
+            .and_then(|root| mdcap_library::journal_stamp(root).ok());
         let proxy = cx.proxy();
         let root = self
             .root
@@ -23,47 +28,54 @@ impl Shell {
         }));
     }
 
+    /// Asks for the thumbnails the open view shows, and starts what makes them.
     pub(super) fn visible_thumbnails(&mut self, cx: &Cx<'_, Msg>) {
-        let Ok(root) = self.root.as_ref().cloned() else {
-            return;
+        let wants = if self.view() == View::Library {
+            self.library.page.wanted(cx.scale())
+        } else {
+            let shown = self.shown_captures(cx);
+            let shown = shown.start.min(self.history.entries.len())
+                ..shown.end.min(self.history.entries.len());
+            self.history.entries[shown]
+                .iter()
+                .filter(|entry| entry.directory.is_some())
+                .map(|entry| {
+                    let item = grid::entry::item(entry, Default::default());
+                    grid::want(item.id, item.aspect(), cx.scale())
+                })
+                .collect()
         };
-        let shown = self.shown_captures(cx);
-        let Some((batch, cancel, jobs)) = self.history.next_batch(shown) else {
-            return;
-        };
-        /// Sends the batch's report when the worker ends, however it ends, so the window
-        /// always learns that the batch is over.
-        struct Report {
-            proxy: mdshared_ui::host::Proxy<Msg>,
-            batch: u64,
-            results: Vec<(mdcap_library::HistoryEntry, Option<library::Thumbnail>)>,
-        }
-        impl Drop for Report {
-            fn drop(&mut self) {
-                let results = std::mem::take(&mut self.results);
-                self.proxy.send(Msg::Thumbnails(self.batch, results));
+        for _ in 0..self.history.want(&wants) {
+            let proxy = cx.proxy();
+            let queue = self.history.thumbnails.queue();
+            let started = std::thread::Builder::new()
+                .name("thumbnails".into())
+                .spawn(move || {
+                    thumbnails::work(
+                        &queue,
+                        |job| thumbnails::make(job, &library::DECODE_GATE),
+                        |report| {
+                            proxy.send(Msg::Thumbnail(report));
+                        },
+                    );
+                });
+            match started {
+                Ok(worker) => track_worker(worker),
+                Err(error) => {
+                    eprintln!("Cannot make thumbnails: {error}");
+                    for report in self.history.thumbnails.no_worker() {
+                        self.history.receive(report);
+                    }
+                }
             }
         }
-        let report = Report {
-            proxy: cx.proxy(),
-            batch,
-            results: Vec::new(),
-        };
-        track_worker(std::thread::spawn(move || {
-            // The whole report moves into the worker: it is sent when the worker ends.
-            let mut report = report;
-            report.results = library::thumbnails(jobs, &cancel, |entry| {
-                library::thumbnail(&root, entry, &library::DECODE_GATE, &cancel)
-            });
-        }));
     }
 
-    /// The captures whose thumbnails the open view shows.
+    /// The captures whose thumbnails the strip shows.
     fn shown_captures(&self, cx: &Cx<'_, Msg>) -> std::ops::Range<usize> {
         let s = self.rects(cx);
         match self.view() {
-            View::Settings => 0..0,
-            View::Library => library_view::layout(&s, self.notices.room()).shown(&self.history),
+            View::Settings | View::Library => 0..0,
             _ => s.left.map_or(0..0, |left| self.strip.range(left)),
         }
     }
@@ -134,6 +146,16 @@ impl Shell {
         let Some(id) = self.take_ready_selection() else {
             return;
         };
+        self.leave_capture(cx);
+        self.id = Some(id);
+        cx.set_title("mdcap");
+        self.reveal(cx, id);
+        self.visible_thumbnails(cx);
+        self.reload(cx, id);
+    }
+
+    /// Lets go of what the open capture's view holds.
+    pub(super) fn leave_capture(&mut self, cx: &mut Cx<'_, Msg>) {
         self.retire_sound();
         self.thumbs.cancel();
         for timer in [PRESENT, OPEN_DEADLINE, SAVE_DEADLINE] {
@@ -146,14 +168,9 @@ impl Shell {
         self.save_error = None;
         self.note = None;
         self.clear_export_result();
-        self.id = Some(id);
-        // What was said of the last one's picture is not this one's.
+        // What was said of this one's picture is not the next one's.
         self.output_error = None;
         self.queued = None;
-        cx.set_title("mdcap");
-        self.reveal(cx, id);
-        self.visible_thumbnails(cx);
-        self.reload(cx, id);
     }
 
     /// Marks the capture being opened as in use for the cleaner, and releases the one shown
@@ -262,11 +279,7 @@ impl Shell {
 
     /// The snapshot's entry for the selected capture.
     pub(super) fn current_entry(&self) -> Option<&mdcap_library::HistoryEntry> {
-        let id = self.id?;
-        self.history
-            .entries
-            .iter()
-            .find(|entry| entry.capture.id == id)
+        self.history.entry(self.id?)
     }
 
     /// Whether a load that read `entry` is out of date: the snapshot now holds a different
@@ -374,6 +387,7 @@ impl Shell {
             }
         }
         if let Some(id) = capture {
+            self.keep_asked_for(cx, id);
             self.select(cx, id);
         }
         match page {

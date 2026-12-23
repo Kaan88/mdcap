@@ -22,8 +22,6 @@ pub(super) const BLACK: Rgb = [0, 0, 0];
 pub(super) const RED: Rgb = rgb(0xE5484D);
 /// A star, and nothing else in the chrome.
 pub(super) const AMBER: Rgb = rgb(0xF2A31B);
-/// The outline of text that looks sensitive: an amber that keeps 3:1 on a white capture.
-pub(super) const AMBER_DEEP: Rgb = rgb(0xC27A00);
 /// The ground of a mark over a picture, at [`PLATE_ALPHA`].
 pub(super) const PLATE: Rgb = rgb(0x111214);
 pub(super) const PLATE_ALPHA: f32 = 0.82;
@@ -46,13 +44,11 @@ pub(super) const S2: f32 = 8.;
 pub(super) const S3: f32 = 12.;
 pub(super) const S4: f32 = 16.;
 pub(super) const S6: f32 = 24.;
-pub(super) const S8: f32 = 32.;
 
-// Radii: marks and thumbnails, controls (the toolkit's own), cards and panels, the dock.
+// Radii: marks and thumbnails, controls (the toolkit's own), cards and panels.
 pub(super) const R_SMALL: f32 = 4.;
 pub(super) const R_CONTROL: f32 = button::RADIUS;
 pub(super) const R_CARD: f32 = 8.;
-pub(super) const R_DOCK: f32 = 10.;
 
 /// The palette the window is drawn in and whether it is a high-contrast one. The surfaces are
 /// asked for here and never mixed where they are drawn, so high contrast has one place.

@@ -440,6 +440,7 @@ tile drags all selected captures out as files.
 Delete takes captures off the screen at once and offers Undo for seven seconds. Only then are
 they deleted, for good: the journal brings no deleted capture back, so the Windows recycle bin
 would hold folders the library ignores. The copy in the user's own folder is never touched.
+Closing the window within the seven seconds deletes them at once: closing is not Undo.
 
 ### Search
 

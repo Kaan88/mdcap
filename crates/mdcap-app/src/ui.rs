@@ -2,7 +2,6 @@
 #[path = "ui/access.rs"]
 mod access;
 #[path = "ui/bar.rs"]
-#[allow(dead_code)] // Text mode takes the rest.
 mod bar;
 #[path = "ui/capture_menu.rs"]
 mod capture_menu;
@@ -28,19 +27,21 @@ mod library_view;
 #[path = "ui/load.rs"]
 mod load;
 #[path = "ui/look.rs"]
-#[allow(dead_code)] // The views still being rebuilt take the rest.
 mod look;
 #[path = "ui/notices.rs"]
 mod notices;
 #[path = "ui/open.rs"]
 mod open;
+#[path = "ui/outgoing.rs"]
+mod outgoing;
 #[path = "ui/parts.rs"]
-#[allow(dead_code)] // As above.
 mod parts;
 #[path = "ui/playback.rs"]
 mod playback;
 #[path = "ui/recording.rs"]
 mod recording;
+#[path = "ui/removal.rs"]
+mod removal;
 #[path = "ui/repair.rs"]
 mod repair;
 #[path = "ui/reuse.rs"]
@@ -50,7 +51,6 @@ mod reuse;
 #[allow(unsafe_code)]
 mod settings;
 #[path = "ui/shell.rs"]
-#[allow(dead_code)] // As above.
 mod shell;
 #[path = "ui/sound.rs"]
 mod sound;
@@ -59,6 +59,8 @@ mod strip;
 #[cfg(test)]
 #[path = "ui/tests.rs"]
 pub(crate) mod tests;
+#[path = "ui/thumbnails.rs"]
+mod thumbnails;
 #[path = "ui/timeline.rs"]
 mod timeline;
 #[path = "ui/title.rs"]
@@ -73,7 +75,7 @@ mod trimming;
 mod viewer;
 
 use mdcap_media::preview_timing::composition_timing;
-use mdcap_model::{grid::leaving::Leaving, ids::CaptureId, journal::CaptureKind};
+use mdcap_model::{ids::CaptureId, journal::CaptureKind};
 use mdcap_mux::{cut::FrameBoundaries, movie::Movie};
 use mdshared_app::backdrop::Backdrop;
 use mdshared_text::bitmap::Bitmap;
@@ -120,7 +122,7 @@ use capture_menu::Ask;
 use closing::{CloseProgress, SaveProgress, SaveStatus};
 use load::{FragmentInfo, Loaded, State, check_load, guarded_load, load_entry};
 use look::Look;
-use notices::{Act, Notice, Notices, Said, Topic};
+use notices::{Act, Notice, Notices, Topic};
 use recording::{HandleGrab, device_bounds};
 use shell::{Part, ShellRects, View, Words};
 use transport::{EditPlayback, TICKS_PER_SECOND, Transport};
@@ -150,6 +152,7 @@ fn finish_sound_shutdown() {
 #[allow(unsafe_code)]
 pub fn exit(status: i32) -> ! {
     finish_sound_shutdown();
+    removal::finish_deletions();
     if editor_workers_running() {
         use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
         // SAFETY: This is our own process, after the window loop has exited and
@@ -169,11 +172,10 @@ enum Msg {
     History(io::Result<mdcap_library::History>),
     /// The Repair library action finished.
     Repaired(Result<mdcap_library::Repair, String>),
-    /// A thumbnail batch's report: its id and the jobs it finished.
-    Thumbnails(
-        u64,
-        Vec<(mdcap_library::HistoryEntry, Option<library::Thumbnail>)>,
-    ),
+    /// A thumbnail was made, or could not be.
+    Thumbnail(thumbnails::Report),
+    /// A report from one of the Library view's workers.
+    Library(library_view::Note),
     Item(u64, Box<Msg>),
     /// The document that was saved, or why it was not and whether that was a conflict with
     /// another window's revision.
@@ -191,10 +193,8 @@ enum Msg {
     ThumbStopped,
     SoundStatus(Option<u64>, Result<(), String>),
     Saved(u64, io::Result<()>),
-    /// Something done with a capture's file: what to say of it, or why it was not done.
-    Said(Result<String, String>),
-    /// Stars or deletions were written; the reason when one was not.
-    LibraryChanged(Option<String>),
+    /// Why something asked of the system for the open capture was not done.
+    Refused(String),
     /// Whether the resident took a capture asked for from the Capture menu.
     CaptureAsked(Result<(), String>),
     /// The waveform of a recording's sound, and the file it is of.
@@ -249,9 +249,9 @@ struct Shell {
     /// Why the last capture asked for here could not be started.
     capture_error: Option<String>,
     notices: Notices,
-    /// What the pointer is on in the strip, and in the library view.
+    library: library_view::Library,
+    /// What the pointer is on in the strip.
     strip_hot: Option<captures::Hit>,
-    library_hot: Option<CaptureId>,
     /// Where the strip's captures are and where it is scrolled to.
     strip: captures::Strip,
     /// The tip of what is under the pointer in a view of one capture: its bar, its strip, what
@@ -268,15 +268,6 @@ struct Shell {
     desk: editor::Desk,
     /// A delivery asked for before the capture was open or its edits were saved.
     queued: Option<(CaptureId, commands::Command)>,
-    /// What went well, said for a moment.
-    toast: Option<Said>,
-    /// Captures deleted a moment ago that can still be taken back, and their entries.
-    leaving: Leaving,
-    gone: Vec<mdcap_library::HistoryEntry>,
-    /// The time [`Leaving`] counts from.
-    clock: Instant,
-    /// Why a star or a deletion failed.
-    library_error: Option<String>,
     cancel: Arc<AtomicBool>,
     transport: Transport,
     thumbs: strip::Thumbs,
@@ -314,7 +305,6 @@ type Outline = ((PathBuf, u64), Arc<Peaks>);
 
 const PRESENT: &str = "present video";
 const TIP: &str = "toolbar tip";
-const TOAST: &str = "toast";
 const SHOW_WHEN_ADMITTED: &str = "show when capture is idle";
 const OPEN_DEADLINE: &str = "open recording deadline";
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -363,7 +353,7 @@ impl Shell {
             capture_error: None,
             notices: Notices::default(),
             strip_hot: None,
-            library_hot: None,
+            library: library_view::Library::new(),
             strip: captures::Strip::default(),
             tip: Tooltip::new(),
             lit: None,
@@ -372,11 +362,6 @@ impl Shell {
             menu: None,
             desk: editor::Desk::default(),
             queued: None,
-            toast: None,
-            leaving: Leaving::default(),
-            gone: Vec::new(),
-            clock: Instant::now(),
-            library_error: None,
             cancel: Arc::new(AtomicBool::new(false)),
             transport: Transport::default(),
             thumbs: strip::Thumbs::default(),
@@ -441,7 +426,7 @@ impl Shell {
     fn content(&self, s: &ShellRects) -> Rect {
         match (self.view(), &self.state) {
             (View::Settings, _) => settings::content(s),
-            (View::Library, _) => library_view::layout(s, 0.).content,
+            (View::Library, _) => shell::under(s.card, shell::head(s.card)),
             (View::Editor, _) => viewer::layout(s, 0., true).stage,
             _ => recording::layout(s, 0., None).content,
         }
@@ -525,7 +510,6 @@ impl Shell {
         };
         for (topic, error) in [
             (Topic::Delivery, &self.output_error),
-            (Topic::Library, &self.library_error),
             (Topic::Capture, &self.capture_error),
         ] {
             if let Some(error) = error {
@@ -536,12 +520,17 @@ impl Shell {
         // A trim that is not saved is news in every view.
         let recording = self.recording_notices().into_iter();
         all.extend(recording.filter(|n| n.topic == Topic::Trim || view == View::Recording));
+        if let Some(text) = &self.library.removal.kept {
+            all.push(Notice::new(Topic::Removal, Severity::Warning, "", text));
+        }
         if self.restart_notice {
             let (title, text) = ("mdcap was updated", "Restart it to carry on.");
             all.push(Notice::new(Topic::Restart, Severity::Warning, title, text).stays());
         }
-        if let Some(text) = &self.history.error {
-            let repairable = self.history.damaged != 0 && !self.repairing;
+        let repairable = self.history.damaged != 0 && !self.repairing;
+        // The Library says that by itself, with the button where the keyboard finds it.
+        let said = repairable && view == View::Library;
+        if let Some(text) = self.history.error.as_ref().filter(|_| !said) {
             let (severity, title) = if repairable {
                 (Severity::Warning, "Some history could not be read")
             } else if self.repairing {
@@ -554,10 +543,6 @@ impl Shell {
             let mut notice = Notice::new(Topic::History, severity, title, text);
             if repairable {
                 notice = notice.act(Act::Repair);
-                // Over a capture it can be put away; in the Library it stays until it is repaired.
-                if view == View::Library {
-                    notice = notice.stays();
-                }
             }
             all.push(notice);
         }
@@ -603,12 +588,18 @@ impl Shell {
             Event::CloseRequested => return self.request_close(cx),
             Event::Action(action)
                 if self.shell_action(cx, action)
+                    || self.toast_access(cx, action)
+                    || self.library_access(cx, action)
                     || self.capture_action(cx, action)
                     || self.recording_action(cx, action) =>
             {
                 cx.accessibility_changed();
                 return;
             }
+            Event::Focus(true) => self.library_day(),
+            _ => {}
+        }
+        match &event {
             // Coming to the front re-reads the library only when the journal changed since the
             // snapshot: one stat instead of a replay and a walk of every capture directory.
             Event::Focus(true)
@@ -623,6 +614,7 @@ impl Shell {
         }
         if self.menu_event(cx, &event)
             || self.command_menu_event(cx, &event)
+            || self.page_menu_event(cx, &event)
             || self.toast_event(cx, &event)
             || self.search_event(cx, &event)
             || self.shell_key(cx, &event)
@@ -681,7 +673,7 @@ impl Shell {
                     && (x - from_x).hypot(y - from_y) >= 6.
                 {
                     self.screenshot_strip_drag = None;
-                    self.drag_screenshot(cx, id);
+                    self.drag_out(cx, vec![id]);
                 }
                 if self.strip.pointer(left, Some(at)) {
                     cx.request_redraw_all();
@@ -769,7 +761,7 @@ impl Shell {
         let captures::Hit::Capture(id) = hit else {
             return None;
         };
-        let entry = self.history.entries.iter().find(|e| e.capture.id == id)?;
+        let entry = self.history.entry(id)?;
         Some(mdshared_ui::tooltip::Over {
             key: viewer::Hit::Strip(hit),
             text: captures::tip(entry, bar::today()),
@@ -784,7 +776,7 @@ impl Shell {
             // The open one waits for the user's decision, or for its save: no menu for another.
             return;
         }
-        let rows = commands::thumb_rows(self.can());
+        let rows = commands::capture_rows(self.can(), None, commands::Pick::Do);
         self.show_menu(cx, rows, commands::Place::At(x, y), None);
     }
 
@@ -807,6 +799,7 @@ impl Shell {
     fn open_library(&mut self, cx: &mut Cx<'_, Msg>) {
         self.rest_capture(cx);
         self.settings.leave();
+        self.enter_library(cx);
         self.in_library = true;
         self.view_changed(cx);
     }
@@ -815,6 +808,7 @@ impl Shell {
     fn leave_library(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.id.is_some() {
             self.in_library = false;
+            self.forget_origin();
             self.view_changed(cx);
         }
     }
@@ -824,6 +818,7 @@ impl Shell {
         self.select(cx, id);
         self.settings.leave();
         self.in_library = false;
+        self.forget_origin();
         self.reveal(cx, id);
         self.view_changed(cx);
     }
@@ -850,7 +845,7 @@ impl Shell {
         self.ring = None;
         self.close_command_menu(cx);
         self.strip_hot = None;
-        self.library_hot = None;
+        self.leave_page(cx);
         cx.accessibility_changed();
         cx.request_redraw_all();
     }
@@ -902,9 +897,14 @@ impl Shell {
                 self.settings.note(note);
                 self.schedule_hotkey_status(cx);
                 self.apply_appearance(cx, platform::system_is_dark());
+                // The keys an empty library names, and the storage line's limits.
+                if self.view() == View::Library {
+                    self.list_captures();
+                }
                 cx.accessibility_changed();
                 return;
             }
+            Msg::Library(note) => return self.library_note(cx, note),
             Msg::Open => {
                 let requests = self.inbox.take();
                 self.serve_opens(cx, requests);
@@ -917,9 +917,8 @@ impl Shell {
                 }
                 match result {
                     Ok(history) => {
-                        let mut entries = history.entries;
-                        entries.retain(|entry| !self.leaving.has(entry.capture.id));
-                        self.history.replace(entries);
+                        self.before_snapshot(&history.entries);
+                        self.history.replace(history.entries);
                         self.history.stamp = history.stamp;
                         self.history.damaged = history.damaged;
                         if history.damaged != 0 && !self.repairing {
@@ -952,6 +951,8 @@ impl Shell {
                         } else {
                             self.state = State::Empty;
                         }
+                        self.list_captures();
+                        self.measure_captures(cx);
                         self.visible_thumbnails(cx);
                     }
                     Err(error) if self.id.is_none() => {
@@ -970,9 +971,8 @@ impl Shell {
                 cx.request_redraw_all();
                 return;
             }
-            Msg::Thumbnails(batch, thumbnails) => {
-                if self.history.finish_batch(batch, thumbnails) {
-                    self.strip.new_pictures();
+            Msg::Thumbnail(report) => {
+                if self.history.receive(report) {
                     self.visible_thumbnails(cx);
                     cx.request_redraw_all();
                 }
@@ -1098,20 +1098,8 @@ impl Shell {
                 cx.request_redraw_all();
                 return;
             }
-            Msg::Said(result) => {
-                match result {
-                    Ok(words) if words.is_empty() => {}
-                    Ok(words) => self.say(cx, words),
-                    Err(error) => self.output_error = Some(error),
-                }
-                cx.request_redraw_all();
-                return;
-            }
-            Msg::LibraryChanged(failed) => {
-                if failed.is_some() {
-                    self.library_error = failed;
-                }
-                self.refresh_history(cx);
+            Msg::Refused(why) => {
+                self.output_error = Some(why);
                 cx.request_redraw_all();
                 return;
             }
@@ -1254,6 +1242,7 @@ impl App for Shell {
                 }
             }));
         }
+        self.watch_library(cx);
         self.refresh_history(cx);
         if let Some(id) = self.id {
             self.start_load(cx, id);
@@ -1290,11 +1279,9 @@ impl App for Shell {
     }
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         self.search_timer(cx, name);
+        self.library_timer(cx, name);
         if name == TIP && self.tip.tick(Instant::now()) {
             cx.request_redraw_all();
-        }
-        if name == TOAST {
-            self.toast_over(cx);
         }
         if name == "settings-hotkeys" && self.settings.shown {
             self.settings.refresh_hotkeys(self.instance.as_deref());
@@ -1321,7 +1308,9 @@ impl App for Shell {
     }
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         self.route(cx, event);
-        self.visible_thumbnails(cx);
+        if self.view() != View::Library {
+            self.visible_thumbnails(cx);
+        }
         // Playing may have stopped: the strip's tiles go on.
         self.kick_thumbs(cx);
         self.settle(cx);
@@ -1346,8 +1335,6 @@ impl App for Shell {
                 focus = at;
             }
         }
-        children.extend(self.toast_nodes(tree));
-        children.extend(self.menu_nodes(tree));
         if self.settings.shown {
             let (page, at) = self.settings.accessibility(tree);
             children.extend(page);
@@ -1355,6 +1342,15 @@ impl App for Shell {
                 focus = at;
             }
         }
+        if self.view() == View::Library {
+            let (page, at) = self.library_nodes(tree);
+            children.extend(page);
+            if !self.search_focused {
+                focus = at.unwrap_or(focus);
+            }
+        }
+        children.extend(self.library.toasts.nodes(tree));
+        children.extend(self.menu_nodes(tree));
         tree.add(root, a11y::window(cx.title(), cx.scale(), children));
         focus
     }
@@ -1386,7 +1382,11 @@ impl App for Shell {
                 let room = self.notices.room();
                 self.settings.draw(p, &look, &s, room, keyboard);
             }
-            (View::Library, _) => self.draw_library(p, &s),
+            (View::Library, _) => {
+                self.draw_library(p, cx.anim(), (w, h));
+                // The page has just worked out what it shows, also while it glides.
+                self.visible_thumbnails(cx);
+            }
             (View::Editor, _) => {
                 let px = p.px();
                 self.lay_editor(&s, px, &mut |face, size, words| {
@@ -1418,9 +1418,7 @@ impl Drop for Shell {
             cancel.store(true, Ordering::Relaxed);
         }
         self.cancel.store(true, Ordering::Relaxed);
-        if let Some(batch) = &self.history.batch {
-            batch.cancel.store(true, Ordering::Relaxed);
-        }
+        self.history.thumbnails.stop();
     }
 }
 pub fn run(args: Vec<OsString>) -> i32 {

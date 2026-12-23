@@ -40,8 +40,7 @@ fn act_name(topic: Topic, act: Act) -> String {
 }
 
 impl Shell {
-    /// Gives an event to the open Capture menu. While it is open the pointer, the wheel and the
-    /// keyboard are its alone; a press outside only closes it.
+    /// Gives an event to the open Capture menu.
     pub(super) fn menu_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(menu) = &mut self.capture_menu else {
             return false;
@@ -81,7 +80,7 @@ impl Shell {
     }
 
     /// Asks the resident for a capture, off the window thread.
-    fn ask_capture(&mut self, cx: &mut Cx<'_, Msg>, ask: Ask) {
+    pub(super) fn ask_capture(&mut self, cx: &mut Cx<'_, Msg>, ask: Ask) {
         self.capture_error = None;
         let proxy = cx.proxy();
         let instance = self.instance.clone();
@@ -111,7 +110,12 @@ impl Shell {
             Event::Press { .. } => self.focus_search(cx, false),
             Event::Key(k) if self.search_focused => {
                 if k.name == Some(KeyName::Escape) {
-                    self.focus_search(cx, false);
+                    if !self.end_search(cx) {
+                        self.focus_search(cx, false);
+                    }
+                    return true;
+                }
+                if self.leave_search(cx, k) {
                     return true;
                 }
                 // A plain key the field has no use for is not a tool's or the strip's either.
@@ -122,13 +126,13 @@ impl Shell {
         false
     }
 
-    /// The words searched for changed. The Library's search reads them here.
-    fn search_changed(&mut self, _: &mut Cx<'_, Msg>) {}
-
     /// Gives the keyboard to the search field, or takes it away.
     pub(super) fn focus_search(&mut self, cx: &mut Cx<'_, Msg>, on: bool) {
         if self.search_focused != on {
             self.search_focused = on;
+            if on {
+                self.library.page.blur();
+            }
             cx.accessibility_changed();
             cx.request_redraw_all();
         }
@@ -344,9 +348,10 @@ impl Shell {
         }
     }
 
-    /// Whether the pointer holds something of the open capture.
+    /// Whether the pointer holds something of the open view.
     pub(super) fn dragging(&self) -> bool {
         self.grab.is_some()
+            || self.library.page.held()
             || self.transport.scrubbing
             || self.screenshot_strip_drag.is_some()
             || self.held.is_some()
@@ -354,13 +359,14 @@ impl Shell {
     }
 
     /// The pointer went from the view onto something over it.
-    fn leave_view(&mut self, cx: &mut Cx<'_, Msg>) {
+    pub(super) fn leave_view(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.lit.is_some() || self.tip.shown().is_some() {
             self.unlight(cx);
         }
-        if self.strip_hot.take().is_some() | self.library_hot.take().is_some() {
+        if self.strip_hot.take().is_some() {
             cx.request_redraw_all();
         }
+        self.leave_page(cx);
     }
 
     /// Draws the title row over the chrome, and Back over the card.

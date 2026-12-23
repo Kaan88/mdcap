@@ -1,32 +1,30 @@
 //! Drawing the library page: a function of the page's state and the rectangles its layout made.
 
-use std::sync::Arc;
-
 use mdcap_model::grid::days;
 use mdcap_model::grid::filter::{self, Kind};
 use mdcap_model::grid::rows::{Measures, Rows};
 use mdcap_model::ids::CaptureId;
-use mdshared_text::image::Image;
 use mdshared_ui::anim::{Animator, Easing, Id, Motion, fluent};
 use mdshared_ui::check::{Tick, draw_tick};
-use mdshared_ui::controls::button::{self, Look};
+use mdshared_ui::controls::button;
 use mdshared_ui::controls::menu_button;
 use mdshared_ui::focus::draw_ring;
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, mix};
 use mdshared_ui::glyph;
 use mdshared_ui::infobar::draw_infobar;
-use mdshared_ui::picture::Picture;
 use mdshared_ui::scroll::draw_scrollbar_animated;
 use mdshared_ui::slider::{draw_progress, draw_progress_indeterminate};
-use mdshared_ui::theme::Palette;
 
-use super::parts::*;
-use super::{
-    AHEAD, CAPTION_H, HEAD_CY, HEAD_H, Menu, Page, Part, Press, SCROLL, SIDE_W, Shown, Thumb, Want,
-    cut, quick_actions, size_text, tick_rect, want,
+use super::super::look::{Look, *};
+use super::super::parts::{
+    dot, drag_chip, icon_btn, icons, keycaps, keycaps_w, plate, star, star_mark,
 };
-
-static LOGO: &[u8] = include_bytes!("../../../../../packaging/logo/mdcap-128.png");
+use super::super::shell::{self, HEAD_CY, HEAD_H, LIST_W, Lead, ListRow};
+use super::commands::{self, Command};
+use super::parts::{ring, size_text};
+use super::{
+    AHEAD, CAPTION_H, Menu, Page, Part, Press, SCROLL, Thumb, Want, quick_actions, tick_rect, want,
+};
 
 /// The header and the selection bar change places in this time.
 const SWAP: Motion = Motion::tween_ms(120, Easing::Linear);
@@ -51,11 +49,13 @@ impl Page {
     pub fn draw(
         &mut self,
         p: &mut Painter,
-        pal: &Palette,
+        look: &Look,
         anim: &mut Animator,
         (w, h): (f32, f32),
         thumbs: &mut Thumbs<'_>,
     ) {
+        let pal = &look.pal;
+        self.high_contrast = look.high_contrast;
         self.layout(p, w, h);
         let offset = self
             .scroll
@@ -77,25 +77,25 @@ impl Page {
                     .map(|_| part),
                 _ => None,
             });
-        self.draw_list(p, pal);
+        self.draw_list(p, look);
         if self.items.is_empty() && !self.reading && self.query.is_none() {
             self.waiting = false;
-            self.draw_empty(p, pal);
-            self.draw_repair(p, pal);
+            self.draw_empty(p, look);
+            self.draw_repair(p, look);
             return;
         }
         let old = p.clip(self.body);
         if self.reading {
-            self.draw_skeleton(p, pal);
+            self.draw_skeleton(p, look);
         } else if self.listed.is_empty() {
             self.waiting = false;
-            self.draw_nothing(p, pal);
+            self.draw_nothing(p, look);
         } else {
-            self.draw_tiles(p, pal, anim, thumbs);
+            self.draw_tiles(p, look, anim, thumbs);
         }
         p.restore(old);
-        self.draw_header(p, pal, anim, thumbs);
-        self.draw_repair(p, pal);
+        self.draw_header(p, look, anim, thumbs);
+        self.draw_repair(p, look);
         if let Some((track, thumb)) = self.scrollbar() {
             let active =
                 matches!(self.press, Some(Press::Thumb(_))) || self.hot == Some(Part::Scrollbar);
@@ -103,16 +103,18 @@ impl Page {
         }
     }
 
-    fn look(&self, part: Part) -> Look {
-        Look {
+    fn stand(&self, part: Part) -> button::Look {
+        button::Look {
             hovered: self.hot == Some(part),
             pressed: matches!(self.press, Some(Press::Part(down)) if down == part),
             focused: self.ring && self.focus == Some(part),
-            ..Look::default()
+            high_contrast: self.high_contrast,
+            ..button::Look::default()
         }
     }
 
-    fn draw_repair(&mut self, p: &mut Painter, pal: &Palette) {
+    fn draw_repair(&mut self, p: &mut Painter, look: &Look) {
+        let pal = &look.pal;
         if let Some((bar, r)) = &self.repair {
             let hover = self.pointer.and_then(|(x, y)| bar.hit(p, *r, x, y));
             draw_infobar(p, pal, *r, bar, hover);
@@ -127,11 +129,11 @@ impl Page {
 
     // ---- The list ----------------------------------------------------------------------------
 
-    fn draw_list(&self, p: &mut Painter, pal: &Palette) {
+    fn draw_list(&self, p: &mut Painter, look: &Look) {
+        let pal = &look.pal;
         if self.frame.side.is_none() {
             return;
         }
-        let ground = pal.title;
         let count = |n: usize| {
             if self.reading {
                 String::new()
@@ -166,36 +168,20 @@ impl Page {
             let under = matches!(part, Part::Kind(kind)
                 if self.filter.program.is_some() && kind == self.filter.kind && kind != Kind::All);
             let open = part == Part::MorePrograms && self.open == Some(Menu::Programs);
-            if on {
-                let c = mix(ground, pal.text, if pal.dark { 0.09 } else { 0.07 });
-                p.rbox(r, button::RADIUS, c);
-                let bar = Rect::new(r.x, r.y + 7.0, 3.0, r.h - 14.0);
-                p.rbox(bar, 1.5, pal.accent);
-            } else if self.hot == Some(part) || open || under {
-                p.rbox(r, button::RADIUS, hover(pal, ground));
-            }
-            if let Part::Program(_) = part {
-                let square = Rect::new(r.x + 14.0, r.cy() - 6.0, 12.0, 12.0);
-                let c = self.colours.get(label).copied().unwrap_or(pal.muted);
-                p.rbox(square, 3.5, c);
-            } else {
-                let ink = if on || under { pal.text } else { pal.muted };
-                p.icon(icon, 16.0, r.x + 20.0, r.cy(), ink);
-            }
-            let face = if on { Face::Semibold } else { Face::Ui };
-            let room = r.w - 38.0 - 44.0;
-            p.text(face, T_BODY, r.x + 38.0, r.cy(), label, pal.text, room);
-            p.text_right(
-                Face::Ui,
-                T_META,
-                r.right() - 10.0,
-                r.cy(),
-                &number,
-                pal.muted,
-            );
-            if self.look(part).focused {
-                draw_ring(p, pal, r.inset(3.0), button::RADIUS - 1.0);
-            }
+            let row = ListRow {
+                lead: match part {
+                    Part::Program(_) => {
+                        Lead::Dot(self.colours.get(label).copied().unwrap_or(pal.muted))
+                    }
+                    _ => Lead::Icon(icon),
+                },
+                label,
+                count: &number,
+                chosen: on,
+                hovered: self.hot == Some(part) || open || under,
+                focused: self.stand(part).focused,
+            };
+            shell::draw_list_row(p, look, r, &row);
         }
         if let Some(y) = programs {
             let cy = y - 14.0;
@@ -206,22 +192,23 @@ impl Page {
                 cy,
                 "Programs",
                 pal.muted,
-                SIDE_W - 40.0,
+                LIST_W - 40.0,
             );
         }
-        self.draw_storage(p, pal);
+        self.draw_storage(p, look);
     }
 
-    fn draw_storage(&self, p: &mut Painter, pal: &Palette) {
+    fn draw_storage(&self, p: &mut Painter, look: &Look) {
+        let pal = &look.pal;
         let Some(r) = self.rect(Part::Storage) else {
             return;
         };
         let y = r.y - 4.0;
         if self.hot == Some(Part::Storage) {
-            p.rbox(r, button::RADIUS, hover(pal, pal.title));
+            p.rbox(r, button::RADIUS, look.hover(pal.title));
         }
         let px = p.px();
-        p.fill(Rect::new(16.0, y, SIDE_W - 32.0, px), pal.line);
+        p.fill(Rect::new(16.0, y, LIST_W - 32.0, px), pal.line);
         let empty = self.items.is_empty() && !self.reading;
         let used = match (self.storage.bytes, self.storage.limit) {
             _ if empty => "Empty".into(),
@@ -237,11 +224,11 @@ impl Page {
             }
         };
         p.text(Face::Ui, T_META, 20.0, y + 22.0, "Library", pal.text, 80.0);
-        p.text_right(Face::Ui, T_META, SIDE_W - 20.0, y + 22.0, &used, pal.muted);
+        p.text_right(Face::Ui, T_META, LIST_W - 20.0, y + 22.0, &used, pal.muted);
         let mut under = y + 40.0;
         if let Some(limit) = self.storage.limit {
             let share = self.storage.bytes.unwrap_or(0) as f32 / limit.max(1) as f32;
-            let bar = Rect::new(20.0, y + 36.0, SIDE_W - 40.0, 4.0);
+            let bar = Rect::new(20.0, y + 36.0, LIST_W - 40.0, 4.0);
             draw_progress(p, pal, bar, share.clamp(0.0, 1.0));
             under = y + 52.0;
         }
@@ -253,10 +240,10 @@ impl Page {
                 under,
                 rule,
                 pal.muted,
-                SIDE_W - 32.0,
+                LIST_W - 32.0,
             );
         }
-        if self.look(Part::Storage).focused {
+        if self.stand(Part::Storage).focused {
             draw_ring(p, pal, r.inset(3.0), button::RADIUS - 1.0);
         }
     }
@@ -266,10 +253,11 @@ impl Page {
     fn draw_header(
         &mut self,
         p: &mut Painter,
-        pal: &Palette,
+        look: &Look,
         anim: &mut Animator,
         thumbs: &mut Thumbs<'_>,
     ) {
+        let pal = &look.pal;
         let card = self.frame.card;
         let chosen = !self.choice.is_empty();
         if chosen {
@@ -280,9 +268,9 @@ impl Page {
         // The one that is there; while they change places, the other fades out over it.
         let bars = |page: &Page, p: &mut Painter, bar: bool, thumbs: &mut Thumbs<'_>| {
             if bar {
-                page.draw_selection_bar(p, pal, thumbs);
+                page.draw_selection_bar(p, look, thumbs);
             } else {
-                page.draw_title(p, pal);
+                page.draw_title(p, look);
             }
         };
         if t > 0.0 && t < 1.0 {
@@ -300,7 +288,8 @@ impl Page {
         }
     }
 
-    fn draw_title(&self, p: &mut Painter, pal: &Palette) {
+    fn draw_title(&self, p: &mut Painter, look: &Look) {
+        let pal = &look.pal;
         let card = self.frame.card;
         let cy = card.y + HEAD_CY;
         let x = card.x + self.frame.pad();
@@ -314,13 +303,13 @@ impl Page {
             found.map(|(_, r)| *r)
         };
         if let Some(r) = place(Part::Title) {
-            let look = self.look(Part::Title);
-            if self.open == Some(Menu::Filter) || look.pressed {
+            let stand = self.stand(Part::Title);
+            if self.open == Some(Menu::Filter) || stand.pressed {
                 p.rbox(r, button::RADIUS, pal.press);
-            } else if look.hovered {
-                p.rbox(r, button::RADIUS, hover(pal, pal.page));
+            } else if stand.hovered {
+                p.rbox(r, button::RADIUS, look.hover(pal.page));
             }
-            if look.focused {
+            if stand.focused {
                 draw_ring(p, pal, r, button::RADIUS);
             }
         }
@@ -347,16 +336,17 @@ impl Page {
         let room = (right - end - 12.0).max(0.0);
         p.text(Face::Ui, T_BODY, end, cy + 2.0, &count, pal.muted, room);
         if let Some(r) = sort {
-            let look = Look {
+            let stand = button::Look {
                 open: self.open == Some(Menu::Sort),
-                ..self.look(Part::Sort)
+                ..self.stand(Part::Sort)
             };
-            menu_button::draw(p, pal, r, self.sort.label(), button::Kind::Subtle, look);
+            menu_button::draw(p, pal, r, self.sort.label(), button::Kind::Subtle, stand);
         }
     }
 
     /// Drawn also while it fades away, with nothing selected any more.
-    fn draw_selection_bar(&self, p: &mut Painter, pal: &Palette, thumbs: &mut Thumbs<'_>) {
+    fn draw_selection_bar(&self, p: &mut Painter, look: &Look, thumbs: &mut Thumbs<'_>) {
+        let pal = &look.pal;
         let card = self.frame.card;
         let cy = card.y + HEAD_CY;
         let ids = self.selection();
@@ -365,49 +355,48 @@ impl Page {
         let star_at = self.choice_bar.iter().find(|(part, _)| *part == Part::Star);
         let room = (star_at.map_or(card.right(), |(_, r)| r.x) - x - 8.0).max(0.0);
         p.text(Face::Semibold, T_TITLE, x, cy, &words, pal.text, room);
+        // Nothing of the selection has files to give.
+        let gone = !ids.is_empty() && self.present(ids.clone()).is_empty();
         for &(part, r) in &self.choice_bar {
-            let look = self.look(part);
+            let stand = self.stand(part);
             match part {
-                Part::Clear => icon_btn(p, pal, r, glyph::CLOSE, look),
+                Part::Clear => icon_btn(p, look, r, glyph::CLOSE, stand),
                 Part::Star if self.all_starred(&ids) => {
-                    icon_btn(p, pal, r, "", look);
+                    icon_btn(p, look, r, "", stand);
                     star(p, r.cx(), r.cy());
                 }
-                Part::Star => icon_btn(p, pal, r, I_STAR, look),
-                Part::Delete => icon_btn(p, pal, r, glyph::DELETE, look),
+                Part::Star => icon_btn(p, look, r, icons::STAR, stand),
+                Part::Delete => icon_btn(p, look, r, glyph::DELETE, stand),
                 Part::More => {
-                    let open = self.open == Some(Menu::Capture);
-                    icon_btn(p, pal, r, glyph::MORE, Look { open, ..look });
+                    let open = self.open.is_some() && self.opener == Some(Part::More);
+                    icon_btn(p, look, r, glyph::MORE, button::Look { open, ..stand });
                 }
                 Part::Drag => {
                     let first = ids.first().and_then(|&id| self.item(id));
-                    drag_chip(p, pal, r, look.hovered, ids.len() > 1, |p, t| {
-                        let ask = first.map(|item| want(item, 1.0 / p.px()));
-                        match ask.map(&mut *thumbs) {
-                            Some(Thumb::Ready(image)) => {
-                                if let Some(part) = cut(&image, t.w / t.h) {
-                                    p.image(&part.rgba, part.width, part.height, t, 0.0, 1.0);
-                                }
-                            }
-                            _ => p.fill(t, blank(pal)),
-                        }
-                    });
-                    if look.focused {
-                        draw_ring(p, pal, r, button::RADIUS);
-                    }
+                    let ask = first.map(|item| want(item.id, item.aspect(), 1.0 / p.px()));
+                    let image = match ask.map(&mut *thumbs) {
+                        Some(Thumb::Ready(image)) => Some(image),
+                        _ => None,
+                    };
+                    let stand = button::Look {
+                        disabled: gone,
+                        ..stand
+                    };
+                    let image = image.as_deref();
+                    drag_chip(p, look, r, image, pal.page, ids.len() > 1, stand);
                 }
                 Part::SaveAs | Part::Copy => {
-                    let (icon, label, kind) = if part == Part::Copy {
-                        (glyph::COPY, "Copy", button::Kind::Primary)
+                    let (command, kind) = if part == Part::Copy {
+                        (Command::Copy, button::Kind::Primary)
                     } else {
-                        (glyph::SAVE_AS, "Save as…", button::Kind::Secondary)
+                        (Command::SaveAs, button::Kind::Secondary)
                     };
-                    let look = Look {
-                        // Nothing of the selection has files to give.
-                        disabled: !ids.is_empty() && self.present(ids.clone()).is_empty(),
-                        ..look
+                    let commands::Face { icon, label, .. } = command.face();
+                    let stand = button::Look {
+                        disabled: gone,
+                        ..stand
                     };
-                    button::draw_with_icon(p, pal, r, Some(icon), label, kind, look);
+                    button::draw_with_icon(p, pal, r, Some(icon), label, kind, stand);
                 }
                 _ => {}
             }
@@ -419,7 +408,7 @@ impl Page {
     fn draw_tiles(
         &mut self,
         p: &mut Painter,
-        pal: &Palette,
+        look: &Look,
         anim: &mut Animator,
         thumbs: &mut Thumbs<'_>,
     ) {
@@ -437,7 +426,7 @@ impl Page {
             let thumb = if item.missing {
                 Thumb::Failed
             } else {
-                thumbs(want(item, scale))
+                thumbs(want(id, item.aspect(), scale))
             };
             if !seen.contains(&at) {
                 continue;
@@ -454,17 +443,18 @@ impl Page {
                 hot: hot.filter(|_| over),
                 ring: self.ring && self.focus.is_none() && self.choice.cursor() == Some(id),
             };
-            self.draw_tile(p, pal, at, r, pose, thumb);
+            self.draw_tile(p, look, at, r, pose, thumb);
         }
         if self.shown.len() > 2 * near.len() + 8 {
-            let keep: Vec<CaptureId> = self.listed[near].to_vec();
-            self.shown.retain(|id, _| keep.contains(id));
+            let keep = &self.listed[near];
+            self.shown.keep(|id| keep.contains(&id));
         }
-        self.draw_headings(p, pal, top, bottom);
-        self.draw_band(p, pal);
+        self.draw_headings(p, look, top, bottom);
+        self.draw_band(p, look);
     }
 
-    fn draw_headings(&self, p: &mut Painter, pal: &Palette, top: f32, bottom: f32) {
+    fn draw_headings(&self, p: &mut Painter, look: &Look, top: f32, bottom: f32) {
+        let pal = &look.pal;
         let x = self.origin().0;
         for (at, section) in self.grid.sections(top, bottom) {
             let Some(group) = self.groups.get(at) else {
@@ -506,20 +496,21 @@ impl Page {
     fn draw_tile(
         &mut self,
         p: &mut Painter,
-        pal: &Palette,
+        look: &Look,
         at: usize,
         r: Rect,
         pose: Pose,
         thumb: Thumb,
     ) {
+        let pal = &look.pal;
         let Some(&id) = self.listed.get(at) else {
             return;
         };
         let plate_r = Rect::new(r.x - 5.0, r.y - 5.0, r.w + 10.0, r.h + CAPTION_H + 8.0);
         let ground = if pose.selected {
-            tint(pal, pal.page)
+            look.tint(pal.page)
         } else {
-            mix(pal.page, hover(pal, pal.page), pose.hover)
+            mix(pal.page, look.hover(pal.page), pose.hover)
         };
         if pose.selected || pose.hover > 0.0 {
             p.rbox(plate_r, R_CARD, ground);
@@ -527,7 +518,7 @@ impl Page {
         if pose.ring {
             draw_ring(p, pal, plate_r.inset(2.0), R_CARD - 2.0);
         }
-        self.draw_picture(p, pal, id, r, &thumb);
+        self.draw_picture(p, look, id, r, &thumb);
         let Some(item) = self.item(id) else { return };
         let hot = pose.hot.is_some();
         if hot {
@@ -551,16 +542,16 @@ impl Page {
         if hot {
             for (part, q) in quick_actions(r, at) {
                 let lit = pose.hot == Some(part);
-                p.rbox_a(q, 6.0, OVER, if lit { 0.92 } else { 0.74 });
+                p.rbox_a(q, 6.0, PLATE, if lit { 0.92 } else { 0.74 });
                 match part {
                     Part::TileCopy(_) => p.icon(glyph::COPY, 14.0, q.cx(), q.cy(), WHITE),
                     Part::TileMore(_) => p.icon(glyph::MORE, 14.0, q.cx(), q.cy(), WHITE),
                     _ if item.starred => star(p, q.cx(), q.cy()),
-                    _ => p.icon(I_STAR, 14.0, q.cx(), q.cy(), WHITE),
+                    _ => p.icon(icons::STAR, 14.0, q.cx(), q.cy(), WHITE),
                 }
             }
         } else if item.starred {
-            star_mark(p, r);
+            star_mark(p, r.right() - 13.0, r.y + 13.0);
         }
         let mut x = r.x + 4.0;
         if let Some(length) = item.length() {
@@ -575,7 +566,7 @@ impl Page {
             draw_tick(p, pal, tick, Tick::new(true));
         } else if hot {
             let lit = pose.hot == Some(Part::Tick(at));
-            p.rbox_a(tick, 4.0, OVER, if lit { 0.8 } else { 0.5 });
+            p.rbox_a(tick, 4.0, PLATE, if lit { 0.8 } else { 0.5 });
             ring(p, tick, 4.0, 1.5, WHITE);
         }
         // The two lines.
@@ -598,12 +589,20 @@ impl Page {
         let second = format!("{} · {}", filter::program(item), self.when(at, item));
         let second_marks = marks(found.map(|f| &f.program));
         let line = (x, cy + 17.0, room);
-        marked(p, pal, T_META, line, &second, pal.muted, &second_marks);
+        marked(p, look, T_META, line, &second, pal.muted, &second_marks);
         if item.annotated && room > 90.0 {
-            p.icon(I_PEN_MARK, 12.0, r.right() - 7.0, cy, pal.faint);
+            p.icon(icons::PEN_MARK, 12.0, r.right() - 7.0, cy, pal.faint);
             room -= 18.0;
         }
-        marked(p, pal, T_BODY, (x, cy, room), title, pal.text, &title_marks);
+        marked(
+            p,
+            look,
+            T_BODY,
+            (x, cy, room),
+            title,
+            pal.text,
+            &title_marks,
+        );
     }
 
     /// The time alone where a heading names the day; otherwise the day with it.
@@ -618,40 +617,27 @@ impl Page {
     fn draw_picture(
         &mut self,
         p: &mut Painter,
-        pal: &Palette,
+        look: &Look,
         id: CaptureId,
         r: Rect,
         thumb: &Thumb,
     ) {
-        let (x0, y0, x1, y1) = p.dev_rect(r);
-        let size = ((x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32);
-        if let Thumb::Ready(image) = thumb {
-            let current = self
-                .shown
-                .get(&id)
-                .is_some_and(|shown| shown.size == size && Arc::ptr_eq(&shown.from, image));
-            if !current {
-                self.shown.remove(&id);
-                if let Some(part) = cut(image, size.0 as f32 / size.1 as f32) {
-                    let shown = Shown {
-                        from: Arc::clone(image),
-                        size,
-                        picture: Picture::new(part),
-                    };
-                    self.shown.insert(id, shown);
-                }
-            }
-            if let Some(shown) = self.shown.get_mut(&id) {
-                shown.picture.draw(p, r, R_SMALL, 1.0);
-                return;
-            }
+        let pal = &look.pal;
+        if let Thumb::Ready(image) = thumb
+            && self.shown.draw(p, id, image, r)
+        {
+            return;
         }
-        p.rbox(r, R_SMALL, blank(pal));
+        p.rbox(r, R_SMALL, look.blank(pal.page));
         let Some(item) = self.item(id) else { return };
         if matches!(thumb, Thumb::Loading) {
             return;
         }
-        let icon = if item.recording { I_VIDEO } else { I_CAMERA };
+        let icon = if item.recording {
+            icons::VIDEO
+        } else {
+            icons::CAMERA
+        };
         if item.missing {
             p.icon(icon, 20.0, r.cx(), r.cy() - 11.0, pal.faint);
             let line = Rect::new(r.x + 4.0, r.cy() + 5.0, r.w - 8.0, 18.0);
@@ -661,7 +647,8 @@ impl Page {
         }
     }
 
-    fn draw_band(&self, p: &mut Painter, pal: &Palette) {
+    fn draw_band(&self, p: &mut Painter, look: &Look) {
+        let pal = &look.pal;
         let (Some(Press::Band(band)), Some(to)) = (&self.press, self.pointer) else {
             return;
         };
@@ -683,7 +670,8 @@ impl Page {
     // ---- Without tiles -----------------------------------------------------------------------
 
     /// The library while it is read: the page's rhythm, with nothing in it yet.
-    fn draw_skeleton(&self, p: &mut Painter, pal: &Palette) {
+    fn draw_skeleton(&self, p: &mut Painter, look: &Look) {
+        let pal = &look.pal;
         let shapes = [
             1.77, 1.58, 1.78, 0.8, 1.6, 1.57, 2.2, 0.8, 1.6, 1.33, 1.7, 1.55,
         ];
@@ -693,7 +681,7 @@ impl Page {
             ..self.measures
         };
         let grid = Rows::new(&shapes, None, &m);
-        let c = blank(pal);
+        let c = look.blank(pal.page);
         let (x, y) = (self.body.x + self.frame.pad(), self.body.y);
         for t in grid
             .visible(0.0, self.body.h)
@@ -708,7 +696,8 @@ impl Page {
     }
 
     /// A search or a filter with nothing in it.
-    fn draw_nothing(&self, p: &mut Painter, pal: &Palette) {
+    fn draw_nothing(&self, p: &mut Painter, look: &Look) {
+        let pal = &look.pal;
         let card = self.frame.card;
         let y = self.middle();
         let (icon, title, line) = match &self.query {
@@ -749,16 +738,17 @@ impl Page {
         p.text_center(Face::Semibold, 16.0, at(y, 24.0), &title, pal.text);
         p.text_center(Face::Ui, T_BODY, at(y + 28.0, 20.0), line, pal.muted);
         if let Some(r) = self.rect(Part::ClearSearch) {
-            let look = self.look(Part::ClearSearch);
-            button::draw(p, pal, r, "Clear search", button::Kind::Secondary, look);
+            let stand = self.stand(Part::ClearSearch);
+            button::draw(p, pal, r, "Clear search", button::Kind::Secondary, stand);
         }
     }
 
-    fn draw_empty(&self, p: &mut Painter, pal: &Palette) {
+    fn draw_empty(&self, p: &mut Painter, look: &Look) {
+        let pal = &look.pal;
         let card = self.frame.card;
         let at = self.empty_top();
         if let Some(cy) = at.logo {
-            draw_logo(p, card.cx(), cy, 72.0);
+            logo(p, card.cx(), cy, 72.0);
         }
         let line = |y: f32, h: f32| Rect::new(card.x, y, card.w, h);
         let y = at.words;
@@ -779,22 +769,28 @@ impl Page {
         let axis = card.cx() - 44.0;
         for (i, key) in self.keys.iter().enumerate() {
             let cy = at.keys + i as f32 * 34.0;
-            let w = keys_w(p, &key.caps);
-            keys(p, pal, axis - w, cy, &key.caps);
+            let caps: Vec<&str> = key.caps.iter().map(String::as_str).collect();
+            let w = keycaps_w(p, &caps);
+            keycaps(p, look, axis - w, cy, &caps, pal.page);
             let room = card.right() - axis - 32.0;
             p.text(Face::Ui, T_BODY, axis + 16.0, cy, &key.does, pal.text, room);
         }
         for (part, icon, label, kind) in [
             (
                 Part::NewScreenshot,
-                I_CAMERA,
+                icons::CAMERA,
                 "New screenshot",
                 button::Kind::Primary,
             ),
-            (Part::Record, I_VIDEO, "Record", button::Kind::Secondary),
+            (
+                Part::Record,
+                icons::VIDEO,
+                "Record",
+                button::Kind::Secondary,
+            ),
         ] {
             if let Some(r) = self.rect(part) {
-                button::draw_with_icon(p, pal, r, Some(icon), label, kind, self.look(part));
+                button::draw_with_icon(p, pal, r, Some(icon), label, kind, self.stand(part));
             }
         }
         if let Some(y) = at.foot {
@@ -811,25 +807,11 @@ fn whole(limit: &str) -> String {
 
 fn kind_icon(kind: Kind) -> &'static str {
     match kind {
-        Kind::All => I_APPS,
-        Kind::Screenshots => I_CAMERA,
-        Kind::Recordings => I_VIDEO,
-        Kind::Starred => I_STAR,
-        Kind::Annotated => I_PEN_MARK,
-    }
-}
-
-/// The application's logo, the one place the brand shows itself large.
-fn draw_logo(p: &mut Painter, cx: f32, cy: f32, size: f32) {
-    use std::sync::OnceLock;
-    static PIXELS: OnceLock<Option<Image>> = OnceLock::new();
-    let image = PIXELS.get_or_init(|| {
-        let (rgba, w, h) = mdshared_text::decode_png_rgba(LOGO)?;
-        Image::new(w, h, rgba)
-    });
-    if let Some(image) = image {
-        let r = Rect::new(cx - size / 2.0, cy - size / 2.0, size, size);
-        p.image(&image.rgba, image.width, image.height, r, 0.0, 1.0);
+        Kind::All => icons::APPS,
+        Kind::Screenshots => icons::CAMERA,
+        Kind::Recordings => icons::VIDEO,
+        Kind::Starred => icons::STAR,
+        Kind::Annotated => icons::PEN_MARK,
     }
 }
 
@@ -837,13 +819,14 @@ fn draw_logo(p: &mut Painter, cx: f32, cy: f32, size: f32) {
 /// line has no room for is not marked.
 fn marked(
     p: &mut Painter,
-    pal: &Palette,
+    look: &Look,
     size: f32,
     (x, cy, room): (f32, f32, f32),
     text: &str,
     ink: Rgb,
     marks: &[std::ops::Range<usize>],
 ) {
+    let pal = &look.pal;
     if !marks.is_empty() {
         let whole = p.measure(Face::Ui, size, text) <= room;
         let c = mix(pal.page, pal.find_mark, if pal.dark { 0.45 } else { 0.55 });

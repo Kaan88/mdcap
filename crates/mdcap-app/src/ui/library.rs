@@ -1,16 +1,18 @@
-//! The library as the window has it: the snapshot of its captures and their thumbnails.
+//! The library as the window has it: the snapshot of its captures and the decode gate. Their
+//! thumbnails are `thumbnails.rs`'s.
 
-use super::{CaptureId, Painter, Rect};
+use super::{
+    CaptureId, Painter, Rect,
+    grid::Want,
+    thumbnails::{Report, Thumbnails},
+};
 use mdcap_library::HistoryEntry;
-use mdcap_model::journal::CaptureKind;
 use mdshared_text::{bitmap::Bitmap, image::Image};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
-    ops::Range,
-    path::Path,
     sync::{
-        Arc, Condvar, Mutex,
+        Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -72,18 +74,6 @@ impl Drop for Permit<'_> {
     }
 }
 
-/// The one batch of thumbnail jobs that may be running.
-///
-/// A batch is started only when none is recorded here, and the record is cleared only by the
-/// batch's own report, which its worker always sends, cancelled or not. So two batches never
-/// run together, and a history refresh cancels the running batch without forgetting it.
-pub(super) struct ThumbnailBatch {
-    pub id: u64,
-    /// The history revision its jobs were read from; results for another revision are dropped.
-    pub revision: u64,
-    pub cancel: Arc<AtomicBool>,
-}
-
 #[derive(Default)]
 pub(super) struct History {
     pub entries: Vec<HistoryEntry>,
@@ -93,155 +83,137 @@ pub(super) struct History {
     /// The journal's stamp when the snapshot was read; see [`History::unchanged`].
     pub stamp: Option<mdcap_library::JournalStamp>,
     pub has_snapshot: bool,
-    pub revision: u64,
     pub reading: bool,
+    /// The journal's stamp just before the running read began; `None` when it is not known.
+    pub reading_from: Option<Option<mdcap_library::JournalStamp>>,
     pub refresh_requested: bool,
-    /// Finished thumbnails with the entry each was made from. `None` is a placeholder.
-    pub thumbnails: HashMap<CaptureId, (HistoryEntry, Option<Thumbnail>)>,
-    pub batch: Option<ThumbnailBatch>,
-    pub batches: u64,
-    /// The first row of the library view.
-    pub grid_from: usize,
+    pub thumbnails: Thumbnails,
+    /// Counts the changes of `entries`: what was made from them is out of date when it moves.
+    pub revision: u64,
+    /// Where each capture is in `entries`.
+    places: HashMap<CaptureId, usize>,
+    /// Captures on their way out ([`History::hide`]), and the entries kept back for them with
+    /// the places they had.
+    hidden: HashSet<CaptureId>,
+    aside: Vec<(usize, HistoryEntry)>,
 }
 
 impl History {
     /// Whether the journal still is the one the snapshot was read from, so reading it again
     /// would list the same captures. `now` is the journal's stamp at this moment; an
     /// unreadable stamp never counts as unchanged.
+    ///
+    /// While a read runs it is that one's journal that counts: the window gets the keyboard
+    /// just after it opens, and need not read the library twice for it.
     pub fn unchanged(&self, now: io::Result<Option<mdcap_library::JournalStamp>>) -> bool {
-        self.has_snapshot && !self.reading && now.is_ok_and(|now| now == self.stamp)
+        if self.reading {
+            return now.is_ok_and(|now| self.reading_from.as_ref() == Some(&now));
+        }
+        self.has_snapshot && now.is_ok_and(|now| now == self.stamp)
     }
 
-    /// Take a fresh snapshot. Thumbnails stay for entries that did not change; a placeholder
-    /// is forgotten so a file that has since appeared is tried again. The running batch read
-    /// the old snapshot: it is cancelled, and stays recorded until it reports.
+    /// Take a fresh snapshot. Thumbnails stay for captures whose pixels did not change; one that
+    /// could not be made is forgotten, so a file that has since appeared is tried again.
     pub fn replace(&mut self, entries: Vec<HistoryEntry>) {
-        self.revision += 1;
         self.has_snapshot = true;
-        self.thumbnails.retain(|id, (from, image)| {
-            image.is_some()
-                && entries
-                    .iter()
-                    .any(|entry| entry.capture.id == *id && entry == from)
-        });
-        self.entries = entries;
-        if let Some(batch) = &self.batch {
-            batch.cancel.store(true, Ordering::Relaxed);
+        let count = entries.len();
+        self.aside.clear();
+        self.entries.clear();
+        self.entries.reserve(count);
+        for (at, entry) in entries.into_iter().enumerate() {
+            if self.hidden.contains(&entry.capture.id) {
+                self.aside.push((at, entry));
+            } else {
+                self.entries.push(entry);
+            }
+        }
+        self.place();
+        let (entries, places) = (&self.entries, &self.places);
+        self.thumbnails.renew(|id| entries.get(*places.get(&id)?));
+    }
+
+    fn place(&mut self) {
+        self.revision += 1;
+        let ids = self.entries.iter().map(|entry| entry.capture.id);
+        self.places = ids.enumerate().map(|(at, id)| (id, at)).collect();
+    }
+
+    /// The snapshot's entry of a capture that is not hidden.
+    pub fn entry(&self, id: CaptureId) -> Option<&HistoryEntry> {
+        self.entries.get(*self.places.get(&id)?)
+    }
+
+    /// Takes captures off every list, now and in later snapshots.
+    pub fn hide(&mut self, ids: &[CaptureId]) {
+        self.hidden.extend(ids);
+        let mut kept = Vec::with_capacity(self.entries.len());
+        let mut before = self.aside.iter().map(|(at, _)| *at).peekable();
+        let mut gone = Vec::new();
+        let mut at = 0;
+        for entry in std::mem::take(&mut self.entries) {
+            while before.next_if_eq(&at).is_some() {
+                at += 1;
+            }
+            if self.hidden.contains(&entry.capture.id) {
+                gone.push((at, entry));
+            } else {
+                kept.push(entry);
+            }
+            at += 1;
+        }
+        self.aside.extend(gone);
+        self.aside.sort_by_key(|(at, _)| *at);
+        self.entries = kept;
+        self.place();
+    }
+
+    /// Lists hidden captures again, where they were.
+    pub fn show_again(&mut self, ids: &[CaptureId]) {
+        for id in ids {
+            self.hidden.remove(id);
+        }
+        let mut still = Vec::new();
+        for (at, entry) in std::mem::take(&mut self.aside) {
+            if self.hidden.contains(&entry.capture.id) {
+                still.push((at, entry));
+            } else {
+                // Those still hidden before it leave no room in the list.
+                let place = (at - still.len()).min(self.entries.len());
+                self.entries.insert(place, entry);
+            }
+        }
+        self.aside = still;
+        self.place();
+    }
+
+    /// Shows a star that is being written, before the library is read again.
+    pub fn star(&mut self, ids: &[CaptureId], on: bool) {
+        for id in ids {
+            if let Some(&at) = self.places.get(id) {
+                self.entries[at].capture.starred = on;
+            }
         }
     }
 
-    /// The entries in `shown` without a thumbnail, as a new batch; `None` while a batch runs or
-    /// when nothing is missing. `shown` is what the open view shows of the entries.
-    pub fn next_batch(
-        &mut self,
-        shown: Range<usize>,
-    ) -> Option<(u64, Arc<AtomicBool>, Vec<HistoryEntry>)> {
-        if self.batch.is_some() {
-            return None;
-        }
-        let end = shown.end.min(self.entries.len());
-        let page = &self.entries[shown.start.min(end)..end];
-        let jobs: Vec<_> = page
-            .iter()
-            .filter(|entry| !self.thumbnails.contains_key(&entry.capture.id))
-            .cloned()
-            .collect();
-        if jobs.is_empty() {
-            return None;
-        }
-        if self.thumbnails.len() > 128 {
-            let keep: Vec<_> = page.iter().map(|entry| entry.capture.id).collect();
-            self.thumbnails.retain(|id, _| keep.contains(id));
-        }
-        self.batches += 1;
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.batch = Some(ThumbnailBatch {
-            id: self.batches,
-            revision: self.revision,
-            cancel: Arc::clone(&cancel),
-        });
-        Some((self.batches, cancel, jobs))
+    /// Asks for these thumbnails and no others. Returns how many workers to start.
+    pub fn want(&mut self, wants: &[Want]) -> usize {
+        let (entries, places) = (&self.entries, &self.places);
+        self.thumbnails
+            .want(wants, |id| entries.get(*places.get(&id)?))
     }
 
-    /// A batch reported. Its results are kept when they were made from the current snapshot.
-    /// False for a report that is not the running batch's.
-    pub fn finish_batch(
-        &mut self,
-        id: u64,
-        results: Vec<(HistoryEntry, Option<Thumbnail>)>,
-    ) -> bool {
-        if self.batch.as_ref().is_none_or(|batch| batch.id != id) {
-            return false;
-        }
-        let batch = self.batch.take().expect("checked above");
-        if batch.revision == self.revision {
-            self.thumbnails.extend(
-                results
-                    .into_iter()
-                    .map(|(entry, image)| (entry.capture.id, (entry, image))),
-            );
-        }
-        true
+    /// A thumbnail job ended. Whether something shown has to be drawn or asked for again.
+    pub fn receive(&mut self, report: Report) -> bool {
+        let (entries, places) = (&self.entries, &self.places);
+        self.thumbnails
+            .receive(report, |id| entries.get(*places.get(&id)?))
     }
 
     /// A capture's finished thumbnail.
     pub fn picture(&self, id: CaptureId) -> Option<&Image> {
-        let (_, thumbnail) = self.thumbnails.get(&id)?;
-        thumbnail.as_ref().map(|thumbnail| &thumbnail.image)
+        let (_, thumbnail) = self.thumbnails.finished(id)?;
+        Some(&thumbnail.image)
     }
-}
-
-/// One thumbnail. A screenshot's is decoded under a permit of `gate` and stops between
-/// rows once `cancel` is set; a recording's is a small bounded file.
-#[derive(Clone)]
-pub(super) struct Thumbnail {
-    pub image: Image,
-    pub base: Option<mdcap_library::annotations::BaseDigest>,
-}
-
-pub(super) fn thumbnail(
-    root: &Path,
-    entry: &HistoryEntry,
-    gate: &DecodeGate,
-    cancel: &AtomicBool,
-) -> Option<Thumbnail> {
-    let (picture, base) = if entry.capture.kind == CaptureKind::Recording {
-        (mdcap_library::thumbnail_picture(entry).ok()?, None)
-    } else {
-        let _permit = gate.acquire(cancel)?;
-        let source = mdcap_library::screenshot_source(entry).ok()?;
-        let verified = mdcap_library::annotations::output_checked(root, &source, None, &|| {
-            super::check_load(cancel)
-        })
-        .ok()?;
-        let base = verified.base_digest().ok();
-        (verified.into_image(), base)
-    };
-    Some(Thumbnail {
-        image: picture.scaled_to_fit(248, 144)?,
-        base,
-    })
-}
-
-/// Run a batch's jobs in order, stopping at the first one that finds the batch cancelled.
-pub(super) fn thumbnails(
-    jobs: Vec<HistoryEntry>,
-    cancel: &AtomicBool,
-    mut make: impl FnMut(&HistoryEntry) -> Option<Thumbnail>,
-) -> Vec<(HistoryEntry, Option<Thumbnail>)> {
-    let mut results = Vec::with_capacity(jobs.len());
-    for entry in jobs {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let image = make(&entry);
-        // A job cut short by the cancellation has no result, not an empty one.
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        results.push((entry, image));
-    }
-    results
 }
 
 pub(super) fn paint_image(
@@ -277,7 +249,7 @@ pub(super) fn paint_image(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdcap_model::journal::Capture;
+    use mdcap_model::journal::{Capture, CaptureKind};
 
     #[test]
     fn a_window_skips_reading_a_library_whose_journal_has_not_changed() {
@@ -294,8 +266,12 @@ mod tests {
         assert!(!history.unchanged(stamp()));
         history.stamp = stamp().unwrap();
         assert!(history.unchanged(stamp()));
-        // A read in progress, or a stamp that cannot be read, never counts as unchanged.
+        // A read in progress counts for the journal it began with, and only for that.
         history.reading = true;
+        assert!(!history.unchanged(stamp()));
+        history.reading_from = stamp().ok();
+        assert!(history.unchanged(stamp()));
+        std::fs::write(dir.join("journal.txt"), b"a line\nand another\n").unwrap();
         assert!(!history.unchanged(stamp()));
         history.reading = false;
         assert!(!history.unchanged(Err(io::Error::other("unreadable"))));
@@ -310,13 +286,6 @@ mod tests {
             annotation_uncertain: false,
             stray_damage: false,
         }
-    }
-
-    fn picture() -> Option<Thumbnail> {
-        Some(Thumbnail {
-            image: Image::new(1, 1, vec![1, 2, 3, 255])?,
-            base: None,
-        })
     }
 
     #[test]
@@ -358,67 +327,28 @@ mod tests {
         assert_eq!(*gate.free.lock().unwrap(), 1);
     }
 
-    #[test]
-    fn one_thumbnail_batch_runs_at_a_time_and_a_refresh_does_not_forget_it() {
-        let mut history = History::default();
-        history.replace(vec![entry(2), entry(1)]);
-        let (first, cancel, jobs) = history.next_batch(0..6).unwrap();
-        assert_eq!(jobs.len(), 2);
-        // While it runs, nothing else starts, before or after a refresh.
-        assert!(history.next_batch(0..6).is_none());
-        history.replace(vec![entry(3), entry(2), entry(1)]);
-        assert!(cancel.load(Ordering::Relaxed));
-        assert!(history.next_batch(0..6).is_none());
-        // A stray report does not clear the record.
-        assert!(!history.finish_batch(first + 1, Vec::new()));
-        assert!(history.next_batch(0..6).is_none());
-        // Its own report does, and results from the old snapshot are dropped.
-        assert!(history.finish_batch(first, vec![(entry(2), picture())]));
-        assert!(history.thumbnails.is_empty());
-        let (second, cancel, jobs) = history.next_batch(0..6).unwrap();
-        assert_eq!(jobs.len(), 3);
-        assert!(!cancel.load(Ordering::Relaxed));
-        assert!(history.finish_batch(second, vec![(entry(3), picture()), (entry(2), None)]));
-        assert_eq!(history.thumbnails.len(), 2);
+    fn times(history: &History) -> Vec<u64> {
+        let entries = history.entries.iter();
+        entries.map(|e| e.capture.id.time_ms()).collect()
     }
 
     #[test]
-    fn a_refresh_keeps_thumbnails_of_unchanged_entries_and_retries_placeholders() {
+    fn hidden_captures_come_back_where_they_were() {
+        let id = |n| CaptureId::new(n, 0);
         let mut history = History::default();
-        history.replace(vec![entry(3), entry(2), entry(1)]);
-        let (batch, _, _) = history.next_batch(0..6).unwrap();
-        let results = vec![
-            (entry(3), picture()),
-            (entry(2), picture()),
-            (entry(1), None),
-        ];
-        assert!(history.finish_batch(batch, results));
-        let mut changed = entry(2);
-        changed.capture.used = false;
-        history.replace(vec![entry(3), changed, entry(1)]);
-        // Unchanged with a picture: kept. Changed: remade. Placeholder: tried again.
-        assert_eq!(
-            history.thumbnails.keys().copied().collect::<Vec<_>>(),
-            [CaptureId::new(3, 0)]
-        );
-        let (_, _, jobs) = history.next_batch(0..6).unwrap();
-        let ids: Vec<_> = jobs.iter().map(|entry| entry.capture.id).collect();
-        assert_eq!(ids, [CaptureId::new(2, 0), CaptureId::new(1, 0)]);
-    }
-
-    #[test]
-    fn a_cancelled_batch_stops_between_jobs() {
-        let cancel = AtomicBool::new(false);
-        let mut made = 0;
-        let results = thumbnails(vec![entry(3), entry(2), entry(1)], &cancel, |_| {
-            made += 1;
-            if made == 2 {
-                cancel.store(true, Ordering::Relaxed);
-            }
-            picture()
-        });
-        // The second job was cut short; the third never started.
-        assert_eq!(made, 2);
-        assert_eq!(results.len(), 1);
+        let all = || (1..=7).rev().map(entry).collect::<Vec<_>>();
+        history.replace(all());
+        history.hide(&[id(6), id(3)]);
+        history.hide(&[id(5), id(1)]);
+        assert_eq!(times(&history), [7, 4, 2]);
+        assert!(history.entry(id(3)).is_none());
+        assert_eq!(history.entry(id(2)).unwrap().capture.id, id(2));
+        history.show_again(&[id(5), id(3)]);
+        assert_eq!(times(&history), [7, 5, 4, 3, 2]);
+        // A snapshot read meanwhile still leaves the others out.
+        history.replace(std::iter::once(entry(8)).chain(all()).collect());
+        assert_eq!(times(&history), [8, 7, 5, 4, 3, 2]);
+        history.show_again(&[id(1), id(6)]);
+        assert_eq!(times(&history), [8, 7, 6, 5, 4, 3, 2, 1]);
     }
 }

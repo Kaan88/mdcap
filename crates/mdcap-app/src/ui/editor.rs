@@ -91,6 +91,7 @@ pub(super) fn view_only_words(
 pub(super) fn delivery_words(error: &str) -> (&'static str, &str) {
     for (lead, title) in [
         ("Copy failed: ", "Not copied"),
+        ("Not deleted: ", "Not deleted"),
         ("Save failed for ", "Not saved"),
     ] {
         if let Some(rest) = error.strip_prefix(lead) {
@@ -114,47 +115,6 @@ impl Shell {
     pub(super) fn record_screenshot_output(&mut self, result: &Result<String, String>) {
         self.screenshot_output = false;
         self.output_error = result.as_ref().err().cloned();
-    }
-
-    pub(super) fn drag_screenshot(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
-        if self.screenshot_output || self.closing.requested {
-            return;
-        }
-        let Some((entry, Some(thumbnail))) = self.history.thumbnails.get(&id).cloned() else {
-            return;
-        };
-        if entry.capture.kind != CaptureKind::Screenshot {
-            return;
-        }
-        let Ok(root) = self.root.as_ref().cloned() else {
-            return;
-        };
-        self.screenshot_output = true;
-        self.output_error = None;
-        let proxy = cx.proxy();
-        track_worker(std::thread::spawn(move || {
-            let result = (|| {
-                let source = mdcap_library::screenshot_source(&entry).map_err(|e| e.to_string())?;
-                let prepared =
-                    deliver::output_pixels(&root, &source, None).map_err(|e| e.to_string())?;
-                let shown = prepared
-                    .image()
-                    .scaled_to_fit(248, 144)
-                    .ok_or("Invalid thumbnail pixels")?;
-                let original = &thumbnail.image;
-                if Some(prepared.base_digest().map_err(|e| e.to_string())?) != thumbnail.base
-                    || (shown.width, shown.height, &shown.rgba)
-                        != (original.width, original.height, &original.rgba)
-                {
-                    return Err("The screenshot changed after the thumbnail was drawn".into());
-                }
-                deliver::handoff(&root, &prepared, true)
-            })();
-            proxy.send(Msg::ScreenshotOutput {
-                result,
-                stale: false,
-            });
-        }));
     }
 
     pub(super) fn flush_annotations(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
@@ -297,7 +257,7 @@ impl Shell {
         let mut star = Command::Star.part().enabled(there);
         if starred {
             star.art = bar::Art::Star(true);
-            star.name = "Remove the star".into();
+            star.name = commands::star_words(true).into();
         }
         Content {
             title,
@@ -371,6 +331,7 @@ impl Shell {
     pub(super) fn can(&self) -> Can {
         let entry = self.current_entry();
         let recording = entry.is_some_and(|e| e.capture.kind == CaptureKind::Recording);
+        let files = entry.is_some_and(|e| e.directory.is_some());
         let deliver = match &self.state {
             // Asked for while it opens, it is done once the capture is there.
             State::Loading { .. } => true,
@@ -378,8 +339,9 @@ impl Shell {
             _ => false,
         };
         Can {
-            deliver: deliver || recording && deliver::file_of(entry).is_some(),
-            path: entry.is_some_and(|entry| entry.capture.copied_to.is_some()),
+            deliver: deliver
+                || recording && files && entry.is_some_and(|e| e.capture.finished.is_some()),
+            files,
             starred: entry.is_some_and(|entry| entry.capture.starred),
             recording,
         }
@@ -594,7 +556,7 @@ impl Shell {
             Hit::Strip(captures::Hit::Library) => self.open_library(cx),
             Hit::Strip(captures::Hit::Capture(id)) => self.select(cx, id),
             Hit::Time(recording::Spot::Control(control)) => self.control(cx, control),
-            Hit::Time(_) => {}
+            Hit::Time(_) | Hit::Page(_) => {}
         }
         cx.request_redraw_all();
     }
@@ -1047,13 +1009,10 @@ impl Shell {
         self.strip.draw_bar(p, &look, cx.anim(), left);
     }
 
-    /// Draws what floats over a view: what is open over the editor, the toast, the tooltip and
+    /// Draws what floats over a view: what is open over the editor, the toasts, the tooltip and
     /// the open menu.
     pub(super) fn draw_floating(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, s: &ShellRects) {
-        use mdshared_ui::{
-            anim::fluent,
-            overlay::{Bubble, Side},
-        };
+        use mdshared_ui::overlay::{Bubble, Side};
         let (w, h) = cx.size();
         let window = Rect::new(0., 0., w, h);
         let look = self.look;
@@ -1061,21 +1020,10 @@ impl Shell {
         if view.of_capture() {
             self.draw_over_editor(p);
         }
-        // Over the dock, or over the foot of a view that has none.
-        let dock = self.desk.laid.as_ref().and_then(|laid| laid.dock.as_ref());
-        let foot = dock.map_or(s.card.bottom() - S6, |dock| dock.rect().y - S3);
-        if let Some(toast) = &mut self.toast {
-            let live = toast.live();
-            let anim = cx.anim();
-            let there = anim.presence(TOAST, live, fluent::ENTER, fluent::EXIT);
-            if there > 0. || live {
-                toast.draw(p, &look, (s.card.cx(), foot), s.card.w - 2. * S4, there);
-            } else {
-                self.toast = None;
-            }
-        }
-        if view.of_capture()
-            && self.menu.is_none()
+        let area = self.toast_area(s);
+        self.library.toasts.draw(p, &look, cx.anim(), area);
+        if self.menu.is_none()
+            && self.library.menu.is_none()
             && let Some(tip) = self.tip.shown()
         {
             let side = match tip.key {
@@ -1083,7 +1031,7 @@ impl Shell {
                 Hit::Dock(_)
                 | Hit::Time(_)
                 | Hit::Do(Command::ZoomIn | Command::ZoomOut | Command::Fit) => Side::Above,
-                Hit::Do(_) => Side::Below,
+                Hit::Do(_) | Hit::Page(_) => Side::Below,
             };
             let gap = if side == Side::Right { S3 } else { 6. };
             let tip = Bubble::tip_beside(p, &tip.text, tip.anchor, window, 320., side, gap);
@@ -1091,6 +1039,9 @@ impl Shell {
         }
         if let Some(open) = &mut self.menu {
             open.menu.draw_in(p, &look.pal, window);
+        }
+        if let Some(menu) = &mut self.library.menu {
+            menu.draw_in(p, &look.pal, window);
         }
     }
 

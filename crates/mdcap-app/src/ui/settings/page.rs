@@ -11,7 +11,7 @@
 use super::super::{
     look::*,
     parts,
-    shell::{self, Lead, ShellRects},
+    shell::{self, Lead, ListRow, ShellRects},
 };
 use super::{
     keys::{Part, RowAct, Setting, Table, TableRects},
@@ -452,12 +452,15 @@ impl PageState {
         );
         for (page, r) in &at.list {
             let chosen = *page == ui.page;
-            if chosen && on(Focus::List) {
-                draw_ring(p, pal, r.inset(2.), R_CONTROL);
-            }
-            let hot = ui.hover == Some(Hit::Page(*page));
-            let lead = Lead::Icon(page.icon());
-            shell::draw_list_row(p, look, *r, lead, page.name(), "", chosen, hot);
+            let row = ListRow {
+                lead: Lead::Icon(page.icon()),
+                label: page.name(),
+                count: "",
+                chosen,
+                hovered: ui.hover == Some(Hit::Page(*page)),
+                focused: chosen && on(Focus::List),
+            };
+            shell::draw_list_row(p, look, *r, &row);
         }
         if let Some(r) = at.version {
             p.text(Face::Ui, T_MICRO, r.x, r.cy(), VERSION, pal.muted, r.w);

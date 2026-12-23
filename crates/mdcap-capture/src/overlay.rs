@@ -42,29 +42,93 @@ pub fn work_area(display: Rect) -> Rect {
 
 /// Offers an existing file to the shell's drag loop. Call on a dedicated thread.
 pub fn drag_file(path: &std::path::Path) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::{
-        System::{
-            Com::{IBindCtx, IDataObject},
-            Ole::{DROPEFFECT_COPY, IDropSource, OleInitialize, OleUninitialize},
-        },
-        UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName, SHDoDragDrop},
+    drag_files(&[path])
+}
+
+/// Offers existing files to the shell's drag loop, all in one drag. Call on a dedicated thread.
+pub fn drag_files(paths: &[&std::path::Path]) -> Result<()> {
+    use windows::Win32::System::Ole::{
+        DROPEFFECT_COPY, IDropSource, OleInitialize, OleUninitialize,
     };
-    let path =
-        std::path::absolute(path).map_err(|error| Error::new(E_INVALIDARG, error.to_string()))?;
-    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    use windows::Win32::UI::Shell::SHDoDragDrop;
     // SAFETY: The shell objects and apartment belong to this dedicated worker.
     unsafe {
         OleInitialize(None)?;
-        let result = (|| {
-            let item: IShellItem =
-                SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None::<&IBindCtx>)?;
-            let data: IDataObject = item.BindToHandler(None::<&IBindCtx>, &BHID_DataObject)?;
-            SHDoDragDrop(None, &data, None::<&IDropSource>, DROPEFFECT_COPY)?;
-            Ok(())
-        })();
+        let result = file_data(paths).and_then(|data| {
+            SHDoDragDrop(None, &data, None::<&IDropSource>, DROPEFFECT_COPY).map(|_| ())
+        });
         OleUninitialize();
         result
+    }
+}
+
+/// The absolute path as the shell and other programs take it: `\\?\C:\x`, which a canonical
+/// library path is, becomes `C:\x`, and `\\?\UNC\server\share` becomes `\\server\share`.
+pub fn plain_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::path::{Component, Prefix};
+    let path = std::path::absolute(path)?;
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Ok(path);
+    };
+    let start = match prefix.kind() {
+        Prefix::VerbatimDisk(letter) => format!(r"{}:\", char::from(letter)),
+        Prefix::VerbatimUNC(server, share) => format!(
+            r"\\{}\{}\",
+            server.to_string_lossy(),
+            share.to_string_lossy()
+        ),
+        _ => return Ok(path),
+    };
+    let mut plain = std::path::PathBuf::from(start);
+    plain.extend(parts.filter(|part| !matches!(part, Component::RootDir)));
+    Ok(plain)
+}
+
+/// The shell's own data object for these files, as Explorer makes one for a selection.
+fn file_data(paths: &[&std::path::Path]) -> Result<windows::Win32::System::Com::IDataObject> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::{
+        System::Com::{CoTaskMemFree, IBindCtx},
+        UI::Shell::{
+            BHID_DataObject, Common::ITEMIDLIST, IShellItem, SHCreateItemFromParsingName,
+            SHCreateShellItemArrayFromIDLists, SHGetIDListFromObject,
+        },
+    };
+    struct Lists(Vec<*const ITEMIDLIST>);
+    impl Drop for Lists {
+        fn drop(&mut self) {
+            for list in &self.0 {
+                // SAFETY: each list came from the shell, which leaves it to the caller to free.
+                unsafe { CoTaskMemFree(Some(list.cast())) };
+            }
+        }
+    }
+    let mut items = Vec::with_capacity(paths.len());
+    for path in paths {
+        let path = plain_path(path).map_err(|error| Error::new(E_INVALIDARG, error.to_string()))?;
+        let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: the terminated name outlives the call, in the caller's apartment.
+        items.push(unsafe {
+            SHCreateItemFromParsingName::<_, _, IShellItem>(
+                PCWSTR(name.as_ptr()),
+                None::<&IBindCtx>,
+            )?
+        });
+    }
+    if let [item] = items.as_slice() {
+        // SAFETY: the item is alive and belongs to this apartment.
+        return unsafe { item.BindToHandler(None::<&IBindCtx>, &BHID_DataObject) };
+    }
+    let mut lists = Lists(Vec::with_capacity(items.len()));
+    for item in &items {
+        // SAFETY: as above; the list is freed by `Lists`.
+        lists.0.push(unsafe { SHGetIDListFromObject(item)? });
+    }
+    // SAFETY: the lists live until the array has copied them.
+    unsafe {
+        SHCreateShellItemArrayFromIDLists(&lists.0)?
+            .BindToHandler(None::<&IBindCtx>, &BHID_DataObject)
     }
 }
 
@@ -1535,6 +1599,85 @@ unsafe fn register(early: bool) -> Keys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_canonical_path_is_given_to_the_shell_without_its_prefix() {
+        let plain = |text: &str| plain_path(std::path::Path::new(text)).unwrap();
+        for (canonical, wanted) in [
+            (r"\\?\C:\library\a b.png", r"C:\library\a b.png"),
+            (r"\\?\UNC\server\share\a.png", r"\\server\share\a.png"),
+            (r"C:\library\a.png", r"C:\library\a.png"),
+            (r"\\server\share\a.png", r"\\server\share\a.png"),
+        ] {
+            assert_eq!(plain(canonical).as_os_str(), wanted);
+        }
+    }
+
+    #[test]
+    fn several_files_are_one_data_object_that_names_each() {
+        use windows::Win32::System::{
+            Com::{
+                COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, DVASPECT_CONTENT,
+                FORMATETC, TYMED_HGLOBAL,
+            },
+            Ole::{CF_HDROP, ReleaseStgMedium},
+        };
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+        let dir = std::env::temp_dir().join(format!("mdcap-drag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let paths = ["one.png", "two.png", "three.mp4"].map(|name| dir.join(name));
+        for path in &paths {
+            std::fs::write(path, b"x").unwrap();
+        }
+        for count in [1, 3] {
+            let some: Vec<&std::path::Path> = paths[..count].iter().map(|p| p.as_path()).collect();
+            // SAFETY: the apartment, the object and its medium are this test's own, and the
+            // medium is released once, after the last look at it.
+            let named = unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
+                let named = {
+                    let data = match file_data(&some) {
+                        Ok(data) => data,
+                        // Wine has no data object for shell items; Windows has.
+                        Err(error) if error.code() == windows::Win32::Foundation::E_NOTIMPL => {
+                            eprintln!("skipped: {error}");
+                            return;
+                        }
+                        Err(error) => panic!("{count} files: {error}"),
+                    };
+                    let format = FORMATETC {
+                        cfFormat: CF_HDROP.0,
+                        ptd: std::ptr::null_mut(),
+                        dwAspect: DVASPECT_CONTENT.0,
+                        lindex: -1,
+                        tymed: TYMED_HGLOBAL.0 as u32,
+                    };
+                    let mut medium = data.GetData(&format).unwrap();
+                    let drop = HDROP(medium.u.hGlobal.0);
+                    let mut named = Vec::new();
+                    for index in 0..DragQueryFileW(drop, u32::MAX, None) {
+                        let mut name = [0u16; 512];
+                        let len = DragQueryFileW(drop, index, Some(&mut name)) as usize;
+                        named.push(String::from_utf16_lossy(&name[..len]));
+                    }
+                    ReleaseStgMedium(&mut medium);
+                    named
+                };
+                CoUninitialize();
+                named
+            };
+            let wanted: Vec<_> = some
+                .iter()
+                .map(|p| plain_path(p).unwrap().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(named.len(), count);
+            for (named, wanted) in named.iter().zip(&wanted) {
+                assert!(named.eq_ignore_ascii_case(wanted), "{named} {wanted}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_recording_picker_keys_are_bound_to_the_labels_it_matches() {

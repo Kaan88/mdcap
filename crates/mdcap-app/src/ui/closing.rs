@@ -76,6 +76,11 @@ impl Shell {
     }
 
     pub(super) fn allows_close(&mut self) -> bool {
+        if self.library.taking {
+            // It closes when the files are out.
+            self.library.close_after = true;
+            return false;
+        }
         if self.screenshot_output {
             return false;
         }
@@ -135,12 +140,10 @@ impl Shell {
         self.transport.worker = None;
         self.thumbs.cancel();
         self.cancel.store(true, Ordering::Relaxed);
-        if let Some(batch) = &self.history.batch {
-            batch.cancel.store(true, Ordering::Relaxed);
-        }
+        self.history.thumbnails.stop();
+        self.delete_before_exit();
         self.endpoint.take();
         cx.hide_window();
-        self.delete_at_close();
         cx.exit();
     }
 

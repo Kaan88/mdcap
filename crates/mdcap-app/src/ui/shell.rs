@@ -12,6 +12,7 @@ use mdshared_ui::{
         button,
         field::{self, FramedField},
     },
+    focus,
     gfx::{Face, Painter, Rect, Rgb, mix},
     glyph,
 };
@@ -357,37 +358,49 @@ pub(super) enum Lead<'a> {
     Dot(Rgb),
 }
 
-/// Draws a row of the left list ([`list_row`]): what leads it, its label and its count.
-#[allow(clippy::too_many_arguments)] // One row, said in full.
-pub(super) fn draw_list_row(
-    p: &mut Painter,
-    look: &Look,
-    r: Rect,
-    lead: Lead<'_>,
-    label: &str,
-    count: &str,
-    chosen: bool,
-    hovered: bool,
-) {
+/// A row of the left list as it is drawn.
+pub(super) struct ListRow<'a> {
+    pub lead: Lead<'a>,
+    pub label: &'a str,
+    /// At the right end; empty when it has none.
+    pub count: &'a str,
+    pub chosen: bool,
+    pub hovered: bool,
+    /// The keyboard is visibly on it.
+    pub focused: bool,
+}
+
+/// Draws a row of the left list at `r` ([`list_row`]).
+pub(super) fn draw_list_row(p: &mut Painter, look: &Look, r: Rect, row: &ListRow<'_>) {
     let pal = &look.pal;
-    if chosen {
+    if row.chosen {
         p.rbox(r, R_CONTROL, look.chosen());
         p.rbox(Rect::new(r.x, r.y + 7., 3., r.h - 14.), 1.5, pal.accent);
-    } else if hovered {
+    } else if row.hovered {
         p.rbox(r, R_CONTROL, look.hover(look.chrome()));
     }
-    match lead {
+    match row.lead {
         Lead::Icon(icon) => {
-            let ink = if chosen { pal.text } else { pal.muted };
+            let ink = if row.chosen { pal.text } else { pal.muted };
             p.icon(icon, 16., r.x + 20., r.cy(), ink);
         }
         Lead::Dot(c) => p.rbox(Rect::new(r.x + 14., r.cy() - 6., 12., 12.), 3.5, c),
     }
-    let face = if chosen { Face::Semibold } else { Face::Ui };
-    let count_w = p.measure(Face::Ui, T_META, count);
+    let face = if row.chosen { Face::Semibold } else { Face::Ui };
+    let count_w = p.measure(Face::Ui, T_META, row.count);
     let room = (r.w - 38. - count_w - 10. - S2).max(0.);
-    p.text(face, T_BODY, r.x + 38., r.cy(), label, pal.text, room);
-    p.text_right(Face::Ui, T_META, r.right() - 10., r.cy(), count, pal.muted);
+    p.text(face, T_BODY, r.x + 38., r.cy(), row.label, pal.text, room);
+    p.text_right(
+        Face::Ui,
+        T_META,
+        r.right() - 10.,
+        r.cy(),
+        row.count,
+        pal.muted,
+    );
+    if row.focused {
+        focus::draw_ring(p, pal, r.inset(3.), R_CONTROL - 1.);
+    }
 }
 
 /// Draws the Library row at the strip's top: the way to the grid, and how many captures it has.

@@ -568,8 +568,9 @@ impl Shell {
         };
         let proxy = cx.proxy();
         track_worker(std::thread::spawn(move || {
-            let result = deliver::show_in_folder(&path).map(|()| String::new());
-            proxy.send(Msg::Said(result));
+            if let Err(why) = deliver::show_in_folder(&path) {
+                proxy.send(Msg::Refused(why));
+            }
         }));
     }
 }

@@ -216,7 +216,7 @@ pub(super) fn bar_content(
     let mut star = Command::Star.part();
     if offer.starred {
         star.art = Art::Star(true);
-        star.name = "Remove the star".into();
+        star.name = commands::star_words(true).into();
     }
     let mut parts = vec![star, Command::DragOut.part().enabled(offer.drag).line()];
     if offer.exporting {

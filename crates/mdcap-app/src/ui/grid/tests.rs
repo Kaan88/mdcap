@@ -1,3 +1,4 @@
+use super::super::look::Look;
 use super::input::Reply;
 use super::*;
 use mdcap_model::grid::find::find;
@@ -5,8 +6,6 @@ use mdshared_text::bitmap::Bitmap;
 use mdshared_ui::anim::{Animator, Policy};
 use mdshared_ui::gfx::Gfx;
 use mdshared_ui::keys::{KeyName, Mods};
-use mdshared_ui::theme::{DARK, LIGHT, Palette};
-use mdshared_ui::tokens;
 use std::sync::{Mutex, MutexGuard};
 
 const TODAY: Date = Date {
@@ -90,7 +89,7 @@ struct Bench {
     gfx: Gfx,
     anim: Animator,
     size: (f32, f32),
-    pal: Palette,
+    look: Look,
     bitmap: Bitmap,
     asked: Vec<Want>,
     // Last, so that it opens once the painter's fonts are gone.
@@ -113,7 +112,7 @@ impl Bench {
             gfx: Gfx::new(),
             anim,
             size,
-            pal: tokens::accented(&LIGHT, [0x13, 0x6F, 0x84]),
+            look: Look::new(false),
             bitmap: Bitmap::new(size.0 as u32, size.1 as u32),
             asked: Vec::new(),
             _alone: alone,
@@ -126,10 +125,10 @@ impl Bench {
     fn draw(&mut self) {
         let (w, h) = self.size;
         let mut p = Painter::new(&mut self.bitmap, &mut self.gfx, 1.0);
-        p.fill(Rect::new(0.0, 0.0, w, h), self.pal.title);
-        let left = if w >= SIDE_FROM { SIDE_W } else { 0.0 };
+        p.fill(Rect::new(0.0, 0.0, w, h), self.look.pal.title);
+        let left = if w >= LIST_FROM { LIST_W } else { 0.0 };
         let card = Rect::new(left, TITLE_H, w - left + 16.0, h);
-        p.frame(card, 8.0, self.pal.page, self.pal.line);
+        p.frame(card, 8.0, self.look.pal.page, self.look.pal.line);
         self.asked.clear();
         let asked = &mut self.asked;
         let mut thumbs = |want: Want| {
@@ -137,7 +136,7 @@ impl Bench {
             Thumb::Ready(picture(want))
         };
         self.page
-            .draw(&mut p, &self.pal, &mut self.anim, (w, h), &mut thumbs);
+            .draw(&mut p, &self.look, &mut self.anim, (w, h), &mut thumbs);
     }
 
     fn click(&mut self, at: usize, mods: Mods) {
@@ -196,13 +195,10 @@ fn picture(want: Want) -> Arc<Image> {
 #[test]
 fn the_page_draws_at_every_size_in_both_themes() {
     for size in SIZES {
-        for (theme, pal) in [
-            ("light", tokens::accented(&LIGHT, [0x13, 0x6F, 0x84])),
-            ("dark", tokens::accented(&DARK, [0x56, 0xC2, 0xD6])),
-        ] {
+        for (theme, dark) in [("light", false), ("dark", true)] {
             let name = |what: &str| format!("{what}-{}x{}-{theme}.png", size.0, size.1);
             let mut bench = Bench::new(library(60, 7), size);
-            bench.pal = pal;
+            bench.look = Look::new(dark);
             bench.draw();
             bench.save(&name("rest"));
             let empty = bench.bitmap.pixels.clone();
@@ -299,7 +295,7 @@ fn a_thumbnail_is_cut_to_the_shapes_tiles_have_and_never_enlarged() {
     let want = |width, height| {
         let mut item = library(1, 1).remove(0);
         (item.width, item.height) = (width, height);
-        want(&item, 1.0)
+        want(item.id, item.aspect(), 1.0)
     };
     let blank = |w: u32, h: u32| Image::new(w, h, vec![9; (w * h * 4) as usize]).unwrap();
     // A plain screenshot is only scaled.
@@ -562,7 +558,7 @@ fn a_waiting_thumbnail_keeps_the_progress_line_and_a_rested_page_asks_for_no_fra
     bench.anim.begin_frame(start);
     bench.page.draw(
         &mut p,
-        &bench.pal,
+        &bench.look,
         &mut bench.anim,
         (1120.0, 740.0),
         &mut loading,
@@ -582,7 +578,7 @@ fn tab_stays_in_its_area_and_the_ring_follows_buttons_that_change() {
     assert_eq!(bench.page.focus, Some(Part::Kind(Kind::All)));
     bench.key(KeyName::Down, NONE);
     bench.key(KeyName::Enter, NONE);
-    assert_eq!(bench.page.filter().kind, Kind::Screenshots);
+    assert_eq!(bench.page.filter.kind, Kind::Screenshots);
     bench.page.enter(Region::Header);
     assert_eq!(bench.page.focus, Some(Part::Sort));
     assert!(!bench.page.tab(false));
@@ -610,12 +606,95 @@ fn a_reader_hears_what_a_tile_is_and_finds_it_again() {
     let nodes = bench.page.accessible(&mut tree);
     let root = a11y::window("mdcap", 1.0, nodes.clone());
     tree.add(tree.root(), root);
-    // Every tile is there, and the buttons and rows.
+    // Every tile near the view is there, and the buttons and rows.
     let update = tree.end(nodes[0]);
-    assert_eq!(update.nodes.len(), 1 + nodes.len() + 30);
+    assert_eq!(
+        update.nodes.len(),
+        1 + nodes.len() + bench.page.told().count()
+    );
     for at in [0, 29] {
         let id = bench.page.listed[at];
         let node = a11y::item_id(a11y::id("library-captures"), access::key(id));
         assert_eq!(bench.page.accessible_part(node), Some(Part::Tile(at)));
     }
+}
+
+#[test]
+fn only_what_is_in_view_is_asked_for_and_that_first() {
+    let mut bench = Bench::new(library(5_000, 12), SIZES[0]);
+    bench
+        .page
+        .scroll
+        .jump_to(40_000.0, bench.page.grid.height(), bench.page.body.h);
+    bench.draw();
+    let wanted = bench.page.wanted(1.0);
+    assert!(wanted.len() < 60, "{}", wanted.len());
+    let seen = bench
+        .page
+        .grid
+        .visible(40_000.0, 40_000.0 + bench.page.body.h);
+    let first: Vec<CaptureId> = wanted[..seen.len()].iter().map(|want| want.id).collect();
+    assert_eq!(first, bench.page.listed[seen]);
+    for want in &bench.asked {
+        assert!(wanted.contains(want), "drawn but not asked for");
+    }
+    // The picture on the drag chip is wanted too, wherever its tile is.
+    bench.page.look_at(bench.page.listed[0]);
+    bench.page.pressed(-10.0, -10.0, 1, NONE);
+    bench.draw();
+    bench.click(0, NONE);
+    bench
+        .page
+        .scroll
+        .jump_to(40_000.0, bench.page.grid.height(), bench.page.body.h);
+    bench.draw();
+    assert!(
+        bench
+            .page
+            .wanted(1.0)
+            .iter()
+            .any(|w| w.id == bench.page.listed[0])
+    );
+}
+
+#[test]
+fn the_window_s_info_bars_push_the_page_down() {
+    let mut bench = Bench::new(library(30, 12), SIZES[0]);
+    let (_, y) = bench.middle(0);
+    bench.page.set_room(72.0);
+    bench.draw();
+    assert_eq!(bench.middle(0).1, y + 80.0);
+    bench.page.set_damaged(true);
+    bench.draw();
+    let bar = bench.page.rect(Part::Repair).unwrap();
+    assert!(bar.y > TITLE_H + HEAD_H + 72.0 && bar.bottom() < bench.page.body.y);
+}
+
+#[test]
+fn a_tree_of_thousands_names_the_tiles_near_the_view_and_the_one_with_the_keyboard() {
+    let mut bench = Bench::new(library(5_000, 12), SIZES[0]);
+    bench.key(KeyName::End, NONE);
+    bench
+        .page
+        .scroll
+        .jump_to(0.0, bench.page.grid.height(), bench.page.body.h);
+    bench.draw();
+    let told: Vec<usize> = bench.page.told().collect();
+    assert_eq!(told.last(), Some(&4_999));
+    assert!(told.len() < 60 && told[0] == 0);
+}
+
+#[test]
+fn another_list_starts_the_keyboard_at_its_top() {
+    let mut bench = Bench::new(library(30, 12), SIZES[0]);
+    bench.click(9, NONE);
+    let program = program(&bench.page.items[1]).to_owned();
+    bench.page.pick(Pick::Program(Some(program)));
+    bench.draw();
+    assert_eq!(bench.page.choice.cursor_place(&bench.page.listed), Some(0));
+    // The list's own place is the row that is chosen.
+    bench.page.enter(Region::List);
+    assert!(matches!(bench.page.focus, Some(Part::Program(_))));
+    bench.page.menu_key();
+    assert_eq!(bench.page.region(), Region::Tiles);
 }

@@ -9,9 +9,7 @@ use super::{commands::Command, look::*};
 use mdshared_ui::{
     gfx::{Painter, Rect},
     infobar::{self, ActionKind, Hit, InfoBar, Parts, Severity},
-    overlay::{RichToast, Toast, ToastHit},
 };
-use std::time::{Duration, Instant};
 
 /// What a bar is about. One bar a topic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,10 +22,10 @@ pub(super) enum Topic {
     Delivery,
     /// An edit that was refused.
     Edit,
-    /// A star or a deletion that failed.
-    Library,
     /// A capture asked for from the Capture menu that could not be started.
     Capture,
+    /// Captures that could not be deleted.
+    Removal,
     /// The resident is another build.
     Restart,
     /// The library's journal is damaged, was repaired or could not be read again.
@@ -201,7 +199,7 @@ pub(super) struct Notices {
 }
 
 /// The widest a bar gets.
-const WIDEST: f32 = 760.;
+pub(super) const WIDEST: f32 = 760.;
 
 impl Notices {
     /// Lays out `notices` at the top of `area`, the content under a view's bar, at `scale`.
@@ -356,92 +354,6 @@ impl Notices {
             };
             infobar::draw_infobar_with(p, &look.pal, bar.rect, &bar.bar, state);
         }
-    }
-}
-
-/// What a toast's link does.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Link {
-    /// Take the last deletion back.
-    Undo,
-}
-
-/// How long a toast without a link stays.
-const SAID: Duration = Duration::from_millis(2_600);
-
-/// Something that went well, said for a moment over the view's foot. What went wrong is an info
-/// bar, which stays.
-pub(super) struct Said {
-    toast: Toast,
-    pub link: Option<Link>,
-    /// When it goes; `None` once it is going.
-    pub until: Option<Instant>,
-    placed: Option<RichToast>,
-    hover: Option<ToastHit>,
-}
-
-impl Said {
-    pub fn new(text: impl Into<String>, now: Instant) -> Self {
-        Self {
-            toast: Toast::new(text),
-            link: None,
-            until: Some(now + SAID),
-            placed: None,
-            hover: None,
-        }
-    }
-
-    /// The same with a link, until `until`.
-    pub fn link(mut self, link: Link, until: Instant) -> Self {
-        let label = match link {
-            Link::Undo => "Undo",
-        };
-        self.toast = self.toast.action(label);
-        self.link = Some(link);
-        self.until = Some(until);
-        self
-    }
-
-    pub fn text(&self) -> &str {
-        self.toast.text()
-    }
-
-    /// Whether it is still there to be read and pressed.
-    pub fn live(&self) -> bool {
-        self.until.is_some()
-    }
-
-    /// Whether a point is on one with a link, and whether on the link itself.
-    pub fn at(&self, x: f32, y: f32) -> Option<bool> {
-        // Words alone are in nobody's way.
-        let placed = self
-            .placed
-            .as_ref()
-            .filter(|_| self.live() && self.link.is_some())?;
-        placed.hit(x, y).map(|hit| hit == ToastHit::Action)
-    }
-
-    /// Where it is, and its link.
-    pub fn places(&self) -> (Rect, Option<Rect>) {
-        self.placed
-            .as_ref()
-            .map_or((Rect::default(), None), |placed| {
-                (placed.rect, placed.action)
-            })
-    }
-
-    /// The pointer moved or left. Whether the link's look changed.
-    pub fn pointer(&mut self, at: Option<(f32, f32)>) -> bool {
-        let placed = self.placed.as_ref();
-        let hover = at.and_then(|(x, y)| placed?.hit(x, y));
-        std::mem::replace(&mut self.hover, hover) != hover
-    }
-
-    /// Draws it `there` (0 to 1), the middle of its bottom edge at `at` and at most `w` wide.
-    pub fn draw(&mut self, p: &mut Painter, look: &Look, at: (f32, f32), w: f32, there: f32) {
-        let placed = self.toast.place(p, at.0, at.1, w);
-        placed.draw_presence(p, &look.pal, there, self.hover);
-        self.placed = Some(placed);
     }
 }
 
