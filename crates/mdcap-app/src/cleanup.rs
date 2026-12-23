@@ -7,12 +7,19 @@
 //! pass did in a few bounded lines. The rule it follows is in `mdcap_library::retention`: when
 //! anything is uncertain, nothing is deleted.
 //!
+//! Without `--instance` the decision is the user's own, so a library that keeps settings of its
+//! own (a named run's) is refused: the user decided nothing about that one.
+//!
 //! The exit status is a failure when there was no decision to act on, or when a pass stopped
 //! because something is wrong. Making way for foreground work and waiting for a new clock
 //! baseline to hold are expected, and succeed. `--confirm-clock` runs no pass: it records that a person has checked the system
 //! clock, which is the way out of every "the clock is wrong" refusal.
 
-use std::{ffi::OsString, io, path::PathBuf};
+use std::{
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+};
 
 use mdcap_library::{
     SystemFreeSpace, default_root,
@@ -65,7 +72,14 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> i32 {
     let ready = root.and_then(|root| {
         let store = match &instance {
             Some(_) => mdcap_settings::Store::for_run(Some(&root), instance.as_deref())?,
-            None => mdcap_settings::Store::per_user()?,
+            None => {
+                if has_own_settings(&root) {
+                    return Err(io::Error::other(
+                        "this library has its own settings; run it with the --instance it belongs to",
+                    ));
+                }
+                mdcap_settings::Store::per_user()?
+            }
         };
         let limits = match store.cleanup()? {
             Cleanup::On(limits) => limits,
@@ -169,6 +183,16 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> i32 {
             exit::OK
         }
     }
+}
+
+/// Whether the library keeps settings of its own, as a named run's does. When it cannot be
+/// told, it is taken to.
+fn has_own_settings(root: &Path) -> bool {
+    mdcap_settings::Store::for_run(Some(root), Some("own")).map_or(true, |own| {
+        std::fs::symlink_metadata(own.path())
+            .err()
+            .is_none_or(|error| error.kind() != io::ErrorKind::NotFound)
+    })
 }
 
 /// One line, short enough that the resident can drain the child's pipe after it exits.

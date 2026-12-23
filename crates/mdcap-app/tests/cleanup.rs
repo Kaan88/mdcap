@@ -398,6 +398,41 @@ fn without_the_users_own_decision_no_pass_runs_and_nothing_is_written() {
     assert_eq!(contents(&fixture.root), before);
 }
 
+/// The per-user decision is not one about a named run's library, which has settings of its
+/// own: only that run's decision counts there.
+#[test]
+fn a_library_with_its_own_settings_is_not_cleaned_by_the_users_decision() {
+    let fixture = Fixture::new("own-settings");
+    fixture.trust_clock();
+    let own = mdcap_settings::Store::new(fixture.root.join("settings"));
+    for text in [
+        "version=1\nlibrary_cleanup=false\n",
+        "version=1\n",
+        "",
+        "not settings",
+        // Not even its own decision: the run that made it is not the one that asks.
+        "version=1\nlibrary_cleanup=true\nretention_days=2\nretention_bytes=0\n\
+         retention_unused_days=0\n",
+    ] {
+        fs::create_dir_all(own.path().parent().unwrap()).unwrap();
+        fs::write(own.path(), text).unwrap();
+        let before = contents(&fixture.root);
+        let output = fixture.clean();
+        assert_eq!(output.status.code(), Some(mdcap_proto::exit::FAILED));
+        assert!(said(&output, "deleted nothing"), "{text:?}: {output:?}");
+        assert!(said(&output, "has its own settings"), "{output:?}");
+        assert_eq!(contents(&fixture.root), before, "{text:?}");
+    }
+    // The named run itself may.
+    let output = fixture
+        .role(&["clean", "--instance", "named", "--library"])
+        .arg(&fixture.root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(said(&output, "removed 1 captures"), "{output:?}");
+}
+
 #[test]
 fn deciding_on_deletes_by_the_rules_and_off_stops_it_again() {
     let fixture = Fixture::new("decided");
