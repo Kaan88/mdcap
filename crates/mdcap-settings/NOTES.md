@@ -35,7 +35,8 @@ picture quality or lossless choice is specified, neither is overridden (the enco
 Windows key takeover and startup with Windows are initially on; neither changes Windows merely
 by reading settings. The installer startup task is checked by default. Theme follows the system;
 the main-window design specifies acrylic chrome.
-The design requests a startup update check; it is enabled. Pins are not restored at startup.
+The design requests a startup update check; it is enabled. Pins are left out of captures and
+are not restored at startup.
 Size presets start empty because none are specified. Folder paths left empty use the Windows known
 Pictures/Screenshots and Videos/Screen Recordings folders. Folder copy is on for all captures.
 Retention is 90 days, 20 decimal GB, and one day for unused captures; starred captures are always

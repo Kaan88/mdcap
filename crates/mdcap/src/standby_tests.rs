@@ -464,6 +464,10 @@ fn done_with_editor_or_pin_starts_the_role_with_its_arguments() {
         Role::Pin(String::from("b")).args(),
         vec!["pin", "--add", "b"]
     );
+    assert_eq!(Role::RestorePins.args(), vec!["pin", "--restore"]);
+    // Pins take no focus, so they never wait their turn behind an editor.
+    assert!(Role::RestorePins.pins() && Role::Pin(String::new()).pins());
+    assert!(!Role::Main.pins());
     ready(&mut m, 190);
     m.step(Event::Hotkey(shot(3)), 200);
     let out = done(&mut m, Outcome::Copied, 210);

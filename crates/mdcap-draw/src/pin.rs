@@ -55,23 +55,30 @@ fn line_width(dpi: u32) -> i32 {
     (scale(dpi).round() as i32).max(1)
 }
 
-/// The picture at `w` by `h` as premultiplied BGRA, top down.
-fn scaled(picture: &Image, w: usize, h: usize) -> Vec<u8> {
+/// Gives the picture at `w` by `h` to `out` row by row, as premultiplied BGRA. A whole second
+/// copy of a pinned screen would be large for the moment it is needed.
+fn scaled(picture: &Image, w: usize, h: usize, mut out: impl FnMut(usize, &[[u8; 4]])) {
     let (sw, sh) = (picture.width as usize, picture.height as usize);
     let source = picture.rgba.as_chunks::<4>().0;
     let premultiplied = |[r, g, b, a]: [u8; 4]| {
         let by = |c: u8| ((u32::from(c) * u32::from(a) + 127) / 255) as u8;
         [by(b), by(g), by(r), a]
     };
+    let mut target = vec![[0u8; 4]; w];
     if (sw, sh) == (w, h) {
-        return source.iter().flat_map(|&p| premultiplied(p)).collect();
+        for (y, line) in source.chunks_exact(sw).enumerate() {
+            for (to, &from) in target.iter_mut().zip(line) {
+                *to = premultiplied(from);
+            }
+            out(y, &target);
+        }
+        return;
     }
     let (across, down) = (Taps::new(sw, w), Taps::new(sh, h));
     // One source row scaled across, kept because the next target row often needs it again.
     let mut row = vec![0u32; w * 4];
     let mut held = usize::MAX;
     let mut sums = vec![0u32; w * 4];
-    let mut out = Vec::with_capacity(w * h * 4);
     for y in 0..h {
         sums.fill(0);
         for (sy, weight) in down.of(y) {
@@ -94,9 +101,11 @@ fn scaled(picture: &Image, w: usize, h: usize) -> Vec<u8> {
             }
         }
         let half = 1 << (SHIFT + 7);
-        out.extend(sums.iter().map(|sum| ((sum + half) >> (SHIFT + 8)) as u8));
+        for (to, sums) in target.iter_mut().zip(sums.as_chunks::<4>().0) {
+            *to = sums.map(|sum| ((sum + half) >> (SHIFT + 8)) as u8);
+        }
+        out(y, &target);
     }
-    out
 }
 
 const SHIFT: u32 = 14;
@@ -181,18 +190,16 @@ pub fn pin_picture(picture: &Image, w: i32, h: i32, dpi: u32, look: PinLook) -> 
     let line = line_width(dpi);
     let m = pin_margin(dpi);
     let (full_w, full_h) = (w + 2 * m, h + 2 * m);
-    let pixels = scaled(picture, w as usize, h as usize);
     let mut bgra = vec![0u8; full_w as usize * full_h as usize * 4];
+    scaled(picture, w as usize, h as usize, |y, row| {
+        let from = ((y as i32 + m) * full_w + m) as usize;
+        bgra.as_chunks_mut::<4>().0[from..from + row.len()].copy_from_slice(row);
+    });
     let halo = ink([0; 3], HALO);
     for (y, out) in bgra.chunks_exact_mut(full_w as usize * 4).enumerate() {
         let y = y as i32;
         let across = out.as_chunks_mut::<4>().0;
         let inside = (m..m + h).contains(&y);
-        if inside {
-            let from = (y - m) as usize * w as usize * 4;
-            let row = &pixels[from..from + w as usize * 4];
-            across[m as usize..(m + w) as usize].copy_from_slice(row.as_chunks::<4>().0);
-        }
         let mut edge = |x: i32| {
             // How deep the point is in the frame: the halo is outside, the line inside it.
             let deep = x.min(y).min(full_w - 1 - x).min(full_h - 1 - y);
@@ -383,6 +390,16 @@ mod tests {
         }
     }
 
+    /// The whole scaled picture.
+    fn all(picture: &Image, w: usize, h: usize) -> Vec<u8> {
+        let mut pixels = Vec::new();
+        scaled(picture, w, h, |y, row| {
+            assert_eq!(pixels.len(), y * w * 4);
+            pixels.extend_from_slice(row.as_flattened());
+        });
+        pixels
+    }
+
     #[test]
     fn scaling_averages_down_and_keeps_pixels_square_up() {
         let checks = picture(4, 4, |x, y| {
@@ -392,11 +409,11 @@ mod tests {
                 [0, 0, 0, 255]
             }
         });
-        for pixel in scaled(&checks, 2, 2).as_chunks::<4>().0 {
+        for pixel in all(&checks, 2, 2).as_chunks::<4>().0 {
             assert!(pixel[..3].iter().all(|c| (127..=128).contains(c)));
             assert_eq!(pixel[3], 255);
         }
-        let up = scaled(&checks, 12, 12);
+        let up = all(&checks, 12, 12);
         for y in 0..12 {
             for x in 0..12 {
                 let white = (x / 3 + y / 3) % 2 == 0;
@@ -406,7 +423,7 @@ mod tests {
         // Uneven sizes lose no light: a flat colour stays exactly that colour.
         let flat = picture(7, 5, |_, _| [90, 130, 251, 255]);
         for (w, h) in [(1, 1), (3, 4), (9, 11), (50, 3)] {
-            let out = scaled(&flat, w, h);
+            let out = all(&flat, w, h);
             assert_eq!(out.len(), w * h * 4);
             for pixel in out.as_chunks::<4>().0 {
                 assert_eq!(pixel, &[251, 130, 90, 255], "{w}x{h}");

@@ -576,8 +576,10 @@ impl Board {
                     held.pin.fade_by(notches)
                 } else {
                     let notches = held.zoom.add(delta);
-                    held.settle();
-                    notches != 0 && held.pin.zoom_by(notches, at)
+                    if notches != 0 {
+                        held.settle();
+                    }
+                    held.pin.zoom_by(notches, at)
                 };
                 if changed {
                     self.changed(serial);

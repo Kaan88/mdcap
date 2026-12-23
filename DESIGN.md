@@ -21,8 +21,8 @@ user can reach fails or says "Not built yet":
   presets in Settings. A delay outside 1 to 600 seconds is refused like any bad row.
 - Screenshot overlay: with a selection, the tool keys work (V, A, Shift+A, R, E, D, H, T,
   Shift+X, N, B, G, M, U), and so do Delete, Ctrl+D, Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z. The keys
-  of what is not built (I, K, Ctrl+Shift+S, Ctrl+P, Shift+F, Shift+I) are
-  still swallowed and do nothing. Ctrl+T reads the text of the selection; while text is shown,
+  of what is not built (I, K, Ctrl+Shift+S, Shift+F, Shift+I) are
+  still swallowed and do nothing. Ctrl+P pins the selection. Ctrl+T reads the text of the selection; while text is shown,
   Ctrl+A and Ctrl+C mean the text, and otherwise Ctrl+A does nothing and Ctrl+C copies the
   picture. In the recording picker, S, P, R, T, V and H are the sound, pointer, rate, countdown,
   codec and Keep HDR keys, and O does nothing. Typing a size still works; a first `x` is
@@ -34,14 +34,15 @@ user can reach fails or says "Not built yet":
   hardware since the choices were opened:** an AV1, HEVC or HDR10 take made through the picker,
   and playing one in the trim editor. CI runs the paths against fakes; its machines have no
   hardware encoder, and the hand checks are in [Live batch](docs/live-batch.md#recording-options-and-cleanup-hand-checks).
-- `mdcap-app pin` prints "pin is not available in this version" and exits 1; no capture ends
-  as pinned.
+- Pins are open (after 0.5.0): `Ctrl+P` and a toolbar item on the overlay, a toolbar item in the
+  editor, "Pins" in the tray menu, and the two pin rows in Settings. See [Pins](#pins) for what
+  was never tried on real hardware.
 - The search and the grouping of the library by day are logic without a page: nothing in the
   main window leads to them yet.
 - Settings page (0.5.0): the rows for what this release does not act on are left off the page
   (`OFFER_UNBUILT`, `OFFER_CONSTANT_RATE`, `OFFER_QUALITY` in `ui/settings.rs`): save format,
   image encoding, picture quality, frame rate mode (the recorder only writes
-  variable rate), recording quality (there is one), the two pin rows and updates.
+  variable rate), recording quality (there is one) and updates.
 - The library cleanup deletes nothing until the user has turned it on in Settings ▸ Library,
   also after an upgrade and in a new installation: see "Only an explicit record decides" under
   [Settings that reach outside the library](#settings-that-reach-outside-the-library).
@@ -54,8 +55,8 @@ the toolbar with icon buttons for copy, save and close, `Shift+Esc` discard, las
 `L` and `Ctrl+Shift+PrtSc`, the quiet thumbnail, live mode on `Tab`, the library and its
 journal, the clipboard, the folder copy, the notice), with the durability order, the GPU step
 and the picture rebuild described below. Delayed capture, size and aspect presets, freeform and
-the pointer layer came after 0.5.0. Later milestones cover scrolling, "window alone", additional
-Save As formats and pins.
+the pointer layer and pins came after 0.5.0. Later milestones cover scrolling, "window alone" and
+additional Save As formats.
 Text recognition is built (2026-12-23): the text mode of the overlay and the editor reads with
 Windows' engine in the helper process, see
 [Text, codes and sensitive text](#text-codes-and-sensitive-text).
@@ -535,8 +536,8 @@ panel is narrower than the screen allows, captions and button labels go first, t
 and gaps get smaller, then the last
 groups of the left side (on the tools row the marking and drawing tools, before Undo and Redo),
 never the delivery buttons. A press anywhere on the panel that is not on an item, a greyed one
-included, does nothing: it never reaches the selection or the picture underneath. Today Pin and Save as are not built,
-so they are not on the bar. Select text (`Ctrl+T`) is an icon beside Select.
+included, does nothing: it never reaches the selection or the picture underneath. Save as is not built,
+so it is not on the bar. Pin (`Ctrl+P`) is an icon before Copy as a file. Select text (`Ctrl+T`) is an icon beside Select.
 
 - `Enter`, `Ctrl+C` or **Copy**: the finished picture goes to the clipboard and the overlay
   closes. A small pill near the pointer confirms ("Copied 812 x 460") and fades.
@@ -891,6 +892,71 @@ keeping a reference in view.
 - Pins are excluded from later captures by default (a setting), so a reference pin does not end
   up in the next screenshot.
 - Pins live until closed or until mdcap exits; restoring them at the next start is a setting.
+
+**As built (2026-12-23).** The look and the words follow
+the overlay design (`docs/ui-design-overlay.md`, section j), except where this says so.
+
+- **Ways in.** `Ctrl+P` or the pin icon on the overlay; the pin icon in the editor, for the saved
+  picture; `mdcap-app pin --add <capture id>` by hand. The editor has no key for it: the design
+  gives `P` to Pin, but `P` shows the pointer there today.
+- **The picture** is the one Copy gives: annotations and redactions are burned in, and what a
+  freeform outline or a window's corners cut away is transparent and lets the mouse through. The
+  capture is committed first (rule 3). The pin then holds its own copy in memory, so deleting the
+  capture leaves the pin on the screen. A view-only capture cannot be pinned.
+- **Under the pointer** the frame takes the accent and four buttons show at the top right: Copy, Let
+  the mouse through, More, Close. A picture too small for them has the right click only. The menu
+  has Copy, Save as (PNG, the system's dialog, which takes focus as every Save as does), Open in
+  mdcap, Let the mouse through, Opacity (100, 75, 50, 25), Actual size, Close, Close all pins. The
+  design's soft shadow is not drawn: a shadow that is part of the window would catch the mouse.
+- **Zoom** goes in fixed steps from 10 to 800 %, so 100 % is always passed, and keeps the point
+  under the pointer. It scales by the area each pixel covers: smooth when smaller, square pixels
+  when larger. **Opacity** goes from 25 to 100 % in steps of 5.
+- **`Esc` without focus.** While the pointer is over a pin, and only then, the pin process has a
+  low-level keyboard hook that takes a plain `Esc`. A registered hotkey would work over an elevated
+  window too, but the overlay registers the same key: with the pointer resting on a pin when
+  the capture key is pressed, the overlay would open without its `Esc`. The hook asks at the key
+  which window is under the pointer, so an overlay in front of the pin is closed and not the pin.
+  Over an elevated active window Windows does not call the hook; the button and the menu still
+  close. While a delayed capture counts down, `Esc` with the pointer on a pin closes the pin.
+  With Windows' "Scroll inactive windows when hovering over them" off, a mouse hook with the same
+  short life brings the wheel to the pin.
+- **The menu** belongs to a window that is not active, so Windows would not close it on a press
+  elsewhere. Two hooks do, for as long as it is open. It has no arrow keys.
+- **Displays.** A pin keeps its size in device pixels on every display. The place the user gave it
+  is kept apart from the place it is shown at: when its display goes away it is shown on the
+  nearest one, and when the display comes back so does the pin. It stays above a borderless
+  full-screen program and is covered by an exclusive one. Sleep and an Explorer restart change
+  nothing; its topmost place is asserted again after both kinds of change.
+- **The tray.** Pins ▸ Unlock all, Close all, and each pin by its window's title, ticked while the
+  mouse passes through it. Choosing one makes it take the mouse again and brings it to the front.
+  The pin process publishes its list in named shared memory, which goes with the process; the
+  resident reads it when its menu opens and posts the choice back. It keeps nothing, asks nothing
+  and has no timer for it.
+- **Left out of captures.** The windows carry Windows' own exclusion, so screenshots, recordings
+  and other programs' captures show what is under them. With the setting off they are captured; a
+  change applies to the pins on the screen at once. If Windows refuses the exclusion, a line at the
+  pointer says so. Settings that cannot be read count as on. A pin is never offered as a
+  window to capture.
+- **Coming back.** With "Restore pins at startup" on (off by default) `<library>\pins` holds one PNG
+  for each pin and `pins.txt` with place, zoom, opacity and whether the mouse passes through; no
+  titles. It is written when a pin is made, closed, or left by the pointer after a change. The
+  resident starts `mdcap-app pin --restore` once, after its first reading of the settings, and only
+  with the setting on. A capture the journal no longer has is not brought back, whoever deleted it,
+  and its PNG goes then; until that start the PNG of a deleted capture stays in the folder.
+  Closing a pin or turning the setting off removes what was kept. Damage is told and removes
+  nothing by itself. This folder is not counted in the library's size limit.
+- **Limits.** 24 pins, and 64 million picture pixels in all (256 MiB); one more is refused with
+  the reason. Zooming in stops at a window of 16 million pixels.
+- **Quit.** Quitting mdcap closes the pins, and Setup asks them to close when no tray program is
+  running. After a crash of the tray program they stay, and the next one finds them.
+- **Cleanup** makes way for every announced role, and pins are one: while a pin is on the screen no
+  library cleanup runs, "Clean now" included.
+
+**Not proved.** CI runs the program on its one 96 dpi display with drawn pictures and synthetic
+input. Never tried on a real PC: a touchpad, two displays with different scaling, unplugging a
+display, sleep, an Explorer restart, a full-screen game, an elevated active program, HDR (the
+pin shows the SDR picture), and the exclusion in a recording. The hand checks are in
+[Live batch](docs/live-batch.md#pin-hand-checks).
 
 ## Recording
 
@@ -1836,7 +1902,10 @@ process alive all day, and a capture that cannot share memory with the next one.
 
 Pins outlive the capture that made them, so they are held by one more role, `mdcap-app pin`: a
 single process for all pins, started with the first pin and gone with the last (decision of
-2026-12-04; its memory at rest is not measured yet). With no pin on screen it does not exist.
+2026-12-04; its memory at rest is not measured yet). With no pin on screen it does not exist. A
+later `pin --add` finds the running one by its mutex and hidden window, hands its request over as
+one bounded, versioned `WM_COPYDATA` message with a five-second limit, and exits. The request is
+refused once its sender has given up, so a failure that was reported is not followed by a late pin.
 
 They talk over named pipes with a small framed protocol and shared memory for pixels, as the
 toolkit's `mdshared-md-engine` and its proto crate do. Every request has a time limit; a helper
@@ -2225,8 +2294,8 @@ until the next event. The role checks the same record itself.
 A quit does not wait for a pass: it ends the process. Nothing the resident does is needed for safety. The cleaner yields by itself to every
 foreground role, including a standby child from its capture line on, so the resident need not
 cancel it before dispatching a capture; killing it at any point is also safe, because a
-deletion in progress is finished or dropped by the next pass. The pins process, once built,
-announces itself like every role and so holds cleanup back while pins exist.
+deletion in progress is finished or dropped by the next pass. The pins process announces itself
+like every role and so holds cleanup back while pins exist.
 
 ## Budgets
 
@@ -2246,6 +2315,9 @@ GPU is not needed.
 | Idle: processor | zero processor time over ten idle minutes | 0 ms over 60 s, resident and standby child (S1). Ten minutes on the CI runner (release, no-GPU standby child, 2026-12-23): resident 0 ms, standby child 15.6 ms (one clock tick); private memory resident -4 KiB, child +136 KiB (+56 KiB each on 2026-12-16). The warm standby (held device) over ten minutes not measured |
 | Idle: memory | under 10 MB private memory; no GPU device, no window bitmap, no fonts held | about 2.5 MiB resident with icon, about 1.5 MiB standby child without a GPU device (S1). With the held device and duplication (owner's decision of 2026-12-05) the standby child is 52.4 to 54.3 MiB private; with the standby-start copy 91.2 to 93.3 MiB private (about 95 MiB with the resident) and about +79 MiB local graphics memory per 3440 x 1440 HDR output (release, one output, 170 standbys). The copy's cost awaits the owner's acceptance |
 | Recording at 3440 x 1440, 143 frames a second | no dropped frames; under 5 % of one core outside the encoder | one minute: AV1 and H.264 no drops, HEVC 360 dropped; 5.44 % and 5.47 % (S4); ten minutes not measured |
+| Pins: memory | the pictures (4 bytes for each pixel, 256 MiB at most for all) plus what the windows hold; no GPU device, and no font before the pointer is over a pin; no process without a pin | not measured |
+| Pins: processor at rest | none: no timer; the thread and its settings watch sleep in Windows | not measured |
+| Pins: `Ctrl+P` to the pin on the screen | none set. The overlay closes first, then a process starts and reads the capture back | not measured |
 | Start at sign-in to hotkeys live | under 300 ms | not measured |
 | Executables | under 6 MB together without the helper's encoders | 31.96 MB together with the encoders, text recognition, the recording options, cleanup and the capture modes: `mdcap.exe` 1.72 MB, `mdcap-app.exe` 30.24 MB (release, CI budgets job, 2026-12-23; 24.48 MB together on 2026-12-16). Text recognition is 4.22 MB of it, measured alone on its branch. The size without the encoders not measured |
 
@@ -2502,7 +2574,7 @@ Numbered so answers can refer to them. Each has the answer the design assumes un
     recorded"). "Most of the region" was dropped: it needs the visible area of every window,
     which Windows does not give for shaped and transparent windows. Changing it on the bar
     comes with the application picker.
-13. **Pins across restarts.** Assumed: off.
+13. **Pins across restarts.** Assumed: off. Built as a setting that is off by default.
 14. **Emoji or picture stickers** as an annotation. Assumed: no.
 15. **Copy as table** from recognised text. Assumed: later.
 16. **Print.** Assumed: no.

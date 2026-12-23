@@ -800,6 +800,34 @@ an unscaled one.
   picture. In the editor `P` hides and shows it, and it can be
   dragged and deleted.
 
+### Pin hand checks
+
+CI proves these on one display at 100 % with drawn pictures; nothing here was tried on a real PC.
+
+- [ ] **In place.** `Ctrl+P` over text on a display at 125 or 150 %: the pin lies on the pixels it
+  came from, not a pixel off, and the text is as sharp. The active program stays active.
+- [ ] **By hand.** Drag, wheel, `Ctrl`+wheel, double click, and the four buttons. The wheel is smooth
+  on a large pin, and a precision touchpad moves one step at a time.
+- [ ] **Esc.** With the pointer on a pin `Esc` closes it and nothing else happens in the active
+  program. With the pointer beside it `Esc` goes to the program. With an administrator's
+  window active the pin's Close button still works.
+- [ ] **Capture over a pin.** Rest the pointer on a pin and press Print Screen: the overlay shows
+  what is under the pin, `Esc` closes the overlay, and the pin is still there.
+- [ ] **Recording.** A pin over the recorded region is not in the file; with "Exclude pins from
+  captures" off it is.
+- [ ] **Menu.** Right click: every item, a press elsewhere and `Esc` close it. Save as opens in front.
+- [ ] **Mouse through.** The program under the pin takes clicks and the wheel. Tray, Pins: Unlock
+  all, one pin by its title, Close all.
+- [ ] **Displays.** Unplug the display a pin is on, plug it in again, change its scaling, turn it, put
+  the PC to sleep: the pin is always reachable and comes back to its place.
+- [ ] **Above.** Restart Explorer; open a borderless full-screen program, a video and an exclusive
+  full-screen game: the pin stays above the first two and does not disturb the third.
+- [ ] **Coming back.** With "Restore pins at startup" on: sign out and in, and quit and start mdcap.
+  Place, zoom and opacity are the same. A pin that was closed, and one whose capture was deleted,
+  are not there, and `<library>\pins` is gone after the last is closed.
+- [ ] **Memory.** Private memory of `mdcap-app.exe pin` with one pin, ten pins and a whole 4K screen,
+  at rest and after the pointer was over one.
+
 ### Text recognition hand checks
 
 CI reads drawn text and a code through the helper process on Windows Server with an English
