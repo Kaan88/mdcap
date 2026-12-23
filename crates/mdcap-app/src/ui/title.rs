@@ -347,6 +347,7 @@ impl Shell {
         match act {
             Act::Repair => self.repair_library(cx),
             Act::Settings => self.open_settings(cx),
+            Act::SettingsFile => self.settings.open_file(),
         }
     }
 

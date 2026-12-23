@@ -25,6 +25,10 @@ pub(super) enum Topic {
     Cleanup,
     /// Recordings that still owe a copy to the user's folder.
     FolderCopies,
+    /// Something done in Settings that failed and has no row of its own to say so.
+    Settings,
+    /// The settings file is missing, damaged or holds something this version does not know.
+    SettingsFile,
 }
 
 /// What a bar's button does.
@@ -32,15 +36,17 @@ pub(super) enum Topic {
 pub(super) enum Act {
     Repair,
     Settings,
+    SettingsFile,
 }
 
 impl Act {
-    const ALL: [Self; 2] = [Self::Repair, Self::Settings];
+    const ALL: [Self; 3] = [Self::Repair, Self::Settings, Self::SettingsFile];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Repair => "Repair library",
             Self::Settings => "Open Settings",
+            Self::SettingsFile => "Open the file",
         }
     }
 }
