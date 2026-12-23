@@ -15,7 +15,9 @@ mod worker;
 
 pub use codes::{Code, CodeFormat, InspectedLink, LinkFlag, LinkScheme, inspect_link};
 pub use fit::{FitOcr, PadOcr, gray};
-pub use reader::{Card, LinkCard, Mark, MarkKind, Press, Reader, Redactions, told};
+pub use reader::{
+    COVERED, Card, LinkCard, Mark, MarkKind, Piece, Press, Reader, Redactions, Row, RowWord, told,
+};
 pub use sensitive::{
     DetectorFailure, DetectorFailureReason, IncompleteGeometry, SensitiveDetector, SensitiveError,
     SensitiveKind, SensitiveRegion, SensitiveReport,

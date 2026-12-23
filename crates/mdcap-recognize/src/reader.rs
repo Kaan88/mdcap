@@ -2,9 +2,11 @@
 //! code, and cover what looks sensitive. State and decisions only. The editor and the overlay
 //! draw it and give it points in the pixels of the picture that was read.
 
+use std::ops::Range;
+
 use crate::{
     Code, CodeFormat, Error, InspectedLink, LinkFlag, Point, Recognition, Rect, SensitiveError,
-    WordIndex,
+    SensitiveKind, TextLine, WordIndex,
 };
 
 /// How far a pointer moves before a press beside the text becomes a selection.
@@ -88,6 +90,59 @@ fn places(n: usize) -> String {
 
 fn counted(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// A place that looks sensitive, for a list in which the user picks what to cover.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Piece {
+    /// What it looks like: "Bank account".
+    pub kind: &'static str,
+    /// The words that were found there, made safe to show.
+    pub text: String,
+    /// The words' own box.
+    pub bounds: Rect,
+    /// What a redaction covers: a little more than the words.
+    pub covered: Rect,
+}
+
+/// A line that was read, for a list of the text.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Row {
+    /// The line's words in reading order. One whose words could not be told apart has a single
+    /// word that is all of it, and `whole` set.
+    pub words: Vec<RowWord>,
+    pub whole: bool,
+    pub bounds: Option<Rect>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowWord {
+    /// The word with what the engine wrote right behind it, made safe to show.
+    pub text: String,
+    /// There is a space before it.
+    pub spaced: bool,
+    /// A redaction lies over it: its text is gone from here too.
+    pub covered: bool,
+}
+
+/// What stands for words under a redaction, on the clipboard and in the list.
+pub const COVERED: &str = "[redacted]";
+
+/// The user's name for what a piece looks like.
+fn kind_name(kind: SensitiveKind) -> &'static str {
+    match kind {
+        SensitiveKind::Email => "E-mail address",
+        SensitiveKind::Phone => "Telephone number",
+        SensitiveKind::Card => "Card number",
+        SensitiveKind::Iban => "Bank account",
+        SensitiveKind::AwsKey => "AWS key",
+        SensitiveKind::GitHubToken => "GitHub token",
+        SensitiveKind::SlackToken => "Slack token",
+        SensitiveKind::Jwt => "Sign-in token",
+        SensitiveKind::GenericSecret => "Password or key",
+        SensitiveKind::Ipv4 | SensitiveKind::Ipv6 => "IP address",
+        SensitiveKind::Custom(_) => "Your own pattern",
+    }
 }
 
 /// What a code's card shows.
@@ -191,6 +246,8 @@ pub struct Reader {
     picked: Picked,
     /// Where the button went down, until it is up again.
     down: Option<Point>,
+    /// What redactions made since the reading lie over.
+    covered: Vec<Rect>,
 }
 
 impl Reader {
@@ -199,6 +256,7 @@ impl Reader {
             found,
             picked: Picked::Nothing,
             down: None,
+            covered: Vec::new(),
         }
     }
 
@@ -311,7 +369,8 @@ impl Reader {
         let text = self.found.text.as_ref().ok()?;
         match self.picked {
             Picked::Nothing => None,
-            Picked::All => Some(text.copy_all()),
+            Picked::All => self.copy_all(),
+            Picked::Words(..) if !self.covered.is_empty() => Some(self.copy_uncovered()),
             Picked::Words(a, b) => text.copy_words(a, b),
         }
         .filter(|text| !text.is_empty())
@@ -320,7 +379,154 @@ impl Reader {
     /// All text, selected or not.
     pub fn copy_all(&self) -> Option<String> {
         let text = self.found.text.as_ref().ok()?;
-        self.has_text().then(|| text.copy_all())
+        self.has_text().then(|| {
+            if self.covered.is_empty() {
+                text.copy_all()
+            } else {
+                let lines = self.lines().iter();
+                let lines = lines.map(|line| self.uncovered(line, 0..line.words().len()));
+                lines.collect::<Vec<_>>().join("\n")
+            }
+        })
+    }
+
+    /// Tells what redactions now lie over the picture that was read, in its pixels. The words
+    /// under them are no longer copied or listed.
+    pub fn cover(&mut self, boxes: Vec<Rect>) {
+        self.covered = boxes;
+    }
+
+    /// Whether a redaction hides a word. One that only touches the box of a word on the next
+    /// line does not.
+    fn hidden(&self, word: Rect) -> bool {
+        let area = |r: Rect| (r.right - r.left).max(0.) * (r.bottom - r.top).max(0.);
+        self.covered.iter().any(|c| {
+            let both = Rect {
+                left: c.left.max(word.left),
+                top: c.top.max(word.top),
+                right: c.right.min(word.right),
+                bottom: c.bottom.min(word.bottom),
+            };
+            area(both) > area(word) / 4.
+        })
+    }
+
+    /// The picked words' text without what is covered, one line of the picture on a line.
+    fn copy_uncovered(&self) -> String {
+        let lines = self.lines().iter().enumerate();
+        let picked = lines.filter_map(|(i, line)| Some(self.uncovered(line, self.picked(i)?)));
+        picked.collect::<Vec<_>>().join("\n")
+    }
+
+    /// Some words of a line, each run of covered ones as [`COVERED`].
+    fn uncovered(&self, line: &TextLine, range: Range<usize>) -> String {
+        let words = line.words().get(range.clone()).unwrap_or_default();
+        if !words.iter().any(|word| self.hidden(word.bounds)) {
+            return match range.len() {
+                0 => line.text().into(),
+                _ => line.copy_words(range.start, range.end - 1),
+            };
+        }
+        let mut out = String::new();
+        let mut under = false;
+        for (i, word) in range.zip(words) {
+            let hidden = self.hidden(word.bounds);
+            if hidden && under {
+                continue;
+            }
+            if !out.is_empty() && spaced(line, i) {
+                out.push(' ');
+            }
+            out.push_str(if hidden { COVERED } else { &word.text });
+            under = hidden;
+        }
+        out
+    }
+
+    /// The words of a line that are picked.
+    pub fn picked(&self, line: usize) -> Option<Range<usize>> {
+        let words = self.lines().get(line)?.words().len();
+        match self.picked {
+            Picked::Nothing => None,
+            Picked::All => Some(0..words),
+            Picked::Words(a, b) => {
+                let (from, to) = (a.min(b), a.max(b));
+                (from.line <= line && line <= to.line).then(|| {
+                    let first = if line == from.line { from.word } else { 0 };
+                    let last = if line == to.line { to.word + 1 } else { words };
+                    first.min(words)..last.min(words).max(first.min(words))
+                })
+            }
+        }
+    }
+
+    /// Picks the words from one to another, either first, as a drag through a list of the
+    /// text does.
+    pub fn pick(&mut self, from: WordIndex, to: WordIndex) {
+        self.picked = Picked::Words(from, to);
+    }
+
+    pub fn pick_nothing(&mut self) {
+        self.picked = Picked::Nothing;
+    }
+
+    /// The lines for a list of the text, in reading order.
+    pub fn rows(&self) -> Vec<Row> {
+        self.lines()
+            .iter()
+            .map(|line| Row {
+                whole: line.words().is_empty(),
+                bounds: line.bounds(),
+                words: if line.words().is_empty() {
+                    vec![RowWord {
+                        text: shown(line.text()),
+                        spaced: false,
+                        covered: false,
+                    }]
+                } else {
+                    let words = line.words().iter().enumerate();
+                    words
+                        .map(|(i, word)| {
+                            let covered = self.hidden(word.bounds);
+                            let text = match (covered, written(line, i)) {
+                                (true, _) => COVERED,
+                                (_, Some(text)) => text,
+                                _ => &word.text,
+                            };
+                            RowWord {
+                                text: shown(text),
+                                spaced: i > 0 && spaced(line, i),
+                                covered,
+                            }
+                        })
+                        .collect()
+                },
+            })
+            .collect()
+    }
+
+    /// How many words were read.
+    pub fn word_count(&self) -> usize {
+        let lines = self.lines().iter();
+        lines.map(|l| l.text().split_whitespace().count()).sum()
+    }
+
+    /// Whether the text reads from right to left.
+    pub fn right_to_left(&self) -> bool {
+        self.found
+            .text
+            .as_ref()
+            .is_ok_and(|text| text.direction == crate::Direction::RightToLeft)
+    }
+
+    /// Why the text could not be read, in the user's words, when it could not.
+    pub fn text_failure(&self) -> Option<String> {
+        self.found.text.as_ref().err().map(told)
+    }
+
+    /// Why codes were not looked for, when they were not.
+    pub fn codes_failure(&self) -> Option<String> {
+        self.found.codes.as_ref().err().map(codes_told)
     }
 
     /// The boxes to draw, in the order to draw them: what is on top comes last.
@@ -335,23 +541,9 @@ impl Reader {
             })
             .collect();
         for (index, line) in self.lines().iter().enumerate() {
-            let words = line.words();
-            let picked = match self.picked {
-                Picked::Nothing => None,
-                Picked::All => Some(words),
-                Picked::Words(a, b) => {
-                    let (from, to) = (a.min(b), a.max(b));
-                    (from.line <= index && index <= to.line).then(|| {
-                        let first = if index == from.line { from.word } else { 0 };
-                        let last = if index == to.line {
-                            to.word + 1
-                        } else {
-                            words.len()
-                        };
-                        words.get(first..last).unwrap_or_default()
-                    })
-                }
-            };
+            let picked = self
+                .picked(index)
+                .map(|range| line.words().get(range).unwrap_or_default());
             let bounds = picked
                 .into_iter()
                 .flatten()
@@ -391,12 +583,36 @@ impl Reader {
 
     /// What Redact all would cover in a picture of this size, and what it would leave.
     /// `None` when the text was not checked, with [`unchecked`](Self::unchecked) saying why.
-    pub fn redactions(&self, (width, height): (u32, u32)) -> Option<Redactions> {
-        let report = self.found.sensitive.as_ref().ok()?;
-        let text = self.found.text.as_ref().ok()?;
+    pub fn redactions(&self, size: (u32, u32)) -> Option<Redactions> {
+        self.redactions_of(size, |_| true)
+    }
+
+    /// The same for some of the [`pieces`](Self::pieces).
+    pub fn redactions_of(
+        &self,
+        size: (u32, u32),
+        picked: impl Fn(usize) -> bool,
+    ) -> Option<Redactions> {
+        self.found.sensitive.as_ref().ok()?;
+        self.found.text.as_ref().ok()?;
+        let pieces = self.pieces(size).into_iter().enumerate();
+        Some(Redactions {
+            boxes: pieces
+                .filter(|(i, _)| picked(*i))
+                .map(|(_, piece)| piece.covered)
+                .collect(),
+            gaps: self.gaps(),
+        })
+    }
+
+    /// What looks sensitive and has a certain place in a picture of this size.
+    pub fn pieces(&self, (width, height): (u32, u32)) -> Vec<Piece> {
+        let (Ok(report), Ok(text)) = (&self.found.sensitive, &self.found.text) else {
+            return Vec::new();
+        };
         // A box from a smaller copy is only as exact as that copy's pixels.
         let pad = REDACTION_PAD.max((1. / text.scale.max(0.01)).ceil());
-        let mut boxes: Vec<Rect> = Vec::new();
+        let mut pieces: Vec<Piece> = Vec::new();
         for region in &report.regions {
             let b = region.bounds;
             let covered = Rect {
@@ -406,20 +622,32 @@ impl Reader {
                 bottom: (b.bottom + pad).ceil().min(height as f32),
             };
             // Two rules can mark one word. One object covers it.
-            if boxes.iter().any(|other| other.contains(covered)) {
+            if pieces.iter().any(|other| other.covered.contains(covered)) {
                 continue;
             }
-            boxes.retain(|other| !covered.contains(*other));
-            boxes.push(covered);
+            pieces.retain(|other| !covered.contains(other.covered));
+            let words = self.lines().get(region.line).map_or(&[][..], |l| l.words());
+            let within = words.iter().filter(|word| {
+                let w = word.bounds;
+                let middle = Point {
+                    x: (w.left + w.right) / 2.,
+                    y: (w.top + w.bottom) / 2.,
+                };
+                (b.left..=b.right).contains(&middle.x) && (b.top..=b.bottom).contains(&middle.y)
+            });
+            let words: Vec<_> = within.map(|word| word.text.as_str()).collect();
+            pieces.push(Piece {
+                kind: kind_name(region.kind),
+                text: shown(&words.join(" ")),
+                bounds: b,
+                covered,
+            });
         }
-        Some(Redactions {
-            boxes,
-            gaps: self.gaps(),
-        })
+        pieces
     }
 
     /// Why covering what was found is not covering everything.
-    fn gaps(&self) -> Vec<String> {
+    pub fn gaps(&self) -> Vec<String> {
         let mut gaps = Vec::new();
         let (Ok(report), Ok(text)) = (&self.found.sensitive, &self.found.text) else {
             return gaps;
@@ -548,12 +776,7 @@ impl Reader {
             }
         }
         if let Err(error) = &self.found.codes {
-            parts.push(match error {
-                Error::CodeImageTooLarge(_) => {
-                    "The picture is too large to look for codes: select a smaller part.".into()
-                }
-                _ => "Codes could not be looked for.".into(),
-            });
+            parts.push(codes_told(error));
         }
         parts.join(" ")
     }
@@ -591,6 +814,34 @@ pub fn told(error: &Error) -> String {
             format!("Windows could not read the text: {}", shown(message))
         }
     }
+}
+
+fn codes_told(error: &Error) -> String {
+    match error {
+        Error::CodeImageTooLarge(_) => {
+            "The picture is too large to look for codes: select a smaller part.".into()
+        }
+        _ => "Codes could not be looked for.".into(),
+    }
+}
+
+/// Whether there is a space before a line's word.
+fn spaced(line: &TextLine, word: usize) -> bool {
+    match (line.ranges(), word.checked_sub(1)) {
+        (Some(ranges), Some(before)) => line.text()[ranges[before].end..ranges[word].start]
+            .chars()
+            .any(char::is_whitespace),
+        _ => true,
+    }
+}
+
+/// A word with what the line has before the next one, and the first with what is before it.
+/// `None` where the words were not matched to the line's text.
+fn written(line: &TextLine, word: usize) -> Option<&str> {
+    let ranges = line.ranges()?;
+    let from = if word == 0 { 0 } else { ranges[word].start };
+    let to = ranges.get(word + 1).map_or(line.text().len(), |r| r.start);
+    Some(line.text()[from..to].trim())
 }
 
 /// Text on one line with nothing in it that moves or hides what is beside it.
@@ -997,5 +1248,87 @@ mod tests {
         ] {
             assert!(!told(&error).is_empty());
         }
+    }
+
+    fn piece(kind: SensitiveKind, bounds: Rect, line: usize) -> SensitiveRegion {
+        SensitiveRegion { kind, bounds, line }
+    }
+
+    #[test]
+    fn the_pieces_are_what_redact_all_covers_and_any_of_them_can_be_left_out() {
+        let report = SensitiveReport {
+            regions: vec![
+                piece(SensitiveKind::Email, rect(50., 0., 140., 10.), 0),
+                piece(SensitiveKind::Phone, rect(0., 20., 70., 30.), 1),
+                piece(SensitiveKind::Card, rect(0., 20., 30., 30.), 1),
+            ],
+            ..Default::default()
+        };
+        let r = reader(Ok(page(&["mail me@ex.org", "+31 555"])), Ok(report));
+        let size = (300, 100);
+        let pieces = r.pieces(size);
+        let said: Vec<_> = pieces.iter().map(|p| (p.kind, p.text.as_str())).collect();
+        assert_eq!(
+            said,
+            [
+                ("E-mail address", "me@ex.org"),
+                ("Telephone number", "+31 555")
+            ]
+        );
+        let all = r.redactions(size).unwrap();
+        assert_eq!(all.boxes, [pieces[0].covered, pieces[1].covered]);
+        let some = r.redactions_of(size, |i| i == 1).unwrap();
+        assert_eq!(some.boxes, [pieces[1].covered]);
+        assert!(r.redactions_of(size, |_| false).unwrap().boxes.is_empty());
+    }
+
+    /// Text that was covered on the picture must not leave by the clipboard.
+    #[test]
+    fn covered_words_are_neither_copied_nor_listed() {
+        let mut r = plain(&["mail me@ex.org now", "+31 555 12", "bye"]);
+        r.select_all();
+        // The mail address, and the whole of the second line; it touches the third's box.
+        r.cover(vec![
+            rect(48., 0., 142., 12.),
+            rect(0., 18., 100., 32.),
+            rect(0., 18., 100., 41.),
+        ]);
+        let covered = "mail [redacted] now\n[redacted]\nbye";
+        assert_eq!(r.copy().as_deref(), Some(covered));
+        assert_eq!(r.copy_all().as_deref(), Some(covered));
+        let ends = |line, word| WordIndex { line, word };
+        r.pick(ends(1, 1), ends(0, 1));
+        assert_eq!(r.copy().as_deref(), Some("[redacted] now\n[redacted]"));
+        assert_eq!((r.picked(0), r.picked(2)), (Some(1..3), None));
+        let rows = r.rows();
+        assert!(rows[0].words[1].covered && rows[0].words[1].text == COVERED);
+        assert!(rows[2].words.iter().all(|word| !word.covered));
+        // The redaction was taken back: the text is there again.
+        r.cover(Vec::new());
+        assert_eq!(r.copy().as_deref(), Some("me@ex.org now\n+31 555"));
+        r.pick_nothing();
+        assert_eq!(r.copy(), None);
+    }
+
+    #[test]
+    fn a_row_holds_every_letter_of_its_line() {
+        let word = |text: &str, x: f32| Word {
+            text: text.into(),
+            bounds: rect(x, 0., x + 8., 10.),
+        };
+        let line = TextLine::new("(a) b, c".into(), vec![word("a", 0.), word("b", 20.)]).unwrap();
+        let loose = TextLine::new("no boxes".into(), Vec::new()).unwrap();
+        let text = Text::new(None, Direction::LeftToRight, vec![line, loose]);
+        let r = reader(Ok(text), Ok(SensitiveReport::default()));
+        let rows = r.rows();
+        let words = |row: &Row| -> Vec<(String, bool)> {
+            let words = row.words.iter();
+            words.map(|w| (w.text.clone(), w.spaced)).collect()
+        };
+        let with = rows.iter().find(|row| !row.whole).unwrap();
+        assert_eq!(words(with), [("(a)".into(), false), ("b, c".into(), true)]);
+        let without = rows.iter().find(|row| row.whole).unwrap();
+        assert_eq!(words(without), [("no boxes".into(), false)]);
+        assert_eq!(r.word_count(), 5);
     }
 }
