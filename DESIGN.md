@@ -1543,8 +1543,8 @@ toolkit's buttons with icons, Export the primary one.
 
 **Status of the grid and its search (2026-12-23): the logic is built, the page is not.** Nothing
 of it is reachable yet. `mdcap_model::search` lists and searches the captures and
-`mdcap_library` feeds it (`search_items`, `bytes_on_disk`), stars (`set_starred`) and deletes
-(`delete_captures`). The page is drawn separately. The rules, for the page and its tests:
+`mdcap_library` feeds it (`search_items`, `bytes_on_disk`). The page is drawn separately. The rules,
+for the page and its tests:
 
 - **The list.** Kinds (all, screenshots, recordings, starred, annotated) and programs with their
   counts, programs with the most captures first. Two spellings of a program that differ only in
@@ -1558,28 +1558,18 @@ of it is reachable yet. `mdcap_model::search` lists and searches the captures an
   the keyboard. The marks are ranges of the original text.
 - **Dates** in a search: `today`, `yesterday`, an English month written out, a year, `2026-12`,
   `2026-12-23`, `23.12.2026`, `23/12`, `12/2026` (`-`, `.` and `/` alike; the day comes before the
-  month unless the year is first), and a month beside a number (`16 dec`, `december 2026`), where
-  three letters are enough. Three letters alone are only text, because "mar" is more often the start
-  of "market". A date is searched as text too: `3.11` finds "Python 3.11" and 3 November.
+  month unless the year is first), and a month beside a number (`16 dec`, `december 2026`,
+  `2026 dec`), where three letters are enough. Three letters alone are only text, because "mar" is
+  more often the start of "market". A date is searched as text too: `3.11` finds "Python 3.11" and
+  3 November.
 - **A refresh** keeps the selection, the cursor and the scroll position by capture id. Where a
-  capture has gone, the next one still listed takes its place, or else the one before it.
-- **Speed.** A keystroke over 10,000 captures takes under 1 ms in a release build on the Linux
+  capture has gone, the next one still listed takes its place, or else the one before it. A measured
+  size is kept until the capture is finished, annotated or gone.
+- **Speed.** A keystroke over 10,000 captures takes about 1 ms at most in a release build on the Linux
   build machine (a budget of 5 ms). It has not been measured on Windows.
-- **A star** is a `starred` record, written under the journal lock like any other. A cleanup pass
-  under way ends at once, because the cleaner deletes only while the journal is still the one it
-  verified. A star whose record is damaged stays a star until the user stars or unstars the
-  capture, which writes an intact record.
-- **Deleting** by the user's own act follows the discard order: a marker in `tmp`, the journal's
-  `deleted` record, the files, the marker. Several captures share one journal append. A capture is
-  kept, with the reason, while it is being taken, recorded, recovered or open in an editor; when its
-  recording was never finished; and while the copy for the user's own folder is still owed, because
-  the library then holds the only one. Files mdcap did not write are left where they are, and so is
-  the folder copy. A process killed before the record has deleted nothing, and the next recovery
-  drops the marker; killed after it, the next recovery finishes.
-- **Undo.** The journal brings no deleted capture back. So an undo is only offered before the
-  delete: the page hides the captures (`Index::hide`) for the seven seconds of its toast and calls
-  `delete_captures` when the toast ends. If the window is closed first it deletes them then; if it
-  is killed, they are still in the library.
+- **A delete that can still be undone** is a hidden capture: `Index::hide` takes it out of every
+  list and count and writes nothing, and `Index::unhide` brings it back. `Index::set_starred` shows
+  a star before the library is read again. Writing the star and deleting are not part of this.
 
 ## Architecture
 

@@ -1,7 +1,6 @@
 //! The screenshot library and its flat PNG exports. Call from a file worker.
 //! Deliberately not here: capture timing and the clipboard. The cleaning rule is in
-//! mdcap-model; `retention` applies it and is the only code here that deletes unasked. What
-//! the user deletes and stars in the library's page is in `acts`.
+//! mdcap-model; `retention` applies it and is the only code here that deletes unasked.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1047,41 +1046,19 @@ fn recover_discards(
     markers: Vec<(PathBuf, CaptureId)>,
     deadline: Option<Instant>,
 ) -> io::Result<()> {
-    let mut deleted = BTreeSet::new();
-    let mut kinds = BTreeMap::new();
-    {
+    let bytes = {
         let _lock = lock(root)?;
-        let text = String::from_utf8_lossy(&journal(root)?.1).into_owned();
-        for line in text.split_inclusive('\n') {
-            let Some(line) = line.strip_suffix('\n') else {
-                continue;
-            };
-            match journal::decode_line(line.trim_end_matches('\r')) {
-                Ok(Record::Deleted { id, .. }) => {
-                    deleted.insert(id);
-                }
-                Ok(Record::Created { id, kind, .. }) => {
-                    kinds.entry(id).or_insert(kind);
-                }
-                _ => {}
+        journal(root)?.1
+    };
+    let deleted: BTreeSet<_> = String::from_utf8_lossy(&bytes)
+        .split_inclusive('\n')
+        .filter_map(|line| {
+            match journal::decode_line(line.strip_suffix('\n')?.trim_end_matches('\r')) {
+                Ok(Record::Deleted { id, .. }) => Some(id),
+                _ => None,
             }
-        }
-        // A discard that was stopped before its record deleted nothing. Its marker goes, or it
-        // would hold the capture back from cleanup for good. A discard writes its record in
-        // the lock it checks its marker in, so none is under way here. A record that is only
-        // damaged keeps the marker for the repair.
-        let state = journal::replay(&text);
-        for (marker, id) in &markers {
-            if !deleted.contains(id)
-                && !state.newer_than_known
-                && state.get(*id).is_some()
-                && !state.uncertain.contains(id)
-                && let Err(error) = remove(marker)
-            {
-                log_cleanup_error(marker, &error);
-            }
-        }
-    }
+        })
+        .collect();
     for (marker, id) in markers {
         if deadline.is_some_and(|end| Instant::now() >= end) {
             break;
@@ -1093,8 +1070,7 @@ fn recover_discards(
             let path = fs::read_to_string(&marker)?;
             let relative = reserved_path(&path, id)
                 .ok_or_else(|| io::Error::other("Invalid discard marker"))?;
-            let kind = kinds.get(&id).unwrap_or(&CaptureKind::Screenshot);
-            acts::remove_files(root, &root.join(relative), id, kind)?;
+            remove_discarded(root, &root.join(relative))?;
             remove(&marker)
         })();
         if let Err(error) = result {
@@ -2733,8 +2709,6 @@ fn read_captures(root: &Path) -> io::Result<journal::Replayed> {
     Ok(replay)
 }
 
-mod acts;
-pub use acts::{Deletion, Kept, Starred, delete_captures, set_starred};
 mod shelf;
 pub use shelf::{bytes_on_disk, search_items};
 #[cfg(windows)]

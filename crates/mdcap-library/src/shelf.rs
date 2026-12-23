@@ -220,16 +220,25 @@ mod tests {
         let read =
             |index: &mut Index| index.refresh(search_items(&history(&root).unwrap(), Moment::utc));
         read(&mut index);
-        crate::set_starred(&root, &ids[..1], true).unwrap();
+        let write = |record: Record| {
+            let mut text = fs::read_to_string(root.join("journal.txt")).unwrap();
+            text.push_str(&journal::encode(&record));
+            fs::write(root.join("journal.txt"), text).unwrap();
+        };
+        write(Record::Starred {
+            id: ids[0],
+            starred: true,
+            extra: vec![],
+        });
         assert!(read(&mut index));
         assert!(index.get(ids[0]).unwrap().starred);
         index.hide(&ids[1..2]);
-        assert_eq!(
-            crate::delete_captures(&root, &index.hidden())
-                .unwrap()
-                .deleted,
-            &ids[1..2]
-        );
+        assert!(!read(&mut index), "hiding writes nothing");
+        assert_eq!(index.hidden(), &ids[1..2]);
+        write(Record::Deleted {
+            id: ids[1],
+            extra: vec![],
+        });
         assert!(read(&mut index));
         assert!(index.hidden().is_empty() && index.get(ids[1]).is_none());
         assert_eq!(index.counts().of(Filter::All), 2);

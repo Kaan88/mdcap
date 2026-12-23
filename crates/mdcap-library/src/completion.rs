@@ -800,7 +800,7 @@ pub(crate) fn completion_revoked(root: &Path, id: CaptureId) -> io::Result<bool>
         || crate::recording::discard_export_revocation(root, id).try_exists()?)
 }
 
-pub(crate) fn export_owed(capture: &journal::Capture) -> bool {
+fn export_owed(capture: &journal::Capture) -> bool {
     capture
         .extras
         .finished
