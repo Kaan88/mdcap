@@ -216,19 +216,6 @@ impl Loaded {
         Cleanup::On(self.settings.retention.at_least_a_day())
     }
 
-    /// The limits a question about turning cleanup on may name: what this reading of the file
-    /// holds, with the default for a limit it leaves out. The error says why there are none: a
-    /// limit is damaged, so what the page shows for it (an earlier value, or the default) is
-    /// not what the file says.
-    pub fn cleanup_limits(&self) -> Result<Limits, String> {
-        CLEANUP_LIMITS
-            .iter()
-            .chain(&["retention_min_age_ms"])
-            .find(|limit| !self.trusted(limit))
-            .and_then(|limit| self.undecided_reason(limit))
-            .map_or(Ok(self.settings.retention.at_least_a_day()), Err)
-    }
-
     /// The folder-copy settings, only when nothing about them is in doubt: the mode is
     /// decided, the folder and the template read, and a folder the file does not state is
     /// the system's default only when the file holds no unknown name (which might be the
@@ -2000,44 +1987,6 @@ mod cleanup_tests {
                 read("min-age", Some(text.as_bytes())),
                 Cleanup::On(Limits::new(3650, 0, 1, used))
             );
-        }
-    }
-
-    /// Only limits the file holds, or leaves out, can be asked about; never a damaged one.
-    #[test]
-    fn a_damaged_limit_leaves_nothing_to_ask_about() {
-        let limits = |text: &str| {
-            decode(&Document::parse(text.as_bytes()))
-                .loaded
-                .cleanup_limits()
-        };
-        assert_eq!(
-            limits(&format!("version=1\n{LIMITS}retention_min_age_ms=1\n")),
-            Ok(Limits::new(3650, 0, 1, DAY_MS))
-        );
-        assert_eq!(
-            limits("version=1\ntheme=purple\n"),
-            Ok(Settings::default().retention)
-        );
-        for (text, why) in [
-            ("version=1\nretention_days=ten\n", "retention_days"),
-            ("version=1\nretention_bytes=-1\n", "retention_bytes"),
-            (
-                "version=1\nretention_unused_days=\n",
-                "retention_unused_days",
-            ),
-            (
-                "version=1\nretention_min_age_ms=x\n",
-                "retention_min_age_ms",
-            ),
-            (
-                "version=1\nretention_days=1\nretention_days=2\n",
-                "relied on",
-            ),
-            ("version=9\nretention_days=1\n", "relied on"),
-        ] {
-            let reason = limits(text).unwrap_err();
-            assert!(reason.contains(why), "{text:?}: {reason}");
         }
     }
 

@@ -163,6 +163,11 @@ impl Cleanup {
     fn turned_on(&self) -> bool {
         matches!(self.decision, Some(Decision::On(_) | Decision::Doubt(_)))
     }
+
+    /// Whether it is on and the file holds it back.
+    fn in_doubt(&self) -> bool {
+        matches!(self.decision, Some(Decision::Doubt(_)))
+    }
 }
 
 /// A limit that was chosen and is being asked about.
@@ -821,7 +826,8 @@ impl PageState {
         let from = self.shown_limits();
         match rows::chosen(from, row, index) {
             Err(error) => self.failed(Some(row), error.to_string()),
-            Ok(limits) if limits == from => {}
+            // What the list shows for a limit the file lost or damaged can be chosen as it is.
+            Ok(limits) if limits == from && !self.cleanup.in_doubt() => {}
             Ok(limits) if limits.max_age_days == 0 && limits.max_bytes == 0 => {
                 return self.save_limits(row, limits, false, self.base.clone());
             }
@@ -2470,6 +2476,82 @@ mod tests {
             Err(mdcap_settings::EditError::Changed("retention_days"))
         ));
         assert!(matches!(store.cleanup().unwrap(), Decision::Undecided(_)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A limit the file damaged or lost holds the cleaning back. It is not repaired by the way:
+    /// the next question names what the page shows for it, and a yes writes that and no more.
+    #[test]
+    fn a_damaged_limit_is_settled_only_by_a_question_that_names_every_limit() {
+        let (store, dir) = scratch("cleanup-damaged");
+        let whole = "version=1\nlibrary_cleanup=true\nretention_days=365\nretention_bytes=0\n\
+                     retention_unused_days=1\n";
+        let damaged = whole.replace("365", "ten");
+        for (text, seen, age) in [
+            // What the page knew before is what it goes on showing.
+            (&damaged, true, 365),
+            (&whole.replace("retention_days=365\n", ""), false, 0),
+            // On a first reading there is no limit to show, and none is invented.
+            (&damaged, false, 0),
+        ] {
+            let mut page = PageState::new();
+            page.root = Some(dir.clone());
+            if seen {
+                std::fs::write(store.path(), whole).unwrap();
+                page.loaded(store.load());
+            }
+            std::fs::write(store.path(), text).unwrap();
+            page.loaded(store.load());
+            assert_eq!(page.settings.retention.max_age_days, age);
+            assert_eq!(page.cleaning(), None);
+            assert!(page.cleanup_paused().unwrap().contains("retention_days"));
+
+            // Another setting leaves the doubt where it is.
+            store
+                .edit(page.base.as_ref().unwrap(), edited_fields(THEME), |s| {
+                    apply(s, THEME, Value::Choice(1))
+                })
+                .unwrap();
+            assert!(matches!(store.cleanup().unwrap(), Decision::Doubt(_)));
+            page.loaded(store.load());
+
+            let named = Limits::new(age, 10 * GB, 1, DAY_MS);
+            page.choose_limit(RETENTION_SIZE, 1);
+            // A count made for other limits is no question about these.
+            let other = question(Limits::new(1, 10 * GB, 1, DAY_MS));
+            assert!(page.take_question(other).is_none() && page.cleanup.busy);
+            let (asked, _) = page.take_question(question(named)).unwrap();
+            decide(&store, &asked.base, asked.limits, true).unwrap();
+            assert_eq!(store.cleanup().unwrap(), Decision::On(named));
+            page.note(Note::Cleanup(CleanupNote::Answered(None)));
+
+            // "Off" states only that, and what is damaged stays for the user to see.
+            std::fs::write(store.path(), &damaged).unwrap();
+            page.loaded(store.load());
+            store
+                .edit(
+                    page.base.as_ref().unwrap(),
+                    edited_fields(CLEANUP_OFF),
+                    |settings| apply(settings, CLEANUP_OFF, Value::Bool(false)),
+                )
+                .unwrap();
+            assert_eq!(store.cleanup().unwrap(), Decision::Off);
+            let left = std::fs::read_to_string(store.path()).unwrap();
+            assert!(left.contains("retention_days=ten"), "{left}");
+        }
+
+        // The limit the page shows for a damaged one is asked about when it is chosen again.
+        std::fs::write(store.path(), whole).unwrap();
+        let mut page = PageState::new();
+        page.root = Some(dir.clone());
+        page.loaded(store.load());
+        page.choose_limit(RETENTION_AGE, 3);
+        assert!(page.cleanup.asking.is_none(), "nothing changed");
+        std::fs::write(store.path(), &damaged).unwrap();
+        page.loaded(store.load());
+        let limits = choose_and_accept(&mut page, &store, RETENTION_AGE, 3);
+        assert_eq!(store.cleanup().unwrap(), Decision::On(limits));
+        assert_eq!(limits.max_age_days, 365);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
