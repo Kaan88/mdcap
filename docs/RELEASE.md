@@ -49,8 +49,10 @@ Extract it on the offline machine and use
   Uninstall removes the value. The beta uses this task for sign-in startup.
 - Setup uses `mdcap.exe --quit --wait` to ask the resident in its own session
   to quit if idle and wait up to 12 seconds for both executable names under
-  the installing account. Quit any same-account copies in other sessions if
-  they prevent an update. The wait also covers detached editors, recorders
+  the installing account. Before that it waits up to 12 seconds for what a quit
+  does not end (windows, a recorder, other instances and sessions) and asks
+  nobody while any of it is left, so a refused Setup changes nothing. Quit any
+  same-account copies in other sessions if they prevent an update. The wait also covers detached editors, recorders
   and completion workers. Setup and uninstall abort if that check fails.
   Both executables share the launch gate, and Setup holds it exclusively
   across file replacement. Hub delegates maintenance to Setup. The window's

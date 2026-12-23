@@ -40,6 +40,11 @@ impl UpdateCheck {
         }
     }
 
+    /// The process of the check that runs now.
+    pub fn pid(&self) -> Option<u32> {
+        self.worker.as_ref().map(|child| child.pid)
+    }
+
     pub fn running(&self) -> bool {
         self.launch.is_some() || self.worker.is_some()
     }

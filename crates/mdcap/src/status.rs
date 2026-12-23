@@ -16,6 +16,7 @@
 //! cpu_ms=15.625
 //! ```
 //!
+//! `helpers=` with process ids after commas is there while the cleaner or the update check runs.
 //! A `row=` line repeats for each row of the table, in order. Values cannot hold a line break
 //! (they are replaced by spaces when written).
 //!
@@ -36,6 +37,9 @@ pub struct Status {
     pub standby: String,
     /// The current child's process id, 0 when there is none.
     pub standby_pid: u32,
+    /// The other processes that a quit ends at once: the cleaner and the update check. Setup
+    /// asks, so that it does not take them for work that is in its way.
+    pub helpers: Vec<u32>,
     /// Failures in a row.
     pub failures: u32,
     /// Finished captures.
@@ -68,6 +72,10 @@ impl Status {
             yes(self.paused),
             yes(self.warning)
         );
+        if !self.helpers.is_empty() {
+            let pids: Vec<_> = self.helpers.iter().map(u32::to_string).collect();
+            t.push_str(&format!("helpers={}\n", pids.join(",")));
+        }
         for (row, state) in &self.rows {
             t.push_str(&format!(
                 "row={}\t{}\n",
@@ -106,6 +114,7 @@ impl Status {
                 }
                 "standby" => s.standby = String::from(value),
                 "standby_pid" => s.standby_pid = value.parse().unwrap_or(0),
+                "helpers" => s.helpers = value.split(',').flat_map(str::parse).collect(),
                 "failures" => s.failures = value.parse().unwrap_or(0),
                 "captures" => s.captures = value.parse().unwrap_or(0),
                 "private_bytes" => s.private_bytes = value.parse().unwrap_or(0),
@@ -140,6 +149,7 @@ mod tests {
             ],
             standby: String::from("ready"),
             standby_pid: 77,
+            helpers: vec![78, 79],
             failures: 2,
             captures: 9,
             private_bytes: 2_600_960,

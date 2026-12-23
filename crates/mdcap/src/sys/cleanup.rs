@@ -60,6 +60,11 @@ impl Cleanup {
         }
     }
 
+    /// The process of the cleaner that runs now.
+    pub fn pid(&self) -> Option<u32> {
+        self.worker.as_ref().map(|child| child.pid)
+    }
+
     /// Whether the slot is taken.
     pub fn running(&self) -> bool {
         self.launch.is_some() || self.worker.is_some()

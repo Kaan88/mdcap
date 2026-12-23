@@ -68,8 +68,8 @@ impl Outcome {
         Some(match &self.ended {
             Ended::Code(0) => return None,
             // `PrepareToInstall` in packaging/windows/mdcap.iss: mdcap did not end.
-            Ended::Code(7) => "mdcap was busy. Finish the capture or recording, close the \
-                               editor, then try again."
+            Ended::Code(7) => "mdcap was busy. Finish the capture or recording, close \
+                               every other mdcap window, then try again."
                 .into(),
             Ended::Code(8) => "Windows has to be restarted first. Then try again.".into(),
             Ended::Code(1) => "Setup could not start.".into(),
@@ -160,7 +160,7 @@ mod tests {
             assert!(outcome.why().unwrap().ends_with('.'));
         }
         let busy = outcome(Ended::Code(7)).why().unwrap();
-        assert!(busy.contains("Finish the capture") && busy.contains("close the editor"));
+        assert!(busy.contains("Finish the capture") && busy.contains("every other mdcap window"));
         for code in [3, 4, 5] {
             let halfway = outcome(Ended::Code(code)).why().unwrap();
             assert!(halfway.contains("partly updated") && halfway.contains("Try again"));

@@ -759,20 +759,65 @@ fn setup_ends_the_pins_and_they_come_back_only_with_the_setting() {
             .open(local.join("mdcap").join("setup.lock"))
             .is_ok()
     };
-    let quit = || {
-        let mdcap = PathBuf::from(env!("CARGO_BIN_EXE_mdcap-app")).with_file_name("mdcap.exe");
-        Command::new(mdcap)
-            .args(["--quit", "--wait"])
+    let mdcap = || {
+        let program = PathBuf::from(env!("CARGO_BIN_EXE_mdcap-app")).with_file_name("mdcap.exe");
+        let mut command = Command::new(program);
+        command.env("LOCALAPPDATA", &local).env("APPDATA", &local);
+        command
+    };
+    let quit = || mdcap().args(["--quit", "--wait"]).status().unwrap().code();
+    let add = || {
+        let holder = start(&["--add", &first.id.to_text()]);
+        pins(holder.id(), 1);
+        holder
+    };
+    // Stands for an open window: a program of mdcap that a quit does not end.
+    let window = || {
+        Command::new(env!("CARGO_BIN_EXE_mdcap-app"))
+            .args(["codec", "--worker"])
             .env("LOCALAPPDATA", &local)
-            .status()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
             .unwrap()
-            .code()
+    };
+    let refused = |holder: &mut Child| {
+        let mut window = window();
+        assert_eq!(quit(), Some(1), "Setup is told that mdcap is busy");
+        assert!(window.try_wait().unwrap().is_none());
+        assert!(holder.try_wait().unwrap().is_none());
+        assert_eq!(
+            windows(holder.id()).len(),
+            1,
+            "a refused Setup costs no pin"
+        );
+        window.kill().unwrap();
+        window.wait().unwrap();
     };
     point(Pt::new(5, 5));
+    fs::write(&settings, "version=1\nrestore_pins=false\n").unwrap();
+    // Without a tray program.
+    let mut holder = add();
+    refused(&mut holder);
+    assert_eq!(quit(), Some(0));
+    assert!(ended(&mut holder));
+    // With one, whose standby child is not in the way.
+    let mut tray = mdcap().stdin(Stdio::null()).spawn().unwrap();
+    let file = run.root.join("status.txt");
+    wait("the standby child", || {
+        let asked = mdcap().arg("--status").arg(&file).status().unwrap();
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        let status = mdcap::status::Status::parse(&text);
+        (asked.success() && status.standby == "ready").then_some(())
+    });
+    let mut holder = add();
+    refused(&mut holder);
+    assert!(tray.try_wait().unwrap().is_none(), "nor the tray program");
+    assert_eq!(quit(), Some(0));
+    assert!(ended(&mut holder) && ended(&mut tray));
     for (restore, back) in [("false", 0), ("true", 1)] {
         fs::write(&settings, format!("version=1\nrestore_pins={restore}\n")).unwrap();
-        let mut holder = start(&["--add", &first.id.to_text()]);
-        pins(holder.id(), 1);
+        let mut holder = add();
         // The list follows the window by a moment. The page with the updates reads this one.
         wait("the pin in the list", || {
             matches!(edge::listed(None), Shown::Pins(pins) if pins.len() == 1).then_some(())

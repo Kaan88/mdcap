@@ -75,6 +75,9 @@ with a code other than 0 before `done` counts as a failure, except `failed` foll
   resident that is starting; paths are made absolute in the sender. The resident accepts every
   request at once and serves it from a queue when its loop is free (never "failed" for being
   busy); `--status` waits for the file, which is written whole and renamed into place.
+  `--quit --wait`, which Setup runs, asks the resident for its status first: `standby_pid` and
+  `helpers` are the processes that a quit ends, and any other one of mdcap means busy
+  (`sys/shutdown.rs`). A resident of 0.5.0 has only the first and starts none of the others.
 
 **Reading the children without a thread.** Each child's output is a named pipe opened
 overlapped on the resident's end, with one read always outstanding; the loop waits in

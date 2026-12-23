@@ -2109,6 +2109,12 @@ impl App {
                 .and_then(|id| self.children.iter().find(|(c, _)| *c == id))
                 .map(|(_, c)| c.pid)
                 .unwrap_or(0),
+            helpers: self
+                .cleanup
+                .pid()
+                .into_iter()
+                .chain(self.update.pid())
+                .collect(),
             failures: self.standby.failures(),
             captures: self.standby.captures(),
             private_bytes,
