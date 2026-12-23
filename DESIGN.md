@@ -2540,7 +2540,7 @@ GPU is not needed.
 | Pins: processor at rest | none: no timer; the thread and its settings watch sleep in Windows | not measured |
 | Pins: `Ctrl+P` to the pin on the screen | none set. The overlay closes first, then a process starts and reads the capture back | not measured |
 | Start at sign-in to hotkeys live | under 300 ms | not measured |
-| Executables | under 6 MB together without the helper's encoders | 32.21 MB together with the encoders, text recognition, the recording options, cleanup, the capture modes and the updater: `mdcap.exe` 1.74 MB, `mdcap-app.exe` 30.47 MB (release, CI budgets job, 2026-12-23; 24.48 MB together on 2026-12-16). Text recognition is 4.22 MB of it, measured alone on its branch. The size without the encoders not measured |
+| Executables | under 6 MB together without the helper's encoders | 32.82 MB together with the encoders, text recognition, the recording options, cleanup, the capture modes, the updater, pins and scrolling capture: `mdcap.exe` 1.76 MB, `mdcap-app.exe` 31.06 MB (release, CI budgets job, 2026-12-23; 24.48 MB together on 2026-12-16). Text recognition is 4.22 MB of it, measured alone on its branch. The size without the encoders not measured |
 
 Held-GPU durability experiment (10 December 2026, owner PC, HDR, debug build, scripted real
 standby captures). A fullscreen fixture was attempted, but later verification showed that it

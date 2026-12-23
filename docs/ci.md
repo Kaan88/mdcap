@@ -152,6 +152,10 @@ With the updater (2026-12-23): `mdcap.exe` 1.74 MB and `mdcap-app.exe` 30.47 MB,
 Resident and standby child both used 0 ms; private memory went from 1788 to 1844 KiB and from 2800
 to 2824 KiB.
 
+With pins, scrolling capture and the names for screen readers as well (2026-12-23): `mdcap.exe`
+1.76 MB and `mdcap-app.exe` 31.06 MB, 32.82 MB together. Resident and standby child both used 0 ms;
+private memory went from 1776 to 1828 KiB and from 2824 to 2840 KiB.
+
 `-MaxTotalBytes` and `-MaxIdleProcessorMs` turn a number into a failure, and `-Strict`
 also fails on a missing standby child or a process that starts or exits while idle.
 Without them the script only reports, and it fails only when it cannot measure.
