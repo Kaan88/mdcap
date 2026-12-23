@@ -150,6 +150,8 @@ pub struct Placed<K> {
     pub item: Item<K>,
     pub rect: Rect,
     pub part: Part,
+    /// What it opens is open: the menu of "More tools", the flyout of "…".
+    pub open: bool,
 }
 
 /// What a tooltip needs: its words, what it points at (as deep as the panel, so that it covers
@@ -258,6 +260,10 @@ pub fn options_fit(w: f32, parts: &Widths) -> Shown {
     }
     shown
 }
+
+/// Options with their widths, and those that left the row under their part's name.
+type Measured<K> = Vec<(Item<K>, f32)>;
+type Left<K> = Vec<(String, Measured<K>)>;
 
 /// The flyout of the "…" cell.
 #[derive(Clone, Debug)]
@@ -413,7 +419,7 @@ impl<K: Copy + PartialEq> Dock<K> {
                 Some(&Art::Icon(icon)) => icon,
                 _ => glyph::MORE,
             };
-            let cell = Item::icon(more.key, icon, "More tools").on(used.is_some() || more.open);
+            let cell = Item::icon(more.key, icon, "More tools").on(used.is_some());
             groups.push((vec![cell], Part::More));
         }
         if !history.is_empty() {
@@ -427,6 +433,9 @@ impl<K: Copy + PartialEq> Dock<K> {
             for item in group {
                 x = dock.put(item, x, row, part, &mut tool_width);
             }
+        }
+        if let Some(cell) = dock.placed.iter_mut().find(|p| p.part == Part::More) {
+            cell.open = more.open;
         }
         if let Some(Deliver {
             cells,
@@ -479,7 +488,7 @@ impl<K: Copy + PartialEq> Dock<K> {
             CELL
         };
         let rect = Rect::new(x, row.cy() - h / 2., w, h);
-        self.placed.push(Placed { item, rect, part });
+        self.add(item, rect, part);
         x + w
     }
 
@@ -548,7 +557,7 @@ impl<K: Copy + PartialEq> Dock<K> {
             let back = left_colours.remove(at);
             left_colours.insert(0, back);
         }
-        let mut left: Vec<(String, Vec<(Item<K>, f32)>)> = Vec::new();
+        let mut left: Left<K> = Vec::new();
         if !left_colours.is_empty() {
             left.push(("Colour".into(), left_colours));
         }
@@ -580,7 +589,7 @@ impl<K: Copy + PartialEq> Dock<K> {
         x += name_w + NAME_GAP;
         let mut first = colours.is_empty();
         for (item, w) in colours {
-            self.option(item, cell(x, w), Part::Option);
+            self.add(item, cell(x, w), Part::Option);
             x += w;
         }
         for group in groups {
@@ -589,7 +598,7 @@ impl<K: Copy + PartialEq> Dock<K> {
             }
             first = false;
             for (item, w) in group {
-                self.option(item, cell(x, w), Part::Option);
+                self.add(item, cell(x, w), Part::Option);
                 x += w;
             }
         }
@@ -608,26 +617,36 @@ impl<K: Copy + PartialEq> Dock<K> {
             }
             let mut x = right - sum(&ending);
             for (item, w) in ending {
-                self.option(item, cell(x, w), Part::Option);
+                self.add(item, cell(x, w), Part::Option);
                 x += w;
             }
         }
         if let Some(anchor) = anchor {
-            let item = Item::icon(rest, glyph::MORE, "More options").on(open);
-            self.option(item, anchor, Part::Rest);
+            let item = Item::icon(rest, glyph::MORE, "More options");
+            self.placed.push(Placed {
+                item,
+                rect: anchor,
+                part: Part::Rest,
+                open,
+            });
             if open {
                 self.lay_flyout(left, anchor, area);
             }
         }
     }
 
-    fn option(&mut self, item: Item<K>, rect: Rect, part: Part) {
-        self.placed.push(Placed { item, rect, part });
+    fn add(&mut self, item: Item<K>, rect: Rect, part: Part) {
+        self.placed.push(Placed {
+            item,
+            rect,
+            part,
+            open: false,
+        });
     }
 
     /// Each part that left as a row of its own, on the side of the "…" cell away from the
     /// tools, or on the other when there is no room there.
-    fn lay_flyout(&mut self, left: Vec<(String, Vec<(Item<K>, f32)>)>, anchor: Rect, area: Rect) {
+    fn lay_flyout(&mut self, left: Left<K>, anchor: Rect, area: Rect) {
         let cells = left
             .iter()
             .map(|(_, items)| items.iter().map(|(_, w)| w).sum::<f32>())
@@ -655,7 +674,7 @@ impl<K: Copy + PartialEq> Dock<K> {
             let mut x = rect.x + SIDES + NAMES;
             for (item, w) in items {
                 let r = Rect::new(x, cy - OPTION / 2., w, OPTION);
-                self.option(item, r, Part::Flyout);
+                self.add(item, r, Part::Flyout);
                 x += w;
             }
         }
@@ -873,7 +892,7 @@ fn draw_item<K: Copy + PartialEq>(
         Cell::Off
     } else if item.on && !swatch {
         Cell::On
-    } else if pressed {
+    } else if pressed || placed.open {
         Cell::Pressed
     } else if hovered {
         Cell::Hover

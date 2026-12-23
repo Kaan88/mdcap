@@ -58,7 +58,7 @@ fn options(name: &str, colour: Key, object: bool) -> Options<Key> {
         name: name.into(),
         colours: COLOURS
             .iter()
-            .map(|&(k, c)| Item::swatch(k, rgb(c), k).on(k == colour))
+            .map(|&(k, hex)| Item::swatch(k, rgb(hex), k).on(k == colour))
             .collect(),
         custom: Some(icon("Other colour", glyph::PLUS)),
         widths: [("2", 2.), ("4", 4.), ("6", 6.), ("9", 9.)]
@@ -472,6 +472,7 @@ fn the_open_flyout_covers_what_is_under_it_and_opens_away_from_the_tools() {
     assert_eq!(flyout.bottom(), cell.y - 8.);
     assert_eq!(flyout.right(), cell.right());
     assert!(inside(flyout, dock.bounds()));
+    assert!(dock.items().all(|p| p.open == (p.part == Part::Rest)));
     assert!(dock.contains(flyout.x + 2., flyout.y + 2.));
     assert_eq!(dock.hit(flyout.x + 2., flyout.y + 2.), None);
 
@@ -480,9 +481,8 @@ fn the_open_flyout_covers_what_is_under_it_and_opens_away_from_the_tools() {
         work: Rect::new(0., 0., 520., 766.),
     };
     let dock = Dock::layout(overlay("Arrow", Some(o)), place, words);
-    if let Some(flyout) = dock.flyout() {
-        assert!(flyout.y > dock.rect().bottom() - OPTIONS_H);
-    }
+    let (flyout, (_, cell)) = (dock.flyout().unwrap(), dock.item("More options").unwrap());
+    assert_eq!(flyout.y, cell.bottom() + 8.);
     // Closed, there is none, and the cell is still there.
     let dock = Dock::layout(
         editor("Arrow", Some(options("Arrow", "Red", true))),
@@ -724,7 +724,11 @@ fn specimen_of_the_docks() {
             );
             let mut o = object().unwrap();
             o.open = true;
-            show(editor("Line", Some(o)), at(330., 480.), State::default());
+            show(
+                editor("Arrow", Some(o)),
+                Place::Stage(Rect::new(0., 200., 480., 260.)),
+                State::default(),
+            );
             let mut redact = options("Redact", "Black", true);
             redact.widths.clear();
             redact.choices = vec![
@@ -744,7 +748,7 @@ fn specimen_of_the_docks() {
             redact.open = true;
             show(
                 editor("Redact", Some(redact)),
-                Place::Stage(Rect::new(300., 330., 700., 130.)),
+                Place::Stage(Rect::new(480., 200., 520., 260.)),
                 State::default(),
             );
             // The overlay's, over a light and a dark half of a dimmed desktop.

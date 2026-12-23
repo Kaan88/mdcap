@@ -6,6 +6,27 @@ use mdshared_ui::gfx::{Gfx, rgb};
 use mdshared_ui::glyph;
 
 const AREA: Rect = Rect::new(0., 0., 400., 300.);
+/// The icons the design added.
+const ICONS: [&str; 18] = [
+    icons::TEXT_SCAN,
+    icons::GRIP,
+    icons::LIBRARY,
+    icons::CAMERA,
+    icons::VIDEO,
+    icons::STAR,
+    icons::PEN_MARK,
+    icons::QR,
+    icons::REGION,
+    icons::WINDOW,
+    icons::SCREEN,
+    icons::LASSO,
+    icons::SCROLL,
+    icons::POINTER,
+    icons::SIZE,
+    icons::END_ONE,
+    icons::END_BOTH,
+    icons::END_NONE,
+];
 const GROUND: Rgb = [90, 120, 150];
 
 fn words(_: Face, size: f32, s: &str) -> f32 {
@@ -106,6 +127,23 @@ fn a_selection_has_eight_handles_and_small_ones_keep_only_their_corners() {
 }
 
 #[test]
+fn a_handle_is_round_at_every_scale() {
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        let r = Rect::new(60.4, 40.2, 200., 100.);
+        let bmp = drawn(scale, |p| draw_handles(p, r, FRAME));
+        // The middle of the top: as many pixels of each colour across as down.
+        let (x, y) = ((r.cx() * scale) as i32, ((r.y - 0.5) * scale) as i32);
+        let near = (-12 * scale as i32)..(12 * scale as i32);
+        let across = |c| near.clone().filter(|d| at(&bmp, x + d, y) == c).count();
+        let down = |c| near.clone().filter(|d| at(&bmp, x, y + d) == c).count();
+        for colour in [FRAME, WHITE] {
+            assert!(across(colour) > 0);
+            assert_eq!(across(colour), down(colour), "at {scale}");
+        }
+    }
+}
+
+#[test]
 fn the_crosshair_crosses_the_display_and_leaves_the_pixel_free() {
     let area = Rect::new(-100., -50., 300., 200.);
     let bars = crosshair(area, 20., 30., 1.);
@@ -183,6 +221,25 @@ fn a_notice_has_its_action_after_a_line_and_nothing_else_is_pressed() {
 }
 
 #[test]
+fn a_notice_on_a_sprite_is_see_through_outside_its_plate() {
+    use mdcap_model::geom::Rect as Device;
+    let mut draw = crate::Draw::new(false);
+    let bits = [done(), Bit::Text("Copied".into())];
+    let notice = Tag::new(Plate::Notice, bits, |f, s, t| draw.measure(144, f, s, t)).at(40., 40.);
+    let rect = Device::new(0, 0, 400, 200);
+    let sprite = draw
+        .sprite(rect, rect, 144, |p, _, _| notice.draw(p))
+        .unwrap();
+    let alpha =
+        |x: f32, y: f32| sprite.bgra[((y * 1.5) as usize * 400 + (x * 1.5) as usize) * 4 + 3];
+    let r = notice.rect();
+    assert_eq!(alpha(r.x + 8., r.cy()), 255);
+    assert_eq!(alpha(2., 2.), 0);
+    let shadow = alpha(r.cx(), r.bottom() + 4.);
+    assert!(shadow > 0 && shadow < 255);
+}
+
+#[test]
 fn the_loupe_keeps_clear_of_the_pointer_and_inside_the_display() {
     let area = Rect::new(0., 0., 800., 600.);
     let first = Loupe::place(100., 100., area).unwrap();
@@ -250,39 +307,20 @@ fn size_tag() -> Tag {
 fn a_card_shows_the_picture_with_round_corners_on_an_edge() {
     let card = CornerCard::place((400, 300), AREA);
     for scale in [1., 1.5] {
-        let bmp = drawn(scale, |p| card.draw(p, |p, r| p.fill(r, RED)));
+        let bmp = drawn(scale, |p| card.draw(p, |p, r, k| p.rbox(r, k, RED)));
         assert!(kept_to(&bmp, card.bounds(), scale));
         let r = card.picture;
         let on = |x: f32, y: f32| at(&bmp, (x * scale) as i32, (y * scale) as i32);
         assert_eq!(on(r.cx(), r.cy()), RED);
         assert_eq!(on(r.cx(), r.y - 0.5), WHITE);
-        assert_ne!(on(r.x + 0.2, r.y + 0.2), RED);
+        // The desktop shows at the very corner, in the shadow.
+        assert!(on(r.x - 0.5, r.y - 0.5)[0] <= GROUND[0]);
     }
 }
 
 #[test]
 fn icons_stay_inside_their_grid_and_leave_ink_at_both_sizes() {
-    let list = [
-        icons::TEXT_SCAN,
-        icons::GRIP,
-        icons::LIBRARY,
-        icons::CAMERA,
-        icons::VIDEO,
-        icons::STAR,
-        icons::PEN_MARK,
-        icons::QR,
-        icons::REGION,
-        icons::WINDOW,
-        icons::SCREEN,
-        icons::LASSO,
-        icons::SCROLL,
-        icons::POINTER,
-        icons::SIZE,
-        icons::END_ONE,
-        icons::END_BOTH,
-        icons::END_NONE,
-    ];
-    for icon in list {
+    for icon in ICONS {
         for scale in [1., 2.] {
             let bmp = drawn(scale, |p| p.icon(icon, 16., 50., 50., WHITE));
             assert!(
@@ -369,34 +407,14 @@ fn specimen_of_the_marks() {
             let loupe = Loupe::place(x0 + 278., 62., area).unwrap();
             loupe.draw(p, pixel, [(983, 421), (-1920, -1079)][i]);
             let card = CornerCard::place((1624, 920), Rect::new(x0, 0., w / 2. - 180., h - 40.));
-            card.draw(p, |p, r| p.fill(r, rgb(0xB3C6DE)));
+            card.draw(p, |p, r, k| p.rbox(r, k, rgb(0xB3C6DE)));
             card.tag(on_card).draw(p);
             let icons = [glyph::EDIT, glyph::PIN, glyph::DELETE, glyph::CLOSE];
             for (k, (r, icon)) in card.actions(4).into_iter().zip(icons).enumerate() {
                 draw_quick(p, r, icon, k == 1);
             }
-            let list = [
-                icons::TEXT_SCAN,
-                icons::GRIP,
-                icons::LIBRARY,
-                icons::CAMERA,
-                icons::VIDEO,
-                icons::STAR,
-                icons::PEN_MARK,
-                icons::QR,
-                icons::REGION,
-                icons::WINDOW,
-                icons::SCREEN,
-                icons::LASSO,
-                icons::SCROLL,
-                icons::POINTER,
-                icons::SIZE,
-                icons::END_ONE,
-                icons::END_BOTH,
-                icons::END_NONE,
-            ];
             let ink = if i == 0 { rgb(0x1F1F1F) } else { WHITE };
-            for (k, icon) in list.into_iter().enumerate() {
+            for (k, icon) in ICONS.into_iter().enumerate() {
                 p.icon(icon, 16., x0 + 20. + k as f32 * 24., h - 16., ink);
             }
         }

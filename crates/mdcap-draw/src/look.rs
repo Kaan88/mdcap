@@ -95,8 +95,9 @@ pub enum Cell {
     #[default]
     Rest,
     Hover,
+    /// Held down, or what it opened is open.
     Pressed,
-    /// Chosen, or its menu is open.
+    /// Chosen.
     On,
     /// Chosen in a recording.
     Red,

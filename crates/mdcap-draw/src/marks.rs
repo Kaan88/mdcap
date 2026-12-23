@@ -109,17 +109,29 @@ pub fn handles(r: Rect) -> Vec<Spot> {
 
 /// Draws the handles round `r`: white dots with a dark rim and the frame's colour inside.
 pub fn draw_handles(p: &mut Painter, r: Rect, c: Rgb) {
+    let (rim, white) = (whole(p, 1.), whole(p, 1.75));
     for Spot { x, y, radius, .. } in handles(r) {
-        dot(p, x, y, radius + 1., mix(BLACK, c, 0.25));
-        dot(p, x, y, radius, WHITE);
-        dot(p, x, y, radius - 1.75, c);
+        let r = disc(p, x, y, radius + 1.);
+        p.rbox(r, radius + 1., mix(BLACK, c, 0.25));
+        p.rbox(r.inset(rim), radius, WHITE);
+        p.rbox(r.inset(rim + white), radius, c);
     }
 }
 
 /// A handle of a selected annotation: a white disc with the accent in it.
 pub fn object_handle(p: &mut Painter, x: f32, y: f32, accent: Rgb) {
-    dot(p, x, y, 5.5, WHITE);
-    dot(p, x, y, 4., accent);
+    let r = disc(p, x, y, 5.5);
+    let white = whole(p, 1.5);
+    p.rbox(r, 5.5, WHITE);
+    p.rbox(r.inset(white), 5.5, accent);
+}
+
+/// The square of a disc round a point, on whole device pixels, so that the discs inside it stay
+/// round and in its middle at every scale.
+fn disc(p: &Painter, x: f32, y: f32, radius: f32) -> Rect {
+    let side = whole(p, 2. * radius);
+    let at = snapped(p, Rect::new(x - side / 2., y - side / 2., 0., 0.));
+    Rect::new(at.x, at.y, side, side)
 }
 
 // ---- The crosshair -----------------------------------------------------------------------------
@@ -336,8 +348,8 @@ impl Tag {
                 Bit::Mono(s) => {
                     words(Face::Mono, s, WHITE);
                 }
-                Bit::Swatch(c) => swatch(p, x, cy, *c),
-                Bit::Dot(c) => dot(p, x + 4., cy, 4., *c),
+                Bit::Swatch(colour) => swatch(p, x, cy, *colour),
+                Bit::Dot(colour) => dot(p, x + 4., cy, 4., *colour),
                 Bit::Icon(icon, c) => p.icon(icon, 14., x + 7., cy, *c),
                 Bit::Action(s) => {
                     words(Face::Semibold, s, WHITE);
@@ -525,18 +537,17 @@ impl CornerCard {
         quick_actions(self.picture, n)
     }
 
-    /// Draws the card: the shadow and the edge, the picture by `paint` into the rectangle it is
-    /// given, and the round corners over it.
-    pub fn draw(&self, p: &mut Painter, paint: impl FnOnce(&mut Painter, Rect)) {
+    /// Draws the card's shadow and edge, and the picture on it by `paint`, which gets its
+    /// rectangle and the radius of its corners (`Painter::image` takes both).
+    pub fn draw(&self, p: &mut Painter, paint: impl FnOnce(&mut Painter, Rect, f32)) {
         let r = self.picture;
         let t = whole(p, 1.);
         p.soft_shadow(r, CARD_RADIUS, &CARD_SHADE, 1.);
         p.rbox_a(r.inset(-2. * t), CARD_RADIUS + 2. * t, BLACK, 0.30);
         p.rbox(r.inset(-t), CARD_RADIUS + t, WHITE);
         let old = p.clip(r);
-        paint(p, r);
+        paint(p, r, CARD_RADIUS);
         p.restore(old);
-        p.round_off(r, CARD_RADIUS, WHITE);
     }
 }
 

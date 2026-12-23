@@ -45,7 +45,7 @@ pub const STAR: &str = "M8 2l1.8 3.8 4.2 .5-3.1 2.9 .8 4.1L8 11.3l-3.7 2 .8-4.1L
 pub const STAR_ON: &str = "M8 1.8l1.9 4 4.3 .5-3.2 3 .9 4.3L8 11.5l-3.9 2.1 .9-4.3-3.2-3 4.3-.5z";
 /// The mark of a capture that has annotations.
 pub const PEN_MARK: &str = "M3 13l.6-2.8 7-7a1.2 1.2 0 0 1 1.7 0l.5 .5a1.2 1.2 0 0 1 0 1.7l-7 7z";
-pub const QR: &str = "M2.5 2.5h4v4h-4zM9.5 2.5h4v4h-4zM2.5 9.5h4v4h-4zM9.5 9.5h1.5v1.5H9.5zM12 12h1.5v1.5H12zM12 9.5h1.5M9.5 12v1.5";
+pub const QR: &str = "M2.5 2.5h4v4h-4zM9.5 2.5h4v4h-4zM2.5 9.5h4v4h-4zM9.5 9.5h1.5M13.5 9.5V11M9.5 12v1.5M12 13.5h1.5";
 /// A region: the four corners of a rectangle.
 pub const REGION: &str = "M2.5 5.5V3a.5 .5 0 0 1 .5-.5h2.5M10.5 2.5H13a.5 .5 0 0 1 .5 .5v2.5M13.5 10.5V13a.5 .5 0 0 1-.5 .5h-2.5M5.5 13.5H3a.5 .5 0 0 1-.5-.5v-2.5";
 /// A window: a frame with a title row.
@@ -53,15 +53,14 @@ pub const WINDOW: &str = "M3 2.5h10a.5 .5 0 0 1 .5 .5v10a.5 .5 0 0 1-.5 .5H3a.5 
 /// A whole screen: a display on its foot.
 pub const SCREEN: &str = "M2.5 2.5h11a.5 .5 0 0 1 .5 .5v7a.5 .5 0 0 1-.5 .5h-11a.5 .5 0 0 1-.5-.5V3a.5 .5 0 0 1 .5-.5zM5.5 13.5h5M8 10.5v3";
 /// Freeform: a lasso with its loose end.
-pub const LASSO: &str = "M4.4 10.1C3 9.4 2 8.2 2 6.8C2 4.4 4.7 2.5 8 2.5s6 1.9 6 4.3-2.7 4.3-6 4.3c-.5 0-1 0-1.5-.1M3.5 11.1a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM6 12.2c.4 .5 .4 1.2-.2 1.9";
+pub const LASSO: &str = "M8 2.5c3.3 0 5.5 1.6 5.5 3.8S11.3 10 8 10 2.5 8.5 2.5 6.3 4.7 2.5 8 2.5zM4.8 9.3c-1.5 1-1.3 2.5 .2 2.7s1.5 1.3 .5 2";
 /// A scrolling capture: a page with an arrow down it.
 pub const SCROLL: &str = "M4 2.5h8a.5 .5 0 0 1 .5 .5v10a.5 .5 0 0 1-.5 .5H4a.5 .5 0 0 1-.5-.5V3a.5 .5 0 0 1 .5-.5zM8 5v6M5.8 8.8L8 11l2.2-2.2";
 /// The mouse pointer as a part of the picture.
 pub const POINTER: &str = "M4 2.5l8 5.5-3.6 .7 2 3.8-1.7 .9-2-3.8L4 12z";
 /// A fixed size: a rectangle with its two measures.
-pub const SIZE: &str =
-    "M2.5 2.5h8v6h-8zM2.5 12.5h8M2.5 11v3M10.5 11v3M13.5 2.5v6M12 2.5h3M12 8.5h3";
+pub const SIZE: &str = "M1.5 2.5h8v6h-8zM1.5 12.5h8M1.5 11v3M9.5 11v3M13.5 2.5v6M12 2.5h3M12 8.5h3";
 /// The ends of an arrow, for its options.
-pub const END_ONE: &str = "M.5 8h15M11.5 4L15.5 8l-4 4";
-pub const END_BOTH: &str = "M.5 8h15M11.5 4L15.5 8l-4 4M4.5 4L.5 8l4 4";
-pub const END_NONE: &str = "M.5 8h15";
+pub const END_ONE: &str = "M.5 7.5h15M11.5 3.5l4 4-4 4";
+pub const END_BOTH: &str = "M.5 7.5h15M11.5 3.5l4 4-4 4M4.5 3.5l-4 4 4 4";
+pub const END_NONE: &str = "M.5 7.5h15";
