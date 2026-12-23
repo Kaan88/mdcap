@@ -162,7 +162,7 @@ pub enum When {
     Time,
     /// Yesterday or earlier this week: the weekday and the time ("Tue 16:05").
     WeekdayTime,
-    /// Before that: the date ("16 Dec").
+    /// Before that: the date ("16 Dec"), with its year when that is not this year.
     Date,
 }
 

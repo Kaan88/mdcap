@@ -80,7 +80,7 @@ pub struct Marks {
 /// - `2026-12`, `2026-12-23`, `23.12.2026`, `23/12`, `12/2026`: with `-`, `.` or `/`, the day
 ///   before the month unless the year comes first;
 /// - a month beside a number, where three letters of its name are enough: `16 dec`,
-///   `december 2026`, `16 december 2026`, `dec 16`.
+///   `december 2026`, `2026 dec`, `16 december 2026`, `dec 16`.
 ///
 /// Such words still match as text, so `3.11` finds "Python 3.11" and the third of November.
 ///
@@ -173,8 +173,19 @@ fn date_at(words: &[String], today: Day) -> (usize, Option<Dates>) {
         if let (Some(m), Some(y)) = (month(first), year(second)) {
             return (2, Dates::of(Some(y), Some(m), None));
         }
+        if let (Some(y), Some(m)) = (year(first), month(second)) {
+            if let Some(d) = bare(2).and_then(day)
+                && let Some(dates) = Dates::of(Some(y), Some(m), Some(d))
+            {
+                return (3, Some(dates));
+            }
+            return (2, Dates::of(Some(y), Some(m), None));
+        }
     }
-    (1, words.first().and_then(|word| one_word(word, today)))
+    let date = words
+        .first()
+        .and_then(|word| one_word(word.trim_end_matches(','), today));
+    (1, date)
 }
 
 fn one_word(word: &str, today: Day) -> Option<Dates> {

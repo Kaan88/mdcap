@@ -125,6 +125,8 @@ const RUNS: &[(char, char, &str)] = &[
     ('\u{1ecc}', '\u{1ee3}', "o"),
     ('\u{1ee4}', '\u{1ef1}', "u"),
     ('\u{1ef2}', '\u{1ef9}', "y"),
+    // The angstrom sign, which some programs write for Å.
+    ('\u{212b}', '\u{212b}', "a"),
 ];
 
 /// Whether a character leaves nothing behind: combining marks, soft hyphens, joiners and
@@ -175,8 +177,11 @@ fn push(c: char, out: &mut String) {
                     'ύ' | 'ϋ' | 'ΰ' => out.push('υ'),
                     'ώ' => out.push('ω'),
                     'ς' => out.push('σ'),
-                    'ё' => out.push('е'),
-                    'й' => out.push('и'),
+                    'ё' | 'ѐ' => out.push('е'),
+                    'й' | 'ѝ' => out.push('и'),
+                    'ў' => out.push('у'),
+                    'ѓ' => out.push('г'),
+                    'ќ' => out.push('к'),
                     'ї' => out.push('і'),
                     other if is_dropped(other) => {}
                     other => out.push(other),

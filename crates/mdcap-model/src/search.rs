@@ -255,9 +255,10 @@ impl Index {
 
     /// Takes the library as it is now, in any order, and says whether anything changed.
     ///
-    /// A capture that is already here with the same texts is not folded again, and one that
-    /// comes without its size keeps the size it had. Hidden captures stay hidden for as long
-    /// as the library has them.
+    /// A capture that is already here with the same texts is not folded again. One that comes
+    /// without its size keeps the size it had, unless its files are known to be others since: a
+    /// recording was finished, annotations were added or removed, the folder went or came back.
+    /// Hidden captures stay hidden for as long as the library has them.
     pub fn refresh(&mut self, items: impl IntoIterator<Item = Item>) -> bool {
         let mut old: Vec<Option<Row>> = std::mem::take(&mut self.rows)
             .into_iter()
@@ -272,7 +273,10 @@ impl Index {
                 let date = item.taken.day.date();
                 match known {
                     Some(row) => {
-                        item.bytes = item.bytes.or(row.item.bytes);
+                        let files = |item: &Item| (item.duration_ms, item.annotated, item.missing);
+                        if item.bytes.is_none() && files(&item) == files(&row.item) {
+                            item.bytes = row.item.bytes;
+                        }
                         same += usize::from(row.item == item);
                         let app = if row.item.app == item.app {
                             row.app

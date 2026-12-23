@@ -204,6 +204,22 @@ fn folding_makes_case_accents_and_the_turkish_i_equal() {
     assert_eq!(fold("Straße ÆØÅ Łódź"), "strasse aeoa lodz");
     assert_eq!(fold("ΟΔΟΣ οδός"), "οδοσ οδοσ");
     assert_eq!(fold("Ёлка елка"), "елка елка");
+    // One letter written in one character or in two.
+    for (one, two) in [
+        ("\u{212b}", "A\u{30a}"),
+        ("Ў", "У\u{306}"),
+        ("Й", "И\u{306}"),
+        ("Ѓ", "Г\u{301}"),
+        ("Ќ", "К\u{301}"),
+        ("Ѐ", "Е\u{300}"),
+        ("Ѝ", "И\u{300}"),
+        ("ğ", "g\u{306}"),
+        ("Ş", "S\u{327}"),
+        ("Ế", "E\u{302}\u{301}"),
+    ] {
+        assert_eq!(fold(one), fold(two), "{one}");
+        assert_eq!(fold(&fold(one)), fold(one), "{one}");
+    }
     assert_eq!(fold("日本語 🎉"), "日本語 🎉");
 }
 
@@ -271,6 +287,11 @@ fn dates_are_found_the_ways_they_are_written() {
         "23 dec",
         "dec 23",
         "Dec 23, 2026",
+        "2026 dec",
+        "2026 dec 23",
+        "2026 December 23",
+        "december, title",
+        "today,",
         "23 December 2026",
         "23. december",
         "title 23/12",
@@ -290,6 +311,9 @@ fn dates_are_found_the_ways_they_are_written() {
         "23 november",
         "dec 22",
         "december 2025",
+        "2025 dec",
+        "2026 nov",
+        "2026 dec 22",
         "31/02",
         "2026-13",
         "dec",
@@ -358,6 +382,45 @@ fn a_combining_mark_belongs_to_its_letter() {
 }
 
 #[test]
+fn marks_are_on_character_boundaries_whatever_the_text() {
+    let titles = [
+        "",
+        "\u{301}\u{200b}",
+        "\u{200b}e\u{301}\u{302}\u{200d}",
+        "ßß ŒŒ ĲĲ … “q”",
+        "👩\u{200d}💻 1\u{fe0f}\u{20e3} İİ I\u{307}ı",
+        "aaaa",
+    ];
+    for title in titles {
+        let index = index(vec![item(1, today(), title, title)]);
+        for word in [
+            "a", "aa", "e", "s", "ss s", "i", "ii j", "oe", "...", ".", "\"", "q 1",
+        ] {
+            let marks = index.marks(id(1), &Query::parse(word, today()));
+            assert_eq!(marks.app, marks.title);
+            let mut end = None;
+            for range in marks.title {
+                assert!(range.start < range.end && end.is_none_or(|end| end < range.start));
+                assert!(!title[range.clone()].is_empty(), "{word} in {title}");
+                end = Some(range.end);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_capture_without_texts_is_listed_and_found_by_its_date_alone() {
+    let index = index(vec![
+        item(1, today(), "", ""),
+        item(2, today(), "\u{200b}", ""),
+    ]);
+    assert_eq!(index.list(&View::default(), today()).ids.len(), 2);
+    assert!(index.programs(Filter::All).is_empty());
+    assert_eq!(search(&index, "today").len(), 2);
+    assert!(search(&index, "a").is_empty());
+}
+
+#[test]
 fn a_date_marks_the_date_and_not_half_a_word() {
     let index = index(vec![item(1, today(), "Fennel", "Plan 23")]);
     let marks = |text: &str| index.marks(id(1), &Query::parse(text, today()));
@@ -422,6 +485,44 @@ fn a_listing_is_newest_first_by_day() {
     assert_eq!(oldest.ids, [id(1), id(2), id(3), id(4), id(5)]);
     assert_eq!(oldest.groups[0], group(november, 0..1));
     assert_eq!(oldest.groups[3], group(Heading::Today, 3..5));
+}
+
+#[test]
+fn at_midnight_the_headings_and_the_word_today_move_on() {
+    let index = index(varied());
+    let tomorrow = today().plus(1);
+    let headings: Vec<Heading> = index
+        .list(&View::default(), tomorrow)
+        .groups
+        .iter()
+        .map(|group| group.heading)
+        .collect();
+    assert_eq!(headings[..2], [Heading::Yesterday, Heading::Weekday(0)]);
+    let list = |text| {
+        let view = View {
+            query: Query::parse(text, tomorrow),
+            ..View::default()
+        };
+        index.list(&view, tomorrow).ids
+    };
+    assert!(list("today").is_empty());
+    assert_eq!(list("yesterday"), [id(5), id(4)]);
+}
+
+/// The hour that clocks going back repeat: the order is the time's, not the clock's.
+#[test]
+fn an_hour_that_comes_twice_stays_in_order_under_one_day() {
+    let at = |n, minute| Item {
+        taken: Moment {
+            day: today(),
+            minute,
+        },
+        ..item(n, today(), "", "")
+    };
+    let index = index(vec![at(3, 65), at(1, 70), at(2, 118)]);
+    let listing = index.list(&View::default(), today());
+    assert_eq!(listing.ids, [id(3), id(2), id(1)]);
+    assert_eq!(listing.groups.len(), 1);
 }
 
 #[test]
@@ -534,6 +635,32 @@ fn a_refresh_says_whether_anything_changed_and_keeps_what_was_measured() {
     assert_eq!(search(&index, "new")[0], id(6));
     assert!(index.refresh(Vec::new()));
     assert_eq!(index.list(&View::default(), today()), Listing::default());
+}
+
+#[test]
+fn a_size_is_forgotten_when_the_files_are_others() {
+    let changes: [fn(&mut Item); 3] = [
+        |item| item.duration_ms = Some(4000),
+        |item| item.annotated = true,
+        |item| item.missing = true,
+    ];
+    for change in changes {
+        let mut one = Item {
+            recording: true,
+            ..item(1, today(), "Reel", "")
+        };
+        let mut index = index(vec![one.clone()]);
+        index.set_bytes(id(1), 77);
+        one.starred = true;
+        index.refresh(vec![one.clone()]);
+        assert_eq!(index.storage().bytes, 77, "a star changes no file");
+        change(&mut one);
+        assert!(index.refresh(vec![one.clone()]));
+        assert_eq!(index.get(id(1)).unwrap().bytes, None);
+        one.bytes = Some(90);
+        index.refresh(vec![one]);
+        assert_eq!(index.storage().bytes, 90);
+    }
 }
 
 #[test]
