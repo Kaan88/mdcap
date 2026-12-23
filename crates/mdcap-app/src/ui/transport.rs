@@ -188,9 +188,9 @@ pub(super) fn next_tick(now: Instant, cadence: Cadence, due: Instant) -> Instant
 }
 
 impl Transport {
-    pub(super) fn dimensions(&mut self, cx: &mut Cx<'_, Msg>) {
-        let (w, h) = cx.size();
-        let bounds = device_bounds(preview_rect(w, h), cx.scale());
+    /// Has the pictures made for the box `preview`, and the first one asked for.
+    pub(super) fn dimensions(&mut self, cx: &mut Cx<'_, Msg>, preview: Rect) {
+        let bounds = device_bounds(preview, cx.scale());
         if !self.resize(bounds, cx.now()) {
             return;
         }
@@ -654,7 +654,7 @@ impl Transport {
         if let Some(frame) = due {
             self.show(frame);
             let (w, h) = cx.size();
-            let top = chrome::TITLE_H + 44.;
+            let top = shell::TITLE_H + shell::BAR_H;
             cx.request_redraw(Rect::new(0., top, w, h - top));
             if self.sound.is_some() {
                 self.presenting = Some((cx.next_frame(), now));

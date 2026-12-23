@@ -112,8 +112,148 @@ impl Shell {
         }));
     }
 
+    /// The editor's rectangles in the window as it is.
+    pub(super) fn editor_rects(&self, cx: &Cx<'_, Msg>) -> viewer::EditorRects {
+        let (w, h) = cx.size();
+        let shell = shell::shell(w, h, View::Editor, self.words);
+        viewer::layout(&shell, self.notices.room())
+    }
+
+    /// Gives an event to the editor. The shell, the info bars and the strip had it first.
+    pub(super) fn editor_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) {
+        if matches!(
+            event,
+            Event::Key(_) | Event::Wheel { .. } | Event::Resize { .. } | Event::Scale(_)
+        ) {
+            // A waiting tip goes too: it would show the old item's words at its old place.
+            let shown = self.tip.shown().is_some();
+            self.tip.hide();
+            if shown {
+                cx.request_redraw_all();
+            }
+        }
+        if self.screenshot_input(cx, event) {
+            cx.request_redraw_all();
+            return;
+        }
+        let at = self.editor_rects(cx);
+        let centre = (at.canvas.cx(), at.canvas.cy());
+        let State::Screenshot(viewer) = &mut self.state else {
+            return;
+        };
+        match event {
+            Event::PointerMove { x, y } => {
+                if viewer.pan(at.canvas, (*x, *y)) {
+                    cx.request_redraw_all();
+                }
+                let over = viewer.over(&at, *x, *y);
+                // The hover fill follows the pointer; the tip waits until it rests.
+                let lit = over.as_ref().map(|o| o.key);
+                if lit != self.lit {
+                    self.lit = lit;
+                    cx.request_redraw_all();
+                }
+                if self.tip.hover_at(Instant::now(), over, (*x, *y)) {
+                    cx.request_redraw_all();
+                }
+                if let Some(due) = self.tip.deadline() {
+                    cx.timer_at(TIP, due);
+                }
+            }
+            Event::PointerLeave => self.unlight(cx),
+            Event::Press {
+                x,
+                y,
+                button: Button::Left,
+                clicks,
+            } if !self.closing.requested => {
+                let hit = viewer.hit(&at, *x, *y);
+                if hit.is_some() {
+                    self.tip.press(hit);
+                }
+                match hit {
+                    Some(viewer::Hit::View(tool)) => self.screenshot_tool(cx, tool, centre),
+                    // An annotation item that cannot act now: nothing to do.
+                    Some(viewer::Hit::Edit(_)) => {}
+                    None if !at.canvas.contains(*x, *y) => {}
+                    None if *clicks == 2 => {
+                        viewer.fit();
+                        cx.request_redraw_all();
+                    }
+                    None => viewer.drag(Some((*x, *y))),
+                }
+            }
+            Event::Release {
+                button: Button::Left,
+                ..
+            }
+            | Event::PressLost {
+                button: Button::Left,
+            } => viewer.drag(None),
+            Event::Wheel { dy, .. } if *dy != 0. && !self.closing.requested => {
+                let (x, y) = self.pointer;
+                if at.canvas.contains(x, y) {
+                    viewer.zoom(at.canvas, (x, y), if *dy > 0. { 1.25 } else { 0.8 });
+                    cx.request_redraw_all();
+                }
+            }
+            Event::Key(k) if k.mods.ctrl && !k.mods.alt && !k.repeat => {
+                let tool = match k.name {
+                    Some(KeyName::Char('c')) => viewer::Tool::Copy,
+                    Some(KeyName::Char('s')) => viewer::Tool::Save,
+                    // Ctrl+R: "Discard my changes and reload", offered after a failed save.
+                    Some(KeyName::Char('r')) => viewer::Tool::Reload,
+                    Some(KeyName::Char('-')) => viewer::Tool::ZoomOut,
+                    Some(KeyName::Char('=' | '+')) => viewer::Tool::ZoomIn,
+                    Some(KeyName::Char('0')) => viewer::Tool::Fit,
+                    _ => return,
+                };
+                self.screenshot_tool(cx, tool, centre);
+            }
+            _ => {}
+        }
+    }
+
+    /// Nothing in the editor is under the pointer any more.
+    pub(super) fn unlight(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.tip.hover(Instant::now(), None);
+        self.lit = None;
+        cx.request_redraw_all();
+    }
+
+    /// Esc in the editor with nothing being drawn: lets go of the selected object, then of the
+    /// tool. False when there was neither, so the key goes on to the window.
+    pub(super) fn editor_steps_back(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        let State::Screenshot(viewer) = &mut self.state else {
+            return false;
+        };
+        let stepped = viewer.can_edit() && viewer.edit.step_back();
+        if stepped {
+            cx.request_redraw_all();
+        }
+        stepped
+    }
+
+    /// Draws the open screenshot on the card.
+    pub(super) fn draw_editor(
+        &self,
+        p: &mut Painter,
+        s: &shell::ShellRects,
+        viewer: &viewer::Viewer,
+    ) {
+        let at = viewer::layout(s, self.notices.room());
+        // A key or a resize can move items under a pointer at rest: the fill goes to what is
+        // under the pointer now, never to where the lit item used to be.
+        let lit = self.lit.and_then(|_| {
+            let (x, y) = self.pointer;
+            viewer.over(&at, x, y).map(|o| o.key)
+        });
+        viewer.draw(p, &self.look, &at, lit);
+    }
+
     pub(super) fn screenshot_input(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         use crate::annotation::{Command, Tool};
+        let at = self.editor_rects(cx);
         let State::Screenshot(viewer) = &mut self.state else {
             return false;
         };
@@ -124,8 +264,7 @@ impl Shell {
         {
             return false;
         }
-        let (w, h) = cx.size();
-        let canvas = viewer::Viewer::canvas(w, h);
+        let canvas = at.canvas;
         let tolerance = viewer.tolerance(canvas);
         let command = match event {
             Event::Press {
@@ -133,7 +272,7 @@ impl Shell {
                 y,
                 button: Button::Left,
                 ..
-            } => match viewer.hit(w, h, *x, *y) {
+            } => match viewer.hit(&at, *x, *y) {
                 Some(viewer::Hit::Edit(command)) => {
                     self.tip.press(Some(viewer::Hit::Edit(command)));
                     Some(command)
@@ -274,15 +413,15 @@ impl Shell {
         at: (f32, f32),
     ) {
         use viewer::Tool;
+        let canvas = self.editor_rects(cx).canvas;
         let State::Screenshot(viewer) = &mut self.state else {
             return;
         };
-        let (w, h) = cx.size();
         match tool {
             Tool::Fit => viewer.fit(),
             Tool::ZoomIn | Tool::ZoomOut => {
                 viewer.zoom(
-                    viewer::Viewer::canvas(w, h),
+                    canvas,
                     at,
                     if matches!(tool, Tool::ZoomIn) {
                         1.25

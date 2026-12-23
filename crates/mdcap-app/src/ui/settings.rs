@@ -45,6 +45,7 @@ use mdshared_ui::{
         Outcome, Row, Value,
         pages::{Form, Item, Page},
     },
+    theme::Palette,
 };
 
 use mdcap::{
@@ -887,6 +888,22 @@ impl PageState {
         }
     }
 
+    /// Leaves the page. A key or a text that was not committed is dropped.
+    pub(super) fn close(&mut self) {
+        self.shown = false;
+        self.capturing = false;
+        self.draft.clear();
+        self.new_key.clear();
+        self.refresh_form();
+    }
+
+    /// Closes the page if it is open.
+    pub(super) fn leave(&mut self) {
+        if self.shown {
+            self.close();
+        }
+    }
+
     /// The page was opened: look at Windows and the cleanup again.
     pub(super) fn opened(&mut self) {
         self.shown = true;
@@ -1441,11 +1458,7 @@ impl PageState {
                 self.change(id, Value::Bool(false), base, None)
             }
             Outcome::Closed => {
-                self.shown = false;
-                self.capturing = false;
-                self.draft.clear();
-                self.new_key.clear();
-                self.refresh_form();
+                self.close();
                 return true;
             }
             Outcome::Redraw => return true,
@@ -1586,15 +1599,20 @@ impl PageState {
         changed || committed
     }
 
-    pub(super) fn draw(&mut self, p: &mut Painter, pal: &super::Palette, w: f32, h: f32) {
-        let area = Rect::new(
-            0.,
-            super::chrome::TITLE_H,
-            w,
-            (h - super::chrome::TITLE_H - 34.).max(0.),
+    /// Whether the page waits for the next key, whatever it is.
+    pub(super) fn capturing(&self) -> bool {
+        self.capturing
+    }
+
+    pub(super) fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect) {
+        let form = Rect::new(area.x, area.y, area.w, (area.h - 34.).max(0.));
+        self.form.draw(p, pal, form, true);
+        self.status_bounds = Rect::new(
+            area.x + 16.,
+            area.bottom() - 34.,
+            (area.w - 32.).max(0.),
+            34.,
         );
-        self.form.draw(p, pal, area, true);
-        self.status_bounds = Rect::new(16., h - 34., (w - 32.).max(0.), 34.);
         let message = self.message();
         if !message.is_empty() {
             p.text(

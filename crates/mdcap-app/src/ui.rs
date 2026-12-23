@@ -1,4 +1,8 @@
 //! The library window and recording editor. Media loads and preview decoding run off the window thread.
+#[path = "ui/capture_menu.rs"]
+mod capture_menu;
+#[path = "ui/captures.rs"]
+mod captures;
 #[path = "ui/closing.rs"]
 mod closing;
 #[path = "ui/deliver.rs"]
@@ -10,11 +14,15 @@ mod editor;
 mod export;
 #[path = "ui/library.rs"]
 mod library;
+#[path = "ui/library_view.rs"]
+mod library_view;
 #[path = "ui/load.rs"]
 mod load;
 #[path = "ui/look.rs"]
 #[allow(dead_code)] // The views still being rebuilt take the rest.
 mod look;
+#[path = "ui/notices.rs"]
+mod notices;
 #[path = "ui/open.rs"]
 mod open;
 #[path = "ui/parts.rs"]
@@ -32,6 +40,9 @@ mod reuse;
 #[path = "ui/settings.rs"]
 #[allow(unsafe_code)]
 mod settings;
+#[path = "ui/shell.rs"]
+#[allow(dead_code)] // As above.
+mod shell;
 #[path = "ui/sound.rs"]
 mod sound;
 #[path = "ui/strip.rs"]
@@ -39,6 +50,8 @@ mod strip;
 #[cfg(test)]
 #[path = "ui/tests.rs"]
 pub(crate) mod tests;
+#[path = "ui/title.rs"]
+mod title;
 #[path = "ui/transport.rs"]
 mod transport;
 #[path = "ui/trim.rs"]
@@ -52,15 +65,18 @@ use mdcap_media::preview_timing::composition_timing;
 use mdcap_model::{ids::CaptureId, journal::CaptureKind};
 use mdcap_mux::{cut::FrameBoundaries, movie::Movie};
 use mdshared_app::backdrop::Backdrop;
+use mdshared_text::bitmap::Bitmap;
 use mdshared_ui::{
-    chrome::{self, WinButton},
-    controls::{button, icon_button},
-    gfx::{Face, Painter, Rect},
+    chrome::WinButton,
+    controls::{button, field::FramedField},
+    gfx::{Face, Gfx, Painter, Rect},
     glyph,
-    host::{self, App, Button, Config, Cx, Event, Presented},
+    host::{self, App, Button, Config, Cx, Event, KeyPress, Presented},
+    infobar::Severity,
     keys::KeyName,
+    menu::Menu,
     platform, slider,
-    theme::Palette,
+    textfield::FieldInput,
     tooltip::Tooltip,
     window,
 };
@@ -88,12 +104,13 @@ use std::{
 };
 use trim::{Cuts, Frames, Handle, Marks, Range, Saver, Snapshot, Trim};
 
+use capture_menu::Ask;
 use closing::{CloseProgress, SaveProgress, SaveStatus};
 use load::{FragmentInfo, Loaded, State, check_load, guarded_load, load_entry};
 use look::Look;
-use recording::{
-    HandleGrab, device_bounds, draw_preview, export_rect, preview_rect, strip_rect, transport_rects,
-};
+use notices::{Act, Notice, Notices, Topic};
+use recording::{HandleGrab, device_bounds};
+use shell::{Part, ShellRects, View, Words};
 use transport::{EditPlayback, TICKS_PER_SECOND, Transport};
 
 thread_local! {
@@ -162,6 +179,8 @@ enum Msg {
     ThumbStopped,
     SoundStatus(Option<u64>, Result<(), String>),
     Saved(u64, io::Result<()>),
+    /// Whether the resident took a capture asked for from the Capture menu.
+    CaptureAsked(Result<(), String>),
     ExportProgress(u8),
     Exported(Result<PathBuf, String>),
 }
@@ -198,10 +217,23 @@ struct Shell {
     root: io::Result<PathBuf>,
     state: State,
     look: Look,
-    hover: Option<WinButton>,
-    /// The pointer is on the settings gear in the title bar.
-    gear_hot: bool,
-    pressed: Option<WinButton>,
+    /// The Library is open. Settings covers it and gives it back; see [`Shell::view`].
+    in_library: bool,
+    /// The title row's words as they were last measured.
+    words: Words,
+    /// The shell's control under the pointer, and the one a held press began on.
+    hover: Option<Part>,
+    pressed: Option<Part>,
+    search: FramedField,
+    search_input: FieldInput,
+    search_focused: bool,
+    capture_menu: Option<Menu<Ask>>,
+    /// Why the last capture asked for here could not be started.
+    capture_error: Option<String>,
+    notices: Notices,
+    /// What the pointer is on in the strip, and in the library view.
+    strip_hot: Option<captures::Hit>,
+    library_hot: Option<CaptureId>,
     /// The screenshot editor's toolbar tip.
     tip: Tooltip<viewer::Hit>,
     /// The screenshot editor's toolbar item under the pointer.
@@ -263,9 +295,18 @@ impl Shell {
                 State::Empty
             },
             look,
+            in_library: false,
+            words: Words::default(),
             hover: None,
-            gear_hot: false,
             pressed: None,
+            search: shell::search_field(),
+            search_input: FieldInput::new(),
+            search_focused: false,
+            capture_menu: None,
+            capture_error: None,
+            notices: Notices::default(),
+            strip_hot: None,
+            library_hot: None,
             tip: Tooltip::new(),
             lit: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -286,360 +327,6 @@ impl Shell {
     }
 }
 
-fn caption(w: f32, b: WinButton) -> Rect {
-    chrome::win_button_rect(
-        w,
-        match b {
-            WinButton::Close => 0,
-            WinButton::Max => 1,
-            WinButton::Min => 2,
-        },
-    )
-}
-
-impl Shell {
-    fn on_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
-        if matches!(
-            event,
-            Event::Key(_) | Event::Wheel { .. } | Event::Resize { .. } | Event::Scale(_)
-        ) {
-            // A waiting tip goes too: it would show the old item's words at its old place.
-            let shown = self.tip.shown().is_some();
-            self.tip.hide();
-            if shown {
-                cx.request_redraw_all();
-            }
-        }
-        if self.screenshot_input(cx, &event) {
-            cx.request_redraw_all();
-            return;
-        }
-        let (w, h) = cx.size();
-        let (play, timeline, _) = transport_rects(w, h);
-        let ready = matches!(self.state, State::Ready(_));
-        match event {
-            Event::Resize { .. } | Event::Scale(_) if ready => {
-                self.transport.dimensions(cx);
-            }
-            Event::Theme { dark } => self.apply_appearance(cx, dark),
-            Event::Contrast(_) => self.apply_appearance(cx, platform::system_is_dark()),
-            Event::PointerMove { x, y } => {
-                self.pointer = (x, y);
-                if let Some((id, start_x, start_y)) = self.screenshot_strip_drag
-                    && (x - start_x).hypot(y - start_y) >= 6.
-                {
-                    self.screenshot_strip_drag = None;
-                    self.drag_screenshot(cx, id);
-                }
-                if let State::Screenshot(viewer) = &mut self.state
-                    && viewer.pan(viewer::Viewer::canvas(w, h), (x, y))
-                {
-                    cx.request_redraw_all();
-                }
-                if ready && self.grab.is_some() {
-                    self.drag_handle(cx, strip_rect(w, h), x);
-                } else if ready && self.transport.slider.drag(timeline, x, y) {
-                    self.transport.seek_thumb(cx);
-                }
-                let over = match &self.state {
-                    State::Screenshot(viewer) => viewer.over(w, h, x, y),
-                    _ => None,
-                };
-                // The hover fill follows the pointer; the tip waits until it rests.
-                let lit = over.as_ref().map(|o| o.key);
-                if lit != self.lit {
-                    self.lit = lit;
-                    cx.request_redraw_all();
-                }
-                if self.tip.hover_at(Instant::now(), over, (x, y)) {
-                    cx.request_redraw_all();
-                }
-                if let Some(due) = self.tip.deadline() {
-                    cx.timer_at(TIP, due);
-                }
-                let next = [WinButton::Min, WinButton::Max, WinButton::Close]
-                    .into_iter()
-                    .find(|b| caption(w, *b).contains(x, y));
-                if self.hover != next {
-                    self.hover = next;
-                    cx.request_redraw_all();
-                }
-                let gear_hot = gear(w).contains(x, y);
-                if self.gear_hot != gear_hot {
-                    self.gear_hot = gear_hot;
-                    cx.request_redraw_all();
-                }
-            }
-            Event::PointerLeave => {
-                self.hover = None;
-                self.gear_hot = false;
-                self.lit = None;
-                self.tip.hover(Instant::now(), None);
-                cx.request_redraw_all();
-            }
-            Event::Press {
-                x,
-                y,
-                button: Button::Left,
-                clicks,
-            } => {
-                if let Some(b) = [WinButton::Min, WinButton::Max, WinButton::Close]
-                    .into_iter()
-                    .find(|b| caption(w, *b).contains(x, y))
-                {
-                    self.pressed = Some(b);
-                    cx.request_redraw_all();
-                } else if gear(w).contains(x, y) {
-                    self.open_settings(cx);
-                } else if y < chrome::TITLE_H {
-                    if clicks == 2 {
-                        cx.title_double_click();
-                    } else {
-                        cx.drag_window();
-                    }
-                } else if self.closing.requested {
-                    // Keep the close controls available while save and export finish.
-                } else if self.history.damaged != 0
-                    && library::History::repair_button().contains(x, y)
-                {
-                    self.repair_library(cx);
-                    cx.request_redraw_all();
-                } else if let Some(id) = self.history.hit(h, x, y) {
-                    self.select(cx, id);
-                    self.screenshot_strip_drag = Some((id, x, y));
-                } else if matches!(self.state, State::Screenshot(_)) {
-                    let canvas = viewer::Viewer::canvas(w, h);
-                    let hit = match &self.state {
-                        State::Screenshot(viewer) => viewer.hit(w, h, x, y),
-                        _ => None,
-                    };
-                    let tool = match hit {
-                        Some(viewer::Hit::View(tool)) => Some(tool),
-                        _ => None,
-                    };
-                    if hit.is_some() {
-                        self.tip.press(hit);
-                    }
-                    if hit.is_some() && tool.is_none() {
-                        // An annotation item that cannot act now: nothing to do.
-                    } else if let Some(tool) = tool {
-                        self.screenshot_tool(cx, tool, (canvas.cx(), canvas.cy()));
-                    } else if let State::Screenshot(viewer) = &mut self.state
-                        && canvas.contains(x, y)
-                    {
-                        if clicks == 2 {
-                            viewer.fit();
-                            cx.request_redraw_all();
-                        } else {
-                            viewer.drag(Some((x, y)));
-                        }
-                    }
-                } else if ready && export_rect(w).contains(x, y) {
-                    self.export(cx);
-                } else if ready
-                    && self.export_folder.is_some()
-                    && self.save_error.is_none()
-                    && self.note.is_none()
-                    && self.exporting.is_none()
-                    && x >= library::WIDTH
-                    && y >= h - 30.
-                {
-                    let folder = self.export_folder.clone().unwrap();
-                    std::thread::spawn(move || {
-                        let _ = std::process::Command::new("explorer.exe")
-                            .arg(folder)
-                            .spawn();
-                    });
-                } else if ready && play.contains(x, y) {
-                    self.transport.play_pressed = true;
-                    cx.request_redraw_all();
-                } else if ready && self.transport.duration > 0 && timeline.contains(x, y) {
-                    self.transport.slider.press(timeline, x, y);
-                    self.transport.seek_thumb(cx);
-                } else if ready && self.transport.duration > 0 && self.trim_gestures_allowed() {
-                    self.press_strip(cx, strip_rect(w, h), timeline, x, y);
-                }
-            }
-            Event::Release {
-                x,
-                y,
-                button: Button::Left,
-                ..
-            } => {
-                self.screenshot_strip_drag = None;
-                if let Some(b) = self.pressed.take() {
-                    if caption(w, b).contains(x, y) {
-                        match b {
-                            WinButton::Close => self.request_close(cx),
-                            WinButton::Max => cx.toggle_maximize(),
-                            WinButton::Min => cx.minimize(),
-                        }
-                    }
-                    cx.request_redraw_all();
-                } else if let State::Screenshot(viewer) = &mut self.state {
-                    viewer.drag(None);
-                } else if std::mem::take(&mut self.transport.play_pressed) && ready {
-                    if play.contains(x, y) {
-                        self.transport.toggle(cx);
-                    }
-                    cx.request_redraw_all();
-                } else if self.grab.is_some() {
-                    self.release_handle(cx);
-                    self.switch_if_saved(cx);
-                } else if self.transport.slider.release() {
-                    if let Some(target) = self.transport.pending_seek.take() {
-                        self.transport.seek(cx, target);
-                    } else {
-                        self.transport.start_clock(cx);
-                    }
-                    cx.request_redraw_all();
-                }
-            }
-            Event::Wheel { dy, .. } if dy != 0. && !self.closing.requested => {
-                let (x, y) = self.pointer;
-                if x < library::WIDTH && y >= library::TOP {
-                    self.history.scroll(h, if dy > 0. { -1 } else { 1 });
-                    cx.request_redraw_all();
-                } else if let State::Screenshot(viewer) = &mut self.state {
-                    let canvas = viewer::Viewer::canvas(w, h);
-                    if canvas.contains(x, y) {
-                        viewer.zoom(canvas, (x, y), if dy > 0. { 1.25 } else { 0.8 });
-                        cx.request_redraw_all();
-                    }
-                }
-            }
-            Event::Key(k)
-                if !k.mods.ctrl
-                    && !k.mods.alt
-                    && !k.mods.shift
-                    && matches!(k.name, Some(KeyName::Up | KeyName::Down)) =>
-            {
-                let current = self
-                    .history
-                    .entries
-                    .iter()
-                    .position(|entry| Some(entry.capture.id) == self.id);
-                let index = match (current, k.name) {
-                    (Some(index), Some(KeyName::Up)) => index.saturating_sub(1),
-                    (Some(index), _) => index + 1,
-                    (None, _) => 0,
-                };
-                if let Some(entry) = self.history.entries.get(index) {
-                    self.select(cx, entry.capture.id);
-                }
-            }
-            Event::Key(k)
-                if k.mods.ctrl
-                    && !k.mods.alt
-                    && !k.repeat
-                    && matches!(self.state, State::Screenshot(_))
-                    && matches!(
-                        k.name,
-                        Some(KeyName::Char('c' | 's' | '0' | 'r' | '-' | '=' | '+'))
-                    ) =>
-            {
-                let tool = match k.name {
-                    Some(KeyName::Char('c')) => viewer::Tool::Copy,
-                    Some(KeyName::Char('s')) => viewer::Tool::Save,
-                    // Ctrl+R: "Discard my changes and reload", offered after a failed save.
-                    Some(KeyName::Char('r')) => viewer::Tool::Reload,
-                    Some(KeyName::Char('-')) => viewer::Tool::ZoomOut,
-                    Some(KeyName::Char('=' | '+')) => viewer::Tool::ZoomIn,
-                    _ => viewer::Tool::Fit,
-                };
-                let canvas = viewer::Viewer::canvas(w, h);
-                self.screenshot_tool(cx, tool, (canvas.cx(), canvas.cy()));
-            }
-            Event::CloseRequested => self.request_close(cx),
-            Event::Key(k)
-                if k.name == Some(KeyName::Char('w'))
-                    && k.mods.ctrl
-                    && k.mods.shift
-                    && !k.mods.alt
-                    && self.save.status != SaveStatus::Saved
-                    && self.save_error.is_some() =>
-            {
-                self.begin_close(cx, true)
-            }
-            Event::Key(k)
-                if k.name == Some(KeyName::Escape)
-                    || (k.name == Some(KeyName::Char('w'))
-                        && k.mods.ctrl
-                        && !k.mods.shift
-                        && !k.mods.alt) =>
-            {
-                self.request_close(cx)
-            }
-            Event::Key(k)
-                if ready
-                    && !self.closing.requested
-                    && !k.repeat
-                    && k.name == Some(KeyName::Space)
-                    && !k.mods.ctrl
-                    && !k.mods.alt =>
-            {
-                self.transport.toggle(cx)
-            }
-            Event::Key(k)
-                if ready
-                    && !self.closing.requested
-                    && !k.mods.alt
-                    && self.trim_gestures_allowed() =>
-            {
-                let plain = !k.mods.ctrl && !k.mods.shift;
-                // A handle in hand is not disturbed by the keyboard.
-                let free = self.grab.is_none();
-                match k.name {
-                    Some(KeyName::Char('i')) if plain && !k.repeat && free => {
-                        self.mark(cx, Handle::Start)
-                    }
-                    Some(KeyName::Char('o')) if plain && !k.repeat && free => {
-                        self.mark(cx, Handle::End)
-                    }
-                    Some(KeyName::Char('i'))
-                        if k.mods.shift && !k.mods.ctrl && !k.repeat && free =>
-                    {
-                        self.mark_cut(cx, Handle::Start)
-                    }
-                    Some(KeyName::Char('o'))
-                        if k.mods.shift && !k.mods.ctrl && !k.repeat && free =>
-                    {
-                        self.mark_cut(cx, Handle::End)
-                    }
-                    Some(KeyName::Char('x')) if plain && !k.repeat && free => self.cut_marked(cx),
-                    Some(KeyName::Char('x'))
-                        if k.mods.shift && !k.mods.ctrl && !k.repeat && free =>
-                    {
-                        self.restore_cut(cx)
-                    }
-                    Some(KeyName::Left) if !k.mods.ctrl && free => self.step(cx, false),
-                    Some(KeyName::Right) if !k.mods.ctrl && free => self.step(cx, true),
-                    Some(KeyName::Char('z')) if k.mods.ctrl && !k.mods.shift => self.undo(cx),
-                    Some(KeyName::Char('z')) if k.mods.ctrl && k.mods.shift => self.redo(cx),
-                    Some(KeyName::Char('y')) if k.mods.ctrl && !k.mods.shift => self.redo(cx),
-                    _ => {}
-                }
-            }
-            Event::PressLost {
-                button: Button::Left,
-            } => {
-                self.pressed = None;
-                self.screenshot_strip_drag = None;
-                if let State::Screenshot(viewer) = &mut self.state {
-                    viewer.drag(None);
-                }
-                self.release_handle(cx);
-                self.switch_if_saved(cx);
-                self.transport.play_pressed = false;
-                if self.transport.slider.release() {
-                    self.transport.start_clock(cx);
-                }
-                cx.request_redraw_all();
-            }
-            _ => {}
-        }
-    }
-}
 impl Shell {
     fn item_sender(&self, cx: &Cx<'_, Msg>) -> impl Fn(Msg) + use<> {
         let generation = self.generation;
@@ -649,12 +336,337 @@ impl Shell {
         }
     }
 
-    fn open_settings(&mut self, cx: &mut Cx<'_, Msg>) {
+    /// The view that is open. The open capture's kind tells the Editor from the Recording view;
+    /// a library with nothing in it opens as the Library.
+    fn view(&self) -> View {
+        if self.settings.shown {
+            return View::Settings;
+        }
+        if self.in_library {
+            return View::Library;
+        }
+        match &self.state {
+            State::Empty => View::Library,
+            State::Screenshot(_) => View::Editor,
+            State::Ready(_) | State::DecoderMissing(..) => View::Recording,
+            _ => match self.current_entry() {
+                Some(e) if e.capture.kind == CaptureKind::Recording => View::Recording,
+                _ => View::Editor,
+            },
+        }
+    }
+
+    /// The shell's rectangles in the window as it is.
+    fn rects(&self, cx: &Cx<'_, Msg>) -> ShellRects {
+        let (w, h) = cx.size();
+        shell::shell(w, h, self.view(), self.words)
+    }
+
+    /// The open view's content under its bars, whose top the info bars take.
+    fn content(&self, s: &ShellRects) -> Rect {
+        match (self.view(), &self.state) {
+            (View::Settings, _) => {
+                let (left, card) = (s.left.map_or(0., |left| left.w), s.card);
+                Rect::new(card.x - left, card.y, card.w + left, card.h)
+            }
+            (View::Library, _) => library_view::layout(s, 0.).content,
+            (_, State::Screenshot(_)) => viewer::layout(s, 0.).content,
+            _ => recording::layout(s, 0.).content,
+        }
+    }
+
+    /// Where the settings form goes: it still has its own list, so it takes the left column too.
+    fn settings_area(&self, s: &ShellRects) -> Rect {
+        let content = self.content(s);
+        let room = self.notices.room().min(content.h);
+        Rect::new(content.x, content.y + room, content.w, content.h - room)
+    }
+
+    /// Brings what is measured in line with the state after an event, a message or a timer: the
+    /// title row's words, the info bars, and the size the preview's pictures are made for.
+    fn settle(&mut self, cx: &mut Cx<'_, Msg>) {
+        let scale = cx.scale();
+        let measure = |gfx: &mut Gfx, lay: &mut dyn FnMut(&mut Painter)| {
+            let mut bitmap = Bitmap::new(1, 1);
+            lay(&mut Painter::new(&mut bitmap, gfx, scale));
+        };
+        if let Some(gfx) = cx.gfx() {
+            measure(gfx, &mut |p| self.words = Words::measure(p));
+        }
+        let content = self.content(&self.rects(cx));
+        let notices = self.wanted_notices();
+        if let Some(gfx) = cx.gfx() {
+            let changed = self
+                .notices
+                .place(notices, content, scale, |lay| measure(gfx, lay));
+            if changed {
+                cx.accessibility_changed();
+                cx.request_redraw_all();
+            }
+        }
+        if self.view() == View::Recording && matches!(self.state, State::Ready(_)) {
+            let preview = self.recording_rects(cx).preview;
+            self.transport.dimensions(cx, preview);
+        }
+    }
+
+    /// What the info bars say, worst first.
+    fn wanted_notices(&self) -> Vec<Notice> {
+        let view = self.view();
+        let mut all = Vec::new();
+        for (topic, error) in [
+            (Topic::Delivery, &self.output_error),
+            (Topic::Capture, &self.capture_error),
+        ] {
+            if let Some(error) = error {
+                all.push(Notice::new(topic, Severity::Error, "", error));
+            }
+        }
+        if self.restart_notice {
+            let (title, text) = ("mdcap was updated", "Restart it to carry on.");
+            all.push(Notice::new(Topic::Restart, Severity::Warning, title, text).stays());
+        }
+        if let Some(text) = &self.history.error {
+            let repairable = self.history.damaged != 0 && !self.repairing;
+            let (severity, title) = if repairable {
+                (Severity::Warning, "Some history could not be read")
+            } else if self.repairing {
+                (Severity::Info, "")
+            } else if text.starts_with("Library repaired") {
+                (Severity::Success, "")
+            } else {
+                (Severity::Warning, "")
+            };
+            let mut notice = Notice::new(Topic::History, severity, title, text);
+            if repairable {
+                notice = notice.act(Act::Repair);
+                // Over a capture it can be put away; in the Library it stays until it is repaired.
+                if view == View::Library {
+                    notice = notice.stays();
+                }
+            }
+            all.push(notice);
+        }
+        // Settings shows these two in full on its own page.
+        if view != View::Settings {
+            for (topic, text) in [
+                (Topic::Cleanup, self.settings.cleanup_paused()),
+                (Topic::FolderCopies, self.settings.stuck_copies()),
+            ] {
+                if let Some(text) = text {
+                    let notice = Notice::new(topic, Severity::Warning, "", text);
+                    all.push(notice.act(Act::Settings));
+                }
+            }
+        }
+        all
+    }
+
+    /// Sends an event to whoever it is for, from the top down: an open menu, the search field,
+    /// the window's own keys, the title row, the info bars, then the open view.
+    fn route(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if let Event::PointerMove { x, y } = &event {
+            self.pointer = (*x, *y);
+        }
+        match &event {
+            Event::Theme { dark } => return self.apply_appearance(cx, *dark),
+            Event::Contrast(_) => return self.apply_appearance(cx, platform::system_is_dark()),
+            Event::CloseRequested => return self.request_close(cx),
+            Event::Action(action) if self.shell_action(cx, action.target_node) => return,
+            // Coming to the front re-reads the library only when the journal changed since the
+            // snapshot: one stat instead of a replay and a walk of every capture directory.
+            Event::Focus(true)
+                if !self.closing.requested
+                    && !self.root.as_ref().is_ok_and(|root| {
+                        self.history.unchanged(mdcap_library::journal_stamp(root))
+                    }) =>
+            {
+                self.refresh_history(cx);
+            }
+            _ => {}
+        }
+        if self.menu_event(cx, &event)
+            || self.search_event(cx, &event)
+            || self.shell_key(cx, &event)
+            || self.title_event(cx, &event)
+            || self.notice_event(cx, &event)
+        {
+            return;
+        }
+        match self.view() {
+            View::Settings => self.settings_event(cx, event),
+            View::Library => self.library_event(cx, &event),
+            _ => {
+                if !self.strip_event(cx, &event) {
+                    // Each has its own state to answer for; the other's leaves the event alone.
+                    self.editor_event(cx, &event);
+                    self.recording_event(cx, &event);
+                }
+            }
+        }
+    }
+
+    /// Gives an event to the settings page.
+    fn settings_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        let shown = self.settings.shown;
+        self.settings.unprotected_open = self.id.filter(|id| self.open_capture() != Some(*id));
+        if self.settings.event(event, cx.mods(), self.pointer) {
+            self.apply_appearance(cx, platform::system_is_dark());
+            cx.accessibility_changed();
+        }
+        if std::mem::take(&mut self.settings.choose_folder)
+            && let Some(parent) = reuse::hwnd(cx.window())
+            && let Some(folder) = deliver::choose_folder(
+                parent,
+                "Choose the folder for the recordings that still owe a copy",
+            )
+        {
+            self.settings.copy_stuck(Some(folder));
+        }
+        if shown != self.settings.shown {
+            self.view_changed(cx);
+        }
+    }
+
+    /// Gives an event to the strip at the left of a capture. Returns whether it was the strip's
+    /// alone.
+    fn strip_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let left = self.rects(cx).left;
+        let at = |x: f32, y: f32| left.and_then(|left| self.history.strip_hit(left, x, y));
+        match event {
+            Event::PointerMove { x, y } => {
+                let hot = at(*x, *y);
+                if hot != self.strip_hot {
+                    self.strip_hot = hot;
+                    cx.request_redraw_all();
+                }
+                if let Some((id, from_x, from_y)) = self.screenshot_strip_drag
+                    && (x - from_x).hypot(y - from_y) >= 6.
+                {
+                    self.screenshot_strip_drag = None;
+                    self.drag_screenshot(cx, id);
+                }
+                false
+            }
+            Event::PointerLeave => {
+                if self.strip_hot.take().is_some() {
+                    cx.request_redraw_all();
+                }
+                false
+            }
+            Event::Press {
+                x,
+                y,
+                button: Button::Left,
+                ..
+            } if !self.closing.requested => match at(*x, *y) {
+                Some(captures::Hit::Library) => {
+                    self.open_library(cx);
+                    true
+                }
+                Some(captures::Hit::Capture(id)) => {
+                    self.select(cx, id);
+                    self.screenshot_strip_drag = Some((id, *x, *y));
+                    true
+                }
+                None => false,
+            },
+            Event::Release { .. } | Event::PressLost { .. } => {
+                self.screenshot_strip_drag = None;
+                false
+            }
+            Event::Wheel { dy, .. } if *dy != 0. && !self.closing.requested => {
+                let (x, y) = self.pointer;
+                let Some(left) = left.filter(|left| left.contains(x, y)) else {
+                    return false;
+                };
+                self.history
+                    .scroll_strip(left, if *dy > 0. { -1 } else { 1 });
+                cx.request_redraw_all();
+                true
+            }
+            Event::Key(k)
+                if !k.mods.ctrl
+                    && !k.mods.alt
+                    && !k.mods.shift
+                    && matches!(k.name, Some(KeyName::Up | KeyName::Down)) =>
+            {
+                self.select_next(cx, k.name == Some(KeyName::Down));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Opens the capture before or after the open one in the strip.
+    fn select_next(&mut self, cx: &mut Cx<'_, Msg>, down: bool) {
+        let entries = &self.history.entries;
+        let current = entries.iter().position(|e| Some(e.capture.id) == self.id);
+        let index = match current {
+            Some(index) if down => index + 1,
+            Some(index) => index.saturating_sub(1),
+            None => 0,
+        };
+        if let Some(id) = entries.get(index).map(|e| e.capture.id) {
+            self.select(cx, id);
+        }
+    }
+
+    /// Goes to the Library. The open capture stays open under it, with its edits saved as they
+    /// are when another capture is chosen.
+    fn open_library(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.rest_capture(cx);
+        self.settings.leave();
+        self.in_library = true;
+        self.view_changed(cx);
+    }
+
+    /// Goes back from the Library to the open capture, if there is one.
+    fn leave_library(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.id.is_some() {
+            self.in_library = false;
+            self.view_changed(cx);
+        }
+    }
+
+    /// Opens a capture in its own view.
+    fn show_capture(&mut self, cx: &mut Cx<'_, Msg>, id: CaptureId) {
+        self.select(cx, id);
+        self.settings.leave();
+        self.in_library = false;
+        self.reveal(cx, id);
+        self.view_changed(cx);
+    }
+
+    /// Before another view covers the open capture: playing pauses, a drag in hand ends, and an
+    /// edit that was being drawn is given up.
+    fn rest_capture(&mut self, cx: &mut Cx<'_, Msg>) {
         self.transport.pause(cx);
-        self.settings.opened();
-        self.schedule_hotkey_status(cx);
+        self.release_handle(cx);
+        self.screenshot_strip_drag = None;
+        if let State::Screenshot(viewer) = &mut self.state {
+            viewer.drag(None);
+            if viewer.edit.active() {
+                viewer.edit.cancel();
+                let _ = viewer.render();
+            }
+        }
+    }
+
+    /// Another view is open: nothing of the last one is under the pointer any more.
+    fn view_changed(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.unlight(cx);
+        self.strip_hot = None;
+        self.library_hot = None;
         cx.accessibility_changed();
         cx.request_redraw_all();
+    }
+
+    fn open_settings(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.rest_capture(cx);
+        self.settings.opened();
+        self.schedule_hotkey_status(cx);
+        self.view_changed(cx);
     }
 
     fn schedule_hotkey_status(&self, cx: &mut Cx<'_, Msg>) {
@@ -686,60 +698,8 @@ impl Shell {
     }
 }
 
-impl App for Shell {
-    type Message = Msg;
-    fn start(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.settings
-            .start(cx, self.root.as_deref().ok(), self.instance.as_deref());
-        self.schedule_hotkey_status(cx);
-        self.apply_appearance(cx, platform::system_is_dark());
-        if let Some(name) = self.endpoint_name.take() {
-            match reuse::Endpoint::new(&name, cx.proxy(), self.inbox.clone()) {
-                Ok(endpoint) => self.endpoint = Some(endpoint),
-                Err(error) => {
-                    eprintln!("Cannot receive Open requests: {error}");
-                    cx.exit();
-                    return;
-                }
-            }
-        }
-        self.publish_selection(None);
-        if let Ok(root) = self.root.as_ref().cloned() {
-            // What a killed window or a killed Save As left behind, removed by identity.
-            track_worker(std::thread::spawn(move || {
-                reuse::sweep_stale_status(&root);
-                if let Err(error) = mdcap_library::sweep_save_as(&root) {
-                    eprintln!("Cannot sweep Save As leftovers: {error}");
-                }
-                // Outgoing files nobody is offered any more. Never one the clipboard names.
-                let outgoing = mdcap_library::handoff::sweep(&root, &crate::annotation::advertised);
-                for name in outgoing.foreign {
-                    eprintln!("Left {name:?} in the handoff folder: mdcap did not write it");
-                }
-            }));
-        }
-        self.refresh_history(cx);
-        if let Some(id) = self.id {
-            self.start_load(cx, id);
-        } else {
-            self.state = State::Loading { slow: false };
-        }
-        // App::start returns directly to the host's first reveal. Check after
-        // preparing the window and starting the load workers.
-        if self.endpoint.is_some() {
-            let admission = reuse::admission(self.instance.as_deref());
-            let show = self.admission_gate(admission, cx.now(), true, cx.background());
-            if show == reuse::Show::Defer {
-                cx.hide_window();
-                cx.timer_at(
-                    SHOW_WHEN_ADMITTED,
-                    self.next_admission_check(admission, cx.now()),
-                );
-            }
-        }
-    }
-
-    fn message(&mut self, cx: &mut Cx<'_, Msg>, msg: Msg) {
+impl Shell {
+    fn receive(&mut self, cx: &mut Cx<'_, Msg>, msg: Msg) {
         let msg = match msg {
             Msg::Item(generation, msg) if generation == self.generation => *msg,
             Msg::Item(..) => return,
@@ -770,8 +730,8 @@ impl App for Shell {
                         self.history.damaged = history.damaged;
                         if history.damaged != 0 && !self.repairing {
                             self.history.error = Some(format!(
-                                "Library partially read. {} damaged journal records. Repair \
-                                 library removes them and keeps a copy of the journal.",
+                                "{} damaged journal records. Captures listed here are safe. \
+                                 Repairing rewrites the journal and keeps a copy.",
                                 history.damaged
                             ));
                         } else if history.damaged == 0
@@ -784,7 +744,7 @@ impl App for Shell {
                             self.history.error = None;
                         }
                         if let Some(id) = self.id {
-                            self.history.reveal(cx.size().1, id);
+                            self.reveal(cx, id);
                             self.reconcile_screenshot(cx);
                         } else if let Some(first) = self.history.entries.first() {
                             self.select(cx, first.capture.id);
@@ -858,8 +818,8 @@ impl App for Shell {
             Msg::ScreenshotOutput { result, stale } => {
                 self.record_screenshot_output(&result);
                 if stale {
-                    // The capture is no longer what was loaded. The refusal stays in the
-                    // title bar, and one fresh load decides what the capture is now: another
+                    // The capture is no longer what was loaded. The refusal stays in
+                    // its info bar, and one fresh load decides what the capture is now: another
                     // picture, a view-only one, or an error. It is not repeated.
                     self.refresh_history(cx);
                     if let Some(id) = self
@@ -895,9 +855,9 @@ impl App for Shell {
                 return;
             }
             Msg::Thumb(reply) => {
-                if self.thumbs.receive(reply) {
-                    let (w, h) = cx.size();
-                    cx.request_redraw(strip_rect(w, h));
+                if self.thumbs.receive(reply) && self.view() == View::Recording {
+                    let frames = self.recording_rects(cx).frames;
+                    cx.request_redraw(frames);
                 }
                 self.kick_thumbs(cx);
                 return;
@@ -934,6 +894,10 @@ impl App for Shell {
                 self.finish_close_if_ready(cx);
                 self.switch_if_saved(cx);
                 cx.request_redraw_all();
+                return;
+            }
+            Msg::CaptureAsked(result) => {
+                self.capture_error = result.err();
                 return;
             }
             Msg::ExportProgress(progress) => {
@@ -1030,17 +994,76 @@ impl App for Shell {
                                 Some(format!("Preview sound unavailable. {error}"))
                         }
                     }
-                    self.transport.dimensions(cx);
                 }
                 Err(error) => self.playback_failed(cx, Failure::Playback(error.to_string())),
             }
         }
         cx.request_redraw_all();
     }
+}
+
+impl App for Shell {
+    type Message = Msg;
+    fn start(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.settings
+            .start(cx, self.root.as_deref().ok(), self.instance.as_deref());
+        self.schedule_hotkey_status(cx);
+        self.apply_appearance(cx, platform::system_is_dark());
+        if let Some(name) = self.endpoint_name.take() {
+            match reuse::Endpoint::new(&name, cx.proxy(), self.inbox.clone()) {
+                Ok(endpoint) => self.endpoint = Some(endpoint),
+                Err(error) => {
+                    eprintln!("Cannot receive Open requests: {error}");
+                    cx.exit();
+                    return;
+                }
+            }
+        }
+        self.publish_selection(None);
+        if let Ok(root) = self.root.as_ref().cloned() {
+            // What a killed window or a killed Save As left behind, removed by identity.
+            track_worker(std::thread::spawn(move || {
+                reuse::sweep_stale_status(&root);
+                if let Err(error) = mdcap_library::sweep_save_as(&root) {
+                    eprintln!("Cannot sweep Save As leftovers: {error}");
+                }
+                // Outgoing files nobody is offered any more. Never one the clipboard names.
+                let outgoing = mdcap_library::handoff::sweep(&root, &crate::annotation::advertised);
+                for name in outgoing.foreign {
+                    eprintln!("Left {name:?} in the handoff folder: mdcap did not write it");
+                }
+            }));
+        }
+        self.refresh_history(cx);
+        if let Some(id) = self.id {
+            self.start_load(cx, id);
+        } else {
+            self.state = State::Loading { slow: false };
+        }
+        // App::start returns directly to the host's first reveal. Check after
+        // preparing the window and starting the load workers.
+        if self.endpoint.is_some() {
+            let admission = reuse::admission(self.instance.as_deref());
+            let show = self.admission_gate(admission, cx.now(), true, cx.background());
+            if show == reuse::Show::Defer {
+                cx.hide_window();
+                cx.timer_at(
+                    SHOW_WHEN_ADMITTED,
+                    self.next_admission_check(admission, cx.now()),
+                );
+            }
+        }
+    }
+
+    fn message(&mut self, cx: &mut Cx<'_, Msg>, msg: Msg) {
+        self.receive(cx, msg);
+        self.settle(cx);
+    }
     fn presented(&mut self, _: &mut Cx<'_, Msg>, report: &Presented) {
         self.transport.presented(report);
     }
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        self.search_timer(cx, name);
         if name == TIP && self.tip.tick(Instant::now()) {
             cx.request_redraw_all();
         }
@@ -1065,59 +1088,14 @@ impl App for Shell {
             self.save_error = Some(warning.into());
             cx.request_redraw_all();
         }
+        self.settle(cx);
     }
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
-        if matches!(&event, Event::Key(k) if k.mods.ctrl && k.name == Some(KeyName::Char(',')))
-            || matches!(&event, Event::Action(action) if action.target_node == mdshared_ui::a11y::id("open-settings"))
-        {
-            self.open_settings(cx);
-            return;
-        }
-        if let Event::PointerMove { x, y } = &event {
-            self.pointer = (*x, *y);
-        }
-        if self.settings.shown {
-            let title = matches!(&event, Event::Press { y, .. } | Event::Release { y, .. } | Event::PointerMove { y, .. } if *y < chrome::TITLE_H)
-                || self.pressed.is_some();
-            if !title
-                && !matches!(
-                    &event,
-                    Event::CloseRequested | Event::Theme { .. } | Event::Contrast(_)
-                )
-            {
-                self.settings.unprotected_open =
-                    self.id.filter(|id| self.open_capture() != Some(*id));
-                if self.settings.event(event, cx.mods(), self.pointer) {
-                    self.apply_appearance(cx, platform::system_is_dark());
-                    cx.accessibility_changed();
-                }
-                if std::mem::take(&mut self.settings.choose_folder)
-                    && let Some(parent) = reuse::hwnd(cx.window())
-                    && let Some(folder) = deliver::choose_folder(
-                        parent,
-                        "Choose the folder for the recordings that still owe a copy",
-                    )
-                {
-                    self.settings.copy_stuck(Some(folder));
-                }
-                return;
-            }
-        }
-        // Coming to the front re-reads the library only when the journal changed since the
-        // snapshot: one stat instead of a replay and a walk of every capture directory.
-        if matches!(event, Event::Focus(true))
-            && !self.closing.requested
-            && !self
-                .root
-                .as_ref()
-                .is_ok_and(|root| self.history.unchanged(mdcap_library::journal_stamp(root)))
-        {
-            self.refresh_history(cx);
-        }
-        self.on_event(cx, event);
+        self.route(cx, event);
         self.visible_thumbnails(cx);
         // Playing may have stopped: the strip's tiles go on.
         self.kick_thumbs(cx);
+        self.settle(cx);
     }
     fn accessibility(
         &mut self,
@@ -1126,235 +1104,65 @@ impl App for Shell {
     ) -> mdshared_ui::a11y::accesskit::NodeId {
         use mdshared_ui::a11y;
         let root = tree.root();
-        let (children, focus) = if self.settings.shown {
-            self.settings.accessibility(tree)
+        let mut children = self.shell_nodes(cx, tree);
+        let mut focus = if self.search_focused {
+            title::node(Part::Search)
         } else {
-            let id = a11y::id("open-settings");
-            tree.add(
-                id,
-                a11y::button("Open settings", "open-settings", gear(cx.size().0), false),
-            );
-            (vec![id], root)
+            root
         };
+        if self.settings.shown {
+            let (page, at) = self.settings.accessibility(tree);
+            children.extend(page);
+            if !self.search_focused {
+                focus = at;
+            }
+        }
         tree.add(root, a11y::window(cx.title(), cx.scale(), children));
         focus
     }
 
+    /// Draws the window: the chrome, the card, the open view on them, then what floats.
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, _: Rect) {
         let (w, h) = cx.size();
-        let pal = self.look.pal;
-        p.fill(Rect::new(0., 0., w, h), pal.pane);
-        let title = Rect::new(0., 0., w, chrome::TITLE_H);
-        p.fill(title, pal.title);
-        cx.frost(p, title);
-        let restart = self
-            .restart_notice
-            .then(|| mdcap_proto::RESTART_NOTICE.to_string());
-        let cleanup = self.settings.cleanup_paused();
-        let stuck = self.settings.stuck_copies();
-        if let Some(status) = self
-            .output_error
-            .as_ref()
-            .or(restart.as_ref())
-            .or(self.history.error.as_ref())
-            .or(cleanup.as_ref())
-            .or(stuck.as_ref())
+        let window = Rect::new(0., 0., w, h);
+        let look = self.look;
+        let s = self.rects(cx);
+        let view = self.view();
+        p.fill(window, look.chrome());
+        // The backdrop shows through the chrome: the title row, the left column and the corner
+        // the card rounds off.
+        cx.frost(p, Rect::new(0., 0., w, shell::TITLE_H));
+        if let Some(left) = s.left {
+            cx.frost(p, left);
+            cx.frost(p, Rect::new(s.card.x, s.card.y, look::R_CARD, look::R_CARD));
+        }
+        shell::draw_card(p, &look, &s);
+        if view.of_capture()
+            && let Some(left) = s.left
         {
-            p.text(
-                Face::Ui,
-                12.,
-                100.,
-                title.cy(),
-                status,
-                pal.warn,
-                (w - 250.).max(0.),
-            );
+            self.history
+                .draw_strip(p, &look, left, self.id, self.strip_hot);
         }
-        p.text(
-            Face::Semibold,
-            13.,
-            16.,
-            title.cy(),
-            "mdcap",
-            pal.text,
-            150.,
-        );
-        for b in [WinButton::Min, WinButton::Max, WinButton::Close] {
-            chrome::draw_win_button(
-                p,
-                &pal,
-                b,
-                caption(w, b),
-                cx.maximized(),
-                self.hover == Some(b),
-                self.pressed == Some(b),
-            );
-        }
-        let mut max = caption(w, WinButton::Max);
-        if !cx.maximized() {
-            max.y += window::EDGE;
-            max.h -= window::EDGE;
-        }
-        cx.set_maximize_button(Some(max));
-        if self.settings.shown {
-            self.settings.draw(p, &pal, w, h);
-            return;
-        }
-        // The toolkit's gear, with its hover, in place of a text glyph that fonts draw apart.
-        let gear = gear(w);
-        let look = button::Look {
-            hovered: self.gear_hot,
-            ..Default::default()
-        };
-        icon_button::draw(p, &pal, gear.inset(4.), glyph::GEAR, look);
-        let row = Rect::new(0., chrome::TITLE_H, w, 44.);
-        p.fill(row, pal.bar);
-        cx.frost(p, row);
-        p.text(Face::Semibold, 13., 16., row.cy(), "Recent", pal.text, 120.);
-        self.history.draw(p, &pal, h, self.id);
-        if self.history.damaged != 0 {
-            let button = library::History::repair_button();
-            p.rbox(button, 4., pal.field);
-            p.text_center(
-                Face::Ui,
-                11.,
-                button,
-                if self.repairing {
-                    "Repairing\u{2026}"
-                } else {
-                    "Repair library"
-                },
-                pal.warn,
-            );
-        }
-        if let State::Screenshot(viewer) = &self.state {
-            // A key or a resize can move items under a pointer at rest: the fill goes to
-            // what is under the pointer now, never to where the lit item used to be.
-            let lit = self.lit.and_then(|_| {
-                viewer
-                    .over(w, h, self.pointer.0, self.pointer.1)
-                    .map(|o| o.key)
-            });
-            viewer.draw(p, &pal, w, h, lit);
-            if let Some(tip) = self.tip.shown() {
-                mdshared_ui::overlay::Bubble::tip(p, &tip.text, tip.anchor, w, h).draw(p, &pal);
+        match (view, &self.state) {
+            (View::Settings, _) => {
+                let area = self.settings_area(&s);
+                self.settings.draw(p, &look.pal, area);
             }
-            return;
+            (View::Library, _) => self.draw_library(p, &s),
+            (_, State::Screenshot(viewer)) => self.draw_editor(p, &s, viewer),
+            _ => self.draw_recording(p, &s),
         }
-        if let Some(clip) = self.state.clip() {
-            p.text(
-                Face::Ui,
-                13.,
-                library::WIDTH + 24.,
-                row.cy(),
-                &clip.title,
-                pal.text,
-                (w - library::WIDTH - 152.).max(0.),
-            );
-        }
-        if matches!(self.state, State::Ready(_)) {
-            // Export leads the trim view; while it runs the same place cancels it.
-            let (icon, label, kind) = if self.exporting.is_some() {
-                (glyph::CLOSE, "Cancel", button::Kind::Secondary)
-            } else {
-                (glyph::DOWNLOAD, "Export", button::Kind::Primary)
-            };
-            button::draw_with_icon(
-                p,
-                &pal,
-                export_rect(w),
-                Some(icon),
-                label,
-                kind,
-                button::Look::default(),
-            );
-        }
-        let preview = if self.state.clip().is_some() {
-            preview_rect(w, h)
-        } else {
-            viewer::Viewer::canvas(w, h).inset(12.)
-        };
-        draw_preview(
-            p,
-            &pal,
-            preview,
-            &self.state,
-            self.transport.displayed.as_ref(),
-        );
-        let warning = self
-            .state
-            .clip()
-            .and_then(|clip| clip.fragmented.as_ref())
-            .and_then(FragmentInfo::warning);
-        if let Some(error) = self
-            .transport
-            .error
-            .as_deref()
-            .or(self.transport.sound_error.as_deref())
-            .or(warning.as_deref())
+        self.notices.draw(p, &look);
+        self.draw_title(cx, p, &s);
+        if view == View::Editor
+            && let Some(tip) = self.tip.shown()
         {
-            p.text(
-                Face::Ui,
-                12.,
-                preview.x,
-                preview.bottom() + 14.,
-                error,
-                pal.text,
-                preview.w,
-            );
+            let bubble = mdshared_ui::overlay::Bubble::tip(p, &tip.text, tip.anchor, w, h);
+            bubble.draw(p, &look.pal);
         }
-        if matches!(self.state, State::Ready(_)) {
-            let (play, timeline, time) = transport_rects(w, h);
-            let (icon, label) = if self.transport.play {
-                (glyph::PAUSE, "Pause")
-            } else {
-                (glyph::PLAY, "Play")
-            };
-            button::draw_with_icon(
-                p,
-                &pal,
-                play,
-                Some(icon),
-                label,
-                button::Kind::Secondary,
-                button::Look {
-                    pressed: self.transport.play_pressed,
-                    ..Default::default()
-                },
-            );
-            slider::draw(
-                p,
-                &pal,
-                timeline,
-                &self.transport.slider,
-                slider::Look {
-                    pressed: self.transport.slider.dragging(),
-                    disabled: self.transport.duration == 0,
-                    ..Default::default()
-                },
-            );
-            self.draw_strip(p, strip_rect(w, h), h);
-            let position = self
-                .transport
-                .displayed
-                .as_ref()
-                .map_or(0, |frame| frame.pts);
-            let timecode = format!(
-                "{:.3} / {:.3} s",
-                position as f64 / TICKS_PER_SECOND,
-                self.transport.duration as f64 / TICKS_PER_SECOND
-            );
-            p.text(
-                Face::Ui,
-                12.,
-                time.x,
-                time.cy(),
-                &timecode,
-                pal.muted,
-                time.w,
-            );
-        } else if self.closing.requested || self.save_error.is_some() {
-            self.draw_footer(p, strip_rect(w, h), h, String::new);
+        self.search_input.draw_menu(p, &look.pal, window);
+        if let Some(menu) = &mut self.capture_menu {
+            menu.draw_in(p, &look.pal, window);
         }
     }
 }
@@ -1371,11 +1179,6 @@ impl Drop for Shell {
         }
     }
 }
-fn gear(width: f32) -> Rect {
-    let close = caption(width, WinButton::Min);
-    Rect::new(close.x - 49., 0., 44., chrome::TITLE_H)
-}
-
 pub fn run(args: Vec<OsString>) -> i32 {
     let Some(open) = reuse::Open::parse(&args) else {
         return mdcap_proto::exit::BAD_ARGUMENTS;

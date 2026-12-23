@@ -27,7 +27,8 @@ impl Shell {
         let Ok(root) = self.root.as_ref().cloned() else {
             return;
         };
-        let Some((batch, cancel, jobs)) = self.history.next_batch(cx.size().1) else {
+        let shown = self.shown_captures(cx);
+        let Some((batch, cancel, jobs)) = self.history.next_batch(shown) else {
             return;
         };
         /// Sends the batch's report when the worker ends, however it ends, so the window
@@ -55,6 +56,24 @@ impl Shell {
                 library::thumbnail(&root, entry, &library::DECODE_GATE, &cancel)
             });
         }));
+    }
+
+    /// The captures whose thumbnails the open view shows.
+    fn shown_captures(&self, cx: &Cx<'_, Msg>) -> std::ops::Range<usize> {
+        let s = self.rects(cx);
+        match self.view() {
+            View::Settings => 0..0,
+            View::Library => library_view::layout(&s, self.notices.room()).shown(&self.history),
+            _ => s.left.map_or(0..0, |left| self.history.strip_range(left)),
+        }
+    }
+
+    /// Scrolls the strip to a capture.
+    pub(super) fn reveal(&mut self, cx: &Cx<'_, Msg>, id: CaptureId) {
+        let (w, h) = cx.size();
+        if let Some(left) = shell::shell(w, h, View::Editor, self.words).left {
+            self.history.reveal(left, id);
+        }
     }
 
     pub(super) fn trim_gestures_allowed(&self) -> bool {
@@ -130,7 +149,7 @@ impl Shell {
         self.clear_export_result();
         self.id = Some(id);
         cx.set_title("mdcap");
-        self.history.reveal(cx.size().1, id);
+        self.reveal(cx, id);
         self.visible_thumbnails(cx);
         self.reload(cx, id);
     }
@@ -347,7 +366,10 @@ impl Shell {
         }
         match page {
             Some(true) => self.open_settings(cx),
-            Some(false) => self.settings.shown = false,
+            Some(false) => {
+                self.settings.shown = false;
+                self.in_library = false;
+            }
             None => {}
         }
         self.show_when_admitted(cx);

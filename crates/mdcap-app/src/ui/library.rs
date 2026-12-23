@@ -1,12 +1,13 @@
 //! The library as the window has it: the snapshot of its captures and their thumbnails.
 
-use super::{CaptureId, Face, Painter, Palette, Rect, chrome};
+use super::{CaptureId, Painter, Rect};
 use mdcap_library::HistoryEntry;
 use mdcap_model::journal::CaptureKind;
 use mdshared_text::{bitmap::Bitmap, image::Image};
 use std::{
     collections::HashMap,
     io,
+    ops::Range,
     path::Path,
     sync::{
         Arc, Condvar, Mutex,
@@ -14,11 +15,6 @@ use std::{
     },
     time::Duration,
 };
-
-pub(super) const WIDTH: f32 = 156.;
-pub(super) const TOP: f32 = chrome::TITLE_H + 44.;
-const ROW: f32 = 104.;
-pub(super) const FOOT: f32 = 29.;
 
 /// How many screenshot decodes the window runs at once, the selected capture's and the
 /// thumbnails' together. Each can hold a full crop in memory, so this bounds the worst case
@@ -104,24 +100,17 @@ pub(super) struct History {
     pub thumbnails: HashMap<CaptureId, (HistoryEntry, Option<Thumbnail>)>,
     pub batch: Option<ThumbnailBatch>,
     pub batches: u64,
-    offset: usize,
+    /// The first capture the strip shows, and the first row of the library view.
+    pub strip_from: usize,
+    pub grid_from: usize,
 }
 
 impl History {
-    fn visible(h: f32) -> usize {
-        (((h - TOP - FOOT) / ROW).floor() as usize).max(1)
-    }
-
     /// Whether the journal still is the one the snapshot was read from, so reading it again
     /// would list the same captures. `now` is the journal's stamp at this moment; an
     /// unreadable stamp never counts as unchanged.
     pub fn unchanged(&self, now: io::Result<Option<mdcap_library::JournalStamp>>) -> bool {
         self.has_snapshot && !self.reading && now.is_ok_and(|now| now == self.stamp)
-    }
-
-    /// The Repair library button, shown beside "Recent" while the journal has damage.
-    pub fn repair_button() -> Rect {
-        Rect::new(70., chrome::TITLE_H + 10., WIDTH - 78., 24.)
     }
 
     /// Take a fresh snapshot. Thumbnails stay for entries that did not change; a placeholder
@@ -142,13 +131,17 @@ impl History {
         }
     }
 
-    /// The visible entries without a thumbnail, as a new batch; `None` while a batch runs or
-    /// when nothing is missing.
-    pub fn next_batch(&mut self, h: f32) -> Option<(u64, Arc<AtomicBool>, Vec<HistoryEntry>)> {
+    /// The entries in `shown` without a thumbnail, as a new batch; `None` while a batch runs or
+    /// when nothing is missing. `shown` is what the open view shows of the entries.
+    pub fn next_batch(
+        &mut self,
+        shown: Range<usize>,
+    ) -> Option<(u64, Arc<AtomicBool>, Vec<HistoryEntry>)> {
         if self.batch.is_some() {
             return None;
         }
-        let page = self.page(h);
+        let end = shown.end.min(self.entries.len());
+        let page = &self.entries[shown.start.min(end)..end];
         let jobs: Vec<_> = page
             .iter()
             .filter(|entry| !self.thumbnails.contains_key(&entry.capture.id))
@@ -192,119 +185,14 @@ impl History {
         true
     }
 
-    pub fn page(&self, h: f32) -> &[HistoryEntry] {
-        let start = self
-            .offset
-            .min(self.entries.len().saturating_sub(Self::visible(h)));
-        &self.entries[start..(start + Self::visible(h)).min(self.entries.len())]
-    }
-
-    pub fn scroll(&mut self, h: f32, delta: isize) {
-        let max = self.entries.len().saturating_sub(Self::visible(h));
-        self.offset = self.offset.min(max).saturating_add_signed(delta).min(max);
-    }
-
-    pub fn reveal(&mut self, h: f32, id: CaptureId) {
-        if let Some(index) = self.entries.iter().position(|entry| entry.capture.id == id) {
-            let visible = Self::visible(h);
-            self.offset = self
-                .offset
-                .min(index)
-                .max((index + 1).saturating_sub(visible));
-        }
-    }
-
-    pub fn hit(&self, h: f32, x: f32, y: f32) -> Option<CaptureId> {
-        if x >= WIDTH || y < TOP || y >= h - FOOT {
-            return None;
-        }
-        self.page(h)
-            .get(((y - TOP) / ROW) as usize)
-            .map(|entry| entry.capture.id)
-    }
-
-    pub fn draw(&self, p: &mut Painter, pal: &Palette, h: f32, selected: Option<CaptureId>) {
-        let pane = Rect::new(0., TOP, WIDTH, (h - TOP - FOOT).max(0.));
-        p.fill(pane, pal.bar);
-        p.fill(Rect::new(WIDTH - 1., TOP, 1., pane.h), pal.line);
-        let clip = p.clip(pane);
-        for (i, entry) in self.page(h).iter().enumerate() {
-            let capture = &entry.capture;
-            let r = Rect::new(16., TOP + 9. + i as f32 * ROW, 124., 72.);
-            if Some(capture.id) == selected {
-                p.rbox(r.inset(-3.), 7., pal.accent);
-            }
-            p.rbox(r, 4., pal.field);
-            let recording = capture.kind == CaptureKind::Recording;
-            if let Some((_, Some(thumbnail))) = self.thumbnails.get(&capture.id) {
-                let thumbnail = &thumbnail.image;
-                let aspect = thumbnail.width as f32 / thumbnail.height as f32;
-                let width = r.w.min(r.h * aspect);
-                let height = width / aspect;
-                paint_image(
-                    p,
-                    r,
-                    Rect::new(r.cx() - width / 2., r.cy() - height / 2., width, height),
-                    thumbnail,
-                    pal.field,
-                );
-            } else {
-                let label = if entry.directory.is_none() {
-                    "Missing files"
-                } else if recording {
-                    "Recording"
-                } else {
-                    "Screenshot"
-                };
-                p.text_center(Face::Ui, 12., r, label, pal.muted);
-            }
-            if let Some(finished) = &capture.finished {
-                let seconds = finished.duration_ms / 1000;
-                let label = format!("{}:{:02}", seconds / 60, seconds % 60);
-                let plate = Rect::new(r.right() - 49., r.bottom() - 21., 45., 17.);
-                p.rbox(plate, 4., mdshared_ui::gfx::rgb(0x16181c));
-                p.text_center(
-                    Face::Semibold,
-                    11.,
-                    plate,
-                    &label,
-                    mdshared_ui::gfx::rgb(0xffffff),
-                );
-            }
-            let when = mdcap_library::local_fields(capture.time_ms).map_or_else(
-                |_| capture.id.to_text(),
-                |f| format!("{:02}/{:02}  {:02}:{:02}", f.day, f.month, f.hour, f.minute),
-            );
-            p.text(
-                Face::Ui,
-                11.5,
-                r.x + 2.,
-                r.bottom() + 11.,
-                &when,
-                pal.text,
-                r.w,
-            );
-        }
-        p.restore(clip);
-        if self.entries.len() > Self::visible(h) {
-            let fraction = Self::visible(h) as f32 / self.entries.len() as f32;
-            let position = self.offset.min(self.entries.len() - Self::visible(h)) as f32
-                / self.entries.len() as f32;
-            p.rbox(
-                Rect::new(
-                    WIDTH - 7.,
-                    TOP + pane.h * position,
-                    3.,
-                    (pane.h * fraction).max(8.),
-                ),
-                2.,
-                pal.muted,
-            );
-        }
+    /// A capture's finished thumbnail.
+    pub fn picture(&self, id: CaptureId) -> Option<&Image> {
+        let (_, thumbnail) = self.thumbnails.get(&id)?;
+        thumbnail.as_ref().map(|thumbnail| &thumbnail.image)
     }
 }
 
-/// One strip thumbnail. A screenshot's is decoded under a permit of `gate` and stops between
+/// One thumbnail. A screenshot's is decoded under a permit of `gate` and stops between
 /// rows once `cancel` is set; a recording's is a small bounded file.
 #[derive(Clone)]
 pub(super) struct Thumbnail {
@@ -475,20 +363,20 @@ mod tests {
     fn one_thumbnail_batch_runs_at_a_time_and_a_refresh_does_not_forget_it() {
         let mut history = History::default();
         history.replace(vec![entry(2), entry(1)]);
-        let (first, cancel, jobs) = history.next_batch(740.).unwrap();
+        let (first, cancel, jobs) = history.next_batch(0..6).unwrap();
         assert_eq!(jobs.len(), 2);
         // While it runs, nothing else starts, before or after a refresh.
-        assert!(history.next_batch(740.).is_none());
+        assert!(history.next_batch(0..6).is_none());
         history.replace(vec![entry(3), entry(2), entry(1)]);
         assert!(cancel.load(Ordering::Relaxed));
-        assert!(history.next_batch(740.).is_none());
+        assert!(history.next_batch(0..6).is_none());
         // A stray report does not clear the record.
         assert!(!history.finish_batch(first + 1, Vec::new()));
-        assert!(history.next_batch(740.).is_none());
+        assert!(history.next_batch(0..6).is_none());
         // Its own report does, and results from the old snapshot are dropped.
         assert!(history.finish_batch(first, vec![(entry(2), picture())]));
         assert!(history.thumbnails.is_empty());
-        let (second, cancel, jobs) = history.next_batch(740.).unwrap();
+        let (second, cancel, jobs) = history.next_batch(0..6).unwrap();
         assert_eq!(jobs.len(), 3);
         assert!(!cancel.load(Ordering::Relaxed));
         assert!(history.finish_batch(second, vec![(entry(3), picture()), (entry(2), None)]));
@@ -499,7 +387,7 @@ mod tests {
     fn a_refresh_keeps_thumbnails_of_unchanged_entries_and_retries_placeholders() {
         let mut history = History::default();
         history.replace(vec![entry(3), entry(2), entry(1)]);
-        let (batch, _, _) = history.next_batch(740.).unwrap();
+        let (batch, _, _) = history.next_batch(0..6).unwrap();
         let results = vec![
             (entry(3), picture()),
             (entry(2), picture()),
@@ -514,7 +402,7 @@ mod tests {
             history.thumbnails.keys().copied().collect::<Vec<_>>(),
             [CaptureId::new(3, 0)]
         );
-        let (_, _, jobs) = history.next_batch(740.).unwrap();
+        let (_, _, jobs) = history.next_batch(0..6).unwrap();
         let ids: Vec<_> = jobs.iter().map(|entry| entry.capture.id).collect();
         assert_eq!(ids, [CaptureId::new(2, 0), CaptureId::new(1, 0)]);
     }

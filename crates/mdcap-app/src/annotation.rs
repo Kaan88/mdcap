@@ -564,6 +564,17 @@ impl Session {
         }
     }
 
+    /// Esc with nothing being drawn: lets go of the selected object, else of the tool. False
+    /// when there was neither, so Esc goes on to the window.
+    pub(crate) fn step_back(&mut self) -> bool {
+        if self.selected.take().is_some() {
+            return true;
+        }
+        let held = self.tool != Tool::Select;
+        self.select_tool(Tool::Select);
+        held
+    }
+
     pub(crate) fn handle(&self) -> Option<(Point, Point)> {
         if let Some(Gesture::Crop(a, b)) = self.gesture {
             return Some(sorted(a, b));
@@ -1251,6 +1262,24 @@ impl Drop for TestDirectory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stepping_back_lets_go_of_the_object_then_of_the_tool_and_changes_no_edit() {
+        let mut edit = Session::new(Document::default());
+        assert!(!edit.step_back());
+        edit.command(Command::Tool(Tool::Rectangle));
+        edit.press([4., 4.], 6.);
+        edit.moved([30., 22.], false);
+        edit.release();
+        let drawn = edit.document.clone();
+        assert!(edit.handle().is_some());
+        assert!(edit.step_back());
+        assert!(edit.handle().is_none() && edit.tool == Tool::Rectangle);
+        assert!(edit.step_back());
+        assert!(edit.tool == Tool::Select);
+        assert!(!edit.step_back());
+        assert_eq!(edit.document, drawn);
+    }
 
     #[test]
     fn editing_an_object_and_cropping_are_independent_undo_steps() {

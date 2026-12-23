@@ -1,15 +1,57 @@
 //! The open screenshot: its picture and annotations, where it is shown, and the bars round it.
 
-use super::library::paint_image;
 use super::{
-    Face, Painter, Palette, Rect, chrome,
-    library::{FOOT, TOP, WIDTH},
+    library::paint_image,
+    look::*,
+    parts,
+    shell::{self, ShellRects},
 };
 use mdcap_draw::toolbar::{self, Group, Item, Row, Strip};
 use mdcap_library::Output;
 use mdshared_text::image::Image;
-use mdshared_ui::{glyph, tooltip::Over};
+use mdshared_ui::{
+    gfx::{Face, Painter, Rect},
+    glyph,
+    tooltip::Over,
+};
 use std::io;
+
+/// The status line's height.
+const FOOT: f32 = 29.;
+
+/// Where the editor's parts are on the card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct EditorRects {
+    /// The tools and the deliveries, in the command bar's place.
+    pub tools: Rect,
+    /// The options of the tool in use.
+    pub options: Rect,
+    /// Everything under the bars down to the status line: the info bars and the canvas.
+    pub content: Rect,
+    /// The stage the picture is fitted and moved in.
+    pub canvas: Rect,
+    pub status: Rect,
+}
+
+/// Lays the editor out on the card, with `notices` of the content's top taken by info bars.
+pub(super) fn layout(s: &ShellRects, notices: f32) -> EditorRects {
+    let bar = shell::bar(s.card);
+    let x = s.back.map_or(s.card.x + 1., |back| back.right() + S1);
+    let w = (s.card.right() - S1 - x).max(0.);
+    let row = |y: f32| Rect::new(x, y, w, toolbar::ROW);
+    let under = shell::under(s.card, bar);
+    let top = under.y + toolbar::ROW + 1.;
+    let bottom = (s.card.bottom() - FOOT).max(top);
+    let content = Rect::new(under.x, top, under.w, bottom - top);
+    let room = notices.min(content.h);
+    EditorRects {
+        tools: row(bar.cy() - toolbar::ROW / 2.),
+        options: Rect::new(under.x, under.y, (under.w - S1).max(0.), toolbar::ROW),
+        content,
+        canvas: Rect::new(content.x, top + room, content.w, content.h - room),
+        status: Rect::new(under.x, bottom, under.w, FOOT),
+    }
+}
 
 #[derive(Default)]
 struct Viewport {
@@ -228,14 +270,8 @@ impl Viewer {
 
     /// The row under the title: the tools, Undo and Redo on the left; the file handoff,
     /// Save As and Copy on the right. A view-only picture shows the right side disabled.
-    fn tool_row(&self, w: f32) -> Strip<Hit> {
+    fn tool_row(&self, rect: Rect) -> Strip<Hit> {
         let edit = self.can_edit();
-        let rect = Rect::new(
-            WIDTH,
-            chrome::TITLE_H + 2.,
-            (w - WIDTH - 4.).max(0.),
-            toolbar::ROW,
-        );
         let left = if edit {
             self.edit
                 .tool_groups(true)
@@ -275,8 +311,7 @@ impl Viewer {
     /// The row above the picture: the colours and options of the tool in use or the selected
     /// object, and on the right what the selection allows. After a failed save its right side
     /// offers to discard the edits instead.
-    fn options_row(&self, w: f32) -> Strip<Hit> {
-        let rect = Rect::new(WIDTH, TOP, (w - WIDTH - 4.).max(0.), toolbar::ROW);
+    fn options_row(&self, rect: Rect) -> Strip<Hit> {
         if !self.can_edit() {
             return Strip::layout(rect, Row::default());
         }
@@ -303,13 +338,12 @@ impl Viewer {
     }
 
     /// The zoom controls at the right of the status line.
-    fn zoom_row(&self, w: f32, h: f32) -> Strip<Hit> {
-        let canvas = Self::canvas(w, h);
-        let percent = format!(
-            "{:.0}%",
-            self.viewport.scale(canvas, self.rendered()) * 100.
-        );
-        let rect = Rect::new((w - 200.).max(0.), h - FOOT, 196.0_f32.min(w), FOOT);
+    fn zoom_row(&self, at: &EditorRects) -> Strip<Hit> {
+        let scale = self.viewport.scale(at.canvas, self.rendered());
+        let percent = format!("{:.0}%", scale * 100.);
+        let w = 196_f32.min(at.status.w);
+        let x = at.status.right() - S1 - w;
+        let rect = Rect::new(x, at.status.y, w, FOOT);
         Strip::layout(
             rect,
             Row {
@@ -327,18 +361,22 @@ impl Viewer {
         )
     }
 
-    fn strips(&self, w: f32, h: f32) -> [Strip<Hit>; 3] {
-        [self.tool_row(w), self.options_row(w), self.zoom_row(w, h)]
+    fn strips(&self, at: &EditorRects) -> [Strip<Hit>; 3] {
+        [
+            self.tool_row(at.tools),
+            self.options_row(at.options),
+            self.zoom_row(at),
+        ]
     }
 
     /// The toolbar item at a point, if it can be used.
-    pub fn hit(&self, w: f32, h: f32, x: f32, y: f32) -> Option<Hit> {
-        self.strips(w, h).iter().find_map(|strip| strip.hit(x, y))
+    pub fn hit(&self, at: &EditorRects, x: f32, y: f32) -> Option<Hit> {
+        self.strips(at).iter().find_map(|strip| strip.hit(x, y))
     }
 
     /// The item under the pointer that has a tip, for the tooltip.
-    pub fn over(&self, w: f32, h: f32, x: f32, y: f32) -> Option<Over<Hit>> {
-        self.strips(w, h).iter().find_map(|strip| {
+    pub fn over(&self, at: &EditorRects, x: f32, y: f32) -> Option<Over<Hit>> {
+        self.strips(at).iter().find_map(|strip| {
             let key = strip.hit(x, y)?;
             let (item, anchor) = strip.item(key)?;
             (!item.tip.is_empty()).then(|| Over {
@@ -402,11 +440,6 @@ impl Viewer {
         }
     }
 
-    pub fn canvas(w: f32, h: f32) -> Rect {
-        let top = TOP + toolbar::ROW + 1.;
-        Rect::new(WIDTH, top, (w - WIDTH).max(0.), (h - top - FOOT).max(0.))
-    }
-
     pub fn fit(&mut self) {
         self.viewport = Viewport::default();
     }
@@ -426,6 +459,11 @@ impl Viewer {
 
     pub fn drag(&mut self, at: Option<(f32, f32)>) {
         self.viewport.drag = at;
+    }
+
+    /// Whether the picture is being dragged, or an annotation on it.
+    pub fn held(&self) -> bool {
+        self.viewport.drag.is_some() || self.edit.active()
     }
 
     pub fn pan(&mut self, canvas: Rect, at: (f32, f32)) -> bool {
@@ -449,13 +487,15 @@ impl Viewer {
 
     /// Draws the picture, the toolbars and the status line. `hover` is the toolbar item under
     /// the pointer.
-    pub fn draw(&self, p: &mut Painter, pal: &Palette, w: f32, h: f32, hover: Option<Hit>) {
-        let canvas = Self::canvas(w, h);
+    pub fn draw(&self, p: &mut Painter, look: &Look, at: &EditorRects, hover: Option<Hit>) {
+        let pal = &look.pal;
+        let canvas = at.canvas;
+        p.fill(at.content, look.stage());
         let image = self.rendered();
         let placed = self.viewport.image_rect(canvas, image);
         let clip = p.clip(canvas);
-        p.shadow(placed, 0., pal.dark);
-        paint_image(p, canvas, placed, image, pal.field);
+        parts::lift(p, look, placed);
+        paint_image(p, canvas, placed, image, look.stage());
         if let Some((low, high)) = self.edit.handle() {
             let scale = self.viewport.scale(canvas, image);
             let crop = self.edit.document.crop;
@@ -478,15 +518,11 @@ impl Viewer {
             p.rbox(Rect::new(right - 4., bottom - 4., 8., 8.), 1., pal.accent);
         }
         p.restore(clip);
-        // The options row continues the tool row's band; a line closes both off the canvas.
-        p.fill(Rect::new(WIDTH, TOP, w - WIDTH, toolbar::ROW), pal.bar);
-        p.fill(
-            Rect::new(WIDTH, TOP + toolbar::ROW, w - WIDTH, 1.),
-            pal.line,
-        );
-        let status = Rect::new(0., h - FOOT, w, FOOT);
-        p.fill(status, pal.bar);
-        for strip in self.strips(w, h) {
+        // A line closes the options off the stage, another the stage off the status line.
+        let (x, w) = (at.content.x, at.content.w);
+        parts::hline(p, pal.line, x, at.content.y - 1., w);
+        parts::hline(p, pal.line, x, at.status.y, w);
+        for strip in self.strips(at) {
             strip.draw(p, pal, hover, None);
         }
         let detail = format!(
@@ -495,12 +531,13 @@ impl Viewer {
             image.height,
             self.status()
         );
-        let room = self.zoom_row(w, h).rect().x - 32.;
+        let x = at.status.x + S4 - 1.;
+        let room = self.zoom_row(at).rect().x - S4 - x;
         p.text(
             Face::Ui,
-            12.,
-            16.,
-            status.cy(),
+            T_META,
+            x,
+            at.status.cy(),
             &detail,
             pal.muted,
             room.max(0.),
@@ -512,6 +549,7 @@ impl Viewer {
 mod tests {
     use super::super::deliver::{output_pixels, save};
     use super::super::library::{DECODE_GATE, thumbnail};
+    use super::super::shell::{View, Words};
     use super::*;
     use std::sync::atomic::AtomicBool;
 
@@ -607,16 +645,18 @@ mod tests {
         assert!(!mine.may_save());
         assert!(mine.note.contains("Discard my changes and reload"));
         // The explicit way out is offered where the pointer can reach it.
+        let window = shell::shell(1200., 800., View::Editor, Words::default());
+        let at = layout(&window, 0.);
         let (_, button) = mine
-            .options_row(1200.)
+            .options_row(at.options)
             .item(Hit::View(Tool::Reload))
             .unwrap();
         assert_eq!(
-            mine.hit(1200., 800., button.cx(), button.cy()),
+            mine.hit(&at, button.cx(), button.cy()),
             Some(Hit::View(Tool::Reload))
         );
         assert!(!matches!(
-            theirs.hit(1200., 800., button.cx(), button.cy()),
+            theirs.hit(&at, button.cx(), button.cy()),
             Some(Hit::View(Tool::Reload))
         ));
         // Closing: told once, then it closes without the edits and without another save.
@@ -806,5 +846,27 @@ mod tests {
         confirmed.note = "Copied".into();
         assert_eq!(confirmed.status(), "Copied");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_editors_parts_follow_each_other_down_the_card() {
+        for (w, h) in [(560., 360.), (720., 520.), (1120., 740.), (1720., 960.)] {
+            let s = shell::shell(w, h, View::Editor, Words::default());
+            for notices in [0., 70., 2000.] {
+                let at = layout(&s, notices);
+                assert_eq!(at.tools.cy(), shell::bar(s.card).cy());
+                assert!(at.tools.x >= s.back.map_or(s.card.x, Rect::right));
+                assert!(at.options.y >= shell::bar(s.card).bottom());
+                assert!(at.content.y >= at.options.bottom());
+                assert!(at.canvas.y >= at.content.y && at.canvas.h >= 0.);
+                assert_eq!(at.canvas.bottom(), at.status.y);
+                assert_eq!(at.status.bottom(), h);
+                for r in [at.tools, at.options, at.canvas, at.status] {
+                    assert!(r.x >= s.card.x && r.right() <= w && r.w > 0.);
+                }
+            }
+            let moved = layout(&s, 70.).canvas.y - layout(&s, 0.).canvas.y;
+            assert_eq!(moved, 70., "the picture is fitted under the info bars");
+        }
     }
 }

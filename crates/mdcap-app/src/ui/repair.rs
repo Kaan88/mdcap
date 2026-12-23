@@ -95,7 +95,7 @@ impl Shell {
         }));
     }
 
-    /// What the title bar says after a repair.
+    /// What the info bar says after a repair.
     pub(super) fn repair_note(result: &Result<mdcap_library::Repair, String>) -> Option<String> {
         match result {
             Ok(mdcap_library::Repair::Clean) => None,

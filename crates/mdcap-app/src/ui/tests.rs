@@ -4,14 +4,13 @@ use super::*;
 use super::{
     editor::guarded_output,
     load::{CancelReader, Clip, load, read_movie},
-    recording::paint_picture,
+    recording::{draw_preview, paint_picture},
     repair::{capture_line, keep_deleted_question, repair_with_consent},
     transport::{
         Cadence, DEFAULT_REFRESH, HOLD, MAX_LEAD, composition_grid, measure_lead, next_tick,
     },
     trimming::{guarded_export, previous_playable_frame},
 };
-use mdshared_ui::theme::{DARK, LIGHT};
 
 #[test]
 fn a_pending_switch_blocks_new_trim_gestures_and_waits_for_the_active_drag_save() {
@@ -563,7 +562,7 @@ fn preview_pts_match_ffprobe_for_ordinary_and_fragmented_clips() {
             let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
             paint_picture(
                 &mut painter,
-                &DARK,
+                &Look::new(true),
                 Rect::new(0., 0., (w + 4) as f32, h as f32),
                 &first.picture,
             );
@@ -1737,7 +1736,7 @@ fn measure_3440x1440_preview_playback() {
     let mut draw = |frame: &Frame| {
         let start = Instant::now();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
-        paint_picture(&mut painter, &DARK, viewport, &frame.picture);
+        paint_picture(&mut painter, &Look::new(true), viewport, &frame.picture);
         std::hint::black_box(&bitmap.pixels);
         start.elapsed()
     };
@@ -1852,7 +1851,7 @@ fn measure_3440x1440_preview_playback() {
         native_path = Some(frame.path);
         let start = Instant::now();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
-        paint_picture(&mut painter, &DARK, viewport, &frame.picture);
+        paint_picture(&mut painter, &Look::new(true), viewport, &frame.picture);
         std::hint::black_box(&bitmap.pixels);
         if i > 0 {
             native_convert.push(frame.conversion);
@@ -2217,15 +2216,13 @@ fn unverified_clip_with_part_waits_for_recovery() {
 }
 #[test]
 fn errors_render_in_both_palettes() {
-    use mdshared_text::bitmap::Bitmap;
-    use mdshared_ui::gfx::Gfx;
     let fixture = Fixture::new();
     let id = CaptureId::new(42, 0);
     fixture.add(
         id,
         include_bytes!("../../../mdcap-mux/tests/fixtures/no-pause-56930bc.progressive.mp4"),
     );
-    for pal in [LIGHT, DARK] {
+    for look in [Look::new(false), Look::new(true)] {
         let State::Ready(clip) = load(&fixture.0, id, Arc::new(AtomicBool::new(false))) else {
             panic!("fixture did not open");
         };
@@ -2235,16 +2232,18 @@ fn errors_render_in_both_palettes() {
             State::DecoderMissing(clip, "Decoder unavailable".into()),
         ] {
             let mut bitmap = Bitmap::new(640, 400);
+            bitmap.clear(look.stage());
             let mut gfx = Gfx::new();
             let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
             draw_preview(
                 &mut painter,
-                &pal,
+                &look,
                 Rect::new(0., 0., 640., 400.),
                 &state,
                 None,
             );
-            let bgra = [pal.page[2], pal.page[1], pal.page[0], 255];
+            let [r, g, b] = look.stage();
+            let bgra = [b, g, r, 255];
             assert!(
                 bitmap
                     .pixels
@@ -2501,7 +2500,7 @@ fn a_repair_that_would_delete_a_listed_capture_asks_first_and_one_that_would_not
     };
     assert_eq!(kept_deleted, [CaptureId::new(1, 0)]);
     // The Repair action on a library whose star record is damaged: one click, and the
-    // capture is still starred afterwards, which the title bar says.
+    // capture is still starred afterwards, which the window says.
     let root =
         std::env::temp_dir().join(format!("mdcap-repair-consent-star-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -2551,7 +2550,7 @@ fn a_repair_that_would_delete_a_listed_capture_asks_first_and_one_that_would_not
 }
 
 #[test]
-fn the_repair_result_is_told_in_the_title_bar() {
+fn the_repair_result_is_told() {
     use mdcap_library::Repair;
     assert_eq!(Shell::repair_note(&Ok(Repair::Clean)), None);
     let note = Shell::repair_note(&Ok(Repair::Repaired {
@@ -2662,4 +2661,104 @@ fn fragment_retry_reports_the_io_error() {
     assert_eq!(actual.to_string(), "retry");
     assert_eq!(actual.kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(file.seeks, 3);
+}
+
+#[test]
+fn the_view_is_the_open_captures_kind_until_another_view_covers_it() {
+    let id = CaptureId::new(7, 0);
+    let mut shell = Shell::new(id, Ok(PathBuf::new()), Look::new(false));
+    // An opening capture whose entry is not known yet is shown as a screenshot's place.
+    assert_eq!(shell.view(), View::Editor);
+    let mut entry = history_entry(id, true);
+    entry.capture.kind = CaptureKind::Recording;
+    shell.history.replace(vec![entry]);
+    assert_eq!(shell.view(), View::Recording);
+    shell.in_library = true;
+    assert_eq!(shell.view(), View::Library);
+    // Settings covers whatever was open and gives it back.
+    shell.settings.shown = true;
+    assert_eq!(shell.view(), View::Settings);
+    shell.settings.leave();
+    assert_eq!(shell.view(), View::Library);
+    shell.in_library = false;
+    shell.settings.shown = true;
+    shell.settings.leave();
+    assert_eq!(shell.view(), View::Recording);
+    // Nothing captured yet: there is only the Library to show.
+    shell.state = State::Empty;
+    assert_eq!(shell.view(), View::Library);
+}
+
+#[test]
+fn everything_the_title_row_used_to_say_has_an_info_bar_and_none_hides_another() {
+    let mut shell = Shell::new(None, Ok(PathBuf::new()), Look::new(false));
+    assert!(shell.wanted_notices().is_empty());
+    shell.output_error = Some("Copy failed: busy".into());
+    shell.capture_error = Some("mdcap is not running in the tray.".into());
+    shell.restart_notice = true;
+    shell.history.damaged = 3;
+    shell.history.error = Some("3 damaged journal records.".into());
+    let topics = |shell: &Shell| -> Vec<Topic> {
+        let all = shell.wanted_notices();
+        all.iter().map(|notice| notice.topic).collect()
+    };
+    let all = [
+        Topic::Delivery,
+        Topic::Capture,
+        Topic::Restart,
+        Topic::History,
+    ];
+    assert_eq!(topics(&shell), all);
+    let history = |shell: &Shell| shell.wanted_notices().pop().unwrap();
+    assert_eq!(history(&shell).act, Some(Act::Repair));
+    assert!(!history(&shell).closable, "the library is empty");
+    shell.state = State::Loading { slow: false };
+    assert!(history(&shell).closable, "over a capture");
+    // While the repair runs it cannot be asked for again.
+    shell.repairing = true;
+    assert_eq!(history(&shell).act, None);
+    shell.settings.shown = true;
+    assert_eq!(topics(&shell), all);
+}
+
+#[test]
+fn every_view_draws_at_every_size_and_keeps_to_the_card() {
+    let mut library = Vec::new();
+    for n in 0..30 {
+        let id = CaptureId::new(n, 0);
+        let mut entry = history_entry(id, true);
+        entry.capture.title = format!("Capture {n}");
+        library.push(entry);
+    }
+    for look in [Look::new(false), Look::new(true)] {
+        let mut shell = Shell::new(CaptureId::new(3, 0), Ok(PathBuf::new()), look);
+        shell.history.replace(library.clone());
+        for (w, h) in [(560., 360.), (720., 520.), (1120., 740.), (1720., 960.)] {
+            for in_library in [false, true] {
+                shell.in_library = in_library;
+                let s = shell::shell(w, h, shell.view(), Words::default());
+                let mut bitmap = Bitmap::new(w as u32, h as u32);
+                bitmap.clear(look.chrome());
+                let mut gfx = Gfx::new();
+                let mut p = Painter::new(&mut bitmap, &mut gfx, 1.);
+                shell::draw_card(&mut p, &look, &s);
+                if in_library {
+                    shell.draw_library(&mut p, &s);
+                } else {
+                    shell.draw_recording(&mut p, &s);
+                }
+                shell::draw_controls(&mut p, &look, &s, &Default::default());
+                // The card's rounded corner and the column beside it are still the chrome's.
+                let [r, g, b] = look.chrome();
+                let at = |x: f32, y: f32| {
+                    let i = y as usize * w as usize + x as usize;
+                    bitmap.pixels.as_chunks::<4>().0[i]
+                };
+                if s.left.is_some() {
+                    assert_eq!(at(s.card.x, s.card.y), [b, g, r, 255], "{w} {in_library}");
+                }
+                assert_eq!(at(w - 1., 45.)[3], 255);
+            }
+        }
+    }
 }
