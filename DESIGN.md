@@ -2387,9 +2387,11 @@ bar's name still changes, and a paused recording speaks. During a drag the names
 
 The names come from the items the panels are drawn from, so a new drawing keeps them. Naming is a
 call to the window's own thread. The mark and the event need COM and are left to a thread that
-starts with the first announcement and then sleeps, so the overlay waits for neither. It starts only
-when a program listens for that event (`IsWinEventHookInstalled`). The mark is taken off again before
-its window goes. The tray
+starts with the first announcement and then sleeps, so the overlay waits for neither. It does not
+start where Windows says that nobody listens (`IsWinEventHookInstalled`); on an ordinary desktop
+Explorer's own hooks count as listening (measured on the CI runner, 2026-12-23, where
+`UiaClientsAreListening` says yes too), so there it starts without a reader as well. The mark is
+taken off again before its window goes. The tray
 program has none of it: its menu and its notifications are Windows' own. The pins' menu is
 Windows' own too.
 
@@ -2575,7 +2577,7 @@ GPU is not needed.
 | Pins: processor at rest | none: no timer; the thread and its settings watch sleep in Windows | not measured |
 | Pins: `Ctrl+P` to the pin on the screen | none set. The overlay closes first, then a process starts and reads the capture back | not measured |
 | Start at sign-in to hotkeys live | under 300 ms | not measured |
-| Executables | under 6 MB together without the helper's encoders | 32.82 MB together with the encoders, text recognition, the recording options, cleanup, the capture modes, the updater, pins and scrolling capture: `mdcap.exe` 1.76 MB, `mdcap-app.exe` 31.06 MB (release, CI budgets job, 2026-12-23; 24.48 MB together on 2026-12-16). Text recognition is 4.22 MB of it, measured alone on its branch. The size without the encoders not measured |
+| Executables | under 6 MB together without the helper's encoders | 32.97 MB together with the encoders, text recognition, the recording options, cleanup, the capture modes, the updater, pins and scrolling capture: `mdcap.exe` 1.75 MB, `mdcap-app.exe` 31.21 MB (release, CI budgets job, 2026-12-23; 24.48 MB together on 2026-12-16). Text recognition is 4.22 MB of it, measured alone on its branch. The size without the encoders not measured |
 
 Held-GPU durability experiment (10 December 2026, owner PC, HDR, debug build, scripted real
 standby captures). A fullscreen fixture was attempted, but later verification showed that it

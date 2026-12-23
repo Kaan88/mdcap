@@ -37,5 +37,4 @@
 "crates/mdcap-app/tests/capture_modes.rs","mdcap-app","--test capture_modes","s_makes_the_selection_a_scrolling_capture","1","","0","",""
 "crates/mdcap-app/src/shot/scroll/tests.rs","mdcap-app","--bin mdcap-app","shot::scroll::tests::live_scrolling_joins_the_screen_without_taking_focus","1","","0","",""
 "crates/mdcap-capture/src/spoken.rs","mdcap-capture","--lib","spoken::tests::ui_automation_hears_a_notice_and_takes_it_for_a_status","1","","0","",""
-"crates/mdcap-capture/src/spoken.rs","mdcap-capture","--lib","spoken::tests::without_a_reader_no_thread_is_started","1","","0","",""
 "crates/mdcap-app/src/shot/spoken.rs","mdcap-app","--bin mdcap-app","shot::annotate::spoken::tests::live_overlay_windows_are_named_after_its_state","1","","0","",""

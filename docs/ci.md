@@ -77,8 +77,8 @@ The runner's desktop is interactive, so the strict list really captures the scre
   mdcap of the account, so it does nothing outside a hosted runner.
 - Screen readers: `mdcap-capture` `spoken::tests` opens a notice, listens to UI Automation as a reader
   does, and gets the event with the new words from a window that is a status bar with a polite live
-  setting, which is gone again when the window goes. Another test finds no thread started where
-  nobody listens. `shot::annotate::spoken::tests` reads the overlay's window names back while its state
+  setting, which is gone again when the window goes. The thread that
+  announces starts only where Windows says that something listens, which it does on the runner. `shot::annotate::spoken::tests` reads the overlay's window names back while its state
   changes, and the scrolling test does the same for its bar and its result. No reader runs.
 - The updater asks GitHub for the newest release twice, once through the library and once through
   `mdcap-app update --check` in a profile of its own (`mdcap-update` `http::tests`,
@@ -156,8 +156,8 @@ Resident and standby child both used 0 ms; private memory went from 1788 to 1844
 to 2824 KiB.
 
 With pins, scrolling capture and the names for screen readers as well (2026-12-23): `mdcap.exe`
-1.76 MB and `mdcap-app.exe` 31.06 MB, 32.82 MB together. Resident and standby child both used 0 ms;
-private memory went from 1776 to 1828 KiB and from 2824 to 2840 KiB.
+1.75 MB and `mdcap-app.exe` 31.21 MB, 32.97 MB together. Resident and standby child both used 0 ms;
+private memory went from 1796 to 1852 KiB and from 2820 to 2848 KiB.
 
 `-MaxTotalBytes` and `-MaxIdleProcessorMs` turn a number into a failure, and `-Strict`
 also fails on a missing standby child or a process that starts or exits while idle.

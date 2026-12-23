@@ -9,8 +9,7 @@
 //! Names are set on the window's own thread and cost one call when nothing changed. The mark
 //! is an annotation on the window (`IAccPropServices`), which needs COM, so it and the event are
 //! left to a thread of their own: the overlay never waits for either. The thread starts with
-//! the first announcement that somebody listens for, and then sleeps in Windows; without a
-//! reader there is no thread and no COM. The marks are taken off before their window goes, as
+//! the first announcement that somebody may listen for, and then sleeps in Windows. The marks are taken off before their window goes, as
 //! Windows asks. The resident has none of this; what it says are Windows' own notifications and
 //! menus.
 
@@ -92,9 +91,11 @@ static MARKED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 /// this is for a thread that is not scheduled.
 const CLEARED: Duration = Duration::from_millis(100);
 
-/// Whether any program wants to hear of announcements. Every reader does it with a hook,
+/// Whether any program may want to hear of announcements. Every reader does it with a hook,
 /// UI Automation's clients too, since these windows are no providers of their own; without one
-/// Windows drops the event.
+/// Windows drops the event. It errs on the side of yes: Explorer's own hooks count, so on an
+/// ordinary desktop this is true without a reader. `UiaClientsAreListening` says the same there,
+/// and Narrator does not set the screen reader flag, so nothing better is known.
 fn listened_to() -> bool {
     // SAFETY: a query without arguments to keep alive.
     unsafe { IsWinEventHookInstalled(EVENT_OBJECT_LIVEREGIONCHANGED) }.as_bool()
@@ -381,19 +382,18 @@ mod tests {
         notice.called("", |_| panic!("asked about a name that did not change"));
     }
 
-    /// Runs in a process of its own: another test's window would start the thread.
     #[test]
-    #[ignore = "needs a desktop without a screen reader"]
-    fn without_a_reader_no_thread_is_started() {
-        if listened_to() {
-            println!("SKIP: something listens on this desktop");
-            return;
-        }
+    fn the_announcer_starts_only_where_something_listens() {
+        // Whether anything does is the desktop's: Explorer alone is enough on an ordinary one.
+        let listens = listened_to();
         let notice = Notice::new(&tile(Rect::new(-9000, -9000, 40, 20))).unwrap();
+        let window = notice.0.0.0 as isize;
+        let marked = || MARKED.lock().unwrap().contains(&window);
         notice.says("Copied");
         assert_eq!(title(notice.0.0), "Copied");
-        assert!(ANNOUNCER.get().is_none());
-        assert!(MARKED.lock().unwrap().is_empty());
+        assert_eq!((ANNOUNCER.get().is_some(), marked()), (listens, listens));
+        drop(notice);
+        assert!(!marked(), "the marks go with the window");
     }
 
     #[test]
@@ -562,7 +562,7 @@ mod tests {
             // The marks go before the window does.
             assert!(MARKED.lock().unwrap().contains(&(hwnd.0 as isize)));
             forget(hwnd);
-            assert!(MARKED.lock().unwrap().is_empty());
+            assert!(!MARKED.lock().unwrap().contains(&(hwnd.0 as isize)));
             assert_ne!(live(), Some(Polite.0));
             automation
                 .RemoveAutomationEventHandler(UIA_LiveRegionChangedEventId, &element, &handler)
