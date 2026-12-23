@@ -548,7 +548,10 @@ fn setup_ends_the_pins_and_they_come_back_only_with_the_setting() {
         fs::write(&settings, format!("version=1\nrestore_pins={restore}\n")).unwrap();
         let mut holder = start(&["--add", &first.id.to_text()]);
         pins(holder.id(), 1);
-        assert!(matches!(edge::listed(None), Shown::Pins(pins) if pins.len() == 1));
+        // The list follows the window by a moment. The page with the updates reads this one.
+        wait("the pin in the list", || {
+            matches!(edge::listed(None), Shown::Pins(pins) if pins.len() == 1).then_some(())
+        });
         assert!(!gate_is_free(), "a pin's process holds the gate");
         assert_eq!(quit(), Some(0), "restore_pins={restore}");
         assert!(ended(&mut holder));
