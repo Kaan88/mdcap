@@ -10,7 +10,8 @@ use mdcap_draw::{
 };
 use mdcap_model::{
     geom::{Pt, Rect},
-    scroll::{Layout, strip_from},
+    join::Part,
+    scroll::{Layout, Phase},
 };
 use mdshared_ui::{gfx::Rect as BoxRect, glyph};
 
@@ -58,6 +59,18 @@ fn strip(rect: Rect, dpi: u32, bar: Bar) -> Strip<BarKey> {
             ],
         },
     )
+}
+
+/// How far the page got, as it is shown. It is copied from what the watcher keeps, which
+/// must not wait until the windows are drawn.
+pub(super) struct Shown {
+    pub phase: Phase,
+    /// See [`Seen::moved`].
+    pub moved: u64,
+    rows: usize,
+    place: i64,
+    /// What the strip shows, when that is something new.
+    part: Option<Part>,
 }
 
 pub(super) struct View<'a> {
@@ -115,9 +128,28 @@ impl<'a> View<'a> {
         })
     }
 
+    /// Copies what is to be shown of how far the watcher got.
+    pub fn take(&self, seen: &Seen) -> Shown {
+        let phase = seen.watch.phase();
+        let trouble = phase.trouble();
+        let new = self.page != Some((seen.moved, seen.rows, seen.place, trouble));
+        let part = self.layout.strip.filter(|_| new).map(|strip| {
+            let room = Draw::scroll_strip_rows(strip, self.display.dpi) as usize;
+            let region = seen.place..seen.place + i64::from(self.region.h);
+            seen.mini.part(room, region, trouble)
+        });
+        Shown {
+            phase,
+            moved: seen.moved,
+            rows: seen.rows,
+            place: seen.place,
+            part,
+        }
+    }
+
     /// Shows how far the page got, and says so on the bar.
-    pub fn show(&mut self, seen: &Seen, bar: Bar) {
-        let trouble = seen.watch.phase().trouble();
+    pub fn show(&mut self, seen: &Shown, bar: Bar) {
+        let trouble = seen.phase.trouble();
         let dpi = self.display.dpi;
         if self.trouble != Some(trouble) {
             for (window, edge) in self.frame.iter_mut().zip(self.layout.frame) {
@@ -133,33 +165,20 @@ impl<'a> View<'a> {
             present(&mut self.tag, plate, false);
             self.size = Some(seen.rows);
         }
-        let page = (seen.moved, seen.rows, seen.place, trouble);
-        if let Some(strip) = self.layout.strip
-            && self.page != Some(page)
-        {
-            let mini = &seen.mini;
-            let high = mini.at(seen.place + i64::from(self.region.h)) - mini.at(seen.place);
-            let first = mini.at(seen.place);
-            let room = i64::from(Draw::scroll_strip_rows(strip, dpi));
-            // The place is followed, and while it is lost the page's end.
-            let focus = if trouble {
-                mini.rows() as i64
-            } else {
-                first + high / 2
-            };
+        if let (Some(strip), Some(part)) = (self.layout.strip, &seen.part) {
             let picture = self.draw.scroll_strip(
                 strip,
                 dpi,
                 &Page {
-                    width: mini.width(),
-                    pixels: mini.pixels(),
-                    place: (first, high),
-                    from: strip_from(mini.rows() as i64, room, focus),
+                    width: part.width,
+                    pixels: &part.pixels,
+                    place: part.place,
+                    from: 0,
                     trouble,
                 },
             );
             present(&mut self.strip, picture, false);
-            self.page = Some(page);
+            self.page = Some((seen.moved, seen.rows, seen.place, trouble));
         }
         self.say(bar);
     }

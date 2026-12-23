@@ -155,7 +155,8 @@ pub(super) fn run(
         return Ok(Left::DisplaysChanged);
     }
     request.log(format!(
-        "scrolling rows={rows} automatic={automatic} not_stored={:?}",
+        "scrolling rows={rows} automatic={automatic} last={:?} not_stored={:?}",
+        page.joiner.step(),
         page.not_stored
     ));
     let (reply, answer) = mpsc::channel();
@@ -174,7 +175,12 @@ pub(super) fn run(
     if changed {
         // The overlay does not fit the displays any more. What was stored is in the library.
         return Ok(match stored {
-            Ok(_) => Left::Page(Action::Keep),
+            Ok(ready) => {
+                if let Some(cut) = ready.cut {
+                    request.log(format!("Scrolling capture: {}", cut.words()));
+                }
+                Left::Page(Action::Keep)
+            }
             Err(error) => {
                 request.log(format!("Scrolling capture: {error}"));
                 Left::DisplaysChanged
@@ -237,8 +243,8 @@ fn follow(region: Rect, rows: Rows, view: &mut View<'_>, input: Input<'_>) -> Re
             });
         }
         let (phase, bar) = {
-            let seen = watcher.seen();
-            let phase = seen.watch.phase();
+            let seen = view.take(&watcher.seen());
+            let phase = seen.phase;
             if seen.moved != moved {
                 moved = seen.moved;
                 match &mut auto {

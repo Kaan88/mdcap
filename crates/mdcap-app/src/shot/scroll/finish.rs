@@ -6,7 +6,9 @@ use std::{path::Path, sync::Arc};
 use mdcap_capture::ClipboardError;
 use mdcap_clip::FormatId;
 use mdcap_library::{Stored, scroll};
-use mdcap_model::{geom::Rect, names::Fields, overlay::RegionDisplay, settings::FolderCopyMode};
+use mdcap_model::{
+    geom::Rect, join::Step, names::Fields, overlay::RegionDisplay, settings::FolderCopyMode,
+};
 use mdcap_proto::Outcome;
 use mdshared_text::image::Image;
 
@@ -22,12 +24,48 @@ pub(in crate::shot) struct Finished {
     pub room: (u32, u32),
 }
 
+/// Why the page may end before what the user scrolled to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shot) enum Cut {
+    /// The last rows could not be stored.
+    NotStored(String),
+    /// The page is as large as it may get.
+    Full,
+    /// The region showed something that is not in the page when it was ended.
+    Lost,
+    /// It could not be told whether what it showed is in the page.
+    Unsure,
+}
+
+impl Cut {
+    /// How the page was left: `last` is what its last picture came to.
+    fn of(last: Step, not_stored: Option<String>) -> Option<Self> {
+        match (not_stored, last) {
+            (Some(error), _) => Some(Self::NotStored(error)),
+            (None, Step::Full) => Some(Self::Full),
+            (None, Step::Lost) => Some(Self::Lost),
+            (None, Step::Unsure) => Some(Self::Unsure),
+            (None, Step::Started | Step::Still | Step::Joined(_) | Step::Back) => None,
+        }
+    }
+
+    /// What the finished page's bar says of it.
+    pub fn words(&self) -> &'static str {
+        match self {
+            Self::NotStored(_) => "The end is missing: disk full",
+            Self::Full => "The end is missing: as long as it gets",
+            Self::Lost => "The end is missing: lost the place",
+            Self::Unsure => "The end may be missing: it looked alike",
+        }
+    }
+}
+
 /// The stored page as it is shown: whole, and small enough for the display.
 pub(in crate::shot) struct Ready {
     pub picture: Arc<Image>,
     pub small: Image,
     /// Why the end of it is missing, if it is.
-    pub cut: Option<String>,
+    pub cut: Option<Cut>,
 }
 
 /// The page as the library has it.
@@ -55,7 +93,7 @@ pub(in crate::shot) fn commit(
         .picture(page.joiner.rest())
         .map_err(|e| e.to_string())?;
     // The rows are in the picture now, and it needs their place on a disk that may be full.
-    let cut = page.not_stored;
+    let cut = Cut::of(page.joiner.step(), page.not_stored);
     drop((page.rows, page.joiner));
     let selection = scroll::commit(root, stored, region, displays, &picture, automatic)
         .map_err(|e| e.to_string())?;
