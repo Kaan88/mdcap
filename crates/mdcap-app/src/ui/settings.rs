@@ -104,9 +104,16 @@ const STUCK_CHOOSE: u32 = 308;
 const USAGE: u32 = 330;
 const TAKEOVER_NOTE: u32 = 331;
 const STUCK_ONE: u32 = 332;
+/// A named instance's line in place of what Windows holds. A row's kind goes with its id, so
+/// these are not the ids of the rows they stand for.
+const TAKEOVER_NAMED: u32 = 336;
+const STARTUP_NAMED: u32 = 337;
 const TEMPLATE_NOTE: u32 = 339;
 const OPEN_LIBRARY: u32 = 340;
 const OPEN_NOTICES: u32 = 341;
+/// Further values that were changed outside mdcap, one a line.
+const TAKEOVER_ALSO: u32 = 350;
+const STARTUP_ALSO: u32 = 360;
 const KEY_FIRST: u32 = 1000;
 const REMOVE_FIRST: u32 = 100_000;
 
@@ -141,8 +148,6 @@ struct Stuck {
     list: Option<Result<Vec<mdcap_library::StuckCopy>, String>>,
     /// "Copy now" is running.
     busy: bool,
-    /// What the last "Copy now" said.
-    said: String,
 }
 
 /// What became of the last thing done on the page.
@@ -360,15 +365,17 @@ impl PageState {
         self.status = Some(Said { row, text, tone });
     }
 
-    /// What is not about a row of the page that is open, for the info bars: what failed, and
-    /// what the settings file itself has wrong with it.
-    pub(super) fn notices(&self) -> (Option<&str>, Option<&str>) {
+    /// What is not about a row of the page that is open, for the info bars: what failed (`true`)
+    /// or was done, and what the settings file itself has wrong with it.
+    pub(super) fn notices(&self) -> (Option<(&str, bool)>, Option<&str>) {
         let said = self.status.as_ref().filter(|said| {
             let row = said.row.filter(|row| self.has_row(*row));
-            row.is_none() && said.tone == ChipTone::Error
+            // A row with a box has no room for a sentence: it says that it failed, the bar why.
+            row.is_none_or(|row| self.has_box(row)) && said.tone != ChipTone::Success
         });
         let warnings = Some(self.warnings.as_str()).filter(|text| !text.is_empty());
-        (said.map(|said| said.text.as_str()), warnings)
+        let said = said.map(|said| (said.text.as_str(), said.tone == ChipTone::Error));
+        (said, warnings)
     }
 
     /// How many captures the library has now.
@@ -483,7 +490,7 @@ impl PageState {
         let (folder, template) = match target {
             Ok(target) => target,
             Err(why) => {
-                self.stuck.said = format!("Not copied: {why}.");
+                self.failed(None, format!("Not copied: {why}."));
                 self.refresh_form();
                 return;
             }
@@ -652,7 +659,11 @@ impl PageState {
             }
             Note::StuckDone(said) => {
                 self.stuck.busy = false;
-                self.stuck.said = said;
+                self.status = Some(Said {
+                    row: None,
+                    text: said,
+                    tone: ChipTone::Info,
+                });
                 self.refresh_form();
             }
             Note::Cleanup(note) => {
@@ -800,10 +811,15 @@ impl PageState {
         if !self.pages.iter().any(|page| page.id == self.ui.page) {
             self.ui.page = self.pages[0].id;
         }
-        let said = self
-            .status
-            .as_ref()
-            .and_then(|said| Some((said.row?, said.text.as_str(), said.tone)));
+        let said = self.status.as_ref().and_then(|said| {
+            let row = said.row?;
+            let text = if self.has_box(row) {
+                "Not saved"
+            } else {
+                said.text.as_str()
+            };
+            Some((row, text, said.tone))
+        });
         let page = self.pages.iter().find(|page| page.id == self.ui.page);
         if let Some(page) = page {
             rows::fill(&mut self.form, &page.items, said);
@@ -831,6 +847,12 @@ impl PageState {
             }
             _ => self.items().iter().any(|item| item.id() == Some(id)),
         }
+    }
+
+    /// Whether `id` is a row of the open page with a box to type in.
+    fn has_box(&self, id: u32) -> bool {
+        let mut items = self.items().iter().filter(|item| item.id() == Some(id));
+        items.any(|item| matches!(item.row(), Row::Text { .. }))
     }
 
     /// [`Self::change`], with a refusal said on the row.
@@ -1004,7 +1026,6 @@ impl PageState {
             RETRY_STARTUP => self.apply_windows(Which::Startup, false),
             CLEANUP_STATUS => self.request_cleanup_status(),
             STUCK_STATUS => {
-                self.stuck.said.clear();
                 self.request_stuck_copies();
             }
             STUCK_COPY_NOW => self.copy_stuck(None),
@@ -1627,10 +1648,9 @@ mod tests {
         page.refresh_form();
         let label = |page: &PageState| {
             let items = page.pages[0].items.iter();
-            let row = items
-                .map(rows::Item::row)
-                .find(|row| row.id() == Some(RETRY_KEYS));
-            match row {
+            let mut rows = items.map(rows::Item::row);
+            let about = [Some(RETRY_KEYS), Some(TAKEOVER_NAMED)];
+            match rows.find(|row| about.contains(&row.id())) {
                 Some(Row::Action { label, .. }) => label.clone(),
                 _ => String::new(),
             }

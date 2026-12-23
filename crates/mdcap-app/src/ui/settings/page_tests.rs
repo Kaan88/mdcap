@@ -334,7 +334,10 @@ fn a_refused_edit_is_said_on_its_row_or_in_an_info_bar() {
     );
     // The same about a row of another page has no row here.
     page.failed(Some(TAKEOVER), "not saved".into());
-    assert_eq!(page.notices().0, Some("not saved"));
+    assert_eq!(page.notices().0, Some(("not saved", true)));
+    // A row with a box says only that it failed; the bar has the room to say why.
+    page.failed(Some(RECORDINGS), "no such folder".into());
+    assert_eq!(page.notices().0, Some(("no such folder", true)));
     // Removing a key is said on the key, which is still there.
     page.show(PageId::Keys);
     assert_eq!(page.notices().0, None, "what another page said is over");
@@ -344,7 +347,7 @@ fn a_refused_edit_is_said_on_its_row_or_in_an_info_bar() {
     let note = page.ui.table.shown[1].note.clone();
     assert_eq!(note, Some(("not saved".into(), true)));
     page.failed(Some(ADD_KEY), "not saved".into());
-    assert_eq!(page.notices().0, Some("not saved"));
+    assert_eq!(page.notices().0, Some(("not saved", true)));
 }
 
 /// What was just changed stays on the page until the file is read back, and a refusal takes it

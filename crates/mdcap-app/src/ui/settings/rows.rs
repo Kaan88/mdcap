@@ -6,6 +6,7 @@
 
 use super::super::{look::*, parts::icons};
 use super::*;
+use mdcap::owned::Conflict;
 use mdcap_model::keytable::Row as KeyRow;
 use mdshared_ui::{
     glyph,
@@ -289,9 +290,9 @@ pub(super) fn windows_text(
         }
         Ok(State::Unfinished) => say("A change in Windows is not finished", String::new()),
         Ok(State::Conflict(conflicts)) => {
-            let all: Vec<String> = conflicts.iter().map(|one| one.text()).collect();
+            let first = conflicts.first().map(Conflict::text);
             let label = "Changed outside mdcap, so mdcap wrote nothing";
-            say(label, all.join("; "))
+            say(label, first.unwrap_or_default())
         }
         Ok(State::Damaged(why)) => say("mdcap can't read its own record of this", why.clone()),
     }
@@ -301,12 +302,15 @@ pub(super) fn windows_text(
 /// holds when that is not what the setting asks for, and the user's answers to it.
 fn windows_rows(which: Which, view: &View<'_>) -> Vec<Item> {
     let keys = which == Which::Takeover;
-    let (undecided, wanted, off, retry) = if keys {
-        let (why, on) = (&view.undecided.keys, view.s.windows_key_takeover);
-        (why, on, KEEP_KEYS_OFF, RETRY_KEYS)
+    let (undecided, wanted) = if keys {
+        (&view.undecided.keys, view.s.windows_key_takeover)
     } else {
-        let (why, on) = (&view.undecided.startup, view.s.start_with_windows);
-        (why, on, KEEP_STARTUP_OFF, RETRY_STARTUP)
+        (&view.undecided.startup, view.s.start_with_windows)
+    };
+    let [off, retry, also, named] = if keys {
+        [KEEP_KEYS_OFF, RETRY_KEYS, TAKEOVER_ALSO, TAKEOVER_NAMED]
+    } else {
+        [KEEP_STARTUP_OFF, RETRY_STARTUP, STARTUP_ALSO, STARTUP_NAMED]
     };
     let mut rows = Vec::new();
     if let Some(why) = undecided {
@@ -314,7 +318,7 @@ fn windows_rows(which: Which, view: &View<'_>) -> Vec<Item> {
     }
     if !view.profile {
         let text = "This is a named instance: it changes nothing in Windows.";
-        rows.push(Item::note(retry, text).child());
+        rows.push(Item::note(named, text).child());
         return rows;
     }
     let (label, line, agreed) = windows_text(which, view.windows, view.windows_slow, wanted);
@@ -322,8 +326,11 @@ fn windows_rows(which: Which, view: &View<'_>) -> Vec<Item> {
         return rows;
     }
     rows.push(action(retry, label, "Check again").describe(line).child());
-    let conflict = conflict(which, view.windows);
-    let answers = match (keys, conflict) {
+    let conflicts = conflicts(which, view.windows);
+    for (i, more) in conflicts.iter().skip(1).enumerate() {
+        rows.push(Item::note(also + i as u32, more.text()).child());
+    }
+    let answers = match (keys, !conflicts.is_empty()) {
         (true, true) => vec![
             action(KEYS_KEEP_WINDOWS, "Leave them as Windows has them", "Keep")
                 .describe("mdcap gives the rest back and the setting goes off."),
@@ -355,8 +362,14 @@ fn report(which: Which, profile: &Profile) -> &SetReport {
     }
 }
 
-fn conflict(which: Which, windows: &Option<Result<Profile, String>>) -> bool {
-    matches!(windows, Some(Ok(profile)) if matches!(report(which, profile).state, Ok(State::Conflict(_))))
+fn conflicts(which: Which, windows: &Option<Result<Profile, String>>) -> &[Conflict] {
+    match windows {
+        Some(Ok(profile)) => match &report(which, profile).state {
+            Ok(State::Conflict(all)) => all,
+            _ => &[],
+        },
+        _ => &[],
+    }
 }
 
 /// The captures an interrupted drawing save holds back from cleanup, each with the file
@@ -576,23 +589,24 @@ fn cleanup_rows(cleanup: &Cleanup) -> Vec<Item> {
     rows
 }
 
+/// A recording by the day and time it was made.
+fn taken(id: CaptureId) -> String {
+    mdcap_library::local_fields(id.time_ms()).map_or_else(
+        |_| id.to_text(),
+        |f| {
+            let (day, month, year) = (f.day, f.month, f.year);
+            format!("{day:02}/{month:02}/{year} {:02}:{:02}", f.hour, f.minute)
+        },
+    )
+}
+
 /// The recordings whose folder copy waits for the user, with "Copy now" and "Choose
 /// folder". Nothing is shown while there are none.
 fn stuck_rows(stuck: &Stuck, folder: &Result<PathBuf, String>) -> Vec<Item> {
     const SHOWN: usize = 3;
     let list = match &stuck.list {
         None => return Vec::new(),
-        Some(Ok(list)) if list.is_empty() => {
-            return if stuck.said.is_empty() {
-                Vec::new()
-            } else {
-                vec![
-                    head("Copies still owed"),
-                    action(STUCK_STATUS, "No recording owes a copy", "Check again")
-                        .describe(&stuck.said),
-                ]
-            };
-        }
+        Some(Ok(list)) if list.is_empty() => return Vec::new(),
         Some(Err(why)) => {
             return vec![
                 head("Copies still owed"),
@@ -620,7 +634,7 @@ fn stuck_rows(stuck: &Stuck, folder: &Result<PathBuf, String>) -> Vec<Item> {
         .describe("A drive that comes back gets its copies then. The rest wait for you."),
     ];
     for (i, stuck) in list.iter().take(SHOWN).enumerate() {
-        let text = format!("{}: {}", stuck.id, stuck.reason.text());
+        let text = format!("{}: {}", taken(stuck.id), stuck.reason.text());
         rows.push(Item::note(STUCK_ONE + i as u32, text).child());
     }
     if list.len() > SHOWN {
@@ -641,11 +655,7 @@ fn stuck_rows(stuck: &Stuck, folder: &Result<PathBuf, String>) -> Vec<Item> {
                 "Copy them to the recordings folder",
                 "Copy now",
             )
-            .describe(if stuck.said.is_empty() {
-                folder.display().to_string()
-            } else {
-                stuck.said.clone()
-            }),
+            .describe(folder.display().to_string()),
         ),
         Err(why) => action(STUCK_COPY_NOW, "Copy them now", "Copy now").disabled(why),
     };

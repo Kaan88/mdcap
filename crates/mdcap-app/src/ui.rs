@@ -444,8 +444,13 @@ impl Shell {
         }
         if view == View::Settings {
             let (said, warnings) = self.settings.notices();
-            if let Some(text) = said {
-                all.push(Notice::new(Topic::Settings, Severity::Error, "", text));
+            if let Some((text, failed)) = said {
+                let severity = if failed {
+                    Severity::Error
+                } else {
+                    Severity::Info
+                };
+                all.push(Notice::new(Topic::Settings, severity, "", text));
             }
             if let Some(text) = warnings {
                 let title = "The settings file needs a look";
