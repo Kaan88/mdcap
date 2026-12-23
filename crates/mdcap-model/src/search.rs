@@ -15,6 +15,27 @@
 //! and count, nothing is written, and [`Index::unhide`] brings them back. The library deletes
 //! them when the page says so, and no undo exists after that.
 //!
+//! ```
+//! use mdcap_model::search::{Day, Filter, Index, Item, Query, View};
+//!
+//! // `items` comes from `mdcap_library::search_items`, `today` from `mdcap_library::today`.
+//! fn keystroke(index: &mut Index, items: Vec<Item>, typed: &str, today: Day) {
+//!     index.refresh(items);
+//!     let view = View {
+//!         filter: Filter::Screenshots,
+//!         query: Query::parse(typed, today),
+//!         ..View::default()
+//!     };
+//!     let listing = index.list(&view, today);
+//!     println!("{} of {}", listing.ids.len(), listing.searched);
+//!     for id in &listing.ids {
+//!         let marks = index.marks(*id, &view.query);
+//!         println!("{:?} {:?}", index.get(*id).map(|item| &item.title), marks.title);
+//!     }
+//! }
+//! # keystroke(&mut Index::new(), Vec::new(), "larkspur 23/12", Day::default());
+//! ```
+//!
 //! Deliberately not here: reading the library, the clock and the time zone (the caller passes
 //! local days), any text for the screen beyond the headings' names as data, and layout.
 
