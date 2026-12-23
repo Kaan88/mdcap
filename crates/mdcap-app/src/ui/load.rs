@@ -15,7 +15,69 @@ pub(super) struct Clip {
     pub(super) keys: CleanPoints,
     pub(super) boundaries: FrameBoundaries,
     pub(super) export_name: String,
+    pub(super) facts: Facts,
 }
+
+/// What the file says about itself, for the command bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Facts {
+    pub(super) size: (u32, u32),
+    /// Pictures a second while the screen moved; `None` when their times do not say.
+    pub(super) rate: Option<u32>,
+    pub(super) codec: &'static str,
+    pub(super) hdr: bool,
+    pub(super) bytes: u64,
+    /// It has a sound track with something in it.
+    pub(super) sound: bool,
+}
+
+impl Facts {
+    fn read(movie: &Movie, bytes: u64) -> Self {
+        let sound = |t: &mdcap_mux::movie::Track| {
+            t.kind == mdcap_mux::movie::Kind::Audio && !t.samples.is_empty()
+        };
+        let mut facts = Self {
+            bytes,
+            sound: movie.tracks.iter().any(sound),
+            ..Self::default()
+        };
+        if let Some(video) = movie.video() {
+            facts.size = (video.width, video.height);
+            facts.rate = frame_rate(video);
+            facts.codec = match video.entry.get(4..8) {
+                Some(b"avc1" | b"avc3") => "H.264",
+                Some(b"hvc1" | b"hev1") => "HEVC",
+                Some(b"av01") => "AV1",
+                _ => "",
+            };
+            // The colour box names the transfer function after its type and the primaries.
+            // PQ is 16 and HLG 18.
+            facts.hdr = video
+                .entry
+                .windows(12)
+                .any(|w| w.starts_with(b"colrnclx") && matches!(w[10..], [0, 16 | 18]));
+        }
+        facts
+    }
+}
+
+/// The recorder writes a picture when the screen changes, so a still screen has long ones. The
+/// shorter ones tell the rate it recorded at.
+fn frame_rate(video: &mdcap_mux::movie::Track) -> Option<u32> {
+    let mut durations: Vec<u32> = video.samples.iter().map(|s| s.duration).collect();
+    durations.retain(|&d| d > 0);
+    if durations.len() < 2 {
+        return None;
+    }
+    let quarter = durations.len() / 4;
+    let (_, &mut ticks, _) = durations.select_nth_unstable(quarter);
+    let rate = f64::from(video.timescale) / f64::from(ticks);
+    const USUAL: [u32; 13] = [24, 25, 30, 48, 50, 60, 72, 75, 90, 100, 120, 144, 240];
+    let near = |usual: &u32| (rate / f64::from(*usual) - 1.).abs() < 0.03;
+    let rate = USUAL.into_iter().find(near).unwrap_or(rate.round() as u32);
+    (rate > 0).then_some(rate)
+}
+
 pub(super) struct FragmentInfo {
     pub(super) problem: Option<&'static str>,
     pub(super) lost_bytes: u64,
@@ -229,6 +291,7 @@ pub(super) fn load_state(
         };
         let (movie, fragmented) = read_movie(&mut file)?;
         file.check()?;
+        let facts = Facts::read(&movie, file.inner.metadata()?.len());
         let relative = path.strip_prefix(root).unwrap_or(&path);
         let parts: Vec<_> = relative
             .components()
@@ -286,6 +349,7 @@ pub(super) fn load_state(
             keys,
             boundaries,
             export_name,
+            facts,
         }))
     }
 }
@@ -302,4 +366,58 @@ pub(super) fn guarded_load(
         state: State::Error("The capture could not be opened because its loader failed.".into()),
         entry,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdcap_mux::movie::{Kind, Sample, Track};
+
+    fn video(durations: &[u32], entry: &[u8]) -> Movie {
+        let mut time = 0;
+        let samples = durations.iter().map(|&duration| {
+            let sample = Sample {
+                offset: 0,
+                size: 1,
+                time,
+                duration,
+                cto: 0,
+                key: true,
+            };
+            time += u64::from(duration);
+            sample
+        });
+        let samples = samples.collect();
+        Movie {
+            tracks: vec![Track {
+                id: 1,
+                kind: Kind::Video,
+                timescale: 90_000,
+                width: 1920,
+                height: 1080,
+                entry: entry.to_vec(),
+                samples,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_recording_says_its_rate_its_codec_and_its_range() {
+        // Sixty a second with waits while nothing moved.
+        let durations: Vec<u32> = (0..100)
+            .map(|i| if i % 3 == 0 { 40_000 } else { 1501 })
+            .collect();
+        let facts = Facts::read(&video(&durations, b"\0\0\0\x20avc3"), 42);
+        assert_eq!((facts.size, facts.rate), ((1920, 1080), Some(60)));
+        assert_eq!((facts.codec, facts.hdr, facts.bytes), ("H.264", false, 42));
+        assert!(!facts.sound);
+        let hdr = |transfer: u8| {
+            let mut entry = b"\0\0\0\x40hvc1....\0\0\0\x13colrnclx\0\x09\0".to_vec();
+            entry.extend([transfer, 0, 9, 0]);
+            Facts::read(&video(&[3000, 3000], &entry), 0)
+        };
+        assert!(hdr(16).hdr && hdr(18).hdr && !hdr(13).hdr);
+        assert_eq!((hdr(16).codec, hdr(16).rate), ("HEVC", Some(30)));
+        assert_eq!(Facts::read(&video(&[9000], b""), 0).rate, None);
+    }
 }
