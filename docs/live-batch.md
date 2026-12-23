@@ -750,11 +750,8 @@ when it works by hand, or report what was seen.
 The main window and the overlay's panel these describe were replaced on 2026-12-23. For the
 overlay see [the checks of its new look](#overlay-and-recording-controls-hand-checks).
 
-The editor and the overlay share one toolbar (`mdcap_draw::toolbar`); Windows CI checks that a
-press lands on the item drawn there. Ticked on the owner's word of 2026-12-23 (see the top of
-this file). These are not
-batch rows: tick them by hand, at 100 % and at 150 % scale, light and dark. Pictures of the
-intended look are `mockups/out/main-editor-*.png` and `mockups/out/overlay-annotate-*.png`.
+Ticked on the owner's word of 2026-12-23 (see the top of
+this file). They are not batch rows.
 
 - [x] **Editor tools row.** Every tool icon is recognisable and its tooltip appears after a short
   hover with the right name and key; the chosen tool is tinted; Undo and Redo grey out when

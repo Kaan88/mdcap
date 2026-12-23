@@ -558,4 +558,3 @@ module of `shot/annotate.rs`, because it works on the frozen selection and its l
   joined text and the lines' boxes; its tests break every kind of item at every place.
 - On the overlay the wake for a finished reading comes through `Event::Wake`, as every worker's
   does. `Woken::Close` becomes the user's own close key.
-- `MDCAP_TEXT_MODE_OUT=<file.png>` makes the editor's toolbar test write what it drew.

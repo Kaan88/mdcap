@@ -2161,7 +2161,7 @@ paths.
 | Piece | Would give |
 |---|---|
 | `colour_picker` | A custom colour behind the last swatch of the options row (planned) |
-| `segments` | The options row's segmented groups are drawn by `mdcap_draw::toolbar` today; `segments` could draw them once it takes icons and weights |
+| `segments` | The option groups of the dock are drawn by `mdcap_draw::dock` today; `segments` could draw them once it takes icons and weights |
 | `flyout`, `dropdown` | More options per tool (arrow heads, font) without widening the row |
 | `infobar` | The editor's status messages (save failed, view-only) as a dismissible bar instead of status text |
 | `viewport` | The editor's zoom and pan around the pointer, instead of mdcap's own `Viewport` |
@@ -2185,8 +2185,8 @@ paths.
 | Global hotkeys: register, conflicts, re-register after sleep and after Explorer restarts | none yet | Model (key table, conflict report) apart from the system edge |
 | Windows that never take focus (overlay, pins, notices) and their layered present | W1b in part | The host runs one window; these are not hosted windows |
 | JPEG encoding | none | Beside the PNG writer in `mdshared-text` |
-| Icons: select, crop, colour drop, arrow, line, rectangle, ellipse, marker, text, step, callout, redact, spotlight, magnifier, measure, duplicate, back, front, copy file, drag | - | In `mdcap_draw::icons`, drawn in the toolkit's 16 px stroke style; to be offered to `glyph` |
-| An icon toolbar with groups, segmented values and narrow-window fallbacks | - | `mdcap_draw::toolbar`; layout without a painter, so hit tests and pictures agree |
+| Icons: select, crop, colour drop, arrow, line, rectangle, ellipse, marker, text, step, callout, redact, spotlight, magnifier, measure, duplicate, back, front, copy file | - | In `mdcap_draw::icons`, drawn in the toolkit's 16 px stroke style; to be offered to `glyph` |
+| A dock of icon groups, an options row and narrow-window fallbacks | - | `mdcap_draw::dock`; layout without a painter, so hit tests and pictures agree |
 | A timeline (frames strip, range handles, playhead) | - | Near `seek` and `waveform` |
 | A canvas viewport with zoom and pan round the pointer | - | `viewport` may already cover it; to check |
 

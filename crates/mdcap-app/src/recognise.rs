@@ -25,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mdcap_draw::toolbar::{Group, Item, Strip};
+use mdcap_draw::toolbar::{Item, Strip};
 use mdcap_library::annotations::{Crop, Document, Geometry, Object, Point as DocumentPoint};
 use mdcap_recognize::{Card, LinkCard, Mark, MarkKind, Point, Press, Reader, Rect as Area};
 use mdshared_text::image::Image;
@@ -564,10 +564,7 @@ impl CardView {
                 rect.w - 8.,
                 BUTTONS,
             ),
-            mdcap_draw::toolbar::Row {
-                left: Vec::new(),
-                right: vec![Group::new(items)],
-            },
+            items,
         );
         Some(Self {
             rect,

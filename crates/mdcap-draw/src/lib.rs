@@ -147,22 +147,6 @@ impl Draw {
         Some(Sprite::new(visible, dark.pixels))
     }
 
-    /// Paints a surface that fills its rectangle: only once, so for a large card.
-    pub fn opaque(
-        &mut self,
-        rect: Rect,
-        dpi: u32,
-        paint: impl FnOnce(&mut Painter<'_>, &Palette, BoxRect),
-    ) -> Sprite {
-        let scale = scale(dpi);
-        let mut bitmap = Bitmap::new(rect.w as u32, rect.h as u32);
-        bitmap.clear(self.palette.bar);
-        let mut painter = Painter::new(&mut bitmap, &mut self.gfx, scale);
-        let whole = BoxRect::new(0., 0., rect.w as f32 / scale, rect.h as f32 / scale);
-        paint(&mut painter, &self.palette, whole);
-        Sprite::new(rect, bitmap.pixels)
-    }
-
     /// The width of some words, in logical pixels: what the layouts ask for.
     pub fn measure(&mut self, dpi: u32, face: Face, size: f32, words: &str) -> f32 {
         self.with_painter(dpi, |p| p.measure(face, size, words))

@@ -258,5 +258,5 @@ pub(crate) fn draw_card(
         p.text(Face::Ui, 12., x, y + ROW / 2., warning, pal.warn, w);
         y += ROW;
     }
-    view.strip.draw(p, pal, hover, None);
+    view.strip.draw(p, pal, hover);
 }

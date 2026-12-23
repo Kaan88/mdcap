@@ -384,7 +384,7 @@ tools", the mode bar's "mdcap capture modes". A notice is announced as a status.
 |---|---|
 | Dimming, the hole, the frozen picture | the overlay's two windows, as today |
 | Frame, handles, crosshair, loupe, tags, notices, countdown disc and pill | `mdcap_draw` (sprites), with `Painter::fill_a`, `rbox`, `ring`, `arc`, `stroke_path_dashed`, `soft_shadow` |
-| Dock: cells, options row | `mdcap_draw::toolbar` (`Strip`, `Row`, `Item`) with the look of S7 |
+| Dock: cells, options row | `mdcap_draw::dock`, the main window's, with the look of S7 |
 | Copy, Done, Copy text, Keep, Discard, Redact 3, Open | toolkit `controls::button` (`draw_with_icon`, kinds Primary, Secondary, Destructive) |
 | Tooltips | toolkit `overlay::Bubble::tip` (`tip_shortcut_beside` to choose the side) |
 | Sizes menu, Sound, Rate, Format menus, More | toolkit `menu::Menu` |

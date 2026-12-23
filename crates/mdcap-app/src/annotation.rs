@@ -1,7 +1,7 @@
 use mdcap_clip::{FormatId, Formats, Pixels};
 use mdcap_draw::{
     dock, icons,
-    toolbar::{Art, Group, Item},
+    toolbar::{Art, Item},
 };
 use mdcap_library::annotations::{
     self, Crop, Document, Geometry, MAX_POINTS, Object, Point, Redaction,
@@ -1130,87 +1130,17 @@ impl Session {
         self.command(Command::Pick(slot, (value + 1) % count));
     }
 
-    /// The tips of the chosen option values, as the toolbar shows them: "Width 4", "Solid".
+    /// The tips of the chosen option values, as the dock shows them: "Width 4", "Solid".
     #[cfg(test)]
     fn command_labels(&self) -> Vec<String> {
         self.option_groups()
             .into_iter()
-            .flat_map(|group| group.items)
+            .flatten()
             .filter(|item| item.on)
             .map(|item| item.tip)
             .collect()
     }
 
-    /// The tool groups of the toolbar: picking, drawing and the M4 marks, then Undo and Redo.
-    /// The overlay has no Crop (its selection is the crop) and no colour pick.
-    pub(crate) fn tool_groups(&self, editor: bool) -> Vec<Group<Command>> {
-        let item = |tool: Tool| {
-            let (icon, tip) = tool.face();
-            // In the overlay a plain `x` types a size, so Redact is Shift+X there.
-            let tip = if tool == Tool::Redact && !editor {
-                "Redact · Shift+X"
-            } else {
-                tip
-            };
-            Item::icon(Command::Tool(tool), icon, tip).on(self.tool == tool && !self.reading)
-        };
-        let mut first = vec![item(Tool::Select)];
-        if editor {
-            first.extend([item(Tool::Crop), item(Tool::Eyedropper)]);
-        }
-        first.push(
-            Item::icon(Command::Recognise, icons::TEXT_SCAN, "Select text · Ctrl+T")
-                .on(self.reading),
-        );
-        vec![
-            Group::new(first),
-            Group::new(
-                [
-                    Tool::Arrow,
-                    Tool::Line,
-                    Tool::Rectangle,
-                    Tool::Ellipse,
-                    Tool::Pen,
-                    Tool::Highlighter,
-                    Tool::Text,
-                ]
-                .map(item)
-                .into(),
-            ),
-            Group::new(
-                [
-                    Tool::Step,
-                    Tool::Callout,
-                    Tool::Redact,
-                    Tool::Spotlight,
-                    Tool::Magnifier,
-                    Tool::Measure,
-                ]
-                .map(item)
-                .into_iter()
-                .chain([Item::icon(
-                    Command::Pointer,
-                    icons::POINTER,
-                    "Show or hide the pointer · P",
-                )
-                .on(self.pointer_shown())])
-                .collect(),
-            ),
-            Group::new(vec![
-                Item::icon(Command::Undo, glyph::UNDO, "Undo · Ctrl+Z")
-                    .enabled(!self.undo.is_empty()),
-                Item::icon(Command::Redo, glyph::REDO, "Redo · Ctrl+Y")
-                    .enabled(!self.redo.is_empty()),
-            ])
-            // A narrow row gives up the marking and then the drawing tools first: they have
-            // keys, and an undo with no button is easy to miss.
-            .kept(),
-        ]
-    }
-
-    /// The colours and the options of the tool in use, or of the selected object: only those
-    /// the tool uses, each value a direct pick. Crop, the colour pick and Select with nothing
-    /// selected have none.
     /// The tool whose options the options row shows, or none when it shows none: the selected
     /// object's kind under Select.
     fn shown_tool(&self) -> Option<Tool> {
@@ -1233,14 +1163,17 @@ impl Session {
         tool.face().1.split(" · ").next().unwrap_or_default()
     }
 
-    pub(crate) fn option_groups(&self) -> Vec<Group<Command>> {
+    /// The colours and the options of the tool in use, or of the selected object: only those
+    /// the tool uses, each value a direct pick and a caption before each option. Crop, the colour
+    /// pick and Select with nothing selected have none.
+    pub(crate) fn option_groups(&self) -> Vec<Vec<Item<Command>>> {
         let tool = self.options_tool();
         let Some(shown) = self.shown_tool() else {
             return Vec::new();
         };
         let style = self.tool_style(tool);
         let colour = self.shown_colour();
-        let mut groups = vec![Group::new(swatches(shown, colour))];
+        let mut groups = vec![swatches(shown, colour)];
         let pick = |slot, i, item: Item<Command>| item.on(slot_value(style, slot) == i);
         let weights = |slot| {
             let mut items = vec![Item::caption("Width")];
@@ -1255,7 +1188,7 @@ impl Session {
                     ),
                 )
             }));
-            Group::joined(items)
+            items
         };
         let texts = |slot, caption: &str, values: &[(String, String)]| {
             let mut items = vec![Item::caption(caption)];
@@ -1266,7 +1199,7 @@ impl Session {
                     Item::text(Command::Pick(slot, i), label.clone(), tip.clone()),
                 )
             }));
-            Group::joined(items)
+            items
         };
         let numbers = |table: &[f32], name: &str, unit: &str| -> Vec<(String, String)> {
             table
@@ -1320,8 +1253,10 @@ impl Session {
             let (icon, tip) = tool.face();
             Item::icon(DockKey::Do(Command::Tool(tool)), icon, tip).on(self.tool == tool)
         };
-        let mut groups = self.tool_groups(true);
-        let history = groups.pop().map_or_else(Vec::new, |g| docked(g.items));
+        let history = [
+            Item::icon(Command::Undo, glyph::UNDO, "Undo · Ctrl+Z").enabled(self.can_undo()),
+            Item::icon(Command::Redo, glyph::REDO, "Redo · Ctrl+Y").enabled(!self.redo.is_empty()),
+        ];
         dock::Spec {
             tools: vec![
                 [Tool::Select, Tool::Crop].map(tool).into(),
@@ -1352,7 +1287,7 @@ impl Session {
                     .into(),
                 open: open == Some(DockKey::MoreTools),
             },
-            history,
+            history: docked(history),
             options: options.then(|| self.dock_options(open)).flatten(),
             deliver: None,
         }
@@ -1379,16 +1314,14 @@ impl Session {
         spec
     }
 
-    /// The options row of the dock, from the same groups the toolbar shows.
     fn dock_options(&self, open: Option<DockKey>) -> Option<dock::Options<DockKey>> {
         let shown = self.shown_tool()?;
         let mut groups = self.option_groups().into_iter();
-        let colours = docked(groups.next()?.items);
+        let colours = docked(groups.next()?);
         let mut widths = Vec::new();
         let mut choices = Vec::new();
         for group in groups {
-            let mut items = group.items.into_iter();
-            // The toolbar names a group with a caption before it; the dock's flyout with a name.
+            let mut items = group.into_iter();
             let Some(Art::Caption(name)) = items.next().map(|item| item.art) else {
                 continue;
             };
@@ -1406,7 +1339,7 @@ impl Session {
             widths,
             choices,
             arrange: if self.has_selection() {
-                docked(self.selection_group(true).items)
+                docked(self.selection_items())
             } else {
                 Vec::new()
             },
@@ -1415,22 +1348,15 @@ impl Session {
         })
     }
 
-    /// Duplicate, Back, Front and Delete, usable while an object is selected. The overlay has
-    /// no keys for Back and Front (`[` and `]` are not on every layout's unshifted keys, and its
-    /// hotkeys go by key, not by character), so their tips name none there.
-    pub(crate) fn selection_group(&self, editor: bool) -> Group<Command> {
+    /// Duplicate, Back, Front and Delete, usable while an object is selected.
+    fn selection_items(&self) -> [Item<Command>; 4] {
         let on = self.selected.is_some();
-        let (back, front) = if editor {
-            ("Send backward · [", "Bring forward · ]")
-        } else {
-            ("Send backward", "Bring forward")
-        };
-        Group::new(vec![
+        [
             Item::icon(Command::Duplicate, icons::DUPLICATE, "Duplicate · Ctrl+D").enabled(on),
-            Item::icon(Command::Backward, icons::BACKWARD, back).enabled(on),
-            Item::icon(Command::Forward, icons::FORWARD, front).enabled(on),
+            Item::icon(Command::Backward, icons::BACKWARD, "Send backward · [").enabled(on),
+            Item::icon(Command::Forward, icons::FORWARD, "Bring forward · ]").enabled(on),
             Item::icon(Command::Delete, glyph::DELETE, "Delete · Del").enabled(on),
-        ])
+        ]
     }
 }
 
@@ -1447,7 +1373,7 @@ fn swatches(tool: Tool, colour: [u8; 3]) -> Vec<Item<Command>> {
         .collect()
 }
 
-/// The toolbar's items as the dock's.
+/// Items that ask for a command as the dock's.
 fn docked(items: impl IntoIterator<Item = Item<Command>>) -> Vec<Item<DockKey>> {
     let items = items.into_iter();
     items

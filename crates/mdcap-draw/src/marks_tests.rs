@@ -6,26 +6,19 @@ use mdshared_ui::gfx::{Gfx, rgb};
 use mdshared_ui::glyph;
 
 const AREA: Rect = Rect::new(0., 0., 400., 300.);
-/// The icons the design added.
-const ICONS: [&str; 18] = [
+/// The icons of the overlay.
+const ICONS: [&str; 11] = [
     icons::TEXT_SCAN,
     icons::GRIP,
-    icons::LIBRARY,
     icons::CAMERA,
     icons::VIDEO,
-    icons::STAR,
-    icons::PEN_MARK,
     icons::QR,
     icons::REGION,
     icons::WINDOW,
     icons::SCREEN,
     icons::LASSO,
-    icons::SCROLL,
     icons::POINTER,
     icons::SIZE,
-    icons::END_ONE,
-    icons::END_BOTH,
-    icons::END_NONE,
 ];
 const GROUND: Rgb = [90, 120, 150];
 

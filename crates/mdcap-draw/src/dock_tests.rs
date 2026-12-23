@@ -68,9 +68,9 @@ pub(crate) fn options(name: &str, colour: Key, object: bool) -> Options<Key> {
         choices: vec![Choice {
             name: "Ends".into(),
             items: vec![
-                icon("One end", icons::END_ONE).on(true),
-                icon("Both ends", icons::END_BOTH),
-                icon("No end", icons::END_NONE),
+                icon("One end", icons::ARROW).on(true),
+                icon("Both ends", icons::MEASURE),
+                icon("No end", icons::LINE),
             ],
         }],
         arrange: if object {

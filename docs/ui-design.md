@@ -11,7 +11,6 @@ cd mockups
 cargo run                      # out/<nn>-<screen>-{light,dark}.png, 29 screens
 cargo run -- --scale 2         # the same at 200 %, in out/2x/
 cargo run -- --only editor     # only screens whose name contains the word
-cargo run -- --old             # the stills of 2026-12-04, in out/old/
 ```
 
 The code of a screen is the reference for anything a table leaves out:
@@ -170,9 +169,9 @@ menus, flyouts, tooltips).
 - One set: the toolkit's `glyph` (16 px grid, 1.25 px strokes) plus mdcap's `mdcap_draw::icons`
   for tools, drawn to the same grid and stroke. Icons are outlines; the only filled icon is a
   star that is on.
-- New icons this design needs (paths in `mockups/src/next/shell.rs`, to move into
-  `mdcap_draw::icons`): `I_TEXT_SCAN` (text mode), `I_GRIP` (drag out), `I_APPS` (library),
-  `I_CAMERA`, `I_VIDEO`, `I_PEN_MARK` (annotated), `I_QR`.
+- New icons this design brought: text mode, drag out and codes are in `mdcap_draw::icons`, where
+  the overlay has them too; the library, camera, video, star and annotated marks of the window are
+  in `ui/parts.rs`.
 - An icon button without a label always has a tooltip with its name and key ("Drag out",
   "Text · Ctrl+T"). A button with a label has a tooltip only for its key.
 - Ink: `pal.text` at rest in bars and the dock, `pal.muted` in the left list and for chevrons,
@@ -326,8 +325,7 @@ size `Ctrl+1` | Details `Alt+Enter` | Delete `Del` (danger row).
 
 ### Dock
 
-`mdcap_draw::toolbar` (add a "dock" layout beside the existing rows; do not change the
-existing API).
+`mdcap_draw::dock`, of the items of `mdcap_draw::toolbar`.
 
 | Part | Measure |
 |---|---|
@@ -689,9 +687,9 @@ Checked at 560 × 360 (`22-editor-min`, `23-library-min`), 640 × 520 (`20`, `21
 | Strip | `rows`-like arithmetic by hand (rows of different heights: `sections`), `thumbs`, `scroll` |
 | Grid | `sections` for days and sticky headings, `select`, `dnd`, `thumbs`, `scroll::SmoothScroll`; row layout by mdcap's `justify` |
 | Stage | `viewport` for pan and zoom, `Painter::image`, `soft_shadow` |
-| Dock | `mdcap_draw::toolbar` on `Painter`; `colour_picker` behind "+" |
+| Dock | `mdcap_draw::dock` on `Painter`; `colour_picker` behind "+" |
 | Timeline | `waveform`, `Painter::hatch`, buttons; lanes by mdcap |
-| Options overflow | `flyout` for placement; cells by `mdcap_draw::toolbar` |
+| Options overflow | `flyout` for placement; cells by `mdcap_draw::dock` |
 | Text mode's narrow sheet | `segments::draw_segments_underline`, `button` |
 | Settings pages | `settings::Form::inline`; key table by mdcap on the form's card measures, with `dropdown` |
 | Ticks, progress | `check::draw_tick`, `slider::draw_progress`, `draw_progress_indeterminate` |
@@ -761,6 +759,10 @@ it; every tool and key).
 | New | Capture menu in the title row; empty, loading and no-results states; context menus; tooltips on every icon button; text mode's panel | The window had only its happy path |
 
 ## Build order
+
+**Built (2026-12-23).** What follows is the plan it was built by, with the names of the window that
+was replaced. The modules there are now, and how a view is added, are in
+`crates/mdcap-app/NOTES.md`.
 
 Checked against `crates/mdcap-app/src/ui.rs` (`Shell`, one `fn draw` of 230 lines that lays out
 from constants as it paints, `draw_strip`, `transport_rects`, `preview_rect`),
