@@ -14,3 +14,7 @@
 "crates/mdcap-mux/src/avc_recording_tests.rs","mdcap-mux","--lib","fragment::avc_recording_tests::decoded_h264_pixels_are_identical_in_progressive_and_recovered_files","1","ffmpeg ffprobe","0","",""
 "crates/mdcap-mux/src/cut_tests.rs","mdcap-mux","--lib","cut::tests::ffmpeg_decodes_a_middle_cut_of_the_recorded_fixture_with_sound_in_step","1","ffmpeg ffprobe","0","",""
 "crates/mdcap-library/src/retention_tests.rs","mdcap-library","--lib","retention::tests::a_symbolic_link_member_keeps_the_capture_and_its_target","1","","0","",""
+"crates/mdcap-app/tests/capture_modes.rs","mdcap-app","--test capture_modes","a_delayed_capture_is_taken_when_the_delay_ends","1","","0","",""
+"crates/mdcap-app/tests/capture_modes.rs","mdcap-app","--test capture_modes","a_preset_is_placed_by_its_digit_and_a_click","1","","0","",""
+"crates/mdcap-app/tests/capture_modes.rs","mdcap-app","--test capture_modes","a_freeform_outline_cuts_the_picture_and_the_file","1","","0","",""
+"crates/mdcap-app/tests/capture_modes.rs","mdcap-app","--test capture_modes","the_pointer_is_left_out_until_p_shows_it","1","","0","",""
