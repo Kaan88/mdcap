@@ -539,6 +539,24 @@ impl EarlyKeys {
     }
 }
 
+/// Esc alone, held while a delayed capture counts down. Everything else still reaches the
+/// program the user is preparing for the picture.
+pub struct EscapeKey(Keys);
+
+impl EscapeKey {
+    /// Takes Esc for the calling thread until this value is dropped. It arrives as
+    /// [`Key::Escape`], as on the overlay.
+    pub fn register() -> Self {
+        // SAFETY: The caller owns the hotkey queue, and Keys removes the registration.
+        Self(unsafe { register_where(|key| key == Key::Escape) })
+    }
+
+    /// Why Esc could not be taken, when another program holds it.
+    pub fn warning(&self) -> Option<&str> {
+        self.0.warnings.first().map(String::as_str)
+    }
+}
+
 struct Keys {
     ids: Vec<i32>,
     warnings: Vec<String>,
@@ -889,6 +907,29 @@ impl<'a> Overlay<'a> {
         Ok(())
     }
 
+    /// Cuts the inside of a line round some pixels out of the shade. `drawing` also cuts the
+    /// line itself, so a stroke shows from its first pixels, before it goes round anything.
+    pub fn selection_outline(&self, points: &[Pt], drawing: bool) -> Result<()> {
+        for surface in &self.surfaces {
+            let local: Vec<_> = points
+                .iter()
+                .map(|p| POINT {
+                    x: p.x - surface.rect.x,
+                    y: p.y - surface.rect.y,
+                })
+                .collect();
+            // SAFETY: Regions remain local to this thread, or transfer to the HWND on success.
+            unsafe {
+                let line = drawing.then(|| line_region(&local)).flatten();
+                let inside = (local.len() >= 3)
+                    .then(|| CreatePolygonRgn(&local, WINDING))
+                    .filter(|region| !region.is_invalid());
+                cut_shade(surface, [line, inside].into_iter().flatten())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Reads back, from the shade windows themselves, the rectangles cut out of the shade,
     /// in desktop pixels. A rounded cut comes back as several rectangles.
     #[cfg(feature = "test-hooks")]
@@ -1084,6 +1125,14 @@ pub fn tick_now() -> u32 {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount() }
 }
 
+/// Waits until the compositor has shown what was last asked of it, such as a window going away.
+pub fn wait_for_composition() {
+    // SAFETY: The call has no arguments. Without composition there is nothing to wait for.
+    unsafe {
+        let _ = DwmFlush();
+    }
+}
+
 /// Waits for a native message or the supplied deadline in milliseconds. `None` waits indefinitely.
 pub fn next_event(timeout: Option<u32>) -> Result<Event> {
     // SAFETY: Messages are dispatched on the owner thread. Coordinates are copied out by value.
@@ -1222,26 +1271,67 @@ unsafe fn shade_region(
     holes: impl Iterator<Item = Rect>,
     rounded: Option<mdcap_model::overlay::Rounded>,
 ) -> Result<()> {
-    // SAFETY: Created regions are checked before use. USER owns the outer region only on success.
+    // SAFETY: The regions are created here and handed over at once.
+    unsafe {
+        cut_shade(
+            surface,
+            holes.map(|hole| {
+                if let Some(rounded) = rounded {
+                    let r = rounded.frame.translate(-surface.rect.x, -surface.rect.y);
+                    CreateRoundRectRgn(
+                        r.x,
+                        r.y,
+                        r.right() + 1,
+                        r.bottom() + 1,
+                        2 * rounded.radius,
+                        2 * rounded.radius,
+                    )
+                } else {
+                    CreateRectRgn(hole.x, hole.y, hole.right(), hole.bottom())
+                }
+            }),
+        )
+    }
+}
+
+/// The region a thin line through the points covers, or none when GDI cannot make one: the
+/// line only helps the eye, and the selection does not depend on it.
+unsafe fn line_region(points: &[POINT]) -> Option<HRGN> {
+    if points.len() < 2 {
+        return None;
+    }
+    // SAFETY: The objects are created and released here, with the DC's own pen put back first.
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+        let pen = CreatePen(PS_SOLID, 3, COLORREF(0));
+        let old = SelectObject(dc, pen.into());
+        SetPolyFillMode(dc, WINDING);
+        let widened = BeginPath(dc).as_bool()
+            && Polyline(dc, points).as_bool()
+            && EndPath(dc).as_bool()
+            && WidenPath(dc).as_bool();
+        let region = widened
+            .then(|| PathToRegion(dc))
+            .filter(|region| !region.is_invalid());
+        SelectObject(dc, old);
+        let _ = DeleteObject(pen.into());
+        let _ = DeleteDC(dc);
+        region
+    }
+}
+
+/// Gives the shade window everything but these regions, and deletes them.
+unsafe fn cut_shade(surface: &Surface, holes: impl IntoIterator<Item = HRGN>) -> Result<()> {
+    // SAFETY: Regions are checked before use. USER owns the outer region only on success.
     unsafe {
         let outer = CreateRectRgn(0, 0, surface.rect.w, surface.rect.h);
         if outer.is_invalid() {
             return Err(Error::from_thread());
         }
-        for hole in holes {
-            let inner = if let Some(rounded) = rounded {
-                let r = rounded.frame.translate(-surface.rect.x, -surface.rect.y);
-                CreateRoundRectRgn(
-                    r.x,
-                    r.y,
-                    r.right() + 1,
-                    r.bottom() + 1,
-                    2 * rounded.radius,
-                    2 * rounded.radius,
-                )
-            } else {
-                CreateRectRgn(hole.x, hole.y, hole.right(), hole.bottom())
-            };
+        for inner in holes {
             if inner.is_invalid() {
                 let _ = DeleteObject(outer.into());
                 return Err(Error::from_thread());
@@ -1377,12 +1467,16 @@ unsafe fn present_canvas(hwnd: HWND, canvas: &Canvas, alpha: u8, dirty: Rect) ->
     Ok(())
 }
 
-/// The labels of the keys the recording picker reads as its own (S, P, R, T): the screenshot
+/// The labels of the keys the recording picker reads as its own (S, P, R, T, V, H): the screenshot
 /// overlay swallows these keys and does nothing with them, and the picker matches the same labels.
 pub const HINT_SOUND: &str = "Scrolling";
 pub const HINT_POINTER: &str = "Pointer layer";
 pub const HINT_RATE: &str = "Rectangle annotation";
 pub const HINT_COUNTDOWN: &str = "Text annotation";
+pub const HINT_CODEC: &str = "Select annotation";
+pub const HINT_HDR: &str = "Highlighter";
+/// `O`, which the screenshot overlay reads and the recording picker leaves alone.
+pub const HINT_FREEFORM: &str = "Freeform";
 
 const BINDINGS: &[(u16, u32, Key)] = &[
     (VK_ESCAPE.0, 0, Key::Escape),
@@ -1433,7 +1527,7 @@ const BINDINGS: &[(u16, u32, Key)] = &[
     (VK_ESCAPE.0, MOD_SHIFT.0, Key::Discard),
     (VK_TAB.0, 0, Key::Live),
     (VK_L.0, 0, Key::LastRegion),
-    (VK_O.0, 0, Key::Unavailable("Freeform")),
+    (VK_O.0, 0, Key::Unavailable(HINT_FREEFORM)),
     (VK_S.0, 0, Key::Unavailable(HINT_SOUND)),
     (VK_P.0, 0, Key::Unavailable(HINT_POINTER)),
     (VK_A.0, 0, Key::Unavailable("Window alone and arrow")),
@@ -1441,7 +1535,7 @@ const BINDINGS: &[(u16, u32, Key)] = &[
     (VK_R.0, 0, Key::Unavailable(HINT_RATE)),
     (VK_E.0, 0, Key::Unavailable("Ellipse")),
     (VK_D.0, 0, Key::Unavailable("Pen")),
-    (VK_H.0, 0, Key::Unavailable("Highlighter")),
+    (VK_H.0, 0, Key::Unavailable(HINT_HDR)),
     (VK_T.0, 0, Key::Unavailable(HINT_COUNTDOWN)),
     (VK_N.0, 0, Key::Unavailable("Step marker")),
     (VK_B.0, 0, Key::Unavailable("Callout")),
@@ -1463,7 +1557,7 @@ const BINDINGS: &[(u16, u32, Key)] = &[
     (VK_Z.0, MOD_CONTROL.0, Key::Unavailable("Undo")),
     (VK_Y.0, MOD_CONTROL.0, Key::Unavailable("Redo")),
     (VK_A.0, MOD_SHIFT.0, Key::Unavailable("Line")),
-    (VK_V.0, 0, Key::Unavailable("Select annotation")),
+    (VK_V.0, 0, Key::Unavailable(HINT_CODEC)),
     (
         VK_Z.0,
         MOD_CONTROL.0 | MOD_SHIFT.0,
@@ -1499,12 +1593,17 @@ fn is_early(key: Key) -> bool {
 }
 
 unsafe fn register(early: bool) -> Keys {
+    // SAFETY: The caller's guarantee is passed on.
+    unsafe { register_where(|key| is_early(key) == early) }
+}
+
+unsafe fn register_where(wanted: impl Fn(Key) -> bool) -> Keys {
     let mut result = Keys {
         ids: Vec::new(),
         warnings: Vec::new(),
     };
     for (i, &(vk, mods, key)) in BINDINGS.iter().enumerate() {
-        if is_early(key) != early {
+        if !wanted(key) {
             continue;
         }
         let no_repeat = if matches!(key, Key::Nudge(..)) {
@@ -1543,6 +1642,8 @@ mod tests {
             (VK_P.0, HINT_POINTER),
             (VK_R.0, HINT_RATE),
             (VK_T.0, HINT_COUNTDOWN),
+            (VK_V.0, HINT_CODEC),
+            (VK_H.0, HINT_HDR),
         ] {
             assert!(BINDINGS.contains(&(vk, 0, Key::Unavailable(label))));
         }
@@ -1560,6 +1661,18 @@ mod tests {
             4
         );
         assert!(!is_early(Key::Copy));
+    }
+
+    #[test]
+    fn one_plain_escape_is_all_a_countdown_holds() {
+        let held: Vec<_> = BINDINGS
+            .iter()
+            .filter(|(_, _, key)| *key == Key::Escape)
+            .collect();
+        assert_eq!(held.len(), 1);
+        assert_eq!((held[0].0, held[0].1), (VK_ESCAPE.0, 0));
+        let key = EscapeKey::register();
+        assert!(key.0.ids.len() == 1 || key.warning().is_some());
     }
 
     #[test]

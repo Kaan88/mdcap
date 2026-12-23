@@ -96,9 +96,10 @@ pub enum ToChild {
     },
     /// Leave without doing anything: the resident is quitting, or replacing the standby child.
     Quit,
-    /// Cancel the recording picker this child is showing, as Escape would. Sent after a
-    /// `Shot` in a record mode; a picker that has already handed Accept to the recorder
-    /// ignores it.
+    /// Cancel the recording picker this child is showing, or its countdown to a delayed
+    /// capture, as Escape would. Sent after a `Shot` in a record mode or in the delay mode; a
+    /// picker that has already handed Accept to the recorder, and a countdown that has already
+    /// ended, ignore it. While a countdown runs, a second `Shot` replaces the delayed one.
     Cancel,
 }
 
@@ -250,8 +251,8 @@ impl ToChild {
 }
 
 impl FromChild {
-    /// The clean ending of a recording pick that was cancelled: no capture exists, so the id is
-    /// a dash. The resident counts it like any finished capture and sees no failure.
+    /// The clean ending of a recording pick or a countdown that was cancelled: no capture
+    /// exists, so the id is a dash. The resident counts it like any finished capture and sees no failure.
     pub fn record_cancelled() -> FromChild {
         FromChild::Done {
             id: String::from("-"),

@@ -12,6 +12,8 @@ use mdshared_ui::glyph;
 #[path = "annotation/text.rs"]
 mod text;
 pub(crate) use text::prompt;
+#[path = "annotation/pointer.rs"]
+pub(crate) mod pointer;
 
 pub(crate) fn shift_held() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
@@ -274,6 +276,13 @@ pub(crate) enum Command {
     Backward,
     File,
     Drag,
+    /// Shows or hides the mouse pointer. Whoever has its picture does it, with
+    /// [`Session::toggle_pointer`].
+    Pointer,
+    /// Read the text of the picture as it is shown, or leave that mode again.
+    Recognise,
+    /// An item of the text mode's options row.
+    Text(crate::recognise::TextCommand),
 }
 
 const TOOLS: [(Tool, &str); 16] = [
@@ -332,6 +341,10 @@ pub(crate) struct Session {
     pub use_sample: bool,
     /// The whole picture's size, so a loupe or a callout is placed where it shows.
     pub picture: Option<[f32; 2]>,
+    /// The overlay shows the pointer over a selection that annotation has not frozen yet.
+    pub pointer_waits: bool,
+    /// The host's text mode is on: its item is lit in place of the tool's.
+    pub reading: bool,
     styles: [Style; TOOLS.len()],
     selected: Option<usize>,
     undo: Vec<Document>,
@@ -384,6 +397,8 @@ impl Session {
             colour: styles[0].colour,
             use_sample: false,
             picture: None,
+            pointer_waits: false,
+            reading: false,
             styles,
             selected: None,
             undo: Vec::new(),
@@ -448,7 +463,11 @@ impl Session {
             Command::Colour(colour) => {
                 self.colour = colour;
                 self.styles[self.tool as usize].colour = colour;
-                if let Some(object) = self.selected.and_then(|i| self.document.objects.get_mut(i)) {
+                if let Some(object) = self
+                    .selected
+                    .and_then(|i| self.document.objects.get_mut(i))
+                    .filter(|object| !matches!(object.shape, Geometry::Pointer { .. }))
+                {
                     object.colour = colour;
                 }
             }
@@ -530,9 +549,40 @@ impl Session {
                     self.selected = Some(next);
                 }
             }
-            Command::File | Command::Drag => {}
+            Command::File
+            | Command::Drag
+            | Command::Pointer
+            | Command::Recognise
+            | Command::Text(_) => {}
         }
         self.record(old);
+    }
+
+    /// Nothing selected and no stroke under way: what the picture shows is what is drawn.
+    pub(crate) fn rest(&mut self) {
+        self.cancel();
+        self.selected = None;
+    }
+
+    /// Puts a solid redaction over each box, all in one undo step. Answers whether every one
+    /// was added; when not, none was. Each is an ordinary object from then on.
+    pub(crate) fn redact_all(&mut self, boxes: &[(Point, Point)]) -> bool {
+        self.rest();
+        let old = self.document.clone();
+        let count = old.objects.len() + boxes.len();
+        self.document
+            .objects
+            .extend(boxes.iter().map(|&(from, to)| Object {
+                colour: COLOURS[5],
+                shape: Geometry::Redact {
+                    from,
+                    to,
+                    block: BLOCKS[1],
+                    style: Redaction::ALL[0],
+                },
+            }));
+        self.record(old);
+        !boxes.is_empty() && self.document.objects.len() == count
     }
 
     fn record(&mut self, previous: Document) {
@@ -744,7 +794,7 @@ impl Session {
                         points.push(point);
                     }
                 }
-                Geometry::Text { .. } | Geometry::Callout { .. } => {}
+                Geometry::Text { .. } | Geometry::Callout { .. } | Geometry::Pointer { .. } => {}
             },
             Some(Gesture::Move(i, origin)) => {
                 let mut shape = self.start.as_ref().unwrap().objects[i].shape.clone();
@@ -889,12 +939,16 @@ impl Session {
             } else {
                 tip
             };
-            Item::icon(Command::Tool(tool), icon, tip).on(self.tool == tool)
+            Item::icon(Command::Tool(tool), icon, tip).on(self.tool == tool && !self.reading)
         };
         let mut first = vec![item(Tool::Select)];
         if editor {
             first.extend([item(Tool::Crop), item(Tool::Eyedropper)]);
         }
+        first.push(
+            Item::icon(Command::Recognise, icons::RECOGNISE, "Select text · Ctrl+T")
+                .on(self.reading),
+        );
         vec![
             Group::new(first),
             Group::new(
@@ -920,7 +974,14 @@ impl Session {
                     Tool::Measure,
                 ]
                 .map(item)
-                .into(),
+                .into_iter()
+                .chain([Item::icon(
+                    Command::Pointer,
+                    icons::POINTER,
+                    "Show or hide the pointer · P",
+                )
+                .on(self.pointer_shown())])
+                .collect(),
             ),
             Group::new(vec![
                 Item::icon(Command::Undo, glyph::UNDO, "Undo · Ctrl+Z")
@@ -944,7 +1005,10 @@ impl Session {
             self.options_tool(),
             self.selected.and_then(|i| self.document.objects.get(i)),
         ) {
-            (Tool::Select, Some(object)) => Some(Tool::drew(&object.shape)),
+            // The pointer has no colour and no size of its own to change.
+            (Tool::Select, Some(object)) => {
+                Some(Tool::drew(&object.shape)).filter(|&tool| tool != Tool::Select)
+            }
             (Tool::Select, None) | (Tool::Crop | Tool::Eyedropper, _) => None,
             (tool, _) => Some(tool),
         }

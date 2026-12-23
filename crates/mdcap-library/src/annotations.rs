@@ -1,6 +1,6 @@
 //! Editable screenshot objects and the SDR compositor. Coordinates refer to the verified
 //! selection's device pixels, before the optional editor crop.
-use std::{fmt::Write as _, io, path::Path};
+use std::{fmt::Write as _, io, path::Path, sync::Arc};
 
 use mdcap_model::{geom::Rect, journal::AnnotationState};
 use mdshared_text::{Subpixel, TextEngine, text::Brush};
@@ -116,6 +116,11 @@ pub enum Geometry {
         area: bool,
         width: f32,
     },
+    /// The mouse pointer, whose picture begins at `at`. See [`pointer`].
+    Pointer {
+        at: Point,
+        sprite: std::sync::Arc<pointer::Sprite>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -157,7 +162,9 @@ impl Geometry {
             | Self::Spotlight { from, .. }
             | Self::Magnifier { from, .. }
             | Self::Measure { from, .. } => std::slice::from_ref(from),
-            Self::Text { at, .. } | Self::Step { at, .. } => std::slice::from_ref(at),
+            Self::Text { at, .. } | Self::Step { at, .. } | Self::Pointer { at, .. } => {
+                std::slice::from_ref(at)
+            }
         }
     }
 
@@ -174,7 +181,7 @@ impl Geometry {
             | Self::Measure { from, to, .. } => vec![*from, *to],
             Self::Callout { from, to, tip, .. } => vec![*from, *to, *tip],
             Self::Magnifier { from, to, at, .. } => vec![*from, *to, *at],
-            Self::Text { at, .. } => vec![*at],
+            Self::Text { at, .. } | Self::Pointer { at, .. } => vec![*at],
             Self::Step { at, pointer, .. } => std::iter::once(*at).chain(*pointer).collect(),
         }
     }
@@ -206,7 +213,7 @@ impl Geometry {
                     *point = map(*point);
                 }
             }
-            Self::Text { at, .. } => *at = map(*at),
+            Self::Text { at, .. } | Self::Pointer { at, .. } => *at = map(*at),
             Self::Step { at, pointer, .. } => {
                 *at = map(*at);
                 if let Some(pointer) = pointer {
@@ -248,6 +255,11 @@ impl Geometry {
                     include(*pointer);
                 }
             }
+            Self::Pointer { at, sprite } => {
+                let area = sprite.area(*at);
+                include([area.x as f32, area.y as f32]);
+                include([area.right() as f32, area.bottom() as f32]);
+            }
             Self::Magnifier { from, to, .. } => {
                 include(*from);
                 include(*to);
@@ -284,6 +296,8 @@ impl Geometry {
             Self::Redact { block, .. } => block,
             Self::Spotlight { dim, .. } => dim,
             Self::Magnifier { zoom, .. } => zoom,
+            // It has the size of its picture.
+            Self::Pointer { .. } => 1.,
         }
     }
 
@@ -394,7 +408,7 @@ impl Geometry {
                 points.first().is_some_and(|p| segment(*p, *p))
                     || points.windows(2).any(|pair| segment(pair[0], pair[1]))
             }
-            Self::Text { .. } | Self::Redact { .. } => inside(self.bounds()),
+            Self::Text { .. } | Self::Redact { .. } | Self::Pointer { .. } => inside(self.bounds()),
             Self::Step {
                 at, size, pointer, ..
             } => {
@@ -572,6 +586,7 @@ fn encode(document: &Document) -> Vec<u8> {
             Geometry::Spotlight { .. } => "spotlight",
             Geometry::Magnifier { .. } => "magnifier",
             Geometry::Measure { .. } => "measure",
+            Geometry::Pointer { .. } => "pointer",
         };
         let _ = write!(out, "{kind}\t{r:02x}{g:02x}{b:02x}\t{}", shape.size());
         for [x, y] in shape.anchors() {
@@ -592,6 +607,9 @@ fn encode(document: &Document) -> Vec<u8> {
             }
             Geometry::Measure { area, .. } => {
                 out.push_str(if *area { "\tarea" } else { "\tdistance" });
+            }
+            Geometry::Pointer { sprite, .. } => {
+                let _ = write!(out, "\t{}", sprite.text());
             }
             _ => {}
         }
@@ -710,6 +728,10 @@ fn decode_object(fields: &[&str]) -> Option<Object> {
             },
             width,
         },
+        ("pointer", [at, picture]) => Geometry::Pointer {
+            at: point(at)?,
+            sprite: std::sync::Arc::new(pointer::Sprite::parse(picture)?),
+        },
         (kind, [from, to]) => {
             let (from, to) = (point(from)?, point(to)?);
             match kind {
@@ -729,6 +751,7 @@ fn decode_object(fields: &[&str]) -> Option<Object> {
 }
 
 mod paint;
+pub mod pointer;
 mod store;
 #[cfg(test)]
 mod tools_tests;
@@ -924,16 +947,18 @@ pub fn composite_checked(
 /// The caller must keep the same immutable base for the lifetime of this cache.
 #[derive(Default)]
 pub struct PreviewCache {
-    rendered: Option<(Document, Image)>,
+    rendered: Option<(Document, Arc<Image>)>,
 }
 
 impl PreviewCache {
-    pub fn image(&self) -> Option<&Image> {
+    /// The rendered picture. A worker can keep a share of it: a later change then works on a
+    /// copy, and the share stays what it was.
+    pub fn image(&self) -> Option<&Arc<Image>> {
         self.rendered.as_ref().map(|(_, image)| image)
     }
 
     pub fn into_image(self) -> Option<Image> {
-        self.rendered.map(|(_, image)| image)
+        self.rendered.map(|(_, image)| Arc::unwrap_or_clone(image))
     }
 
     /// Returns the dirty rectangle in the rendered image's coordinates.
@@ -961,6 +986,7 @@ impl PreviewCache {
             if let Some(part) = dirty.intersect(bounds) {
                 let mut patch = extract(base, part, &|| Ok(()))?;
                 render_objects(&mut patch, part, bounds, &next.objects, &|| Ok(()))?;
+                let image = Arc::make_mut(image);
                 let stride = image.width as usize * 4;
                 let start = ((part.y - bounds.y) as usize * image.width as usize
                     + (part.x - bounds.x) as usize)
@@ -976,7 +1002,7 @@ impl PreviewCache {
             }
             before.clone_from(next);
         } else {
-            self.rendered = Some((next.clone(), composite(base.clone(), next)?));
+            self.rendered = Some((next.clone(), Arc::new(composite(base.clone(), next)?)));
         }
         Ok(Some(Rect::new(
             dirty.x - bounds.x,
@@ -1019,7 +1045,7 @@ fn ink_bounds(shape: &Geometry) -> Rect {
     let padding = match shape {
         // A spotlight dims the whole picture; its own bounds only say where the hole is.
         Geometry::Spotlight { .. } => return Rect::new(-300_000, -300_000, 600_000, 600_000),
-        Geometry::Redact { .. } => 0.,
+        Geometry::Redact { .. } | Geometry::Pointer { .. } => 0.,
         Geometry::Step { .. } | Geometry::Callout { .. } => 3.,
         Geometry::Magnifier { .. } => 5.,
         Geometry::Measure { width, .. } => 2. * width + 10.,
@@ -1281,7 +1307,8 @@ fn stroke(shape: &Geometry, offset: impl Fn(Point) -> Point) -> Shape {
         | Geometry::Callout { .. }
         | Geometry::Spotlight { .. }
         | Geometry::Magnifier { .. }
-        | Geometry::Measure { .. } => unreachable!(),
+        | Geometry::Measure { .. }
+        | Geometry::Pointer { .. } => unreachable!(),
     }
 }
 

@@ -412,14 +412,20 @@ mod tests {
                 .unwrap_err()
                 .contains("unknown mode")
         );
-        for refused in ["delay:5", "preset:Wide"] {
-            assert!(
-                parse(["--capture", refused])
-                    .unwrap_err()
-                    .contains("not available in this version"),
-                "{refused}"
-            );
-        }
+        assert!(
+            parse(["--capture", "preset:"])
+                .unwrap_err()
+                .contains("needs a name")
+        );
+        assert!(
+            parse(["--capture", "delay:0"])
+                .unwrap_err()
+                .contains("from 1 to 600 seconds")
+        );
+        assert_eq!(
+            parse(["--capture", "delay:5"]).unwrap().0,
+            Command::Send(Request::Capture(Mode::SelectAfterDelay(5)))
+        );
         assert!(
             parse(["--frobnicate"])
                 .unwrap_err()
@@ -436,6 +442,8 @@ mod tests {
             Request::Quit,
             Request::Capture(Mode::Select),
             Request::Capture(Mode::Record),
+            Request::Capture(Mode::SelectAfterDelay(600)),
+            Request::Capture(Mode::Preset("Blog post".into())),
             Request::Status(String::from("C:\\t\\s.txt")),
             Request::CompletionLowSpace,
             Request::CompletionFailed,
@@ -460,7 +468,7 @@ mod tests {
             );
         }
         let zero = format!("editor-ready\t0\t{}", mdcap_proto::VERSION);
-        for refused in ["capture\tdelay:5", "capture\tpreset:x"] {
+        for refused in ["capture\tdelay:0", "capture\tdelay:601", "capture\tpreset:"] {
             assert_eq!(
                 Request::decode_checked(refused),
                 Decoded::Unknown,

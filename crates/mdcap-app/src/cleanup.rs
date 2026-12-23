@@ -1,22 +1,32 @@
 //! The one-shot library cleanup role:
 //! `mdcap-app clean [--confirm-clock] [--library DIR] [--instance NAME]`.
 //!
-//! It runs at background priority, takes the retention limits only from a settings file that
-//! leaves no doubt, and prints what the pass did in a few bounded lines. The rule it follows
-//! is in `mdcap_library::retention`: when anything is uncertain, nothing is deleted.
+//! It runs a pass only when the settings file holds the user's explicit decision to clean, in a
+//! file that leaves no doubt (`mdcap_settings::Cleanup::On`), however it was started: by the
+//! resident, by "Clean now" or by hand. Then it works at background priority and prints what the
+//! pass did in a few bounded lines. The rule it follows is in `mdcap_library::retention`: when
+//! anything is uncertain, nothing is deleted.
 //!
-//! The exit status is a failure only when a pass stopped because something is wrong. Making
-//! way for foreground work and waiting for a new clock baseline to hold are expected, and
-//! succeed. `--confirm-clock` runs no pass: it records that a person has checked the system
+//! Without `--instance` the decision is the user's own, so a library that keeps settings of its
+//! own (a named run's) is refused: the user decided nothing about that one.
+//!
+//! The exit status is a failure when there was no decision to act on, or when a pass stopped
+//! because something is wrong. Making way for foreground work and waiting for a new clock
+//! baseline to hold are expected, and succeed. `--confirm-clock` runs no pass: it records that a person has checked the system
 //! clock, which is the way out of every "the clock is wrong" refusal.
 
-use std::{ffi::OsString, io, path::PathBuf};
+use std::{
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+};
 
 use mdcap_library::{
     SystemFreeSpace, default_root,
     retention::{self, Outcome},
 };
 use mdcap_proto::exit;
+use mdcap_settings::Cleanup;
 
 pub(crate) fn run(args: impl Iterator<Item = OsString>) -> i32 {
     let mut library = None;
@@ -59,18 +69,34 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> i32 {
             }
         };
     }
-    let limits = root.and_then(|root| {
-        retention::enter_background()?;
+    let ready = root.and_then(|root| {
         let store = match &instance {
             Some(_) => mdcap_settings::Store::for_run(Some(&root), instance.as_deref())?,
-            None => mdcap_settings::Store::per_user()?,
+            None => {
+                if has_own_settings(&root) {
+                    return Err(io::Error::other(
+                        "this library has its own settings; run it with the --instance it belongs to",
+                    ));
+                }
+                mdcap_settings::Store::per_user()?
+            }
         };
-        let limits = store
-            .retention_for_cleanup()?
-            .map_err(|reason| io::Error::other(format!("settings need repair: {reason}")))?;
-        Ok((root, limits))
+        let limits = match store.cleanup()? {
+            Cleanup::On(limits) => limits,
+            Cleanup::Off => return Err(io::Error::other("cleanup is off in Settings")),
+            Cleanup::Undecided(reason) => {
+                return Err(io::Error::other(format!(
+                    "cleanup is not decided in Settings ({reason})"
+                )));
+            }
+            Cleanup::Doubt(reason) => {
+                return Err(io::Error::other(format!("settings need repair: {reason}")));
+            }
+        };
+        retention::enter_background()?;
+        Ok((root, store, limits))
     });
-    let (root, limits) = match limits {
+    let (root, store, limits) = match ready {
         Ok(ready) => ready,
         Err(error) => {
             say(&format!("Library cleanup deleted nothing: {error}"));
@@ -91,7 +117,11 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> i32 {
             "Library cleanup left {name:?} in the handoff folder: mdcap did not write it"
         ));
     }
-    let report = retention::clean(&root, limits, &SystemFreeSpace);
+    let report = retention::clean(&root, limits, &SystemFreeSpace, &|| {
+        store
+            .cleanup()
+            .is_ok_and(|cleanup| cleanup == Cleanup::On(limits))
+    });
     if !report.deleted.is_empty() {
         say(&format!(
             "Library cleanup removed {} captures",
@@ -153,6 +183,16 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> i32 {
             exit::OK
         }
     }
+}
+
+/// Whether the library keeps settings of its own, as a named run's does. When it cannot be
+/// told, it is taken to.
+fn has_own_settings(root: &Path) -> bool {
+    mdcap_settings::Store::for_run(Some(root), Some("own")).map_or(true, |own| {
+        std::fs::symlink_metadata(own.path())
+            .err()
+            .is_none_or(|error| error.kind() != io::ErrorKind::NotFound)
+    })
 }
 
 /// One line, short enough that the resident can drain the child's pipe after it exits.

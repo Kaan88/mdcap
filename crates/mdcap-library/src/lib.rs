@@ -2709,6 +2709,10 @@ fn read_captures(root: &Path) -> io::Result<journal::Replayed> {
     Ok(replay)
 }
 
+mod shelf;
+pub use shelf::{bytes_on_disk, search_items};
+#[cfg(windows)]
+pub use shelf::{local_moment, today};
 mod history;
 pub use history::{
     History, HistoryEntry, Output, ScreenshotSource, ViewOnly, history, history_entry,
@@ -3001,7 +3005,7 @@ mod tests {
         ))
     }
 
-    fn sample(bounds: Rect, coverage: &[Rect]) -> Shot<'_> {
+    pub(super) fn sample(bounds: Rect, coverage: &[Rect]) -> Shot<'_> {
         Shot {
             time_ms: 10,
             fields: Fields {

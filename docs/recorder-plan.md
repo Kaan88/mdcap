@@ -352,7 +352,6 @@ Critical path: R1, R2, R3a, R5, R7, R8, R14b, R14c, R14d, R15, R16, R26 (with R5
 ## v1 scope vs DESIGN.md (owner sign-off needed)
 
 v1 omits these items that DESIGN.md or FEATURES.md list for M3; each needs the owner's acceptance:
-- Codec and Keep HDR controls in the picker and settings UI.
 - Exact (re-encoded) export, single-frame export and animated WebP (v1: keyframe export; middle cuts added in R27).
 
 ## Later (deferred)
@@ -470,18 +469,20 @@ rewrite with an independent parser.
 After the Media Feature Pack check and MP4 index load, inspect bytes 4–7 of the video sample
 entry to map `avc1` or `avc3`, `av01`, and `hvc1` (or `hev1` for imported clips) to
 `mdcap_model::recording::Codec`. On an MTA worker, call
-`mdcap_media::decoder::playback_capability(codec)`. If it returns `ExtensionRequired`, show
-“Playback needs the AV1 Video Extension” or the corresponding HEVC message, and present
-H.264 as the compatibility export choice.
+`mdcap_media::decoder::playback_capability(codec)`. If it returns `ExtensionRequired`, the
+editor names the AV1 or HEVC Video Extension that playback needs.
 `Available` means an MFT activated in this user session. Opening the stream still has to
 negotiate its profile and bit depth. A registered decoder that fails to activate returns
 `ActivationFailed` with its HRESULT. Report that as a decoder failure in the editor.
 
-The current preview worker takes H.264 Annex B packets. An AV1/HEVC preview needs a codec-aware
-MF decode path. Current trim export copies compressed samples and retains their sample entry.
-The H.264 export choice must route to a transcoder with a source decoder. When no source
-decoder is available, keep that export disabled until the extension or another decoder is
-available. Codec-preserving trim export can still copy indexed packets.
+The preview feeds each codec what its decoder takes (`mdcap_mux::feed::SampleFeed`: Annex B with
+the parameter sets for H.264 and HEVC, OBUs with the sequence header for AV1). A 10-bit PQ clip is
+decoded to P010 and shown through the display driver's video processor, which has to say that it
+converts PQ to SDR; otherwise the editor says that it cannot show the picture. None of this has
+run against a real AV1 or HEVC decoder yet.
+Trim export copies compressed samples and retains their sample entry, for every codec.
+An H.264 copy of an AV1 or HEVC clip needs a transcoder with a source decoder. It is not built
+and not offered.
 - Application sound picker UI and browser isolation check.
 - Preserve the AAC priming packet with edit-list timing across recording, recovery, rewrite,
   trim, export and editor playback.

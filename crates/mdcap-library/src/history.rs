@@ -1,5 +1,5 @@
 use super::*;
-use mdcap_model::overlay::Rounded;
+use mdcap_model::{outline::Outline, overlay::Rounded};
 
 /// One live capture and its durable directory, if available.
 ///
@@ -173,7 +173,7 @@ fn geometry(text: &str) -> io::Result<Rect> {
     Ok(Rect::new(x, y, w, h))
 }
 
-fn field<'a>(lines: impl Iterator<Item = &'a str>, key: &str) -> Option<&'a str> {
+pub(super) fn field<'a>(lines: impl Iterator<Item = &'a str>, key: &str) -> Option<&'a str> {
     lines
         .filter_map(|line| line.split_once('='))
         .filter_map(|(name, value)| (name == key).then_some(value))
@@ -272,6 +272,9 @@ pub enum ViewOnly {
     UnverifiedOrigin,
     /// An older mdcap took it and did not commit the selection's corner geometry.
     UnverifiedCorners,
+    /// The outline of a freeform selection is missing or cannot be read, so nothing says which
+    /// pixels round it the user left out.
+    OutlineDamaged,
 }
 
 impl std::fmt::Display for ViewOnly {
@@ -289,6 +292,9 @@ impl std::fmt::Display for ViewOnly {
             }
             ViewOnly::UnverifiedCorners => {
                 "taken by an earlier mdcap version; its corner shape can't be verified"
+            }
+            ViewOnly::OutlineDamaged => {
+                "its freeform outline can't be read, so the whole rectangle round it is shown"
             }
         })
     }
@@ -309,7 +315,20 @@ struct Provenance {
     exact: bool,
     coverage: Vec<Rect>,
     rounded: Option<Rounded>,
+    outline: Option<Outline>,
     output: Output,
+}
+
+impl Provenance {
+    /// Makes what the confirmed selection left out transparent in its rectangular crop.
+    fn cut(&self, rgba: &mut [u8]) {
+        if let Some(rounded) = self.rounded {
+            rounded.apply(self.selection, rgba);
+        }
+        if let Some(outline) = &self.outline {
+            outline.apply(self.selection, rgba);
+        }
+    }
 }
 
 fn uncertain(reason: &str) -> io::Error {
@@ -360,6 +379,16 @@ fn committed_region(capture: &journal::Capture) -> io::Result<Option<Rect>> {
         .transpose()
 }
 
+/// The size of a capture's picture for its shape in a list: the confirmed selection's, or the
+/// whole capture's. Nothing is verified by it, unlike [`screenshot_provenance`].
+pub(super) fn confirmed_size(capture: &journal::Capture) -> (u32, u32) {
+    field(capture.extras.used.iter().map(String::as_str), "selection")
+        .and_then(|selection| geometry(selection).ok())
+        .map_or((capture.width, capture.height), |selection| {
+            (selection.w as u32, selection.h as u32)
+        })
+}
+
 fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
     let directory = entry.directory()?;
     let lines = &entry.capture.extras.used;
@@ -373,6 +402,7 @@ fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
         "picture",
         "selection_coverage",
         "selection_rounding",
+        "selection_outline",
         "initial_objects",
     ];
     if geometry_keys
@@ -452,6 +482,7 @@ fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
             exact: false,
             coverage: vec![original],
             rounded: None,
+            outline: None,
             output: doubt.unwrap_or(Output::ViewOnly(ViewOnly::Unused)),
         });
     }
@@ -464,8 +495,11 @@ fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
     } else {
         physical_pieces(lines, selection)?
     };
+    let rounding = committed("selection_rounding");
+    let outline = Outline::from_record(rounding, committed("selection_outline"), selection);
     let rounded = if !exact
-        && let Some(value) = committed("selection_rounding").filter(|value| *value != "none")
+        && let Some(value) =
+            rounding.filter(|value| !["none", mdcap_model::outline::ROUNDING].contains(value))
     {
         let [x, y, w, h, radius] = parse_geometry(value)?;
         let frame = geometry(&format!("{x},{y},{w},{h}"))?;
@@ -478,7 +512,9 @@ fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
     };
     // The exact PNG is the confirmed picture itself: its size is checked against the
     // journal's selection when it is decoded, and its place on the desktop does not matter.
-    let output = if exact {
+    let output = if outline.is_err() {
+        Output::ViewOnly(ViewOnly::OutlineDamaged)
+    } else if exact {
         Output::Allowed
     } else if journaled.is_none()
         && (selection.w as u32, selection.h as u32) != (entry.capture.width, entry.capture.height)
@@ -486,8 +522,7 @@ fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
         // Only a selection as large as the journal's original size has its origin fixed by
         // containment alone.
         Output::ViewOnly(ViewOnly::UnverifiedOrigin)
-    } else if committed("selection_rounding").is_none() && committed("selection_coverage").is_none()
-    {
+    } else if rounding.is_none() && committed("selection_coverage").is_none() {
         // Older writers only recorded explicit coverage for repeated regions, which have no
         // window rounding. Older ordinary crops lack that evidence.
         Output::ViewOnly(ViewOnly::UnverifiedCorners)
@@ -500,6 +535,8 @@ fn screenshot_provenance(entry: &HistoryEntry) -> io::Result<Provenance> {
         exact,
         coverage,
         rounded,
+        // The exact PNG was written with everything outside already cut away.
+        outline: outline.ok().flatten().filter(|_| !exact),
         output: doubt.unwrap_or(output),
     })
 }
@@ -519,6 +556,11 @@ impl ScreenshotSource {
             self.geometry.selection.w as u32,
             self.geometry.selection.h as u32,
         )
+    }
+
+    /// The place of these pixels on the desktop when they were captured.
+    pub(crate) fn selection(&self) -> Rect {
+        self.geometry.selection
     }
 
     /// Whether a refreshed entry can still describe this image.
@@ -707,9 +749,7 @@ impl PinnedBase {
         }
         let file = disk::open_pinned(&path)?;
         let mut image = decode_selection(file.try_clone()?, name, geometry, &|| Ok(()))?;
-        if let Some(rounded) = geometry.rounded {
-            rounded.apply(geometry.selection, &mut image.rgba);
-        }
+        geometry.cut(&mut image.rgba);
         Ok(Self { image, path, file })
     }
 
@@ -742,9 +782,7 @@ pub fn load_screenshot(
     };
     let file = ordinary_asset(entry.directory()?, name)?;
     let mut image = decode_selection(file, name, geometry, check)?;
-    if let Some(rounded) = geometry.rounded {
-        rounded.apply(geometry.selection, &mut image.rgba);
-    }
+    geometry.cut(&mut image.rgba);
     // Detect a metadata-first update that raced the file read.
     if *geometry != screenshot_provenance(entry)? {
         return Err(uncertain("the screenshot changed while it was being read"));
@@ -1282,6 +1320,112 @@ mod tests {
         let (image, source) = load_screenshot(&confirmed, &|| Ok(())).unwrap();
         assert_eq!(image.rgba, [0, 10, 20, 255, 0, 0, 0, 0, 2, 10, 20, 255]);
         assert!(verify_screenshot_output(&root.0, &source).is_ok());
+    }
+
+    /// A 7 by 5 crop with a triangle cut out of it, and its record lines.
+    fn freeform(selection: Rect) -> (Outline, [String; 2]) {
+        let outline = Outline::parse("v1;0,0;6,0;3,4", selection).unwrap();
+        let lines = outline.record_lines(selection);
+        (outline, lines)
+    }
+
+    #[test]
+    fn a_freeform_selection_is_cut_by_its_committed_outline() {
+        let root = Fixture::new();
+        let bounds = Rect::new(-2, 5, 9, 6);
+        let selection = Rect::new(-1, 6, 7, 5);
+        let pixels: Vec<u32> = (0..54).map(|i| 0x0a_0b_00 + i).collect();
+        let shot = crate::Shot {
+            time_ms: 1_700_000_000_000,
+            fields: Fields {
+                year: 2026,
+                month: 12,
+                day: 23,
+                ..Default::default()
+            },
+            bounds,
+            pointer: None,
+            displays: "",
+            coverage: &[bounds],
+            cursor: None,
+        };
+        let stored = store(&root.0, &shot, &pixels).unwrap();
+        let (outline, lines) = freeform(selection);
+        finish(
+            &root.0,
+            &stored,
+            Some(selection),
+            "copied",
+            None,
+            "sdr",
+            &lines,
+        )
+        .unwrap();
+        let mut expected = crate::picture(&pixels, bounds, selection, &[bounds]).unwrap();
+        outline.apply(selection, &mut expected.rgba);
+        assert!(expected.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
+        assert!(expected.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+
+        let entry = history(&root.0).unwrap().entries.remove(0);
+        let (image, source) = load_screenshot(&entry, &|| Ok(())).unwrap();
+        assert_eq!(image.rgba, expected.rgba);
+        assert_eq!(source.output(), Output::Allowed);
+        assert!(verify_screenshot_output(&root.0, &source).is_ok());
+        // The base every output is checked against is cut the same way.
+        let pinned = PinnedBase::decode(&entry, &source).unwrap();
+        assert_eq!(pinned.image.rgba, expected.rgba);
+        // The record survives compaction.
+        let text = fs::read_to_string(root.0.join("journal.txt")).unwrap();
+        let compacted = journal::compact(&journal::replay(&text));
+        assert!(compacted.contains(&lines[1]));
+    }
+
+    #[test]
+    fn an_outline_that_is_lost_damaged_or_newer_makes_the_capture_view_only() {
+        let selection = Rect::new(-1, 0, 4, 1);
+        let [rounding, outline] = [
+            "selection_rounding=outline",
+            "selection_outline=v1;0,0;3,0;2,0",
+        ];
+        let whole = |entry: &HistoryEntry| {
+            let (image, source) = load_screenshot(entry, &|| Ok(())).unwrap();
+            assert_eq!((image.width, image.height), (4, 1));
+            assert!(image.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+            source
+        };
+        for lines in [
+            vec![rounding],
+            vec!["selection_rounding=none", outline],
+            vec![outline, "selection_coverage=-1,0,4,1"],
+            vec![rounding, "selection_outline=v2;0,0;3,0;2,0"],
+            vec![rounding, "selection_outline=v1;0,0;9,0;2,0"],
+            vec![rounding, "selection_outline=v1;0,0;3,0"],
+            vec![rounding, "selection_outline="],
+        ] {
+            let root = Fixture::new();
+            let mut extras = vec!["selection=-1,0,4,1"];
+            extras.extend(lines);
+            let entry = shot(&root, 4, &extras);
+            let source = whole(&entry);
+            assert_eq!(
+                source.output(),
+                Output::ViewOnly(ViewOnly::OutlineDamaged),
+                "{extras:?}"
+            );
+            assert!(refusal(&root, &source).contains("freeform outline"));
+        }
+        assert!(Outline::parse("v1;0,0;3,0;2,0", selection).is_ok());
+
+        // An outline the metadata tells differently is a disagreement like any other.
+        let root = Fixture::new();
+        let entry = shot(&root, 4, &["selection=-1,0,4,1", rounding, outline]);
+        assert!(load_screenshot(&entry, &|| Ok(())).is_ok());
+        let meta = entry.directory().unwrap().join(crate::owned::META);
+        let other = fs::read_to_string(&meta)
+            .unwrap()
+            .replace("3,0;2,0", "3,0;1,0");
+        fs::write(&meta, other).unwrap();
+        assert!(load_screenshot(&entry, &|| Ok(())).is_err());
     }
 
     #[test]

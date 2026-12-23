@@ -444,3 +444,53 @@ Checked on Windows CI: the app's unit tests, an export byte-compared with the mu
 ffmpeg decode of a two-piece cut of a real recording. Still to check on the owner's PC: the
 keys in the editor, playback over a cut (and how much cut sound is heard), and one export of a
 real recording played in the usual player.
+
+## Delay, presets, freeform and the pointer
+
+`shot/delay.rs` runs before anything else in `take`: no copy, window list or overlay exists until
+the countdown is over, and its end becomes the capture's key press. A delayed run therefore has
+the same path and the same timings as an ordinary one. Without a delay the function is not
+entered. In a standby child the countdown reads the resident's lines itself; the reader thread
+ends with the child.
+
+`shot/aim/arm.rs` holds what a press does other than select. While a preset or an outline is
+armed there is no selection, no hover outline and no loupe, and the selection that was up is kept
+to be put back. Settings are read after the picture is taken, so the presets add nothing before
+the copy. A preset that does not fit is not placed, and an unknown name in a key row turns a
+quiet capture into one aimed by hand.
+
+A freeform selection is a rectangle with an `Outline` beside it, cut in `Snapshot::compose` for
+the overlay's own picture and in `write_shot` for the rebuilt one and the half-float pixels of
+the HDR original. Both use `Outline::apply`, and so does the library when it reads the capture
+again.
+
+`shot/annotate/pointer.rs` keeps the pointer that was read with the window list. It is cloned
+after the first paint and encoded at the first `P`. Until the selection is frozen it is a tile
+of its own; then it becomes the lowest object of the session. The session and the editor share
+`annotation/pointer.rs`, and the pixels are painted by `mdcap-library`'s
+`annotations/pointer.rs` in the one composition.
+
+## Text mode
+
+`recognise.rs` holds the mode (`TextMode`): the running or finished reading, the open card and the
+document it was read from. `mdcap_recognize::Reader` is the pure model under it and is tested on
+any system. `recognise/helper.rs` is both sides of `mdcap-app codec --recognise`,
+`recognise/draw.rs` draws over the picture, `recognise/open.rs` is the only place that hands a link
+to the shell. The hosts are `ui/recognise.rs` (editor) and `shot/recognise.rs` (overlay, a child
+module of `shot/annotate.rs`, because it works on the frozen selection and its layer).
+
+- A result is taken only while the host's document equals the one the picture was made from. The
+  editor also drops it with the viewer, so another capture, a reload or a close cancels it. Drop
+  cancels the token, and the helper ends within its 10 ms poll.
+- The overlay draws the boxes into its annotation layer row by row, not as controls: each control
+  is a window. Only the rows of boxes that changed are repainted.
+- `Leftover` is what Redact all could not cover, as marks. The mode is over by then, so the hosts
+  hold it (`Viewer::leftover`, `Edit::leftover`) and draw it where the mode's marks were. It is in
+  the overlay's layer only as marks, never in the picture that is delivered.
+- The picture is an `Arc` in the viewer, the preview cache and the overlay's snapshot, so `Ctrl+T`
+  and Copy take a share. The cache draws through `Arc::make_mut`.
+- `sensitive/wrapped.rs` joins lines after each was checked alone. It decides per match from the
+  joined text and the lines' boxes; its tests break every kind of item at every place.
+- On the overlay the wake for a finished reading comes through `Event::Wake`, as every worker's
+  does. `Woken::Close` becomes the user's own close key.
+- `MDCAP_TEXT_MODE_OUT=<file.png>` makes the editor's toolbar test write what it drew.

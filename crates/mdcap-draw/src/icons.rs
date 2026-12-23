@@ -22,6 +22,8 @@ pub const SPOTLIGHT: &str = "M2 3h12v10H2zM5.5 8a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0
 pub const MAGNIFIER: &str = "M1.5 2.5h6v4.5h-6zM8.5 10.5a3 3 0 1 0 6 0a3 3 0 1 0-6 0zM6 6l3.4 3.4";
 pub const MEASURE: &str =
     "M2 10.5l8.5-8.5 3.5 3.5-8.5 8.5zM5 8.5l1.5 1.5M7 6.5l1.5 1.5M9 4.5l1.5 1.5";
+/// The mouse pointer in the corners of a frame: a part of the picture, not a tool.
+pub const POINTER: &str = "M2.5 5V2.5H5M11 2.5h2.5V5M13.5 11v2.5H11M5 13.5H2.5V11M6 4.5v6.5l1.8-1.6 1.2 2.6 1.1-.5-1.2-2.5h2.4z";
 pub const DUPLICATE: &str = "M5.5 5.5h8v8h-8zM2.5 10.5v-8h8";
 pub const FORWARD: &str = "M8 14V6M4.5 9.5L8 6l3.5 3.5M3 2.5h10";
 pub const BACKWARD: &str = "M8 2v8M4.5 6.5L8 10l3.5-3.5M3 13.5h10";
@@ -30,3 +32,5 @@ pub const COPY_FILE: &str =
 pub const DRAG: &str =
     "M8 1.5v13M1.5 8h13M6 3.5L8 1.5l2 2M6 12.5l2 2 2-2M3.5 6L1.5 8l2 2M12.5 6l2 2-2 2";
 pub const FIT: &str = "M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10";
+/// Lines of text inside the corners of a frame.
+pub const RECOGNISE: &str = "M2 5V2h3M11 2h3v3M14 11v3h-3M5 14H2v-3M5 6h6M5 8.5h6M5 11h3.5";

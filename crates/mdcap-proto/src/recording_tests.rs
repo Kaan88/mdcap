@@ -1435,34 +1435,59 @@ fn unknown_reason_kinds_cannot_collide_with_the_typed_reason_words() {
     }
 }
 
-#[test]
-fn av1_hevc_and_hdr_requests_are_refused_as_unsupported_in_this_release() {
-    for (codec, hdr) in [
-        ("av1", "0"),
-        ("hevc", "0"),
-        ("av1", "1"),
-        ("hevc", "1"),
-        ("h264", "1"),
+/// Arms on a target and answers one Accept, as the recorder does.
+fn accept_reply(target: &str, codec: &str, hdr: &str) -> (Reply, Option<Effect>) {
+    let mut recorder = Recorder::new(SessionToken(12));
+    let head = frame!("\trecord-command\t12\t2\t9\t");
+    for line in [
+        format!("{head}1\tarm\t4\t8\n"),
+        format!("{head}2\tretarget\t4\t2\t{target}\n"),
     ] {
-        for command in ["accept\t4\t1", "accept-application\t4\t1"] {
-            let tail = if command.starts_with("accept-application") {
-                "\tC:\\a.exe"
-            } else {
-                ""
-            };
-            let line = format!(
-                "{}{command}\t{codec}\t60\t0\t{hdr}\t1\t1\toff{tail}\n",
-                frame!("\trecord-command\t12\t2\t9\t2\t")
-            );
-            let decoded = decode_request(&line).unwrap();
-            assert_eq!(decoded.command, Command::Unsupported, "{line:?}");
+        let (reply, _) = exchange_request(&mut recorder, line.as_bytes());
+        assert!(
+            matches!(reply, FromRecorder::Reply(Reply { result: Ok(()), .. })),
+            "{line:?}: {reply:?}"
+        );
+    }
+    let line = format!("{head}3\taccept\t4\t2\t{codec}\t60\t0\t{hdr}\t1\t1\toff\n");
+    let (reply, effect) = exchange_request(&mut recorder, line.as_bytes());
+    match reply {
+        FromRecorder::Reply(reply) => (reply, effect),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn every_codec_and_keep_hdr_is_accepted_and_impossible_pairs_say_why() {
+    const REGION: &str = "region\t8\t0\t0\t640\t480";
+    const WINDOW: &str = "window\t42\t7\t9";
+    for (target, codec, hdr, expected) in [
+        (REGION, "h264", "0", Ok(())),
+        (REGION, "hevc", "0", Ok(())),
+        (REGION, "av1", "0", Ok(())),
+        (REGION, "hevc", "1", Ok(())),
+        (REGION, "av1", "1", Ok(())),
+        (REGION, "h264", "1", Err(ControlError::HdrNeedsCodec)),
+        (WINDOW, "hevc", "0", Ok(())),
+        (WINDOW, "av1", "0", Ok(())),
+        (WINDOW, "hevc", "1", Err(ControlError::HdrNeedsDisplay)),
+        (WINDOW, "av1", "1", Err(ControlError::HdrNeedsDisplay)),
+        (WINDOW, "h264", "1", Err(ControlError::HdrNeedsCodec)),
+        (REGION, "vp9", "0", Err(ControlError::Unsupported)),
+    ] {
+        let (reply, effect) = accept_reply(target, codec, hdr);
+        let context = format!("{target:?} {codec} {hdr}");
+        assert_eq!(reply.result, expected, "{context}");
+        match effect {
+            Some(Effect::Reserve { options, .. }) => {
+                assert!(expected.is_ok(), "{context}");
+                // What was asked for is what is prepared: never another format in silence.
+                assert_eq!(options.codec.name().replace('.', "").to_lowercase(), codec);
+                assert_eq!(options.keep_hdr, hdr == "1", "{context}");
+            }
+            other => assert!(expected.is_err() && other.is_none(), "{context}: {other:?}"),
         }
     }
-    let line = frame!("\trecord-command\t12\t2\t9\t2\taccept\t4\t1\th264\t60\t0\t0\t1\t1\toff\n");
-    assert!(matches!(
-        decode_request(line).unwrap().command,
-        Command::Accept { .. }
-    ));
 }
 
 #[test]
@@ -1484,7 +1509,7 @@ fn unsupported_options_are_rejected_through_the_codec() {
     assert!(matches!(
         reply,
         FromRecorder::Reply(Reply {
-            result: Err(ControlError::Unsupported),
+            result: Err(ControlError::HdrNeedsCodec),
             ..
         })
     ));

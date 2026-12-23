@@ -33,9 +33,28 @@ The runner's desktop is interactive, so the strict list really captures the scre
 - `mdcap-capture --test screenshot`: shows two topmost windows of known colours, copies
   the virtual desktop with `Capture::take` (GDI BitBlt), and checks every pixel under each
   window. The copy is uploaded as the `ci-screenshot-and-logs` artifact.
-- The live window-centre rule, two recorder reservation tests, the retarget-after-close
-  window test, the missing-encoder error on WARP, export and the six FFprobe tests in
-  `mdcap-mux`, and the symbolic-link retention test (the runner is elevated).
+- The live window-centre rule, the desktop snapshot at a given pointer place, two recorder
+  reservation tests, the retarget-after-close window test, the missing-encoder error on
+  WARP, export and the six FFprobe tests in `mdcap-mux`, and the symbolic-link retention
+  test (the runner is elevated).
+
+- `mdcap-app --test capture_modes` runs the program itself on that desktop with a scripted
+  overlay: a two-second delay, a preset from its digit and from a key row (also quiet, placed
+  with `Enter`), a freeform outline,
+  and the pointer shown with `P` (a stand-in picture, because the runner has no mouse and shows
+  no pointer; reading the system's own is not proved there). Each test reads the library's picture and the exported file
+  back. They run without the GPU, the clipboard and any registered key, so they prove the
+  capture, the aiming rules and the files, and not the pill's looks, `Esc` during a countdown or
+  a hand on the mouse.
+
+- Text recognition: the runner's Windows has the English (en-US) recognition language, measured
+  on 2026-12-23. `mdcap-app --test recognise` draws interface text, reads it through the real
+  helper process and checks the words, their places and the one e-mail address in it, and does the
+  same with selections one text line (20, 24 and 30 pixels) high;
+  `mdcap-recognize` reads its own fixture in the process; and a third opens the real overlay
+  over the runner's desktop with a page of its own, reads it with the overlay's `Ctrl+T` event,
+  copies a dragged range, covers the address and checks that no window of ours was activated.
+  They are `#[ignore]` for PCs without that language and fail here if it ever goes missing.
 
 Columns of `runner-tests.csv` are those of `scripts/live-batch-tests.csv`. Add a row
 only for a test that passes on the runner without printing `SKIP`.
@@ -87,6 +106,14 @@ together. The target in `DESIGN.md` leaves out the helper's encoders, which this
 separate, so the job sets no size limit yet. Over ten idle minutes the resident used 0 ms
 of processor time and the no-GPU standby child 15.6 ms (one clock tick); each grew by
 56 KiB of private memory.
+
+2026-12-23, with text recognition: `mdcap.exe` 1.70 MB and `mdcap-app.exe` 29.70 MB, 31.40 MB
+together. The commit before it measured 1.70 and 25.49 MB. The resident used 0 ms and the
+standby child 15.7 ms (one clock tick) over ten idle minutes, as before.
+
+Later on 2026-12-23, with the recording options, cleanup and the capture modes merged in:
+`mdcap.exe` 1.72 MB and `mdcap-app.exe` 30.24 MB, 31.96 MB together. The resident used 0 ms and
+the standby child 15.6 ms; private memory went from 1852 to 1848 KiB and from 2828 to 2964 KiB.
 
 `-MaxTotalBytes` and `-MaxIdleProcessorMs` turn a number into a failure, and `-Strict`
 also fails on a missing standby child or a process that starts or exits while idle.

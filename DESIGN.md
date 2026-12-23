@@ -10,33 +10,41 @@ selected is under [Future, maybe](#future-maybe) and is not designed here.
 
 ### Release scope (first release)
 
-The first release is screenshots as they work today plus basic H.264 recording. What is built
+The first release was screenshots as they work today plus basic H.264 recording. After 0.5.0
+the other codecs, Keep HDR and the library cleanup were opened as well (below). What is built
 but not offered stays in the code for later releases; only the way in is closed, so nothing a
 user can reach fails or says "Not built yet":
 
-- Delayed capture: no "Capture after 5 seconds" tray item; `delay:N` and `preset:Name` are
-  refused as modes in `keys.txt` (the row is reported as not registered, like any bad row) and
-  in `--capture`.
+- Delayed capture, size and aspect presets, freeform and the pointer layer are open (after
+  0.5.0): "Capture after 5 seconds" in the tray menu, `delay:N` and `preset:Name` as modes in
+  the key table and in `--capture`, `1` to `9`, `O` and `P` on the overlay, and a row for the
+  presets in Settings. A delay outside 1 to 600 seconds is refused like any bad row.
 - Screenshot overlay: with a selection, the tool keys work (V, A, Shift+A, R, E, D, H, T,
   Shift+X, N, B, G, M, U), and so do Delete, Ctrl+D, Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z. The keys
-  of what is not built (O, I, K, Ctrl+Shift+S, Ctrl+P, Ctrl+T, Ctrl+A, Shift+F, Shift+I) are
-  still swallowed and do nothing. Before a selection, S, P, R and T are the recording picker's
-  sound, pointer, rate and countdown keys. Typing a size still works; a first `x` is ignored, so
-  Redact is Shift+X on the overlay (the editor takes X too).
-- Recording is H.264 without HDR. `record-choices.txt` entries for AV1, HEVC or Keep HDR load
-  as H.264 / off, and the recorder's wire parser answers a request for them with
-  `unsupported`. Existing HEVC and AV1 clips still play and recover.
+  of what is not built (I, K, Ctrl+Shift+S, Ctrl+P, Shift+F, Shift+I) are
+  still swallowed and do nothing. Ctrl+T reads the text of the selection; while text is shown,
+  Ctrl+A and Ctrl+C mean the text, and otherwise Ctrl+A does nothing and Ctrl+C copies the
+  picture. In the recording picker, S, P, R, T, V and H are the sound, pointer, rate, countdown,
+  codec and Keep HDR keys, and O does nothing. Typing a size still works; a first `x` is
+  ignored, so Redact is Shift+X on the overlay (the editor takes X too).
+- Recording offers H.264 (the default), HEVC and AV1, and Keep HDR with the last two, in the
+  picker and in Settings. A saved choice is used as saved. H.264 with Keep HDR loads with Keep
+  HDR off, and Keep HDR stays saved but unused for a window or a display that is not in HDR mode.
+  The recorder still refuses constant frame rate with `unsupported`. **Never tried on real
+  hardware since the choices were opened:** an AV1, HEVC or HDR10 take made through the picker,
+  and playing one in the trim editor. CI runs the paths against fakes; its machines have no
+  hardware encoder, and the hand checks are in [Live batch](docs/live-batch.md#recording-options-and-cleanup-hand-checks).
 - `mdcap-app pin` prints "pin is not available in this version" and exits 1; no capture ends
   as pinned.
+- The search and the grouping of the library by day are logic without a page: nothing in the
+  main window leads to them yet.
 - Settings page (0.5.0): the rows for what this release does not act on are left off the page
-  (`OFFER_UNBUILT`, `OFFER_CODECS`, `OFFER_CLEANUP` in `ui/settings.rs`): save format, image
-  encoding, picture quality, size presets, frame rate mode, recording quality, the video codec,
-  Keep HDR, the cleanup limits with Clean now, the two pin rows and updates. A `settings.txt`
-  that asks for AV1, HEVC or Keep HDR records H.264 without HDR (the picker loads it that way).
-- `mdcap-app clean` prints "cleanup is not available in this version" and exits 1 without opening
-  the library: the first release deletes no capture, on its own or on command. `delay:` and
-  `preset:` are also refused in the resident's `capture` request and in the screenshot child's
-  `--mode`.
+  (`OFFER_UNBUILT`, `OFFER_CONSTANT_RATE`, `OFFER_QUALITY` in `ui/settings.rs`): save format,
+  image encoding, picture quality, frame rate mode (the recorder only writes
+  variable rate), recording quality (there is one), the two pin rows and updates.
+- The library cleanup deletes nothing until the user has turned it on in Settings ▸ Library,
+  also after an upgrade and in a new installation: see "Only an explicit record decides" under
+  [Settings that reach outside the library](#settings-that-reach-outside-the-library).
 
 **M1 snapshot, draft 3, 2026-12-04. The spikes have been run, and M1 is
 built and works end to end:** the tray program `mdcap.exe` (icon, native menu, hotkeys, the
@@ -45,8 +53,12 @@ rectangle, window with rounded corners and full screen, the loupe with `C` to co
 the toolbar with icon buttons for copy, save and close, `Shift+Esc` discard, last region with
 `L` and `Ctrl+Shift+PrtSc`, the quiet thumbnail, live mode on `Tab`, the library and its
 journal, the clipboard, the folder copy, the notice), with the durability order, the GPU step
-and the picture rebuild described below. Later milestones cover size presets, freeform,
-scrolling, "window alone", the pointer layer, additional Save As formats, pins, and text recognition.
+and the picture rebuild described below. Delayed capture, size and aspect presets, freeform and
+the pointer layer came after 0.5.0. Later milestones cover scrolling, "window alone", additional
+Save As formats and pins.
+Text recognition is built (2026-12-23): the text mode of the overlay and the editor reads with
+Windows' engine in the helper process, see
+[Text, codes and sensitive text](#text-codes-and-sensitive-text).
 Tray **Record** and the configured recording hotkeys open the standby recording picker for
 region, window and display targets. Stop from the controls, tray or recording key publishes to
 the per-user library. Completion copies the clip to Videos and opens it in the trim editor.
@@ -422,7 +434,9 @@ live mode is cut from the live frame by the window's outline at that moment.
   `1` to `9` a size preset, `Tab` live or frozen, `P` shows or hides the pointer,
   right-click cancels the selection (a second one closes the overlay).
 - **Size label** beside the selection, in device pixels; typing a size (`1280x720` and `Enter`)
-  sets it.
+  sets it. A digit that has a preset picks that preset; when the next key is a digit or `x`, it
+  was the beginning of a typed size after all and becomes one, with the selection as it was
+  before. A digit without a preset begins a size as before.
 
 ### Modes
 
@@ -433,9 +447,67 @@ live mode is cut from the live frame by the window's outline at that moment.
 | Element | Click an outlined part of a window. The rectangles come from UI Automation, asked in the background, for opaque rectangular windows on SDR displays. For every other window, and when a program does not answer in time, only the window is offered |
 | Full screen | `F`, or the key bound to it. With several displays: the one under the pointer; `F` twice takes all |
 | Freeform | `O` (outline), then draw. The result is the outline's bounding box with the outside transparent |
-| Last region, presets | `L` on the overlay, or `Ctrl+Shift+PrtSc` with no overlay (quiet), repeats the newest used screenshot selection from the journal. It is kept as one piece per display, each with the display's id, origin and DPI, and each piece is moved and scaled onto its display now and clipped to it; the picture is the box round the pieces, with the gaps between them transparent. When no earlier region falls on any display now, `Ctrl+Shift+PrtSc` opens the normal aiming overlay with a notice. `1` to `9` for sizes and aspect ratios kept in Settings; a preset is placed by moving it and clicking |
-| Delay | From the tray menu or a key: a countdown pill in a corner (click-through, never active), then the capture as above |
+| Last region, presets | `L` on the overlay, or `Ctrl+Shift+PrtSc` with no overlay (quiet), repeats the newest used screenshot selection from the journal. It is kept as one piece per display, each with the display's id, origin and DPI, and each piece is moved and scaled onto its display now and clipped to it; the picture is the box round the pieces, with the gaps between them transparent. When no earlier region falls on any display now, `Ctrl+Shift+PrtSc` opens the normal aiming overlay with a notice. A repeated freeform selection gives its rectangle, without the outline. `1` to `9` for sizes and aspect ratios kept in Settings; a preset is placed by moving it and clicking (see [Presets](#presets)) |
+| Delay | From the tray menu or a key: a countdown pill in a corner (click-through, never active), then the capture as above (see [Delay](#delay)) |
 | Scrolling | `S` on a selection: the user scrolls the content (wheel, keys, dragging the bar) while mdcap watches the region and joins the frames where they overlap; a strip at the side shows the picture growing. `Enter` ends it. Fixed headers and footers are detected and kept once. An automatic mode that sends wheel turns itself is offered, but the user-driven one is the default, because it works with every kind of content |
+
+#### Delay
+
+- 1 to 600 seconds, the same bounds in the key table, `--capture` and the child. The tray item
+  takes 5.
+- The countdown runs in the capture child: the resident keeps no timer for it. The pill is at the
+  upper right of the work area of the display with the pointer, passes clicks through, never
+  becomes active and is left out of captures. It is gone, and the screen composed without it,
+  before the picture is copied. If the pill cannot be shown the countdown goes on without it.
+- `Esc` cancels. So does the same delayed capture asked for a second time. No other key is taken
+  during the countdown, because the user is still arranging the screen.
+- Any other capture key is a newer wish: it replaces the delayed capture, at once and in the same
+  child, and the countdown is over. Another delay starts its own countdown. **Record** during a
+  countdown is ignored, as it is while a screenshot is being aimed.
+- When the computer goes to sleep the countdown is cancelled, because its picture would be of
+  whatever is there on waking. Nothing is taken, and it does not count as a failure.
+- **Quit** cancels it too: there is no picture yet, so nothing is lost. This holds for the tray
+  menu and for a request from another program, such as an update. A quit that a recording, a
+  recovery or a finishing capture refuses leaves the countdown running.
+- The main window may open during a countdown, because the user is arranging the screen. From the
+  moment the picture is taken it waits again, as during any capture.
+- When the time is up the capture is an ordinary press of the key at that moment, in the mode
+  select. Its times are measured from there.
+
+#### Presets
+
+- Settings holds up to nine, one line: `Banner 1200x630; Wide 16:9`. The place in the line is the
+  digit. There is no starter set, because the choice of sizes is the owner's.
+- A size is in device pixels on every display, whatever its scale. One larger than the display
+  under the pointer is not cut or scaled to fit: the overlay says so and nothing is placed.
+- A ratio has no size of its own. A click places half of the largest frame of that shape that the
+  display holds; a drag draws one of the shape instead, and its handles keep the shape.
+- `Enter` places the preset at the pointer, as a click does.
+- A digit can also begin a typed size. `1` picks the first preset, and `12` typed without moving
+  the mouse is a size. Once the pointer has moved, the digit of another preset picks that preset;
+  a digit without a preset, or `x`, still goes on with the size.
+- `preset:Name` as a key's mode opens the overlay with that preset in hand. When no preset has
+  the name, the row is marked in Settings, and the key opens the ordinary aiming with a notice
+  that says so, because the picture is already taken. `preset:Name` with *quiet* finishes when the
+  preset has been placed, by the click, the drag or `Enter`.
+
+#### Freeform
+
+- `O` arms it for one outline; `O` again, `Esc`, `Backspace` or a right-click puts it away and
+  brings back the selection that was up. A line that goes round nothing leaves it armed.
+- The line follows the pointer and is closed with a straight edge from its end to its start.
+  Everything the line goes round is kept, also where it crosses itself. It is simplified to at
+  most 1,024 points. Pixels on the line are as transparent as the line leaves them uncovered,
+  like the corners of a window shot; pixels outside it are cleared, not only hidden.
+- The PNG, the clipboard, the thumbnail and the HDR original share the cut. Moving or resizing
+  the selection moves or stretches the outline with it. A new rectangle,
+  window, display or preset drops it.
+- It needs a frozen picture. On the live desktop the overlay says to freeze it with `Tab` first.
+- The record is `selection_rounding=outline` with `selection_outline=v1;x,y;...`, relative to the
+  selection, in the journal and in `meta.txt`. A version of mdcap that does not know outlines
+  refuses the capture on the first of the two instead of showing what was cut away. When the
+  outline is missing, damaged or of a later version, the capture is view-only and shows the whole
+  rectangle. `original.png` is never cut.
 
 ### After the selection
 
@@ -463,8 +535,8 @@ panel is narrower than the screen allows, captions and button labels go first, t
 and gaps get smaller, then the last
 groups of the left side (on the tools row the marking and drawing tools, before Undo and Redo),
 never the delivery buttons. A press anywhere on the panel that is not on an item, a greyed one
-included, does nothing: it never reaches the selection or the picture underneath. Today Pin, Recognise text and Save as are not built,
-so they are not on the bar.
+included, does nothing: it never reaches the selection or the picture underneath. Today Pin and Save as are not built,
+so they are not on the bar. Select text (`Ctrl+T`) is an icon beside Select.
 
 - `Enter`, `Ctrl+C` or **Copy**: the finished picture goes to the clipboard and the overlay
   closes. A small pill near the pointer confirms ("Copied 812 x 460") and fades.
@@ -474,7 +546,8 @@ so they are not on the bar.
 - **Text** (`Ctrl+T`): recognised text of the selection, see below.
 - **Edit** (`Ctrl+E`): the main window opens with this capture.
 - Dragging from the selection's grip drops the picture into another program as a file.
-- `Esc`: closes. An annotated selection is kept for editing. An unused capture stays in the
+- `Esc`: closes. An annotated selection is kept for editing; the pointer shown with `P` and
+  nothing else is not an annotation. An unused capture stays in the
   library and is cleaned sooner. `Shift+Esc` discards it at once. A `Deleted` record is written to the journal
   and flushed first (its id stays used), then the original and the capture's other files are
   removed; if removing fails, a marker lets the next recovery finish it.
@@ -509,6 +582,28 @@ edit control with IME and releases the overlay shortcuts until the dialog closes
 edits and crop are undoable within the editing session, and the saved objects reopen for editing
 after restart.
 
+**The pointer** is an object too. It is captured beside the picture and left out of it; `P`, or
+its item on the panel, shows it where it was and hides it again, on the overlay and in the editor.
+
+- On the overlay `P` does not freeze the selection: the pointer lies over the picture, and
+  becomes an object when the picture is confirmed or annotation begins. It is hidden again for
+  every new capture. In the recording picker `P` keeps its own meaning.
+- It lies under every other object, so a redaction hides it as it hides the picture. It can be
+  selected, moved, duplicated and deleted. It has no colour and no size to change: it has the size
+  of the cursor picture that Windows gives out. That should be its size on the screen; it has not
+  been compared yet on a scaled display or with an enlarged pointer.
+- A pointer that inverts the screen under it, such as the ordinary text caret, cannot be kept as
+  a picture that does the same. Its inverting pixels become black with a white edge of one pixel,
+  so it shows on light and on dark. `pointer.png` holds this form, a pixel larger on every side.
+- The pointer's place is read once, right after the picture is held. `meta.txt`, the overlay and
+  the window found under the pointer all go by that reading.
+- The object holds the pointer's pixels and not the name of `pointer.png`, so the content digest
+  in the journal covers them. The original stays without it, as it does without any object.
+- It belongs to the picture taken at the key. A picture frozen from the live desktop has none.
+  When the pointer was hidden, is damaged or lies outside the picture, the key says so.
+- A version of mdcap that does not know the object cannot read the capture's annotations and
+  keeps it from being shared, as with any object it does not know.
+
 The M4 objects, merged in 0.4.0, use the same model: redaction (solid first,
 pixelate or blur from block means on a grid anchored at the picture's origin), numbered steps
 that count up from the highest and take a pointer when dragged, callouts placed with their text
@@ -520,8 +615,9 @@ the panel; selecting one shows its options so they can be changed afterwards. A 
 of the preview grows to cover any redaction or magnifier it touches, and every mask is drawn
 over the object's whole ink so a partial repaint matches the full render. Library and app tests
 pass on Windows CI, and the owner used the tools by hand on 2026-12-16: they work. The scripted
-annotation rows in `docs\live-batch.md` have not been run. Still planned: the other tool
-options in the table, step notes, curved arrows, sealed captures and Redact all.
+annotation rows in `docs\live-batch.md` have not been run. Redact all is part of the
+[text mode](#the-text-mode-as-built). Still planned: the other tool
+options in the table, step notes, curved arrows and sealed captures.
 
 | Tool | Key | Options |
 |---|---|---|
@@ -540,6 +636,7 @@ options in the table, step notes, curved arrows, sealed captures and Redact all.
 | Measure | `U` | distance and angle, or the size of a rectangle, labelled in pixels |
 | Colour picker | `I` | copies a pixel's colour; `Shift` sets it as the drawing colour |
 | Crop | `K` | in the editor; on the overlay the selection is the crop |
+| Pointer | `P` | none; shows or hides the captured pointer |
 
 Rules:
 
@@ -685,6 +782,101 @@ capture is read in the background.
   content. OCR text remains available for copying when the alignment work limit is reached.
   Report scan input or match limit errors alongside any successful OCR and code results.
 
+### The text mode as built
+
+Built 2026-12-23. The two sections above are what it does; these are the choices they left open.
+
+- **One reading, one process.** `mdcap-app codec --recognise` is a second worker mode beside the
+  encoders' `--worker`, whose protocol did not change. It has the same boundary (a hidden process
+  in a job, 1 GiB of commit, a processor-time limit, bounded pipes, the pixels in a section it
+  can only read), reads one picture and exits. A native call that never returns costs that
+  process, no text stays in memory after it, and nothing is resident. A process that crashes or
+  answers nonsense is replaced once within the same 25 seconds, then the user is told; one that
+  runs out of time is ended and the user is told. Leaving the mode ends it at once.
+- **The reply is not trusted.** Counts and lengths are bounded before memory is taken, every box
+  must lie in the picture that was sent, every word's range must be whole characters of its line,
+  and nothing may follow the end. Links are not in the reply: the parent inspects each code's
+  text itself.
+- **The mode.** `Ctrl+T` or the **Select text** icon beside Select enters it and leaves it. Read
+  lines are tinted, selected words tinted more, sensitive items framed red, codes outlined green.
+  A press on a word selects it and a drag extends the range. The options row has Copy (the
+  selection, or all text without one), Redact all with the number of items, an item for each code
+  that could not be placed, the other installed languages, and Done. `Esc` closes a code's card,
+  then the mode. Any drawing tool, undo, delete or `P` ends the mode and does what it does.
+- **The pointer and the outline.** What is read is what shows: with the pointer shown, a word
+  under it is read as far as it can be seen, so hide the pointer first when Redact all must find
+  everything. Outside a freeform outline there is nothing to read. Leaving the mode without a
+  change gives the selection back as it was, with the pointer over it.
+- **`Ctrl+C` with nothing selected** copies nothing and says how to select: the mode never
+  guesses between the picture and the text. The Copy button in the toolbar and `Enter` still
+  copy the picture.
+- **A code's card** shows the kind, the text, and for a link the whole canonical target, "Goes to"
+  with the host, and a sentence for each flag. **Open link** is offered only when all of the
+  target fits on the card and is plain ASCII, works only 0.7 seconds after the card appeared (so
+  the second half of a double-click does nothing), and passes the target through link inspection
+  again on its way to the shell. A long host goes on as many rows as it needs, filled from its
+  end and broken at dots, because the end says whose it is. A target too long for the card can
+  only be copied, and there the start of the host is what gives way. On the
+  overlay the shell gets the link while the overlay stays; it closes, as `Esc` would, once the
+  shell has taken it, and stays with the reason when it has not.
+- **Redact all** adds solid black redactions with 2 pixels of room round each word box, on top of
+  the other objects, in one undo step. With nothing left over, Select becomes the tool. With
+  something left over the note says what, first, because a long note is cut at its end, and Redact
+  becomes the tool. The lines that hold what is left (a match with no certain place, a line that
+  could not be checked) keep their amber boxes, on screen only, until a redaction holds each of
+  them, the crop changes, the redactions are taken back or the text is read again. The note never
+  says that everything is covered, only what was, and that reading can miss text. Text turned by
+  half a degree or more counts as something left over: its boxes are worked out from the angle,
+  not measured.
+- **Items broken over lines.** Each line is checked by itself, then joined with the next line of
+  its column (under it, overlapping it, of a like height and within about a line and a half), and
+  on through lines that are one unbroken run or groups of figures. A match over the break is
+  covered on every line it is on. Keys of a fixed length, IBANs, card numbers and tokens with a readable header prove
+  themselves; a token's signature is whole when it has its algorithm's length. A random string
+  has to fill its line to the edge, and its remainder has to look like more of it (a figure, a
+  capital inside, or 20 characters). If the remainder is a whole line that could be a word, that
+  line is a gap. Columns of names or figures of one length are not joined. Not found: a first
+  name broken inside before the rest of an e-mail address, which looks like a word above an
+  address, and the user's own patterns, which are checked line by line.
+- **Addresses and numbers.** E-mail addresses take letters of any alphabet on both sides of the @.
+  Telephone numbers are found from an international prefix, from a label before them (telefon,
+  tel, gsm, cep, phone, mobile, fax, also with "no" or "number"), or from their shape: the ones
+  there were, and Turkey's with the trunk 0 (`0532 123 45 67`, `0 532 123 45 67`, `0532 1234567`,
+  and a mobile number in one piece). The shapes are exact, so dates, prices, version numbers and
+  the figures along an axis stay out.
+- **Editor.** The picture read is the editor's preview, so text under a redaction is not in it. A
+  view-only picture cannot be read: which redactions belong to it may not be known.
+- **Overlay.** `Ctrl+T` freezes the selection as a drawing tool does, from the overlay's record of
+  what each display shows, and a selection on a display whose picture is not known is refused
+  with the reason. Leaving the mode without having drawn anything gives the selection back.
+  Copied text goes through the shot's own worker, after the original is on disk. The mode is not
+  there while the live desktop or a frame frozen from it is shown, as the drawing tools are not.
+- **Large pictures.** Windows reads up to 10,000 pixels a side. A larger one is read from a
+  smaller copy and the boxes are put back; the mode says that small text may be missing, and
+  Redact all counts that as a reason it is not everything.
+- **Small pictures.** A picture under 100 pixels high or wide, as a selection round one line of
+  text is, gets a border up to that size in the colour most of its edge has before Windows reads
+  it, and the boxes are put back. Only the short side gets one.
+- **No copy on the interface's thread.** The picture is shared with the worker, which makes the
+  luminance from it. Drawing on it while the worker still holds it works on a copy.
+- **Language.** Windows' own order for the user's profile decides. Where several recognition
+  languages are installed, the options row offers up to four, and a pick reads again and lasts
+  for that window or overlay. A pick whose reading finds nothing is forgotten, since the mode ends
+  and takes the row to change it with it. There is no setting for it yet.
+- **Not offered:** the user's own patterns for sensitive text. The detector takes them; there is
+  no setting to write them in.
+- **Privacy.** What was read is only in the mode's memory and, when copied, on the clipboard. It is
+  in no log, journal, `meta.txt` or crash report, and no message quotes it. A redaction object
+  says where, not what.
+
+New in the shipped graph, all through `mdcap-recognize`: `rxing` 0.9.4 without its default
+features (all symbologies, the multi-code readers and `encoding_rs` for codes that name an
+encoding; no image formats, no encoders, no client parsers), `url`, `idna`, `percent-encoding` and
+`unicode-security` for links, and `regex`, `base64` and `serde_json` for sensitive text. Writing a
+decoder for twenty symbologies or a URL parser by hand is not a bounded job. Together they add
+4.22 MB to `mdcap-app.exe` and nothing to `mdcap.exe`, and both pass the release import check
+with its list unchanged.
+
 ## Pins
 
 A pin is a capture floating on the screen above other windows, for comparing, copying from or
@@ -708,9 +900,10 @@ keeping a reference in view.
    (the recording then follows that window, even when it moves or is covered) or press `F` for a
    display.
 2. A bar under the selection: sound (off, system or application), frame rate (30, 60, 120,
-   display), pointer on or off, and **Record**. The last choices are kept. Codec and Keep HDR
-   are saved choices. Their picker controls are pending.
-   `Enter` starts.
+   display), pointer on or off, codec (`V`: H.264, HEVC, AV1), Keep HDR (`H`) and **Record**.
+   The last choices are kept. Keep HDR can be turned on only with HEVC or AV1 and for a
+   region or display that is in HDR mode; pressing it otherwise says why, and choosing H.264
+   turns it off. `Enter` starts.
 3. A countdown of three (can be turned off), then the overlay goes away. What stays: a thin frame
    just outside the recorded region and the bar hanging on it. Both are left out of the recording
    by the system (`WDA_EXCLUDEFROMCAPTURE`) and never take focus.
@@ -778,6 +971,8 @@ keeping a reference in view.
   key picture from a streaming encoder within two seconds. If it does not, or the encoder is
   unavailable, the take is prepared as H.264 SDR and the bar shows the reason. The file, the
   sound and the take's clock start only after that, so a fallback loses and repeats nothing.
+  The two seconds bound what mdcap waits for, not a driver call that never returns: such a call
+  holds the start, with the bar still saying that it is starting.
   H.264 starts without any such check. If H.264 cannot start, mdcap reports the error. See
   spike S4.
   The shared application delay-loads Media Foundation. Screenshots can start on Windows N.
@@ -804,8 +999,10 @@ keeping a reference in view.
   that pattern says nothing about equal quality.)
 - **Playing AV1 and HEVC back** in the trim editor needs Media Foundation decoders from the
   Windows AV1 and HEVC Video Extensions. Both decoded fully with the extensions installed in
-  S4. The editor's capability hook can report which extension is needed. Preview and H.264
-  transcoding integration are tracked in the [recorder plan](docs/recorder-plan.md#trim-editor-hook).
+  S4. Without one, the editor names the extension that is missing; trimming and exporting
+  without re-encoding still work. An HDR10 clip is shown converted to SDR by the display
+  driver, and only where the driver says that it can. There is no H.264 copy of an AV1 or HEVC
+  clip yet: see the [recorder plan](docs/recorder-plan.md#trim-editor-hook).
 - **Sound:** WASAPI loopback captures the system mix or one application's process tree.
   Application sound follows the selected window's process by default. The recorder also accepts
   an explicit application selection by PID, creation time and executable path.
@@ -989,13 +1186,15 @@ The original recording stays in the library; an export is a new file.
         meta.txt               time, kind, display, scale, region, source program and window title, HDR, SDR white level;
                                which picture was saved and why (tile counts, window classes, fallback reason);
                                `delivery=` and `hdr_original=`, written after they happened: how the capture
-                               finally left (copied, saved, opened in the editor) and what became of the JPEG XR.
+                               finally left (copied, saved, opened in the editor) and what became of the JPEG XR;
+                               `selection_outline=`, the line of a freeform selection;
                                The selection's journal record is not written again for these
         original.png           the GDI copy at the key, every display (SDR); always kept
         exact.png              the rebuilt selection, when the GPU step gave one, or the live selection in live mode
                                (written and flushed before the clipboard); this is what was copied and saved
         original.jxr           beside them, when the selection holds values above SDR white: its HDR pixels, lossless
-        pointer.png            the pointer's picture; its place is in meta.txt
+        pointer.png            the pointer's picture; its place is in meta.txt (`pointer=` its tip on the
+                               desktop, `pointer_hotspot=` the tip in the picture)
         objects.initial        what the overlay drew, committed by the selection record's content digest
         objects.txt            the promoted editor revision; current only with the bytes the latest
                                `annotated` record names (objects.pending is the staging slot)
@@ -1020,15 +1219,32 @@ The original recording stays in the library; an export is a new file.
   after the capture is finished, the compressed `original.png`, which replaces the fast one only
   when its pixels are verified equal.
 - **Limits:** age (default 90 days) and total size (default 20 GB), whichever is reached first;
-  cleaned oldest first, when the tool is idle. Starred captures are never cleaned. The shorter
+  cleaned oldest first, when the tool is idle, **and only after the user has turned cleanup on**.
+  The limits alone decide nothing: a file that holds them and no `library_cleanup` record is
+  "not decided", and nothing is deleted, for low disk space either. Starred captures are never cleaned. The shorter
   one-day lifetime applies only to a screenshot the user cancelled themselves (Esc, right click,
   the close button, Alt+F4): the overlay's pick carries where the cancel came from, and only a
   user's own cancel writes `cancel=user` into the final `used` record and `meta.txt`. An overlay
   or input channel that was lost, a crash and a recovery write no such line and the capture
   lives as long as any other. The limits and "clean now" are in Settings, with the library's
-  present size.
-- **Cleanup worker:** `mdcap-app clean [--library DIR]`, the only code that deletes captures
-  the user did not ask to delete. Its one rule: **when anything is uncertain, the pass deletes
+  present size. While cleanup is not on, the limits can be set there, and the page counts what
+  they would delete now (`retention::preview`, which writes nothing). Turning cleanup on counts,
+  shows "Counting" meanwhile, and asks: the question names each limit, the count, and, whenever a
+  size limit is set, that low disk space also deletes the oldest captures of a library under that
+  limit. The count includes those and says how many they are. Only a yes writes the decision, and it
+  writes exactly the limits the question named. A question still being counted is dropped when the
+  page is closed or the limits change. It is not asked while a limit in the file is damaged, because
+  the page then shows another value than the file holds; turning cleanup off, or "Keep off", writes
+  that alone and leaves a damaged limit as it is. "Clean now" works only while cleanup is on.
+  The minimum age is a day; a settings file can raise it, and a smaller value there counts as a day.
+- **Cleanup worker:** `mdcap-app clean [--library DIR] [--instance NAME]`, the only code that
+  deletes captures the user did not ask to delete. However it is started, it acts only on
+  `Cleanup::On`: a `library_cleanup=true` record in a settings file without doubts that also
+  states the limits. Anything else ends the role with "deleted nothing" and the reason. Without
+  `--instance` the decision is the user's own, and a library that has its own
+  `settings\settings.txt` (a named run's) is refused, because that decision is not about it. It asks
+  again before each deletion, so turning cleanup off or changing a limit stops a pass that is
+  running. Its one rule: **when anything is uncertain, the pass deletes
   nothing more and says why.** A pass keeps no state from an earlier pass (no checkpoint, no
   cache); it reads the whole journal and lists the whole library each time, and a library that
   cannot be read within the pass's budget (60 s, at background priority) is not cleaned.
@@ -1037,8 +1253,7 @@ The original recording stays in the library; an export is a new file.
     not one plain single-name file; the pending deletion intent cannot be read; any directory
     under the library cannot be listed completely or is a link (it could hide a second folder
     of a capture); the settings file gives any warning, holds an unknown or repeated name, or
-    is not this version's (a misspelt limit would otherwise become its default; a missing file
-    means the defaults); or the clock is not trusted. A refusal applies to age, size and
+    is not this version's (a misspelt limit would otherwise become its default); or the clock is not trusted. A refusal applies to age, size and
     low-disk deletions and to finishing a pending deletion alike.
   - *The clock* is trusted only while the wall clock agrees (within five minutes, plus a ten
     thousandth of the time passed) with a baseline in the library's `retention-clock` plus
@@ -1208,22 +1423,28 @@ and location and never falls back to a default folder.
 
 Three settings let mdcap act outside its library: `folder_copy` (files in other folders),
 `windows_key_takeover` (two registry values of the user's account) and `start_with_windows`
-(the `Run` entry). One rule governs them: **when anything is uncertain, keep the last good
+(the `Run` entry). A fourth, `library_cleanup`, stays inside the library but deletes from it for
+good, so it is held to the same rule. One rule governs them: **when anything is uncertain, keep the last good
 values, do nothing outside the library, and change nothing in Windows.**
 
-- **Only an explicit record decides.** For each of the three, the settings file either holds
+- **Only an explicit record decides.** For each of the four, the settings file either holds
   a valid record or the setting is *not decided*. A missing file, an omitted or misspelt
   name, a damaged or repeated value, a file without a readable version: none of them is a
   decision. The typed default of each is the value that does nothing (`off`, `false`,
-  `false`), so code that forgets to ask still does nothing, and the code that acts asks
-  `Loaded::folder_copy`, `takeover` and `start_with_windows`, which answer only from the
-  record. A folder the file does not state is the system's default only while the file holds
+  `false`, `false`), so code that forgets to ask still does nothing, and the code that acts asks
+  `Loaded::folder_copy`, `takeover`, `start_with_windows` and `cleanup`, which answer only from
+  the record. Cleanup asks for more: each limit has to be stated too, and any doubt about the
+  file suspends it, because a last good value is no reason to delete. A folder the file does not state is the system's default only while the file holds
   no unknown name (which might be the folder's, misspelt).
 - **Not decided means hands off:** no folder copy, no registry write, no `Run` entry created
   or removed, and the Windows capture keys are not registered unless the takeover is already
   verified in the registry. Settings shows "Not decided yet" with the reason beside the
   control, and a "Keep off" button; either answer writes the record.
-- **A new installation gets its defaults as records, once.** The choices of a new
+- **Cleanup is never decided for the user.** Neither an upgrade nor a new installation writes
+  `library_cleanup`: only the user's own yes in Settings does. Versions up to 0.5.0 do not know
+  the name; going back to one of them leaves the record in the file as an unknown name, which
+  they treat as a doubt about the folders the file does not state.
+- **A new installation gets its other defaults as records, once.** The choices of a new
   installation (folder copy for every capture, the keys taken, start at sign-in, the last as
   answered in the installer) are written into a new settings file by the installer's
   `--configure-startup` or by the resident's first start (which writes start at sign-in off:
@@ -1541,6 +1762,36 @@ toolkit's buttons with icons, Export the primary one.
 - The window follows the toolkit's look: its own title row, acrylic behind the chrome (flat colours when unfocused, under high contrast or with transparency off), light, dark
   or the system's.
 
+**Status of the grid and its search (2026-12-23): the logic is built, the page is not.** Nothing
+of it is reachable yet. `mdcap_model::search` lists and searches the captures and
+`mdcap_library` feeds it (`search_items`, `bytes_on_disk`). The page is drawn separately. The rules,
+for the page and its tests:
+
+- **The list.** Kinds (all, screenshots, recordings, starred, annotated) and programs with their
+  counts, programs with the most captures first. Two spellings of a program that differ only in
+  case or accents are one program. Captures are grouped by local day: today, yesterday, a
+  weekday of this week, last week, then a month at a time. Weeks start on Monday. A capture dated
+  after today is under today. Sorted newest, oldest or largest first; by size there are no days,
+  and captures not measured yet come last.
+- **The search** runs on every keystroke. Every word must be in the program's name or the window's
+  title, anywhere in it. Case and accents do not matter, and `I`, `ı`, `İ` and `i` are one letter,
+  so "istanbul", "İstanbul" and "ISTANBUL" find each other. Dashes and quotes match the ones on
+  the keyboard. The marks are ranges of the original text.
+- **Dates** in a search: `today`, `yesterday`, an English month written out, a year, `2026-12`,
+  `2026-12-23`, `23.12.2026`, `23/12`, `12/2026` (`-`, `.` and `/` alike; the day comes before the
+  month unless the year is first), and a month beside a number (`16 dec`, `december 2026`,
+  `2026 dec`), where three letters are enough. Three letters alone are only text, because "mar" is
+  more often the start of "market". A date is searched as text too: `3.11` finds "Python 3.11" and
+  3 November.
+- **A refresh** keeps the selection, the cursor and the scroll position by capture id. Where a
+  capture has gone, the next one still listed takes its place, or else the one before it. A measured
+  size is kept until the capture is finished, annotated or gone.
+- **Speed.** A keystroke over 10,000 captures takes about 1 ms at most in a release build on the Linux
+  build machine (a budget of 5 ms). It has not been measured on Windows.
+- **A delete that can still be undone** is a hidden capture: `Index::hide` takes it out of every
+  list and count and writes nothing, and `Index::unhide` brings it back. `Index::set_starred` shows
+  a star before the library is read again. Writing the star and deleting are not part of this.
+
 ## Architecture
 
 ### Programs
@@ -1567,7 +1818,7 @@ about 2.5 MiB private with the icon registered, and 0 ms of processor time over 
 | `mdcap-app shot` | For one capture, then exits | The screen copy, the overlay, annotating in place, copy and save, the GPU step and the rebuild |
 | `mdcap-app ui` | Only while the main window is open | The main window: library, editor, trim, settings |
 | `mdcap-app record` | For one recording | Capture session, encoder, sound, muxer. Separate so that the interface dying cannot end a recording, and a driver fault in the encoder cannot take the resident program with it |
-| `mdcap-app codec` | On demand, exits after each job | WebP, lossy AVIF and JPEG XL encoders, animated WebP, later a recognition model |
+| `mdcap-app codec` | On demand, exits after each job | WebP, lossy AVIF and JPEG XL encoders, animated WebP (`--worker`); text, codes and sensitive text of one picture (`--recognise`), later a recognition model |
 
 Codec jobs process the user's captures. The helper boundary provides crash and resource isolation.
 The helper runs with the calling user's access to files, environment and network. PNG and JPEG
@@ -1948,20 +2199,30 @@ the resident or the standby child used any processor time or grew.
 
 ### Resident cleanup hook
 
-**Not wired yet.** The cleaner runs only when `mdcap-app clean` is started by hand. The
-launcher is ready: `mdcap::sys::cleanup::launch(&mut slot, app, job, library)` starts the role
-as a below-normal-priority child in the resident's single `Option<Child>` slot, in the
-resident's job, with restricted pipe handles; the resident reaps it on process exit, reads its
-few bounded lines and clears the slot. The intended calls, from events the resident already
-has and without an idle wakeup or linking the resident to the library:
+`mdcap::sys::cleanup::Cleanup` starts the role as a below-normal-priority child in one slot, in
+the resident's job, with restricted pipe handles. The process is created on a thread of its own;
+the resident reads its few bounded lines into the log and clears the slot when it exits. The
+resident is not linked to the library. A pass is owed (`mdcap::cleanup::Due`) after events the
+resident already has:
 
-- once after startup recovery has left the library idle (this pass records the clock baseline
-  after a restart, deletes nothing and exits with success: "waiting");
-- after a screenshot or a recorder and completion chain has finished (a later pass in the same
-  run of the system is the one that deletes);
-- after a low-disk recording start was refused and the recorder has exited.
+- startup recovery has ended with success (this pass records the clock baseline after a
+  restart, deletes nothing and exits with success: "waiting");
+- a screenshot was kept (a later pass in the same run of the system is the one that deletes);
+- a take has ended, whatever ended it: this includes one refused or stopped for low disk space.
 
-Nothing the resident does is needed for safety. The cleaner yields by itself to every
+It starts once nothing else is at work: no capture, picker, take, recovery, waiting editor or
+child that is still leaving. After a take the recorder closes its pipe before it has left, so the
+resident waits on the recorder's process handle. There is no timer and no polling, and with no
+pass owed there is no extra handle. Events that come while a pass runs are answered by one pass
+after it. A pass that makes way for other work (the completion of a recording that is still
+copying, or an open main window) is not repeated by itself; the next event tries again.
+
+**Only when decided on.** The decision comes from the settings reading the resident already
+receives, without waiting for it. Undecided, off, missing, unreadable or damaged all mean that
+nothing is started and that what was owed is forgotten, so turning cleanup on starts nothing
+until the next event. The role checks the same record itself.
+
+A quit does not wait for a pass: it ends the process. Nothing the resident does is needed for safety. The cleaner yields by itself to every
 foreground role, including a standby child from its capture line on, so the resident need not
 cancel it before dispatching a capture; killing it at any point is also safe, because a
 deletion in progress is finished or dropped by the next pass. The pins process, once built,
@@ -1982,11 +2243,11 @@ GPU is not needed.
 | Hotkey to original durable | none set | 110.5 ms median, 100 to 160 (M1) |
 | Hotkey to GPU frame available | none set (a confirmed capture waits for it until 300 ms after the confirm) | 345.5 ms median, 319 to 424 (M1, another run of twenty with the GPU step on: there pixels 24.5, visible 54 and durable 106.5 ms median) |
 | Selection released to clipboard filled | 100 ms for a 3440 x 1440 PNG | not measured |
-| Idle: processor | zero processor time over ten idle minutes | 0 ms over 60 s, resident and standby child (S1). Ten minutes on the CI runner (release, no-GPU standby child, 2026-12-16): resident 0 ms, standby child 15.6 ms (one clock tick); private memory +56 KiB each. The warm standby (held device) over ten minutes not measured |
+| Idle: processor | zero processor time over ten idle minutes | 0 ms over 60 s, resident and standby child (S1). Ten minutes on the CI runner (release, no-GPU standby child, 2026-12-23): resident 0 ms, standby child 15.6 ms (one clock tick); private memory resident -4 KiB, child +136 KiB (+56 KiB each on 2026-12-16). The warm standby (held device) over ten minutes not measured |
 | Idle: memory | under 10 MB private memory; no GPU device, no window bitmap, no fonts held | about 2.5 MiB resident with icon, about 1.5 MiB standby child without a GPU device (S1). With the held device and duplication (owner's decision of 2026-12-05) the standby child is 52.4 to 54.3 MiB private; with the standby-start copy 91.2 to 93.3 MiB private (about 95 MiB with the resident) and about +79 MiB local graphics memory per 3440 x 1440 HDR output (release, one output, 170 standbys). The copy's cost awaits the owner's acceptance |
 | Recording at 3440 x 1440, 143 frames a second | no dropped frames; under 5 % of one core outside the encoder | one minute: AV1 and H.264 no drops, HEVC 360 dropped; 5.44 % and 5.47 % (S4); ten minutes not measured |
 | Start at sign-in to hotkeys live | under 300 ms | not measured |
-| Executables | under 6 MB together without the helper's encoders | 24.48 MB together with the encoders: `mdcap.exe` 1.20 MB, `mdcap-app.exe` 23.28 MB (release, CI budgets job, 2026-12-16). The size without the encoders not measured |
+| Executables | under 6 MB together without the helper's encoders | 31.96 MB together with the encoders, text recognition, the recording options, cleanup and the capture modes: `mdcap.exe` 1.72 MB, `mdcap-app.exe` 30.24 MB (release, CI budgets job, 2026-12-23; 24.48 MB together on 2026-12-16). Text recognition is 4.22 MB of it, measured alone on its branch. The size without the encoders not measured |
 
 Held-GPU durability experiment (10 December 2026, owner PC, HDR, debug build, scripted real
 standby captures). A fullscreen fixture was attempted, but later verification showed that it
@@ -2133,11 +2394,12 @@ private for resident and child together. This cost awaits the owner's acceptance
 | The GPU device or duplication fails, no frame arrives by the deadline, the display seems asleep, or the rebuild runs past 150 ms or fails | The picture is the GDI copy from the key, SDR only; the record says why |
 | The GPU step crashes inside the driver (native code, not a Rust panic) | The `shot` child and overlay end. If held acquisition crashes before the original is adoptable, that capture is lost (the writer is started, not durable, when the acquire runs); the standby-start copy runs before any key, and a key pressed while it still runs can be lost the same way; earlier owner measurements put this window at roughly 50–70 ms. Two unresolved GPU-work crashes disable holding for up to seven days. A separate GPU process would contain this risk. A crash in the later cold rebuild leaves the already durable original. |
 | No standby child is ready when the key is pressed | A child is started at once (66 ms median to visible, measured) |
-| The AV1 or HEVC Video Extensions are missing | Recording in that codec still works. The trim editor can use the capability hook to say which extension playback needs and present the H.264 export choice. Transcoding requires a source decoder. |
+| The AV1 or HEVC Video Extensions are missing | Recording in that codec still works. The trim editor says which extension playback needs; trimming and exporting without re-encoding still work. |
 | The `shot` child crashes | The resident starts the next standby child; whatever the child had written to the library stays |
 | The clipboard is held by another program | Retries for a second, then a notice names the holder with "Try again"; the capture is in the library regardless |
 | The folder cannot be written (full, removed, no permission) | The library still has it; a notice gives the reason and "Choose another folder" |
-| The library's disk is full | Cleans to the limit first; if still full, captures go to the clipboard only and the tray says so |
+| The library's disk is low (under 1.5 GiB free) or full | With cleanup turned on and a size limit set, the next pass while mdcap is idle deletes the oldest captures it may, also in a library under the limit, until 1.5 GiB is free, and none if that cannot be reached. Nothing is cleaned before a capture. A recording does not start, and one in progress stops at about 1 GB (below). A screenshot is stored before anything else, so one that cannot be written fails: nothing goes to the clipboard, and the resident's log has the reason |
+| Cleanup is not decided, off, or its record is damaged | Nothing is deleted, by any entry point; Settings says which it is |
 | The helper crashes or stalls | Ended and restarted once; the export is offered again; PNG and JPEG never depend on it |
 | The encoder fails in mid-recording | The file is closed at the last whole piece; the notice says how much was kept |
 | Free space on the recording's disk falls to about 1 GB | The recording stops by itself, the file is finished and kept, and a notice says why (no length or size cap otherwise) |

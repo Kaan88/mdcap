@@ -416,8 +416,20 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// Whether the capture begins with aiming on the overlay, whatever happens afterwards.
+    pub fn aims(&self) -> bool {
+        matches!(
+            self,
+            Self::Select | Self::Preset(_) | Self::SelectAfterDelay(_)
+        )
+    }
+
+    /// Whether this version can carry the mode out.
     pub fn available(&self) -> bool {
-        !matches!(self, Self::Preset(_) | Self::SelectAfterDelay(_))
+        match self {
+            Self::SelectAfterDelay(seconds) => crate::delay::SECONDS.contains(seconds),
+            _ => true,
+        }
     }
 
     /// The mode in the settings file's form.
@@ -482,17 +494,15 @@ impl Mode {
 
     /// Like [`Mode::parse`], but only for modes this version can carry out.
     ///
-    /// `preset:` and `delay:` capture are not available in this version: the key table and
-    /// `--capture` refuse them with a clear message, while [`Mode::parse`] still reads them so
-    /// the wire form and later releases keep working.
+    /// A delay has bounds ([`crate::delay::SECONDS`]): the key table and `--capture` refuse the
+    /// rest with a clear message, while [`Mode::parse`] still reads them so the wire form keeps
+    /// working. Whether a preset of the name exists is not known here: the overlay and the
+    /// Settings page say so when it does not.
     pub fn parse_available(text: &str) -> Result<Mode, String> {
         match Mode::parse(text)? {
-            Mode::Preset(_) => Err(String::from(
-                "preset capture is not available in this version",
-            )),
-            Mode::SelectAfterDelay(_) => Err(String::from(
-                "delay capture is not available in this version",
-            )),
+            Mode::SelectAfterDelay(seconds) => {
+                crate::delay::milliseconds(seconds).map(|_| Mode::SelectAfterDelay(seconds))
+            }
             mode => Ok(mode),
         }
     }

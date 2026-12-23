@@ -56,6 +56,21 @@ impl Limits {
             min_age_ms,
         }
     }
+
+    /// These limits with a minimum age of a day or more. The question asked before cleanup is
+    /// turned on promises that captures less than a day old stay, so a smaller value in the
+    /// settings file does not count.
+    #[must_use]
+    pub const fn at_least_a_day(self) -> Limits {
+        Limits {
+            min_age_ms: if self.min_age_ms < DAY_MS {
+                DAY_MS
+            } else {
+                self.min_age_ms
+            },
+            ..self
+        }
+    }
 }
 
 /// One capture as the cleaning rule sees it.
@@ -215,6 +230,16 @@ mod tests {
 
     fn planned(entries: &[Entry], limits: Limits, now_ms: u64) -> Vec<CaptureId> {
         plan(entries, limits, now_ms).ids
+    }
+
+    #[test]
+    fn the_minimum_age_is_a_day_or_more() {
+        for (stated, used) in [(0, DAY_MS), (9, DAY_MS), (DAY_MS, DAY_MS)] {
+            let limits = Limits::new(5, 6, 7, stated).at_least_a_day();
+            assert_eq!(limits, Limits::new(5, 6, 7, used));
+        }
+        let longer = Limits::new(5, 6, 7, 3 * DAY_MS);
+        assert_eq!(longer.at_least_a_day(), longer);
     }
 
     #[test]

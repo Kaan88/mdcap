@@ -772,24 +772,42 @@ fn every_unreadable_line_is_reported_in_line_order() {
 }
 
 #[test]
-fn preset_and_delay_rows_are_refused_in_this_version() {
-    for text in ["preset:Wide", "PRESET: 720p", "delay:5", "Delay:0"] {
-        let err = Mode::parse_available(text).unwrap_err();
-        assert!(
-            err.contains("not available in this version"),
-            "{text}: {err}"
-        );
-        let row = Row::parse(&format!("F5={text}"));
-        assert!(
-            row.unwrap_err().contains("not available in this version"),
-            "{text}"
-        );
-    }
-    // The wire form still reads them, and the real modes still parse.
-    assert_eq!(Mode::parse("delay:5"), Ok(Mode::SelectAfterDelay(5)));
-    assert_eq!(Mode::parse_available("select"), Ok(Mode::Select));
-    // A table with such a row reports it like any bad row and keeps the others.
-    let table = KeyTable::parse("F5=select\nF6=delay:5\nF7=window\n");
+fn delay_rows_work_within_their_bounds_and_say_the_bounds_outside_them() {
+    let table = KeyTable::parse("F5=select\nF6=delay:5, quiet\nF7=Delay:600\nF8=delay:0\n");
+    assert_eq!(table.table.rows().len(), 3);
+    assert_eq!(table.table.rows()[1].mode, Mode::SelectAfterDelay(5));
+    assert_eq!(table.table.rows()[1].after, After::Quiet);
+    assert!(table.table.rows().iter().all(|row| row.mode.available()));
     assert_eq!(table.errors.len(), 1);
-    assert_eq!(table.table.rows().len(), 2);
+    assert_eq!(table.errors[0].line, 4);
+    assert!(table.errors[0].reason.contains("from 1 to 600 seconds"));
+    assert!(Mode::parse_available("delay:601").is_err());
+    assert!(!Mode::SelectAfterDelay(601).available());
+    // The wire form still reads what the table refuses.
+    assert_eq!(Mode::parse("delay:0"), Ok(Mode::SelectAfterDelay(0)));
+}
+
+#[test]
+fn preset_rows_are_read_with_their_name_and_every_aiming_mode_says_so() {
+    let table = KeyTable::parse("F5=preset:Blog post, quiet\nF6=PRESET: 720p\n");
+    assert!(table.errors.is_empty());
+    let modes: Vec<_> = table.table.rows().iter().map(|row| &row.mode).collect();
+    assert_eq!(
+        modes,
+        [
+            &Mode::Preset("Blog post".into()),
+            &Mode::Preset("720p".into())
+        ]
+    );
+    for (mode, aims) in [
+        (Mode::Select, true),
+        (Mode::Preset("x".into()), true),
+        (Mode::SelectAfterDelay(3), true),
+        (Mode::Window, false),
+        (Mode::LastRegion, false),
+        (Mode::Record, false),
+    ] {
+        assert_eq!(mode.aims(), aims, "{mode:?}");
+        assert!(mode.available());
+    }
 }

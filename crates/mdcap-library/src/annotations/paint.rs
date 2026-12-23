@@ -20,6 +20,7 @@ pub(super) fn owns(shape: &Geometry) -> bool {
             | Geometry::Spotlight { .. }
             | Geometry::Magnifier { .. }
             | Geometry::Measure { .. }
+            | Geometry::Pointer { .. }
     )
 }
 
@@ -39,6 +40,10 @@ pub(super) fn render(
 ) -> io::Result<()> {
     let colour = object.colour;
     match &object.shape {
+        Geometry::Pointer { at, sprite } => {
+            super::pointer::draw(image, sprite, *at, region, ink);
+            Ok(())
+        }
         &Geometry::Redact {
             from,
             to,

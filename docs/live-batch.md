@@ -340,11 +340,9 @@ and the folder that ordinary `mdcap-app` starts create there, and nothing else.
 
 ### Codec recording rows
 
-**H.264-only release.** The AV1, HEVC and HDR10 rows below, and
-`record::tests::live_forced_codec_fallback_records_h264_with_sound_from_the_gate` (it requests
-HEVC), are marked skipped in `scripts/live-batch-tests.csv` (the `Exclude` column) because the
-recorder now answers a request for those formats with `unsupported`. Only `audio::live_codec_h264`
-runs. Remove the `Exclude` entries when the codecs return.
+All four rows run, and so does
+`record::tests::live_forced_codec_fallback_records_h264_with_sound_from_the_gate`. They were
+excluded while the release was H.264 only; they have not run since they were taken back in.
 
 | Exact test | Hardware | Evidence |
 |---|---|---|
@@ -767,6 +765,67 @@ intended look are `mockups/out/main-editor-*.png` and `mockups/out/overlay-annot
 - [x] **Trim pane.** Play shows a play icon and turns into Pause while playing; Export is the
   accent button and Cancel while exporting; the recording's title does not run under Export.
 
+### Delay, preset, freeform and pointer hand checks
+
+Not yet done on a real desktop. CI runs each of them through the program with a script (see
+[ci.md](ci.md)); what follows is what a script cannot see. Tick by hand, on a scaled display and
+an unscaled one.
+
+- [ ] **Countdown pill.** Tray, "Capture after 5 seconds". The pill counts down in the upper right
+  corner of the display with the pointer, clicks go through it, the program in front keeps the
+  focus, and typing goes on. Open a menu meanwhile: it is still open in the picture, and the pill
+  is not in it.
+- [ ] **Countdown keys.** `Esc` ends it. With `Ctrl+Shift+F7 = delay:10` in Settings the key
+  starts it and the same key again ends it. `PrtSc` during the countdown takes a picture at once
+  and no second one follows. Record during it does nothing.
+- [ ] **Countdown and the rest of the computer.** Start `delay:60` and put the computer to sleep.
+  On waking there is no picture and no tray warning, and `PrtSc` works. Start it again and open
+  mdcap from the tray: the main window opens. Start it again and choose Quit: mdcap ends.
+- [ ] **Presets.** Enter `Banner 1200x630; Wide 16:9` in Settings. `1` shows the frame at the
+  pointer, a click places it, the saved picture is 1200 by 630 on both displays. `2` and a drag
+  draws a 16:9 frame whose handles keep the shape. Typing `1280x720` and `Enter` still sets that
+  size. On a display smaller than a preset the overlay says that it is larger. `1`, a move of the
+  mouse and `2` change to the second preset.
+- [ ] **Preset key.** A row `preset:Banner` opens the overlay with the frame in hand. Rename the
+  preset: Settings marks the row, and the key opens ordinary aiming with a notice.
+- [ ] **Freeform.** `O`, draw round something. The line follows the pointer without lag, the shade
+  covers everything outside it, and moving or resizing the selection takes the outline along.
+  Paste into a program that shows transparency. Annotate it, close it and open it from the
+  strip: the cut and the annotation are there.
+- [ ] **Freeform in HDR.** On an HDR display with a bright picture, the kept JPEG XR has the same
+  outline as the PNG.
+- [ ] **Pointer.** `P` shows the pointer exactly where it was at the key, at the size it had, on
+  both displays, with the ordinary arrow, a text caret and a large accessibility pointer.
+  The text caret can be seen on a white page and on a dark one. Confirm: it is in the pasted
+  picture. In the editor `P` hides and shows it, and it can be
+  dragged and deleted.
+
+### Text recognition hand checks
+
+CI reads drawn text and a code through the helper process on Windows Server with an English
+recognition language, runs the overlay's side of the mode on the runner's desktop with a page of
+its own, and tests the editor's side without a screen. Real hotkeys, the clipboard, opening a
+link, other languages, HDR and real pages have not been tried, and nobody has used it by hand.
+
+- [ ] **Overlay, copy.** Select a part of a web page, press `Ctrl+T`, drag over two lines and press
+  `Ctrl+C`; paste into Notepad. Then `Ctrl+A`, `Ctrl+C`. The program underneath stays the active
+  window all the time.
+- [ ] **Overlay, leave.** `Esc` leaves the text and the selection can be changed again; `Esc` again
+  works as before. `Ctrl+C` with no text shown copies the picture.
+- [ ] **Turkish text.** With a Turkish recognition language installed, ı, ş, ğ and İ are read. With
+  two languages installed the options row offers both.
+- [ ] **Code.** Outline and card of a QR code on a web page. The first click opens nothing; Open
+  link opens the browser and the overlay closes.
+- [ ] **Redact all.** On a page with an e-mail address and a card number: the boxes cover the whole
+  words, one undo takes them back, and the pasted picture shows nothing of them.
+- [ ] **Broken over lines.** In a narrow terminal, a long token that goes over two or three lines:
+  every line of it is framed, and the prompt under it is not.
+- [ ] **One line.** A selection drawn tightly round one line of text is read, and its boxes are on
+  the words.
+- [ ] **Editor.** The same on a stored capture, cropped and zoomed. After a restart the redactions
+  are still there and can be moved.
+- [ ] **HDR display.** `Ctrl+T` on an HDR window reads the picture that is shown.
+
 ### Element detection hand checks
 
 Element detection (outlines for controls inside a window) was merged from
@@ -810,6 +869,37 @@ library whose status file names the newest take, and writes its PID, selection
 and original command line to `<case>-editor.txt`. A second window for the same
 library fails the case, as does a window that never selects the take.
 `scripts/live-batch-unit.ps1` covers the check with fixtures.
+
+### Recording options and cleanup hand checks
+
+CI has no hardware encoder, no HDR display and no user's library, so these need the reference PC.
+Use a named instance with its own library for the cleanup rows.
+
+- [ ] **AV1 and HEVC takes.** In the picker press `V` until the bar shows HEVC, record ten seconds
+  of motion with sound, then the same with AV1. The bar shows no fallback reason, and both files
+  play with sound in a player that supports them.
+- [ ] **Fallback on a PC without the encoder.** Choose AV1 where the graphics card has no AV1
+  encoder. The take is H.264, the bar says why, and the choice is still AV1 next time.
+- [ ] **Keep HDR.** On a display in HDR mode choose HEVC or AV1, press `H` and record HDR content.
+  The file is tagged PQ/BT.2020 and looks right on that display. With H.264, for a window and on
+  a display in SDR mode, `H` stays off and says why.
+- [ ] **HDR mode change during a Keep HDR take.** Turn HDR off in Windows while recording. The take
+  ends by itself, the file is whole and a notice says why.
+- [ ] **Preview of AV1, HEVC and HDR10 clips.** Open each in the trim editor: play, seek, step,
+  trim and export. The HDR10 clip looks like the content in SDR, or the editor says that this
+  display adapter cannot show it, never that a video extension is missing.
+- [ ] **Missing extension.** Without the AV1 (or HEVC) Video Extension the editor names it, and
+  trimming and exporting still work.
+- [ ] **Cleanup stays undecided after the upgrade.** With an existing library and settings file,
+  start the new version, take screenshots and a recording, and restart the computer. Settings ▸
+  Library says "Not decided yet", every capture is still there, and the resident log has no
+  `cleanup: started` line.
+- [ ] **Turning cleanup on.** In a disposable library set limits that some captures are over.
+  The page counts them, turning it on says "Counting" and then asks with the same count, naming
+  the low disk rule beside a size limit, and No changes nothing. Closing Settings while it still
+  counts asks nothing. After Yes
+  and the next screenshots the log shows the passes, and after ten minutes a pass deletes what the
+  count named. Turning it off stops that.
 
 ### Settings hand checks
 

@@ -137,6 +137,54 @@ impl TextLine {
         &self.text
     }
 
+    /// A line that another process sent, with its words and their byte ranges in `text`.
+    /// Refuses ranges that are out of order, overlap, or are not whole characters of the
+    /// text. It keeps no redaction coverage: suggested regions are worked out where the OCR
+    /// ran, from boxes this line does not carry.
+    pub(crate) fn from_ranges(text: String, words: Vec<(Range<usize>, Rect)>) -> Option<Self> {
+        let mut end = 0;
+        let mut spans = Vec::with_capacity(words.len());
+        let mut out = Vec::with_capacity(words.len());
+        for (range, bounds) in words {
+            if range.start < end || range.is_empty() {
+                return None;
+            }
+            end = range.end;
+            out.push(Word {
+                text: text.get(range.clone())?.to_owned(),
+                bounds,
+            });
+            spans.push(range);
+        }
+        Some(Self {
+            text,
+            bounds: word_bounds(&out),
+            redaction_bounds: vec![None; out.len()],
+            words: out,
+            spans,
+            reliable_spans: true,
+            engine_index: 0,
+        })
+    }
+
+    /// The same for a line whose words could not be matched to its text.
+    pub(crate) fn from_loose_words(text: String, words: Vec<Word>) -> Self {
+        Self {
+            text,
+            bounds: word_bounds(&words),
+            redaction_bounds: Vec::new(),
+            words,
+            spans: Vec::new(),
+            reliable_spans: false,
+            engine_index: 0,
+        }
+    }
+
+    /// Each word's byte range in the line, when they were all matched to its text.
+    pub(crate) fn ranges(&self) -> Option<&[Range<usize>]> {
+        self.reliable_spans.then_some(self.spans.as_slice())
+    }
+
     #[cfg(windows)]
     pub(crate) fn without_geometry(text: String) -> Self {
         Self {
@@ -313,6 +361,14 @@ pub struct Text {
     /// The language that the engine actually used, when available.
     pub language: Option<String>,
     pub direction: Direction,
+    /// How far the engine says the text is turned, in degrees clockwise. Word boxes are then
+    /// upright boxes round the turned words, larger than the words themselves.
+    pub angle: Option<f32>,
+    /// Every language the engine could have read in, as BCP 47 tags, for a choice.
+    pub available: Vec<String>,
+    /// How much smaller than the request's image the picture was when it was read: 1 when it
+    /// was read at its own size.
+    pub scale: f32,
     lines: Vec<TextLine>,
 }
 
@@ -331,6 +387,28 @@ impl Text {
         Self {
             language,
             direction,
+            angle: None,
+            available: Vec::new(),
+            scale: 1.,
+            lines,
+        }
+    }
+
+    /// Lines that are in reading order already, as another process sent them.
+    pub(crate) fn in_order(
+        language: Option<String>,
+        direction: Direction,
+        mut lines: Vec<TextLine>,
+    ) -> Self {
+        for (index, line) in lines.iter_mut().enumerate() {
+            line.engine_index = index;
+        }
+        Self {
+            language,
+            direction,
+            angle: None,
+            available: Vec::new(),
+            scale: 1.,
             lines,
         }
     }
@@ -414,7 +492,6 @@ impl Text {
         control.check()
     }
 
-    #[cfg(windows)]
     pub(crate) fn map_bounds(&mut self, map: impl Fn(Rect) -> Rect) {
         for line in &mut self.lines {
             for word in &mut line.words {

@@ -4,7 +4,7 @@
 use crate::{
     geom::{Pt, Rect},
     overlay::RegionDisplay,
-    recording::{Codec, FrameRate, Options, ProcessIdentity, Sound, Target},
+    recording::{Codec, ControlError, FrameRate, Options, ProcessIdentity, Sound, Target},
 };
 
 /// The smallest region side the recorder is offered, in physical pixels.
@@ -37,6 +37,10 @@ pub struct Decision {
 pub enum Reject {
     /// The options include something version 1 cannot record.
     Options,
+    /// Keep HDR with H.264, which has 8 bits.
+    HdrNeedsCodec,
+    /// Keep HDR for a followed window, which is captured in SDR.
+    HdrNeedsDisplay,
     /// Empty, or a side under `MIN_SIDE`.
     TooSmall,
     /// The region lies on no display.
@@ -52,8 +56,10 @@ pub enum Reject {
 
 impl Reject {
     /// Every reason, so that whatever shows hints can show each of them as it is.
-    pub const ALL: [Reject; 7] = [
+    pub const ALL: [Reject; 9] = [
         Reject::Options,
+        Reject::HdrNeedsCodec,
+        Reject::HdrNeedsDisplay,
         Reject::TooSmall,
         Reject::NoDisplay,
         Reject::DisplayUnavailable,
@@ -65,6 +71,8 @@ impl Reject {
     pub fn hint(self) -> &'static str {
         match self {
             Reject::Options => "Option not available yet",
+            Reject::HdrNeedsCodec => "Keep HDR needs AV1 or HEVC",
+            Reject::HdrNeedsDisplay => "Keep HDR needs a display or a region",
             Reject::TooSmall => "Selection too small",
             Reject::NoDisplay => "Selection is off screen",
             Reject::DisplayUnavailable => "Display not available",
@@ -83,12 +91,13 @@ pub fn decide(
     displays: &[RegionDisplay],
     options: Options,
 ) -> Result<Decision, Reject> {
-    if !options.is_release_format() {
-        return Err(Reject::Options);
-    }
     options
         .validate_for(matches!(picked, Picked::Window { .. }))
-        .map_err(|_| Reject::Options)?;
+        .map_err(|error| match error {
+            ControlError::HdrNeedsCodec => Reject::HdrNeedsCodec,
+            ControlError::HdrNeedsDisplay => Reject::HdrNeedsDisplay,
+            _ => Reject::Options,
+        })?;
     let target = match picked {
         Picked::Window { handle, process } => {
             if handle == 0 {
@@ -160,6 +169,22 @@ pub fn frame_rate_label(rate: FrameRate) -> &'static str {
     }
 }
 
+/// H.264, HEVC, AV1, then H.264 again.
+pub fn next_codec(codec: Codec) -> Codec {
+    match codec {
+        Codec::H264 => Codec::Hevc,
+        Codec::Hevc => Codec::Av1,
+        Codec::Av1 => Codec::H264,
+    }
+}
+
+/// Whether Keep HDR can be chosen for this pick. H.264 has 8 bits and a followed window is
+/// captured in SDR. `hdr` is the display's HDR mode; while it is unknown the choice stays
+/// open, because the recorder reads the display itself and says so when it records SDR.
+pub fn hdr_offered(codec: Codec, window: bool, hdr: Option<bool>) -> bool {
+    codec != Codec::H264 && !window && hdr != Some(false)
+}
+
 /// Cycle the three sound choices shown by the picker.
 pub fn toggle_sound(sound: Sound) -> Sound {
     match sound {
@@ -205,13 +230,14 @@ pub fn choices_to_text(options: &Options) -> String {
 }
 
 /// Reads saved choices over the defaults. Unreadable lines and values are ignored.
-///
-/// This release records H.264 without HDR only, so a saved `codec` or `keep_hdr` is read and
-/// dropped: the picker starts on H.264 / off and writes that back.
+/// Keep HDR saved beside H.264, which cannot hold it, loads as off.
 pub fn choices_from_text(text: &str) -> Options {
     let saved = saved_choices_from_text(text);
     let defaults = Options::default();
+    let codec = saved.codec.unwrap_or(defaults.codec);
     Options {
+        codec,
+        keep_hdr: saved.keep_hdr.unwrap_or(defaults.keep_hdr) && codec != Codec::H264,
         frame_rate: saved.frame_rate.unwrap_or(defaults.frame_rate),
         sound: saved.sound.unwrap_or(defaults.sound),
         cursor: saved.cursor.unwrap_or(defaults.cursor),
@@ -272,6 +298,8 @@ mod tests {
         for reject in Reject::ALL {
             match reject {
                 Reject::Options
+                | Reject::HdrNeedsCodec
+                | Reject::HdrNeedsDisplay
                 | Reject::TooSmall
                 | Reject::NoDisplay
                 | Reject::DisplayUnavailable
@@ -282,7 +310,7 @@ mod tests {
         }
         let hints: std::collections::BTreeSet<_> =
             Reject::ALL.iter().map(|reject| reject.hint()).collect();
-        assert_eq!(hints.len(), 7);
+        assert_eq!(hints.len(), 9);
     }
 
     fn displays() -> [RegionDisplay; 2] {
@@ -384,7 +412,6 @@ mod tests {
         let d = displays();
         let pick = Picked::Region(Rect::new(0, 0, 100, 100));
         let base = Options::default();
-        // AV1, HEVC and HDR10 cannot be picked in this release, whatever the target.
         let window = Picked::Window {
             handle: 1,
             process: ProcessIdentity {
@@ -392,27 +419,31 @@ mod tests {
                 created_at: 1,
             },
         };
-        for picked in [pick, window] {
-            for (codec, keep_hdr) in [
-                (Codec::Av1, false),
-                (Codec::Hevc, false),
-                (Codec::Av1, true),
-                (Codec::Hevc, true),
-                (Codec::H264, true),
-            ] {
-                assert_eq!(
-                    decide(
-                        picked,
-                        &d,
-                        Options {
-                            codec,
-                            keep_hdr,
-                            ..base
-                        }
-                    ),
-                    Err(Reject::Options),
-                    "{codec:?} {keep_hdr}"
-                );
+        // Every codec records everything; Keep HDR needs ten bits and a display.
+        for (codec, keep_hdr, region, followed) in [
+            (Codec::H264, false, None, None),
+            (Codec::Av1, false, None, None),
+            (Codec::Hevc, false, None, None),
+            (Codec::Av1, true, None, Some(Reject::HdrNeedsDisplay)),
+            (Codec::Hevc, true, None, Some(Reject::HdrNeedsDisplay)),
+            (
+                Codec::H264,
+                true,
+                Some(Reject::HdrNeedsCodec),
+                Some(Reject::HdrNeedsCodec),
+            ),
+        ] {
+            for (picked, expected) in [(pick, region), (window, followed)] {
+                let options = Options {
+                    codec,
+                    keep_hdr,
+                    ..base
+                };
+                let decided = decide(picked, &d, options);
+                assert_eq!(decided.err(), expected, "{codec:?} {keep_hdr}");
+                if let Ok(decided) = decided {
+                    assert_eq!(decided.options, options);
+                }
             }
         }
         for bad in [
@@ -539,17 +570,24 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_av1_or_hdr_choice_loads_as_h264_without_hdr_and_can_record() {
-        for text in [
-            "codec=av1\nkeep_hdr=on\n",
-            "codec=hevc\nkeep_hdr=on\n",
-            "codec=h264\nkeep_hdr=on\n",
-            "codec=av1\nkeep_hdr=off\n",
+    fn a_saved_codec_and_keep_hdr_load_as_saved_and_h264_never_keeps_hdr() {
+        for (text, codec, keep_hdr) in [
+            ("codec=av1\nkeep_hdr=on\n", Codec::Av1, true),
+            ("codec=hevc\nkeep_hdr=on\n", Codec::Hevc, true),
+            ("codec=hevc\n", Codec::Hevc, false),
+            ("codec=av1\nkeep_hdr=off\n", Codec::Av1, false),
+            ("codec=h264\nkeep_hdr=on\n", Codec::H264, false),
+            ("keep_hdr=on\n", Codec::H264, false),
+            ("codec=vp9\nkeep_hdr=on\n", Codec::H264, false),
+            ("", Codec::H264, false),
         ] {
             let loaded = choices_from_text(text);
-            assert_eq!(loaded.codec, Codec::H264, "{text:?}");
-            assert!(!loaded.keep_hdr, "{text:?}");
-            assert!(choices_to_text(&loaded).contains("codec=h264\nkeep_hdr=off\n"));
+            assert_eq!(
+                (loaded.codec, loaded.keep_hdr),
+                (codec, keep_hdr),
+                "{text:?}"
+            );
+            assert_eq!(choices_from_text(&choices_to_text(&loaded)), loaded);
             let pick = Picked::Region(Rect::new(0, 0, 100, 100));
             assert!(decide(pick, &displays(), loaded).is_ok(), "{text:?}");
         }
@@ -557,5 +595,19 @@ mod tests {
         let loaded = choices_from_text("codec=av1\nframe_rate=120\nsound=system\n");
         assert_eq!(loaded.frame_rate, FrameRate::Fps120);
         assert_eq!(loaded.sound, Sound::System);
+    }
+
+    #[test]
+    fn the_codec_key_reaches_all_three_and_hdr_is_offered_only_where_it_can_be_kept() {
+        assert_eq!(next_codec(Codec::H264), Codec::Hevc);
+        assert_eq!(next_codec(Codec::Hevc), Codec::Av1);
+        assert_eq!(next_codec(Codec::Av1), Codec::H264);
+        for codec in [Codec::Hevc, Codec::Av1] {
+            assert!(hdr_offered(codec, false, Some(true)));
+            assert!(hdr_offered(codec, false, None));
+            assert!(!hdr_offered(codec, false, Some(false)));
+            assert!(!hdr_offered(codec, true, Some(true)));
+        }
+        assert!(!hdr_offered(Codec::H264, false, Some(true)));
     }
 }

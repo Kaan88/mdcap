@@ -2,6 +2,7 @@
 
 mod aim;
 mod annotate;
+mod delay;
 mod hdr;
 mod live;
 mod pick;
@@ -44,6 +45,7 @@ struct Options {
     library: Option<PathBuf>,
     folder: Option<PathBuf>,
     folder_copy: Option<Result<crate::folder_copy::Plan, String>>,
+    presets: Option<Vec<mdcap_model::settings::Preset>>,
     mode: Option<Mode>,
     after: Option<After>,
     script: Option<PathBuf>,
@@ -62,6 +64,8 @@ struct Options {
 
 #[derive(Clone, Copy)]
 enum Injection {
+    /// A pointer of a known look where the system's is, for a machine that shows none.
+    Pointer,
     WorkerPanic,
     Metadata,
     RebuildPanic,
@@ -123,6 +127,11 @@ fn parse(args: Vec<OsString>) -> Result<Options, String> {
                 options.mode = Some(Mode::parse_available(&value()?.to_string_lossy())?)
             }
             Some("--after") => options.after = Some(After::parse(&value()?.to_string_lossy())?),
+            Some("--presets") => {
+                options.presets = Some(mdcap_model::presets::parse_list(
+                    &value()?.to_string_lossy(),
+                )?)
+            }
             Some("--script") => options.script = Some(value()?.into()),
             Some("--recorder-instance") => {
                 let instance = value()?.to_string_lossy().into_owned();
@@ -133,6 +142,7 @@ fn parse(args: Vec<OsString>) -> Result<Options, String> {
             }
             Some("--inject") => {
                 options.inject = Some(match value()?.to_str() {
+                    Some("stand-in-pointer") => Injection::Pointer,
                     Some("panic-in-interact") => Injection::Panic,
                     Some("panic-in-library") => Injection::WorkerPanic,
                     Some("metadata-failure") => Injection::Metadata,
@@ -160,6 +170,9 @@ fn parse(args: Vec<OsString>) -> Result<Options, String> {
         && (!options.no_clipboard || options.library.is_none() || options.folder.is_none())
     {
         return Err("Test runs require --no-clipboard and explicit test directories".into());
+    }
+    if options.presets.is_some() && options.script.is_none() {
+        return Err("The presets come from the settings file except in a script".into());
     }
     if options.hdr_copy_test && (options.script.is_none() || !options.no_clipboard) {
         return Err("The HDR copy test requires --script and --no-clipboard".into());
@@ -356,6 +369,7 @@ pub(crate) fn run(args: Vec<OsString>) -> i32 {
         mdcap_capture::terminate_shot_process(status as u32);
     }
     warm_start::remove_live_markers();
+    crate::recognise::finish_opening();
     status
 }
 
@@ -681,6 +695,10 @@ fn failed_line(reason: String, id: Option<&str>) -> String {
     line
 }
 
+/// What the worker answers about recognised text it was given for the clipboard.
+const TEXT_COPIED: &str = "Text copied";
+const TEXT_NOT_COPIED: &str = "The text could not be copied: the clipboard is in use";
+
 type ResultBox<T> = Result<T, Box<dyn std::error::Error>>;
 
 struct Pick {
@@ -691,6 +709,8 @@ struct Pick {
     user_cancel: bool,
     rect: Option<Rect>,
     rounded: Option<mdcap_model::overlay::Rounded>,
+    /// The line a freeform selection keeps the inside of.
+    outline: Option<mdcap_model::outline::Outline>,
     window: Option<(usize, u32)>,
     repeat: Option<RepeatRegion>,
     picture: live::PickedPicture,
@@ -702,6 +722,7 @@ impl Pick {
     fn freeze(&mut self, snapshot: annotate::Snapshot) {
         self.rect = Some(snapshot.rect);
         self.rounded = snapshot.rounded;
+        self.outline.clone_from(&snapshot.outline);
         self.repeat.clone_from(&snapshot.repeat);
         self.snapshot = Some(Box::new(snapshot));
     }
@@ -711,6 +732,8 @@ enum Request {
     Log(String),
     Interest(hdr::Interest),
     Colour(String),
+    /// Recognised text the user copied. It goes to the clipboard and nowhere else.
+    Text(String),
     GpuReady,
     Pick(Pick, Instant),
 }
@@ -759,6 +782,28 @@ fn speaks_for_the_user(from_script: bool, test_build: bool) -> bool {
     !from_script || test_build
 }
 
+/// How the overlay closes: a cancel keeps a selection the user drew on. The captured pointer
+/// alone is no such work, whatever it took to show it.
+fn closing(action: Action, objects: &mdcap_library::annotations::Document) -> Action {
+    if action == Action::Cancel && crate::annotation::pointer::marked(objects) {
+        Action::Keep
+    } else {
+        action
+    }
+}
+
+/// Whether an event ends a quiet capture that has a selection now. Enter does when it was what
+/// `placed` the preset in hand, as the click that places one does; it also takes a typed size,
+/// which can still be moved.
+fn finishes_quiet(event: Event, placed: bool) -> bool {
+    use mdcap_capture::Key;
+    match event {
+        Event::Up(..) | Event::Key(Key::Window | Key::Full) => true,
+        Event::Key(Key::Enter) => placed,
+        _ => false,
+    }
+}
+
 /// The pick that stands in when the overlay's side is gone without having picked. It ends
 /// the capture like a cancel but is not the user's: nothing here says they meant to.
 fn lost_pick() -> Pick {
@@ -767,6 +812,7 @@ fn lost_pick() -> Pick {
         user_cancel: false,
         rect: None,
         rounded: None,
+        outline: None,
         window: None,
         repeat: None,
         picture: live::PickedPicture::Key,
@@ -796,6 +842,7 @@ fn quiet_pick(rect: Option<Rect>) -> Pick {
         user_cancel: false,
         rect,
         rounded: None,
+        outline: None,
         window: None,
         repeat: None,
         picture: live::PickedPicture::Key,
@@ -1029,12 +1076,24 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
     result
 }
 
-/// This capture's after-action and folder-copy plan, read once from the settings.
+/// What this capture takes from the settings.
+struct CaptureSettings {
+    after: After,
+    copy: Result<crate::folder_copy::Plan, String>,
+    presets: Vec<mdcap_model::settings::Preset>,
+}
+
+/// This capture's after-action, folder-copy plan and size presets, read once from the settings.
 ///
 /// A scripted or headless run reads no settings: it names its folder on the command line.
 /// Otherwise the plan exists only when the settings file decides it beyond doubt
 /// ([`crate::folder_copy::plan`]); the error is why the capture stays in the library only.
-fn capture_settings(options: &Options) -> (After, Result<crate::folder_copy::Plan, String>) {
+fn capture_settings(options: &Options) -> CaptureSettings {
+    let only = |copy| CaptureSettings {
+        after: After::Annotate,
+        copy,
+        presets: Vec::new(),
+    };
     if options.script.is_some() || options.headless {
         let plan = crate::folder_copy::resolve(
             &crate::folder_copy::scripted(),
@@ -1043,31 +1102,38 @@ fn capture_settings(options: &Options) -> (After, Result<crate::folder_copy::Pla
             mdcap_library::default_folder,
         )
         .map_err(|error| error.to_string());
-        return (After::Annotate, plan);
+        return only(plan);
     }
     let store = match mdcap_settings::Store::for_run(
         options.library.as_deref(),
         options.recorder_instance.as_deref(),
     ) {
         Ok(store) => store,
-        Err(error) => return (After::Annotate, Err(error.to_string())),
+        Err(error) => return only(Err(error.to_string())),
     };
-    let after = store.load().map_or(After::Annotate, |loaded| {
-        loaded.effective(None).resolve_after(After::AsSetting)
-    });
-    let plan = crate::folder_copy::plan(&store, false, options.folder.as_deref(), || {
+    let (after, presets) = store
+        .load()
+        .map(|loaded| loaded.effective(None))
+        .map_or((After::Annotate, Vec::new()), |settings| {
+            (settings.resolve_after(After::AsSetting), settings.presets)
+        });
+    let copy = crate::folder_copy::plan(&store, false, options.folder.as_deref(), || {
         // A named run keeps its copies inside its own library.
         match (&options.library, store.contained()) {
             (Some(root), true) => Ok(root.join("exports")),
             _ => mdcap_library::default_folder(),
         }
     });
-    (after, plan)
+    CaptureSettings {
+        after,
+        copy,
+        presets,
+    }
 }
 
 fn take(
     mut options: Options,
-    stamp: Option<u64>,
+    mut stamp: Option<u64>,
     (received, parsed): (Option<u64>, Option<u64>),
     stored_id: &Mutex<Option<String>>,
     mut hidden: Option<HiddenSurfaces>,
@@ -1077,23 +1143,53 @@ fn take(
     if matches!(options.mode, Some(Mode::Record | Mode::RecordLastRegion)) {
         return record(&options, stamp);
     }
+    if let Some(Mode::SelectAfterDelay(seconds)) = options.mode {
+        let clock = Clock::new()?;
+        let order = delay::run(
+            seconds,
+            stamp.unwrap_or_else(|| clock.now()),
+            clock,
+            delay::Setup {
+                light: options.light,
+                visible: !options.headless,
+                keys: !options.headless && options.script.is_none() && options.inject.is_none(),
+                standby: options.standby,
+            },
+        )?;
+        let Some(order) = order else {
+            // No picture was taken, so there is no capture to name or to keep.
+            return Ok(send(FromChild::record_cancelled())?);
+        };
+        options.mode = Some(order.mode);
+        if order.after.is_some() {
+            options.after = order.after;
+        }
+        stamp = Some(order.stamp);
+    }
     if matches!(options.after, None | Some(After::AsSetting)) {
-        let (after, plan) = capture_settings(&options);
-        options.after = Some(after);
-        options.folder_copy = Some(plan);
+        let settings = capture_settings(&options);
+        options.after = Some(settings.after);
+        options.folder_copy = Some(settings.copy);
+        options.presets.get_or_insert(settings.presets);
     }
     let mode = options.mode.as_ref().unwrap_or(&Mode::Select);
     if !matches!(
         mode,
-        Mode::Select | Mode::Window | Mode::Display | Mode::AllDisplays | Mode::LastRegion
-    ) {
-        return Err(format!("Mode {} is not in M1", mode.to_text()).into());
+        Mode::Select
+            | Mode::Preset(_)
+            | Mode::Window
+            | Mode::Display
+            | Mode::AllDisplays
+            | Mode::LastRegion
+    ) || options.headless && matches!(mode, Mode::Preset(_))
+    {
+        return Err(format!("Mode {} cannot be taken here", mode.to_text()).into());
     }
     let clock = Clock::new()?;
     let start = stamp.unwrap_or_else(|| clock.now());
     let open_editor = options.after == Some(After::OpenEditor);
     let mut quiet = options.after == Some(After::Quiet);
-    let mut needs_overlay = !options.headless && (!(quiet || open_editor) || *mode == Mode::Select);
+    let mut needs_overlay = !options.headless && (!(quiet || open_editor) || mode.aims());
     let profile = std::env::var_os("MDCAP_PROFILE").is_some() && options.script.is_some();
     let begin_keys = clock.now();
     let early =
@@ -1112,8 +1208,11 @@ fn take(
     // Resident commands already carry the resolved after-action. Read this take's
     // output settings only after freezing the key-time desktop.
     if options.folder_copy.is_none() {
-        options.folder_copy = Some(capture_settings(&options).1);
+        let settings = capture_settings(&options);
+        options.folder_copy = Some(settings.copy);
+        options.presets.get_or_insert(settings.presets);
     }
+    let presets = options.presets.take().unwrap_or_default();
     let cleanup_root = root.clone();
     let cleanup_folder = options
         .folder_copy
@@ -1205,7 +1304,10 @@ fn take(
         let captured = if inject_metadata {
             Err("injected snapshot failure".to_owned())
         } else {
-            Snapshot::sample().map_err(|e| e.to_string())
+            // The original is stored with the pointer read above. The overlay, the pointer's
+            // picture and the window under it go by the same place, however far a hand has
+            // moved since.
+            Snapshot::sample_at(origin.and_then(|(_, pointer)| pointer)).map_err(|e| e.to_string())
         };
         let captured = best_effort(captured.map(Some), "snapshot", None, &mut warnings);
 
@@ -1265,6 +1367,14 @@ fn take(
         if metadata.displays.is_empty() {
             metadata.displays = fallback_metadata(bounds).displays;
         }
+        if matches!(options.inject, Some(Injection::Pointer)) {
+            metadata.cursor = Some(mdcap_capture::Cursor {
+                width: 12,
+                height: 20,
+                hotspot: Pt::new(3, 2),
+                rgba: [255, 0, 255, 255].repeat(12 * 20),
+            });
+        }
         let capture_log = format!(
             "profile pipe_us={} dispatch_us={} setup_us={} blit_us={} metadata_us={}",
             clock.us(start, received.unwrap_or(start)),
@@ -1290,6 +1400,17 @@ fn take(
             &metadata.displays,
             mode,
         );
+        aim.offer_presets(presets);
+        if let Mode::Preset(name) = mode
+            && !aim.arm_named(name)
+        {
+            // The picture is taken, so it is aimed by hand, and a quiet key does not finish
+            // with a rectangle of some other size.
+            warnings.push(format!(
+                "No size preset is called \"{name}\"; aiming by hand"
+            ));
+            quiet = false;
+        }
         let (history_tx, history) = mpsc::channel();
         let region_displays: Vec<RegionDisplay> =
             metadata.displays.iter().copied().map(Into::into).collect();
@@ -1467,6 +1588,7 @@ fn take(
                     user_cancel: false,
                     rect: Some(capture.rect),
                     rounded: None,
+                    outline: None,
                     window: None,
                     repeat: None,
                     picture: live::PickedPicture::Key,
@@ -1553,6 +1675,8 @@ fn take(
                             live_workers,
                             live_enabled: !options.no_gpu,
                             key_elements,
+                            cursor: metadata.cursor.as_ref(),
+                            tip: metadata.pointer,
                         },
                     );
                     aim.close_elements();
@@ -1696,6 +1820,9 @@ struct Interaction<'a> {
     live_workers: &'a Mutex<Vec<thread::JoinHandle<()>>>,
     live_enabled: bool,
     key_elements: Option<ElementFreeze>,
+    /// The pointer read with the key-time picture, and where its tip was.
+    cursor: Option<&'a mdcap_capture::Cursor>,
+    tip: Pt,
 }
 
 fn interact(
@@ -1723,6 +1850,8 @@ fn interact(
         live_workers,
         live_enabled,
         key_elements,
+        cursor,
+        tip,
     }: Interaction<'_>,
 ) -> ResultBox<Pick> {
     let mut edit = annotate::Edit::new();
@@ -1745,6 +1874,7 @@ fn interact(
     aim.aim_at_frozen_picture(key_elements.as_ref().map(ElementFreeze::index));
     paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
     overlay.install_wheel()?;
+    edit.captured_pointer(cursor, tip);
     // The scan only affects controls. It starts here, after the first paint, and ends when
     // `aim` closes it: on leaving this function, on entering live mode, or on `Close`.
     // A replayed script picks from the frozen windows and edges.
@@ -1820,12 +1950,14 @@ fn interact(
         let epoch = if script_from_key { key } else { visible };
         let elapsed = clock.ms(epoch, clock.now());
         if let Ok((message, _)) = deliveries.try_recv() {
-            aim.hint = Some(if message == "Colour copy failed" {
-                "Colour copy failed"
-            } else {
-                "Colour copied"
-            });
-            hint_until = Some(elapsed.saturating_add(850));
+            if !edit.delivered(&message) {
+                aim.hint = Some(if message == "Colour copy failed" {
+                    "Colour copy failed"
+                } else {
+                    "Colour copied"
+                });
+                hint_until = Some(elapsed.saturating_add(850));
+            }
             paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
         }
         if live_enabled && !edit.locked() {
@@ -1930,8 +2062,21 @@ fn interact(
             for line in aim.take_element_log() {
                 request.log(line);
             }
-            continue;
+            match edit.wake() {
+                annotate::Woken::Nothing => continue,
+                annotate::Woken::Paint => {
+                    paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
+                    continue;
+                }
+                annotate::Woken::Close => {}
+            }
         }
+        // A wake that gets here closes the overlay, as the user's own close key does.
+        let event = if matches!(event, Event::Wake) {
+            Event::Key(mdcap_capture::Key::Close)
+        } else {
+            event
+        };
         aim.stamp((!from_script).then(input_tick));
         let event = if from_script
             && matches!(event, Event::Down(at, _) | Event::Up(at, _) if at.x == i32::MIN)
@@ -1953,11 +2098,15 @@ fn interact(
         } else {
             event
         };
+        let armed = aim.armed();
         let editing = if !quiet && live.accepts_key_preview() && pressed.is_none() {
             edit.event(event, overlay, aim, &outputs)?
         } else {
             None
         };
+        if let Some(text) = edit.take_clip() {
+            let _ = request.sender.send(Request::Text(text));
+        }
         let action = if let Some(action) = editing {
             action
         } else if from_script {
@@ -1992,6 +2141,12 @@ fn interact(
                         .sender
                         .send(Request::Colour(format!("#{colour:06X}")));
                 }
+                continue;
+            }
+            if action == Action::Pointer {
+                let note = edit.toggle_waiting_pointer(live.accepts_key_preview());
+                aim.say(note);
+                paint(overlay, aim, draw, quiet, pressed, (&live, &edit))?;
                 continue;
             }
             if action == Action::Live {
@@ -2033,12 +2188,14 @@ fn interact(
             } else {
                 action
             };
+            if action.uses_selection()
+                && live.accepts_key_preview()
+                && let Some(rect) = aim.selection.rect()
+            {
+                edit.lay_pointer(rect);
+            }
             let (snapshot, objects) = edit.finish();
-            let action = if action == Action::Cancel && !objects.is_empty() {
-                Action::Keep
-            } else {
-                action
-            };
+            let action = closing(action, &objects);
             let by_user = user_cancel(action, event)
                 && speaks_for_the_user(from_script, cfg!(debug_assertions));
             let mut pick = picked(action, by_user, aim, &live, &outputs);
@@ -2054,10 +2211,8 @@ fn interact(
         }
         if quiet
             && aim.selection.rect().is_some()
-            && (matches!(
-                event,
-                Event::Up(..) | Event::Key(mdcap_capture::Key::Window | mdcap_capture::Key::Full)
-            ) || scripted && events.as_ref().is_some_and(|e| e.is_empty()))
+            && (finishes_quiet(event, armed && !aim.armed())
+                || scripted && events.as_ref().is_some_and(|e| e.is_empty()))
         {
             if live.freeze_for_output(&outputs) {
                 continue;
@@ -2071,6 +2226,12 @@ fn interact(
             let mut pick = picked(Action::Quiet, false, aim, &live, &outputs);
             if !live.transparent() {
                 pick.freeze(annotate::Snapshot::take(overlay, aim, &outputs)?);
+            }
+            if live.accepts_key_preview()
+                && let Some(rect) = pick.rect
+            {
+                edit.lay_pointer(rect);
+                pick.objects = edit.finish().1;
             }
             return Ok(pick);
         }
@@ -2176,6 +2337,7 @@ fn picked(
         user_cancel,
         rect,
         rounded: aim.rounded,
+        outline: aim.cut(),
         window: aim.window,
         repeat,
         picture,
@@ -2236,10 +2398,12 @@ fn paint(
     (live, edit): (&live::LiveAim, &annotate::Edit),
 ) -> ResultBox<()> {
     let selected = aim.selection.rect();
-    let outline = (selected.is_none() && !aim.dragging() && !live.transparent())
+    let outline = (selected.is_none() && !aim.dragging() && !aim.armed() && !live.transparent())
         .then(|| aim.outline())
         .flatten();
-    let proposed = outline.map(|target| target.rect);
+    let proposed = outline
+        .map(|target| target.rect)
+        .or_else(|| aim.armed_frame());
     let rounded = if selected.is_some() {
         aim.rounded
     } else {
@@ -2247,7 +2411,14 @@ fn paint(
     };
     let pieces = aim.repeat.as_ref().map(|region| region.pieces.as_slice());
     if !live.transparent() {
-        overlay.selection_pieces(pieces.unwrap_or(selected.or(proposed).as_slice()), rounded)?;
+        if let Some(stroke) = aim.stroke() {
+            overlay.selection_outline(stroke, true)?;
+        } else if let Some(cut) = aim.cut() {
+            overlay.selection_outline(cut.points(), false)?;
+        } else {
+            overlay
+                .selection_pieces(pieces.unwrap_or(selected.or(proposed).as_slice()), rounded)?;
+        }
     }
     let annotation = live.accepts_key_preview();
     let bar = toolbar(aim, quiet || live.transparent(), annotation);
@@ -2265,6 +2436,8 @@ fn paint(
                 | "Colour copied"
         )
     });
+    let caption = aim.caption();
+    let hint = caption.as_deref().or(hint);
     let mut sprites: Vec<_> = aim
         .displays
         .iter()
@@ -2289,8 +2462,13 @@ fn paint(
             )
         })
         .collect();
+    // The lowest tile, so the frame and the panel stay readable over it.
+    if annotation && let Some(pointer) = edit.pointer_sprite() {
+        sprites.insert(0, pointer);
+    }
     if selected.is_none()
         && !aim.dragging()
+        && !aim.armed()
         && !live.transparent()
         && let Some(display) = aim.displays.iter().find(|d| d.rect.contains(aim.pointer))
     {
@@ -2325,7 +2503,7 @@ fn paint(
     aim.presented(
         if live.transparent() {
             Shown::Live
-        } else if selected.is_none() && !aim.dragging() {
+        } else if selected.is_none() && !aim.dragging() && !aim.armed() {
             Shown::Outline(outline)
         } else {
             Shown::Hidden
@@ -3263,6 +3441,21 @@ fn write_shot(
                         wake.post();
                     }
                 }
+                Request::Text(text) => {
+                    if !options.no_clipboard {
+                        let copied = publish_clipboard(&Formats::text(&text));
+                        if let Err(error) = &copied {
+                            logs.push(format!("Text clipboard: {error}"));
+                        }
+                        let told = if copied.is_ok() {
+                            TEXT_COPIED
+                        } else {
+                            TEXT_NOT_COPIED
+                        };
+                        let _ = delivery.send((told.into(), Instant::now()));
+                        wake.post();
+                    }
+                }
                 Request::Pick(pick, confirmed) => break 'input (pick, confirmed),
             }
             next = worker.requests.try_recv().ok();
@@ -3378,6 +3571,7 @@ fn write_shot(
         let saving = destination.is_some();
         let mut notified = None;
         let mut rounded = pick.rounded;
+        let outline = pick.outline;
         let key_rect = rect;
         let repeat = pick.repeat.as_ref().map(|region| region.pieces.as_slice());
         let key_pieces = repeat.unwrap_or(std::slice::from_ref(&key_rect));
@@ -3443,7 +3637,9 @@ fn write_shot(
             "{information} held={held_kind} {held_source} durable_ms={durable_ms} gpu_frame_ms={gpu_frame_ms:?} gpu_frame_us={gpu_frame_us:?} gpu_after_store_us={started:?} confirm_to_decision_ms={}",
             confirmed.elapsed().as_millis()
         );
-        if let Some(rounded) = rounded {
+        if let Some(outline) = &outline {
+            provenance_update.extend(outline.record_lines(rect));
+        } else if let Some(rounded) = rounded {
             let r = rounded.frame;
             provenance_update.push(format!(
                 "selection_rounding={},{},{},{},{}",
@@ -3476,10 +3672,18 @@ fn write_shot(
             if let Some(mark) = mdcap_library::annotations::stage_initial(stored, &pick.objects)? {
                 provenance_update.push(mark);
             }
-            if let Some(exact) = &mut exact
-                && let Some(rounded) = rounded
-            {
-                rounded.apply(rect, &mut exact.image.rgba);
+            // What the selection leaves out of its rectangle, alike in the SDR picture and in
+            // the HDR original beside it.
+            let shaped = rounded.is_some() || outline.is_some();
+            let cut = |rgba: &mut [u8]| {
+                if let Some(outline) = &outline {
+                    outline.apply(rect, rgba);
+                } else if let Some(rounded) = rounded {
+                    rounded.apply(rect, rgba);
+                }
+            };
+            if let Some(exact) = exact.as_mut().filter(|_| shaped) {
+                cut(&mut exact.image.rgba);
                 if let Some(words) = &mut exact.hdr {
                     for (rgba, half) in exact
                         .image
@@ -3498,15 +3702,13 @@ fn write_shot(
                 }
             }
             let (expected, shown) = if let Some(snapshot) = snapshot {
-                (snapshot.base, snapshot.rendered)
+                (Arc::unwrap_or_clone(snapshot.base), snapshot.rendered)
             } else if let Some(exact) = &exact {
                 (exact.image.clone(), None)
             } else {
                 let mut base =
                     mdcap_library::picture(pixels, bounds, rect, repeat.unwrap_or(coverage))?;
-                if let Some(rounded) = rounded {
-                    rounded.apply(rect, &mut base.rgba);
-                }
+                cut(&mut base.rgba);
                 (base, None)
             };
             let installed = has_exact
@@ -3985,12 +4187,17 @@ mod tests {
     fn write_shot_delivers_the_verified_annotation_preview_to_each_outbound_route() {
         use mdcap_clip::{FormatId, Pixels};
         use mdcap_library::annotations::{self, Document, Geometry, Object};
-        for action in [
-            Action::Copy,
-            Action::CopyFile,
-            Action::Save,
-            Action::Quiet,
-            Action::Drag,
+        for (action, freeform) in [
+            (Action::Copy, false),
+            (Action::CopyFile, false),
+            (Action::Quiet, false),
+            (Action::Drag, false),
+            // A freeform selection goes out by the same routes, cut along its outline.
+            (Action::Copy, true),
+            (Action::CopyFile, true),
+            (Action::Drag, true),
+            (Action::Save, false),
+            (Action::Save, true),
         ] {
             let directory = crate::annotation::TestDirectory::new("write-shot");
             let root = directory.path().join("library");
@@ -4030,20 +4237,36 @@ mod tests {
                 cursor: None,
                 windows: vec![],
             };
-            let base =
+            let mut base =
                 mdcap_library::picture(frozen.pixels.as_ref(), bounds, rect, &[rect]).unwrap();
+            let outline = freeform.then(|| {
+                mdcap_model::outline::Outline::parse("v1;0,0;43,0;43,35;4,30", rect).unwrap()
+            });
+            if let Some(outline) = &outline {
+                outline.apply(rect, &mut base.rgba);
+            }
+            // The pointer that P showed on the overlay, then a mark drawn over it.
+            let cursor = mdshared_text::image::Image::new(5, 7, [250, 250, 250, 255].repeat(35));
+            let pointer = annotations::pointer::object(&cursor.unwrap(), Pt::new(20, 4)).unwrap();
             let objects = Document {
                 crop: None,
-                objects: vec![Object {
-                    colour: [200, 38, 22],
-                    shape: Geometry::Arrow {
-                        from: [2., 2.],
-                        to: [36., 28.],
-                        width: 4.,
+                objects: vec![
+                    pointer,
+                    Object {
+                        colour: [200, 38, 22],
+                        shape: Geometry::Arrow {
+                            from: [2., 2.],
+                            to: [36., 28.],
+                            width: 4.,
+                        },
                     },
-                }],
+                ],
             };
             let flat = annotations::composite(base.clone(), &objects).unwrap();
+            assert_eq!(flat.pixel(22, 5), Some([250, 250, 250, 255]));
+            // The arrow is drawn over the cut picture, whose lower left corner stays clear.
+            let corner = (rect.h as usize - 1) * rect.w as usize * 4 + 3;
+            assert_eq!(flat.rgba[corner], if freeform { 0 } else { 255 });
             let want_png = mdcap_library::png(&flat).unwrap();
             let now = Instant::now();
             let clock = Clock::new().unwrap();
@@ -4073,18 +4296,20 @@ mod tests {
                 user_cancel: false,
                 rect: Some(bounds),
                 rounded: None,
+                outline: None,
                 window: None,
                 repeat: None,
                 picture,
-                objects,
+                objects: objects.clone(),
                 snapshot: None,
             };
             pick.freeze(annotate::Snapshot {
                 rect,
                 rounded: None,
+                outline,
                 repeat: None,
                 coverage: vec![rect],
-                base,
+                base: base.into(),
                 rendered: Some(flat.clone()),
                 shown_rebuild: hdr,
             });
@@ -4135,6 +4360,11 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(entry.capture.annotated);
+            // Reopened, the picture under the annotations is the same cut one.
+            let (reopened, source) = mdcap_library::load_screenshot(&entry, &|| Ok(())).unwrap();
+            assert_eq!(source.output(), mdcap_library::Output::Allowed);
+            assert_eq!(reopened.rgba[corner], if freeform { 0 } else { 255 });
+            assert_eq!(annotations::load(&entry).unwrap(), objects);
             if hdr {
                 assert!(commit.stored.directory.join("original.jxr").is_file());
                 assert!(commit.stored.directory.join("exact.png").is_file());
@@ -4293,6 +4523,7 @@ mod tests {
             user_cancel: false,
             rect: Some(rect),
             rounded: None,
+            outline: None,
             window: None,
             repeat: None,
             picture: live::PickedPicture::Key,
@@ -4302,9 +4533,10 @@ mod tests {
         pick.freeze(annotate::Snapshot {
             rect,
             rounded: None,
+            outline: None,
             repeat: None,
             coverage: vec![rect],
-            base,
+            base: base.into(),
             rendered: Some(flat),
             shown_rebuild: false,
         });
@@ -4479,17 +4711,26 @@ mod tests {
     }
 
     #[test]
-    fn the_child_refuses_delay_and_preset_modes_and_reads_the_others() {
+    fn the_child_refuses_bad_modes_and_delays_and_reads_the_others() {
         let args = |mode: &str| vec![OsString::from("--mode"), OsString::from(mode)];
-        for refused in ["delay:5", "preset:x"] {
+        for (refused, why) in [
+            ("delay:0", "from 1 to 600 seconds"),
+            ("preset:", "needs a name"),
+        ] {
             assert!(
-                parse(args(refused))
-                    .err()
-                    .is_some_and(|e| e.contains("not available in this version")),
+                parse(args(refused)).err().is_some_and(|e| e.contains(why)),
                 "{refused}"
             );
         }
         assert_eq!(parse(args("select")).unwrap().mode, Some(Mode::Select));
+        assert_eq!(
+            parse(args("delay:5")).unwrap().mode,
+            Some(Mode::SelectAfterDelay(5))
+        );
+        assert_eq!(
+            parse(args("preset:Blog post")).unwrap().mode,
+            Some(Mode::Preset("Blog post".into()))
+        );
     }
 
     #[test]
@@ -5127,6 +5368,50 @@ mod tests {
         // A cancel that still left a selection to deliver is a use, not a cancel.
         let left = Some(Rect::new(0, 0, 1, 1));
         assert_eq!(user_cancel_mark(Action::Cancel, true, left), None);
+    }
+
+    #[test]
+    fn closing_keeps_what_was_drawn_and_not_the_pointer_alone() {
+        use mdcap_library::annotations::{Document, Geometry, Object, pointer};
+        let picture = mdshared_text::image::Image::new(2, 2, vec![255; 16]).unwrap();
+        let pointer = pointer::object(&picture, Pt::new(3, 4)).unwrap();
+        let line = Object {
+            colour: [1, 2, 3],
+            shape: Geometry::Line {
+                from: [0., 0.],
+                to: [9., 9.],
+                width: 2.,
+            },
+        };
+        let with = |objects: &[&Object]| Document {
+            crop: None,
+            objects: objects.iter().map(|&object| object.clone()).collect(),
+        };
+        for (objects, closed) in [
+            (with(&[]), Action::Cancel),
+            (with(&[&pointer]), Action::Cancel),
+            (with(&[&line]), Action::Keep),
+            (with(&[&pointer, &line]), Action::Keep),
+        ] {
+            assert_eq!(closing(Action::Cancel, &objects), closed);
+            for action in [Action::Copy, Action::Discard] {
+                assert_eq!(closing(action, &objects), action);
+            }
+        }
+    }
+
+    #[test]
+    fn a_quiet_capture_ends_with_the_enter_that_places_its_preset() {
+        use mdcap_capture::Key;
+        let up = Event::Up(Pt::new(1, 1), Default::default());
+        for event in [up, Event::Key(Key::Window), Event::Key(Key::Full)] {
+            assert!(finishes_quiet(event, false), "{event:?}");
+        }
+        assert!(finishes_quiet(Event::Key(Key::Enter), true));
+        assert!(!finishes_quiet(Event::Key(Key::Enter), false));
+        for event in [Event::Key(Key::Escape), Event::Right, Event::Wake] {
+            assert!(!finishes_quiet(event, true), "{event:?}");
+        }
     }
 
     #[test]
