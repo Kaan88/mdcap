@@ -2634,7 +2634,7 @@ fn pass(
 }
 
 mod user;
-pub use user::{Removal, delete, delete_all};
+pub use user::{Kept, Removal, delete, delete_all};
 
 #[cfg(test)]
 #[path = "retention_tests.rs"]

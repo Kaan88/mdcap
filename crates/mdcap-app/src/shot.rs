@@ -1858,6 +1858,7 @@ fn take(
             recovery.run();
             if deleted && let Err(error) = notice::delete(&root, &report.id) {
                 let draw = draw.get_or_insert_with(|| options.draw());
+                eprintln!("{} was not deleted: {error}", report.id);
                 let words = notice::words("Not deleted", Some(&error.to_string()));
                 problem = show_notice(draw, &aim, words, false, report.confirmed)
                     .ok()

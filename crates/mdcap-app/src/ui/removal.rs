@@ -14,7 +14,7 @@
 //! cut short on its way is finished by the library's next one, as after any crash.
 
 use super::*;
-use mdcap_library::retention::{self, Removal};
+use mdcap_library::retention::{self, Kept, Removal};
 use mdcap_model::grid::leaving::Leaving;
 use mdshared_ui::{
     a11y::{
@@ -60,7 +60,7 @@ fn delete(root: PathBuf, ids: Vec<CaptureId>, then: impl FnOnce(Removal) + Send 
             .unwrap_or_else(|_| Removal {
                 kept: ids
                     .iter()
-                    .map(|&id| (id, "The deletion failed unexpectedly.".into()))
+                    .map(|&id| (id, Kept::new("The deletion failed unexpectedly.", "")))
                     .collect(),
                 ..Removal::default()
             });
@@ -562,6 +562,9 @@ impl Shell {
             eprintln!("Files of deleted captures are left for the next cleanup: {why}");
         }
         if !removal.kept.is_empty() {
+            for (id, why) in &removal.kept {
+                eprintln!("{id} was not deleted: {why}");
+            }
             let ids: Vec<_> = removal.kept.iter().map(|(id, _)| *id).collect();
             self.history.show_again(&ids);
             self.library.removal.kept = Some(kept_text(&removal.kept, |id| {
@@ -590,9 +593,9 @@ impl Shell {
 }
 
 /// Why captures were not deleted, in one line.
-fn kept_text(kept: &[(CaptureId, String)], title: impl Fn(CaptureId) -> Option<String>) -> String {
-    let whys: HashSet<&str> = kept.iter().map(|(_, why)| why.trim()).collect();
-    let why = kept.first().map_or("", |(_, why)| why.trim());
+fn kept_text(kept: &[(CaptureId, Kept)], title: impl Fn(CaptureId) -> Option<String>) -> String {
+    let whys: HashSet<&str> = kept.iter().map(|(_, why)| why.said).collect();
+    let why = kept.first().map_or("", |(_, why)| why.said);
     match kept {
         [(id, _)] => {
             let name = title(*id).map_or("The capture".into(), |t| format!("\u{201c}{t}\u{201d}"));
@@ -774,14 +777,14 @@ mod tests {
     fn the_reason_a_capture_was_kept_is_told_with_its_name() {
         let id = |n| CaptureId::new(n, 0);
         let title = |id: CaptureId| (id.time_ms() == 1).then(|| "Orders".to_owned());
-        let open = || String::from("It is open.");
+        let open = || Kept::new("It is open.", "os error 32");
         let text = kept_text(&[(id(1), open())], title);
         assert_eq!(text, "\u{201c}Orders\u{201d} was not deleted. It is open.");
         let text = kept_text(&[(id(2), open())], title);
         assert_eq!(text, "The capture was not deleted. It is open.");
         let text = kept_text(&[(id(1), open()), (id(2), open())], title);
         assert_eq!(text, "2 captures were not deleted. It is open.");
-        let text = kept_text(&[(id(1), open()), (id(2), "Busy.".into())], title);
+        let text = kept_text(&[(id(1), open()), (id(2), Kept::new("Busy.", ""))], title);
         assert!(text.contains("different reasons"), "{text}");
     }
 }

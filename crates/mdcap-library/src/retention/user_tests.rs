@@ -11,7 +11,13 @@ fn quick(root: &Path, ids: &[CaptureId]) -> Removal {
 fn kept(lib: &Library, id: CaptureId, why: &str) {
     let out = quick(&lib.root, &[id]);
     assert!(out.deleted.is_empty());
-    assert!(out.kept[0].1.contains(why), "{:?}", out.kept);
+    let told = &out.kept[0].1;
+    assert!(told.to_string().contains(why), "{told:?}");
+    // The user is told a sentence, and what a check said goes to the log.
+    assert!(
+        told.said.ends_with('.') && !told.said.contains(':'),
+        "{told:?}"
+    );
     assert!(lib.live(id) && lib.exists(id));
     assert!(!lib.pending());
 }
@@ -67,7 +73,9 @@ fn several_go_in_one_call_and_one_that_must_stay_stops_none_of_the_others() {
     let out = delete_all(&lib.root, &[ids[0], ids[1], ids[0], ids[3]]);
     assert_eq!(out.deleted, [ids[0], ids[3]]);
     assert_eq!(out.kept.len(), 1);
-    assert!(out.kept[0].1.contains("notes.txt"), "{:?}", out.kept);
+    let told = &out.kept[0].1;
+    assert!(told.detail.contains("notes.txt"), "{told:?}");
+    assert!(!told.said.contains("notes.txt"), "{told:?}");
     assert_eq!(fs::read(foreign).unwrap(), b"mine");
     assert!(lib.live(ids[1]) && lib.live(ids[2]));
 }
@@ -162,7 +170,8 @@ fn a_damaged_journal_deletes_nothing_and_says_what_to_do() {
     let lib = Library::new("user-damaged");
     let id = lib.shot(1, 1, 10);
     lib.append(b"starred\tnonsense\n");
-    kept(&lib, id, "needs repair");
+    kept(&lib, id, "needs a repair");
+    kept(&lib, id, "damaged journal lines");
 }
 
 #[test]

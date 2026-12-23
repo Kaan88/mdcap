@@ -30,13 +30,57 @@ const RETRY: Duration = Duration::from_millis(100);
 /// Who asked, in the journal's `deleted` record.
 const REASON: &str = "user";
 
+/// Why a capture is still there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    /// A sentence for the user.
+    pub said: &'static str,
+    /// What the system or a check said, for the log. Empty where the sentence says it all.
+    pub detail: String,
+}
+
+impl Kept {
+    pub fn new(said: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            said,
+            detail: detail.into(),
+        }
+    }
+
+    fn stopped(stop: Stop) -> Self {
+        let (said, detail) = match stop {
+            Stop::Foreground(why) => ("The library is busy. Try again in a moment.", why),
+            Stop::Budget(why) => ("It took too long. Try again.", why),
+            // The Library page has the button for it.
+            Stop::Uncertain(why) if why.starts_with("the library needs repair") => {
+                ("The library needs a repair first.", why)
+            }
+            Stop::Uncertain(why) | Stop::Waiting(why) => (
+                "Something in the library could not be checked, so mdcap deletes nothing.",
+                why,
+            ),
+        };
+        Self::new(said, detail)
+    }
+}
+
+impl std::fmt::Display for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.said)?;
+        if !self.detail.is_empty() {
+            write!(f, " ({})", self.detail)?;
+        }
+        Ok(())
+    }
+}
+
 /// What became of the captures named.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Removal {
     /// No longer in the library, as the journal says.
     pub deleted: Vec<CaptureId>,
-    /// Still there, and why, in words for the user.
-    pub kept: Vec<(CaptureId, String)>,
+    /// Still there, and why.
+    pub kept: Vec<(CaptureId, Kept)>,
     /// Set when one of `deleted` has files left because they could not be removed now. The next
     /// deletion or cleanup removes them; there is nothing for the user to do.
     pub unfinished: Option<String>,
@@ -46,7 +90,7 @@ pub struct Removal {
 /// Deleting one that is already deleted succeeds.
 pub fn delete(root: &Path, id: CaptureId) -> io::Result<()> {
     match delete_all(root, &[id]).kept.into_iter().next() {
-        Some((_, why)) => Err(io::Error::other(why)),
+        Some((_, why)) => Err(io::Error::other(why.to_string())),
         None => Ok(()),
     }
 }
@@ -90,11 +134,8 @@ pub(super) fn delete_in(
         match attempt(root, ids, &control, &mut kept) {
             Ok(()) => break None,
             // The library or one of the captures is busy: look at everything again.
-            Err(Stop::Foreground(why)) if now.elapsed() >= patience => {
-                break Some(format!("The library is busy: {why}"));
-            }
-            Err(Stop::Foreground(_)) => std::thread::sleep(RETRY),
-            Err(Stop::Uncertain(why) | Stop::Waiting(why) | Stop::Budget(why)) => break Some(why),
+            Err(Stop::Foreground(_)) if now.elapsed() < patience => std::thread::sleep(RETRY),
+            Err(stop) => break Some(Kept::stopped(stop)),
         }
     };
     // The journal says what became of each, also of one whose files could not all go yet.
@@ -111,12 +152,12 @@ pub(super) fn delete_in(
             let why = kept
                 .remove(&id)
                 .or_else(|| stopped.clone())
-                .unwrap_or_else(|| "It is not in this library.".into());
+                .unwrap_or_else(|| Kept::new("It is not in this library.", ""));
             out.kept.push((id, why));
         }
     }
     if out.kept.is_empty() {
-        out.unfinished = stopped;
+        out.unfinished = stopped.map(|why| why.to_string());
     }
     out
 }
@@ -127,7 +168,7 @@ fn attempt(
     root: &Path,
     ids: &[CaptureId],
     control: &Control<'_>,
-    kept: &mut BTreeMap<CaptureId, String>,
+    kept: &mut BTreeMap<CaptureId, Kept>,
 ) -> Result<(), Stop> {
     kept.clear();
     let root = std::path::absolute(root).map_err(unreadable("the library path"))?;
@@ -160,7 +201,7 @@ fn attempt(
             continue;
         };
         if let Some(why) = in_use(root, capture, control)? {
-            kept.insert(id, why.into());
+            kept.insert(id, Kept::new(why, ""));
             continue;
         }
         if !scan.placed.contains_key(&id) && !scan.stray.contains_key(&id) {
@@ -203,7 +244,8 @@ fn attempt(
             Deletion::Done(after) => stamp = after,
             Deletion::Kept(why) => {
                 // Another program may hold a file only for a moment.
-                kept.insert(id, format!("Another program is using its files: {why}"));
+                let said = "Another program is using its files. Close it, then try again.";
+                kept.insert(id, Kept::new(said, why.clone()));
                 busy = Some(why);
             }
         }
@@ -211,8 +253,11 @@ fn attempt(
     busy.map_or(Ok(()), |why| Err(Stop::Foreground(why)))
 }
 
-fn unsure(why: &str) -> String {
-    format!("mdcap can’t be sure the folder is only its own: {why}")
+fn unsure(why: &str) -> Kept {
+    Kept::new(
+        "Its folder holds something mdcap can\u{2019}t be sure of, so it was left alone.",
+        why,
+    )
 }
 
 /// Why this capture may not go now, if so.
