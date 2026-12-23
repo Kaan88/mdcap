@@ -15,6 +15,8 @@ pub const I_CAMERA: &str = "M2.5 5h2.2l1-1.5h4.6l1 1.5h2.2a.5 .5 0 0 1 .5 .5v7a.
 pub const I_VIDEO: &str = "M2.5 4.5h7a.5 .5 0 0 1 .5 .5v6a.5 .5 0 0 1-.5 .5h-7a.5 .5 0 0 1-.5-.5V5a.5 .5 0 0 1 .5-.5zM10 7l4-2v6l-4-2z";
 pub const I_STAR: &str = "M8 2l1.8 3.8 4.2 .5-3.1 2.9 .8 4.1L8 11.3l-3.7 2 .8-4.1L2 6.3l4.2-.5z";
 pub const I_APPS: &str = "M2.5 2.5h4.5v4.5H2.5zM9 2.5h4.5v4.5H9zM2.5 9h4.5v4.5H2.5zM9 9h4.5v4.5H9z";
+/// Drag out, in the overlay's dock: the same six dots as the main window's drag chip.
+pub const I_GRIP: &str = "M5.6 4h.8M9.6 4h.8M5.6 8h.8M9.6 8h.8M5.6 12h.8M9.6 12h.8";
 pub const I_TEXT_SCAN: &str = "M2.5 5V3a.5 .5 0 0 1 .5-.5h2M11 2.5h2a.5 .5 0 0 1 .5 .5v2M13.5 11v2a.5 .5 0 0 1-.5 .5h-2M5 13.5H3a.5 .5 0 0 1-.5-.5v-2M5.5 6h5M8 6v4.5";
 pub const I_PEN_MARK: &str = "M3 13l.6-2.8 7-7a1.2 1.2 0 0 1 1.7 0l.5 .5a1.2 1.2 0 0 1 0 1.7l-7 7z";
 
