@@ -1333,7 +1333,7 @@ fn decode(document: &Document) -> View {
     let mut invalid = BTreeSet::new();
     if let Some(raw) = values.get("keys") {
         if let Some(bytes) = unescape_bytes(raw) {
-            // A bad row (a typo, or `delay:`/`preset:`, which this release refuses) is reported
+            // A bad row (a typo, or a `delay:` out of bounds) is reported
             // and not registered, like in 0.4.0; the table's good rows still count. Bytes the
             // table cannot hold (invalid UTF-8) make the field invalid, so no edit replaces
             // them, and so does a value that cannot be read at all.
@@ -1975,15 +1975,15 @@ mod tests {
             .settings;
         assert_eq!(store.load().unwrap().settings, expected);
     }
-    /// A 0.4.0 `keys.txt` with a typo or a refused `delay:` row keeps its good rows: the field
-    /// stays trusted, so the resident registers them (as 0.4.0 did) and Settings shows them.
+    /// A 0.4.0 `keys.txt` with a typo or a `delay:` row out of bounds keeps its good rows: the
+    /// field stays trusted, so the resident registers them (as 0.4.0 did) and Settings shows them.
     #[test]
     fn a_key_table_with_bad_rows_is_still_trusted_with_its_good_rows() {
         let f = Fixture::new();
         let store = f.store();
         fs::write(
             f.0.join("keys.txt"),
-            "F1 = select\nF2 = delay:5\nnonsense\nF3 = window\n",
+            "F1 = select\nF2 = delay:0\nnonsense\nF3 = window\nF4 = delay:5\n",
         )
         .unwrap();
         let loaded = store.load().unwrap();
@@ -1992,7 +1992,7 @@ mod tests {
         assert!(loaded.warnings.iter().any(|w| w.contains("line 3")));
         let effective = loaded.effective(Some(&Settings::default()));
         assert_eq!(effective.keys, loaded.settings.keys);
-        assert_eq!(loaded.settings.keys.len(), 2);
+        assert_eq!(loaded.settings.keys.len(), 3);
     }
 
     #[test]
