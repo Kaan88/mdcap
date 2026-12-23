@@ -38,7 +38,7 @@ impl Shell {
             let result = (|| {
                 let source = mdcap_library::screenshot_source(&entry).map_err(|e| e.to_string())?;
                 let prepared =
-                    library::output_pixels(&root, &source, None).map_err(|e| e.to_string())?;
+                    deliver::output_pixels(&root, &source, None).map_err(|e| e.to_string())?;
                 let shown = prepared
                     .image()
                     .scaled_to_fit(248, 144)
@@ -50,7 +50,7 @@ impl Shell {
                 {
                     return Err("The screenshot changed after the thumbnail was drawn".into());
                 }
-                library::handoff(&root, &prepared, true)
+                deliver::handoff(&root, &prepared, true)
             })();
             proxy.send(Msg::ScreenshotOutput {
                 result,
@@ -125,7 +125,7 @@ impl Shell {
             return false;
         }
         let (w, h) = cx.size();
-        let canvas = library::Viewer::canvas(w, h);
+        let canvas = viewer::Viewer::canvas(w, h);
         let tolerance = viewer.tolerance(canvas);
         let command = match event {
             Event::Press {
@@ -134,8 +134,8 @@ impl Shell {
                 button: Button::Left,
                 ..
             } => match viewer.hit(w, h, *x, *y) {
-                Some(library::Hit::Edit(command)) => {
-                    self.tip.press(Some(library::Hit::Edit(command)));
+                Some(viewer::Hit::Edit(command)) => {
+                    self.tip.press(Some(viewer::Hit::Edit(command)));
                     Some(command)
                 }
                 _ => None,
@@ -163,9 +163,9 @@ impl Shell {
                     self.screenshot_tool(
                         cx,
                         if command == Command::File {
-                            library::Tool::CopyFile
+                            viewer::Tool::CopyFile
                         } else {
-                            library::Tool::Drag
+                            viewer::Tool::Drag
                         },
                         (canvas.cx(), canvas.cy()),
                     );
@@ -209,7 +209,7 @@ impl Shell {
                                 viewer.edit.set_sample([r, g, b]);
                             } else {
                                 let value = format!("#{r:02X}{g:02X}{b:02X}");
-                                viewer.note = library::copy_colour(&value)
+                                viewer.note = deliver::copy_colour(&value)
                                     .map_or_else(|error| error, |()| format!("Copied {value}"));
                             }
                         }
@@ -270,10 +270,10 @@ impl Shell {
     pub(super) fn screenshot_tool(
         &mut self,
         cx: &mut Cx<'_, Msg>,
-        tool: library::Tool,
+        tool: viewer::Tool,
         at: (f32, f32),
     ) {
-        use library::Tool;
+        use viewer::Tool;
         let State::Screenshot(viewer) = &mut self.state else {
             return;
         };
@@ -282,7 +282,7 @@ impl Shell {
             Tool::Fit => viewer.fit(),
             Tool::ZoomIn | Tool::ZoomOut => {
                 viewer.zoom(
-                    library::Viewer::canvas(w, h),
+                    viewer::Viewer::canvas(w, h),
                     at,
                     if matches!(tool, Tool::ZoomIn) {
                         1.25
@@ -337,7 +337,7 @@ impl Shell {
                     let Some((parent, id)) = reuse::hwnd(cx.window()).zip(self.id) else {
                         return;
                     };
-                    match library::choose_path(parent, id) {
+                    match deliver::choose_path(parent, id) {
                         Ok(Some(chosen)) => Some(chosen),
                         Ok(None) => return,
                         Err(error) => {
@@ -362,7 +362,7 @@ impl Shell {
                     let what = if job.is_some() { "Save" } else { "Copy" };
                     let (result, stale) = guarded_output(what, move || {
                         let verified =
-                            library::output_pixels(&root, &source, Some((&base, &document)))
+                            deliver::output_pixels(&root, &source, Some((&base, &document)))
                                 .and_then(|prepared| {
                                     if let Some(shown) = &shown {
                                         prepared.check_preview(shown)?;
@@ -379,7 +379,7 @@ impl Shell {
                             })
                             .and_then(|prepared| match job {
                                 Some((path, replace)) => {
-                                    library::save(prepared.image(), &path, &root, replace)
+                                    deliver::save(prepared.image(), &path, &root, replace)
                                         .map(|()| {
                                             format!(
                                                 "Saved {}",
@@ -393,9 +393,9 @@ impl Shell {
                                         })
                                 }
                                 None if matches!(tool, Tool::CopyFile | Tool::Drag) => {
-                                    library::handoff(&root, &prepared, matches!(tool, Tool::Drag))
+                                    deliver::handoff(&root, &prepared, matches!(tool, Tool::Drag))
                                 }
-                                None => library::copy(prepared.image())
+                                None => deliver::copy(prepared.image())
                                     .map(|()| "Copied".into())
                                     .map_err(|error| format!("Copy failed: {error}")),
                             });

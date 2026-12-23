@@ -1,12 +1,14 @@
 //! The library window and recording editor. Media loads and preview decoding run off the window thread.
 #[path = "ui/closing.rs"]
 mod closing;
+#[path = "ui/deliver.rs"]
+#[allow(unsafe_code)]
+mod deliver;
 #[path = "ui/editor.rs"]
 mod editor;
 #[path = "ui/export.rs"]
 mod export;
 #[path = "ui/library.rs"]
-#[allow(unsafe_code)]
 mod library;
 #[path = "ui/load.rs"]
 mod load;
@@ -35,6 +37,8 @@ pub(crate) mod tests;
 mod transport;
 #[path = "ui/trim.rs"]
 mod trim;
+#[path = "ui/viewer.rs"]
+mod viewer;
 
 use mdcap_media::preview_timing::composition_timing;
 use mdcap_model::{ids::CaptureId, journal::CaptureKind};
@@ -190,9 +194,9 @@ struct Shell {
     gear_hot: bool,
     pressed: Option<WinButton>,
     /// The screenshot editor's toolbar tip.
-    tip: Tooltip<library::Hit>,
+    tip: Tooltip<viewer::Hit>,
     /// The screenshot editor's toolbar item under the pointer.
-    lit: Option<library::Hit>,
+    lit: Option<viewer::Hit>,
     cancel: Arc<AtomicBool>,
     transport: Transport,
     thumbs: strip::Thumbs,
@@ -318,7 +322,7 @@ impl Shell {
                     self.drag_screenshot(cx, id);
                 }
                 if let State::Screenshot(viewer) = &mut self.state
-                    && viewer.pan(library::Viewer::canvas(w, h), (x, y))
+                    && viewer.pan(viewer::Viewer::canvas(w, h), (x, y))
                 {
                     cx.request_redraw_all();
                 }
@@ -394,13 +398,13 @@ impl Shell {
                     self.select(cx, id);
                     self.screenshot_strip_drag = Some((id, x, y));
                 } else if matches!(self.state, State::Screenshot(_)) {
-                    let canvas = library::Viewer::canvas(w, h);
+                    let canvas = viewer::Viewer::canvas(w, h);
                     let hit = match &self.state {
                         State::Screenshot(viewer) => viewer.hit(w, h, x, y),
                         _ => None,
                     };
                     let tool = match hit {
-                        Some(library::Hit::View(tool)) => Some(tool),
+                        Some(viewer::Hit::View(tool)) => Some(tool),
                         _ => None,
                     };
                     if hit.is_some() {
@@ -487,7 +491,7 @@ impl Shell {
                     self.history.scroll(h, if dy > 0. { -1 } else { 1 });
                     cx.request_redraw_all();
                 } else if let State::Screenshot(viewer) = &mut self.state {
-                    let canvas = library::Viewer::canvas(w, h);
+                    let canvas = viewer::Viewer::canvas(w, h);
                     if canvas.contains(x, y) {
                         viewer.zoom(canvas, (x, y), if dy > 0. { 1.25 } else { 0.8 });
                         cx.request_redraw_all();
@@ -525,15 +529,15 @@ impl Shell {
                     ) =>
             {
                 let tool = match k.name {
-                    Some(KeyName::Char('c')) => library::Tool::Copy,
-                    Some(KeyName::Char('s')) => library::Tool::Save,
+                    Some(KeyName::Char('c')) => viewer::Tool::Copy,
+                    Some(KeyName::Char('s')) => viewer::Tool::Save,
                     // Ctrl+R: "Discard my changes and reload", offered after a failed save.
-                    Some(KeyName::Char('r')) => library::Tool::Reload,
-                    Some(KeyName::Char('-')) => library::Tool::ZoomOut,
-                    Some(KeyName::Char('=' | '+')) => library::Tool::ZoomIn,
-                    _ => library::Tool::Fit,
+                    Some(KeyName::Char('r')) => viewer::Tool::Reload,
+                    Some(KeyName::Char('-')) => viewer::Tool::ZoomOut,
+                    Some(KeyName::Char('=' | '+')) => viewer::Tool::ZoomIn,
+                    _ => viewer::Tool::Fit,
                 };
-                let canvas = library::Viewer::canvas(w, h);
+                let canvas = viewer::Viewer::canvas(w, h);
                 self.screenshot_tool(cx, tool, (canvas.cx(), canvas.cy()));
             }
             Event::CloseRequested => self.request_close(cx),
@@ -1078,7 +1082,7 @@ impl App for Shell {
                 }
                 if std::mem::take(&mut self.settings.choose_folder)
                     && let Some(parent) = reuse::hwnd(cx.window())
-                    && let Some(folder) = library::choose_folder(
+                    && let Some(folder) = deliver::choose_folder(
                         parent,
                         "Choose the folder for the recordings that still owe a copy",
                     )
@@ -1257,7 +1261,7 @@ impl App for Shell {
         let preview = if self.state.clip().is_some() {
             preview_rect(w, h)
         } else {
-            library::Viewer::canvas(w, h).inset(12.)
+            viewer::Viewer::canvas(w, h).inset(12.)
         };
         draw_preview(
             p,

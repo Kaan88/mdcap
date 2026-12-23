@@ -44,7 +44,7 @@ pub(super) enum State {
     Ready(Clip),
     Unfinished,
     Empty,
-    Screenshot(Box<library::Viewer>),
+    Screenshot(Box<viewer::Viewer>),
     Error(String),
     DecoderMissing(Clip, String),
 }
@@ -188,7 +188,7 @@ pub(super) fn load_state(
             return Ok(
                 match mdcap_library::load_screenshot(&entry, &|| check_load(&cancel)) {
                     Ok((image, source)) => {
-                        State::Screenshot(Box::new(library::Viewer::new(image, source)))
+                        State::Screenshot(Box::new(viewer::Viewer::new(image, source)))
                     }
                     Err(error) => State::Error(format!("Screenshot unavailable: {error}")),
                 },

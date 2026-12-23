@@ -543,7 +543,7 @@ impl Shell {
                 let Some(parent) = reuse::hwnd(cx.window()) else {
                     return;
                 };
-                match library::choose_export_path(parent, &name) {
+                match deliver::choose_export_path(parent, &name) {
                     Ok(Some(path)) => ExportTo::Chosen(path),
                     Ok(None) => {
                         self.export_note = Some(format!(
