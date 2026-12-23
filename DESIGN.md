@@ -2,7 +2,7 @@
 
 A screenshot and screen-recording tool for Windows that replaces Snipping Tool. It is drawn with
 the [markdown-shared-rs](https://github.com/Kaan88/markdown-shared-rs) toolkit (pinned at
-`1e060a6`, main of 2026-12-16).
+`480d3c9`, main of 2026-12-23).
 
 **Scope.** [FEATURES.md](FEATURES.md) lists what the owner selected and what not. The details
 this document adds beyond those choices were accepted as a whole on 2026-12-04; what was not

@@ -12,10 +12,10 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-# The toolkit, pinned to one commit of main (2026-12-16).
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1e060a6a6628e37201f7759f872ef1187f1c3d88" }
-mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1e060a6a6628e37201f7759f872ef1187f1c3d88" }
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1e060a6a6628e37201f7759f872ef1187f1c3d88" }
+# The toolkit, pinned to one commit of main (2026-12-23).
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "480d3c9bc48b0b4827777129ff6a1296d883854e" }
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "480d3c9bc48b0b4827777129ff6a1296d883854e" }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "480d3c9bc48b0b4827777129ff6a1296d883854e" }
 # System interfaces only, at the version the toolkit locks. Features are named by each crate.
 windows = "=0.62.2"
 windows-core = "=0.62.2"

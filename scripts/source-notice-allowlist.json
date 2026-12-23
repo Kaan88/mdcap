@@ -44,16 +44,16 @@
   {
     "reason": "Font glyph name or name-table metadata key.",
     "lines": [
-      "swash@0.2.10|src/internal/head.rs|copyright\", \"trademark\", \"acute\", \"dieresis\", \"notequal\", \"AE\",",
-      "swash@0.2.10|src/string.rs|Copyright => 0,",
-      "swash@0.2.10|src/string.rs|Copyright,"
+      "swash@0.2.11|src/internal/head.rs|copyright\", \"trademark\", \"acute\", \"dieresis\", \"notequal\", \"AE\",",
+      "swash@0.2.11|src/string.rs|Copyright => 0,",
+      "swash@0.2.11|src/string.rs|Copyright,"
     ]
   },
   {
     "reason": "Filename reference to the COPYRIGHT file included separately.",
     "lines": [
-      "unicode-segmentation@1.13.3|Cargo.toml|COPYRIGHT\",",
-      "unicode-segmentation@1.13.3|Cargo.toml.orig|COPYRIGHT\","
+      "unicode-segmentation@1.14.0|Cargo.toml|COPYRIGHT\",",
+      "unicode-segmentation@1.14.0|Cargo.toml.orig|COPYRIGHT\","
     ]
   },
   {

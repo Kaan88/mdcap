@@ -48,7 +48,7 @@ try {
         # match at f3026222559c7f5f46d8f25cb7404de68eb149f0 and
         # 6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8, the published crate revisions.
         $dualLicenseAccessKit = @('accesskit@0.25.2', 'accesskit_consumer@0.39.3', 'accesskit_windows@0.35.3')
-        if ($packageVersion -in $dualLicenseAccessKit -or $packageVersion -eq 'accesskit_winit@0.34.2') {
+        if ($packageVersion -in $dualLicenseAccessKit -or $packageVersion -eq 'accesskit_winit@0.34.3') {
             $files.Add((Get-Item -LiteralPath 'packaging/licenses/AccessKit-LICENSE-APACHE.txt'))
         }
         if ($packageVersion -in $dualLicenseAccessKit) {

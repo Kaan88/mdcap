@@ -1,0 +1,40 @@
+name: Regenerate notices (temporary)
+
+# Temporary: writes THIRD-PARTY-NOTICES.txt from the locked dependencies on Windows, where the
+# script's paths work, and commits it to the branch. Removed once the file is committed.
+on:
+  push:
+    branches: ['toolkit-pin-2026-12-23']
+
+permissions:
+  contents: write
+
+jobs:
+  notices:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: toolkit-pin-2026-12-23
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo fetch --locked
+      - shell: pwsh
+        env:
+          CARGO_TERM_COLOR: never
+        run: ./scripts/third-party-notices.ps1
+      - shell: pwsh
+        continue-on-error: true
+        env:
+          CARGO_TERM_COLOR: never
+        run: ./scripts/test-source-notices.ps1
+      - run: git diff --stat
+      - shell: pwsh
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add THIRD-PARTY-NOTICES.txt
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m 'Regenerate THIRD-PARTY-NOTICES.txt for the new toolkit pin'
+            git push origin HEAD:toolkit-pin-2026-12-23
+          }
