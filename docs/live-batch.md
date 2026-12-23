@@ -841,6 +841,9 @@ clipboard, HDR and more than one display have not been tried, and nobody has use
 - [ ] **Look-alike rows.** In a long folder in Explorer (details and large icons), and on a web page
   with a grid of cards under a fixed header, hold `Page Down` and drag the bar. Either every row
   is in the page or the bar says to scroll back; it never says "Already taken" over new rows.
+- [ ] **A row under the pointer.** With the pointer over a list that shades the row under it
+  (Explorer, a table on a web page, the Settings app), light and dark, turn the wheel to the end.
+  The page joins all the way. A shaded row may be left in it here and there.
 - [ ] **A page that moves by itself.** With an animated banner or a video in view the page still
   joins, and the bar does not say at rest that it all looks alike.
 - [ ] **Other programs.** The same in Explorer, a code editor, a PDF reader, a terminal and a chat.
