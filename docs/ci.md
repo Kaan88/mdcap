@@ -53,7 +53,8 @@ The runner's desktop is interactive, so the strict list really captures the scre
   it back (by Windows' own hit test), `Esc` for the pin under the pointer only, a double click that
   ends the process with its last pin, and the active window unchanged by all of it. Screen copies
   prove the exclusion and that the setting switches it live. Restarts prove what comes back, and
-  that a closed pin and a deleted capture do not. A scripted overlay pins with `Ctrl+P`. The menu,
+  that a closed pin and a deleted capture do not. The menu closes on `Esc` and on a press elsewhere,
+  and its last item closes the pins. A scripted overlay pins with `Ctrl+P`. The other menu items,
   Save as, more than one display and other scalings are not covered.
 
 - Text recognition: the runner's Windows has the English (en-US) recognition language, measured

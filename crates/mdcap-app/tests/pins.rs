@@ -29,12 +29,12 @@ use windows::Win32::{
         },
         Input::KeyboardAndMouse::{
             INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-            MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_WHEEL,
-            MOUSEINPUT, SendInput, VK_ESCAPE,
+            MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN,
+            MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VK_ESCAPE,
         },
         WindowsAndMessaging::{
             FindWindowExW, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-            SetCursorPos, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WindowFromPoint,
+            IsWindowVisible, SetCursorPos, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WindowFromPoint,
         },
     },
 };
@@ -155,16 +155,24 @@ fn ended(child: &mut Child) -> bool {
 
 /// The pin windows of a process that are on the screen, front to back, with their rectangles.
 fn windows(pid: u32) -> Vec<(HWND, Rect)> {
+    of_class(pid, w!("mdcap pin"))
+}
+
+fn of_class(pid: u32, class: PCWSTR) -> Vec<(HWND, Rect)> {
     let mut found = Vec::new();
     let mut previous = None;
     // SAFETY: reads windows by class; nothing is sent to them.
     unsafe {
-        while let Ok(hwnd) = FindWindowExW(None, previous, w!("mdcap pin"), PCWSTR::null()) {
+        while let Ok(hwnd) = FindWindowExW(None, previous, class, PCWSTR::null()) {
             previous = Some(hwnd);
             let mut owner = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut owner));
             let mut r = RECT::default();
-            if owner == pid && GetWindowRect(hwnd, &mut r).is_ok() && r.right - r.left > 1 {
+            if owner == pid
+                && IsWindowVisible(hwnd).as_bool()
+                && GetWindowRect(hwnd, &mut r).is_ok()
+                && r.right - r.left > 1
+            {
                 let rect = Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
                 found.push((hwnd, rect));
             }
@@ -349,6 +357,41 @@ fn a_pin_lies_over_its_capture_and_answers_the_mouse_without_focus() {
     mouse(MOUSEEVENTF_LEFTUP, 0);
     assert!(ended(&mut holder));
     assert_eq!(edge::listed(Some(&run.name)), Shown::None);
+}
+
+#[test]
+#[ignore = "shows a pin on the desktop and moves the pointer"]
+fn the_menu_of_a_pin_closes_without_a_choice_and_acts_on_one() {
+    let run = Run::new("menu");
+    let stored = run.capture("Orders", FIRST);
+    point(Pt::new(5, 5));
+    let active = foreground();
+    let mut holder = run.start(&["--add", &stored.id.to_text()]);
+    let pid = holder.id();
+    pins(pid, 1);
+    let inside = Pt::new(FIRST.x + 40, FIRST.y + 60);
+    let menu = || of_class(pid, w!("#32768")).first().copied();
+    let open = || {
+        point(inside);
+        mouse(MOUSEEVENTF_RIGHTDOWN, 0);
+        mouse(MOUSEEVENTF_RIGHTUP, 0);
+        wait("the menu", menu).1
+    };
+    let gone = || wait("the menu to close", || menu().is_none().then_some(()));
+    // The window is not active, so nothing but the pin's own hooks closes the menu.
+    open();
+    escape();
+    gone();
+    assert_eq!(windows(pid).len(), 1, "Escape was for the menu");
+    open();
+    click(Pt::new(5, 5));
+    gone();
+    assert_eq!(windows(pid).len(), 1);
+    // The last item closes every pin.
+    let at = open();
+    click(Pt::new(at.x + at.w / 2, at.bottom() - at.h / 24 - 4));
+    assert!(ended(&mut holder));
+    assert_eq!(foreground(), active);
 }
 
 #[test]

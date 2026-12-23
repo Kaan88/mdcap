@@ -24,6 +24,7 @@
 "crates/mdcap-recognize/src/winrt.rs","mdcap-recognize","--lib","winrt::tests::windows_ocr_installed_english_renders_and_reads_words","1","","0","",""
 "crates/mdcap-app/src/shot/recognise_tests.rs","mdcap-app","--bin mdcap-app","shot::annotate::recognise::tests::live_overlay_reads_copies_and_redacts_without_taking_focus","1","","0","",""
 "crates/mdcap-app/tests/pins.rs","mdcap-app","--test pins","a_pin_lies_over_its_capture_and_answers_the_mouse_without_focus","1","","0","",""
+"crates/mdcap-app/tests/pins.rs","mdcap-app","--test pins","the_menu_of_a_pin_closes_without_a_choice_and_acts_on_one","1","","0","",""
 "crates/mdcap-app/tests/pins.rs","mdcap-app","--test pins","a_pin_is_left_out_of_a_screen_copy_until_the_setting_says_otherwise","1","","0","",""
 "crates/mdcap-app/tests/pins.rs","mdcap-app","--test pins","pins_come_back_after_a_restart_unless_closed_or_deleted","1","","0","",""
 "crates/mdcap-app/tests/pins.rs","mdcap-app","--test pins","ctrl_p_on_the_overlay_pins_the_selection_where_it_was","1","","0","",""
