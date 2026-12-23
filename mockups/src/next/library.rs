@@ -113,7 +113,7 @@ fn quick(p: &mut Painter, r: Rect, icon: &str, hot: bool) {
 
 /// A tile: the picture, its marks, and under it the window's title and the program and time.
 /// `mark` is a search word to mark in the two lines.
-pub fn tile(p: &mut Painter, cx: &Cx, t: &Tile, state: TileState, mark: Option<&str>, any_selected: bool) {
+pub fn tile(p: &mut Painter, cx: &Cx, t: &Tile, state: TileState, mark: Option<&str>, _any_selected: bool) {
     let pal = cx.pal;
     let e = &ENTRIES[t.i];
     let ground = card(pal);
@@ -283,7 +283,7 @@ pub fn lay(p: &mut Painter, cx: &Cx, card: Rect, items: &[usize]) -> Vec<Tile> {
     let pal = cx.pal;
     let pad = if card.w < 600.0 { S4 } else { S6 };
     let (x, width) = (card.x + pad, card.w - 2.0 * pad - 4.0);
-    let h = if card.w < 600.0 { 112.0 } else { TILE_H };
+    let h = if card.w < 600.0 { 112.0 } else if card.w >= 1200.0 { 156.0 } else { TILE_H };
     let mut y = card.y + HEAD_H + S1;
     let mut tiles = Vec::new();
     let mut k = 0;
@@ -320,7 +320,7 @@ pub fn grid(p: &mut Painter, cx: &Cx) {
     for t in &tiles {
         let state = match t.i {
             1 | 5 | 6 => TileState::Selected,
-            3 => TileState::Hover,
+            4 => TileState::Hover,
             _ => TileState::Rest,
         };
         tile(p, cx, t, state, None, true);
@@ -363,7 +363,7 @@ pub fn search(p: &mut Painter, cx: &Cx) {
 pub fn no_results(p: &mut Painter, cx: &Cx) {
     let pal = cx.pal;
     let card = frame(p, cx, Title { query: Some("quartely report"), search_focus: true, ..Default::default() }, 0);
-    header(p, cx, card, "Results", "None of 214 for “quartely report”", false);
+    header(p, cx, card, "Results", "0 of 214", false);
     let (mx, my) = (card.cx(), card.y + card.h * 0.44);
     dot(p, mx, my - 44.0, 28.0, mix(super::ds::card(pal), pal.text, 0.06));
     p.icon(glyph::SEARCH, 24.0, mx, my - 44.0, pal.muted);

@@ -3,11 +3,9 @@
 //! card.
 
 use mdshared_ui::chrome::{WIN_BTN_W, WinButton, draw_win_button};
-use mdshared_ui::controls::button::Kind;
 use mdshared_ui::controls::field::{FrameState, FrameStyle, draw_frame};
 use mdshared_ui::gfx::{Face, Painter, Path, Rect, Rgb, mix};
 use mdshared_ui::glyph;
-use mdshared_ui::scroll::draw_scrollbar;
 use mdshared_ui::slider::draw_progress;
 
 use super::content::ENTRIES;
@@ -262,7 +260,6 @@ pub fn app_dot(p: &mut Painter, cx_: f32, cy: f32, c: Rgb) {
 
 /// The library's list: kinds, programs, and how full the library is.
 pub fn library_side(p: &mut Painter, cx: &Cx, selected: usize) {
-    let pal = cx.pal;
     let kinds = [
         row(I_APPS, "All captures", "214"),
         row(I_CAMERA, "Screenshots", "186"),
@@ -288,14 +285,16 @@ pub fn library_side(p: &mut Painter, cx: &Cx, selected: usize) {
     for (i, t) in tints.iter().take(fits).enumerate() {
         app_dot(p, S2 + 20.0, top + i as f32 * 32.0 + 15.0, mdshared_ui::gfx::rgb(*t));
     }
-    // How full the library is: where cleaning by age and size shows itself.
+    storage(p, cx, "6.2 of 20 GB", 0.31);
+}
+
+/// How full the library is, at the foot of the list: where cleaning by age and size shows.
+pub fn storage(p: &mut Painter, cx: &Cx, used: &str, share: f32) {
+    let pal = cx.pal;
     let fy = cx.h - 64.0;
     hline(p, pal.line, S4, fy, SIDE_W - 2.0 * S4);
     p.text(Face::Ui, T_META, S4 + 4.0, fy + 22.0, "Library", pal.text, 80.0);
-    p.text_right(Face::Ui, T_META, SIDE_W - S4 - 4.0, fy + 22.0, "6.2 of 20 GB", pal.muted);
-    draw_progress(p, pal, Rect::new(S4 + 4.0, fy + 36.0, SIDE_W - 2.0 * S4 - 8.0, 4.0), 0.31);
+    p.text_right(Face::Ui, T_META, SIDE_W - S4 - 4.0, fy + 22.0, used, pal.muted);
+    draw_progress(p, pal, Rect::new(S4 + 4.0, fy + 36.0, SIDE_W - 2.0 * S4 - 8.0, 4.0), share);
     p.text(Face::Ui, T_MICRO, S4 + 4.0, fy + 52.0, "Cleans after 90 days", pal.muted, SIDE_W - 2.0 * S4);
 }
-
-/// The primary and secondary delivery buttons share this kind alias.
-pub const PRIMARY: Kind = Kind::Primary;

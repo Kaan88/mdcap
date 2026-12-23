@@ -79,7 +79,7 @@ pub fn keys_page(p: &mut Painter, cx: &Cx) {
     ];
     const ROW: f32 = 44.0;
     const HEAD: f32 = 34.0;
-    let narrow = area.w < 560.0;
+    let narrow = area.w < 640.0;
     let card_fill = if pal.dark { pal.bar } else { pal.field };
     let h = HEAD + table.len() as f32 * ROW + ROW;
     let r = Rect::new(area.x, area.y, area.w, h);
@@ -88,7 +88,7 @@ pub fn keys_page(p: &mut Painter, cx: &Cx) {
     let more_x = right - 28.0;
     let then_w = if narrow { 0.0 } else { 204.0 };
     let then_x = more_x - S2 - then_w;
-    let kind_w = if narrow { 170.0 } else { 196.0 };
+    let kind_w = if narrow { (area.w - 14.0 - 150.0 - 60.0).min(220.0) } else { 196.0 };
     let kind_x = then_x - if narrow { 0.0 } else { S2 } - kind_w;
     let hy = r.y + HEAD / 2.0 + 1.0;
     p.text(Face::Ui, T_META, r.x + 14.0, hy, "Key", pal.muted, 100.0);

@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! The main window as designed on 2026-12-23 (`docs/ui-design.md`). Every measure in these
 //! modules is the design's; the document's tables are written from them.
 
@@ -8,6 +9,8 @@ pub mod library;
 pub mod settings;
 pub mod trim;
 pub mod shell;
+pub mod states;
+pub mod text;
 
 use ds::Cx;
 use mdshared_ui::gfx::Painter;
@@ -38,4 +41,21 @@ pub const SCREENS: &[Screen] = &[
     s("08-settings-keys", W, H, settings::keys_page),
     s("09-settings-recording", W, H, settings::recording_page),
     s("10-settings-library", W, H, settings::library_page),
+    s("11-empty", W, H, states::empty),
+    s("12-loading-library", W, H, states::loading),
+    s("13-loading-capture", W, H, states::opening),
+    s("14-view-only", W, H, states::view_only),
+    s("15-save-failed", W, H, states::save_failed),
+    s("16-context-menu", W, H, states::context_menu),
+    s("17-more-menu", W, H, states::more_menu),
+    s("18-capture-menu", W, H, states::capture_menu),
+    s("19-text-mode", W, H, text::text_mode),
+    s("20-editor-narrow", 640.0, 520.0, editor::editor),
+    s("21-library-narrow", 640.0, 520.0, library::grid_rest),
+    s("22-editor-min", 560.0, 360.0, editor::editor),
+    s("23-library-min", 560.0, 360.0, library::grid),
+    s("24-editor-wide", 1720.0, 960.0, editor::editor),
+    s("25-library-wide", 1720.0, 960.0, library::grid),
+    s("26-recording-narrow", 640.0, 520.0, trim::trim),
+    s("27-settings-narrow", 640.0, 520.0, settings::keys_page),
 ];

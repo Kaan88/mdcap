@@ -32,9 +32,6 @@ impl Entry {
     pub fn aspect(&self) -> f32 {
         self.size.0 / self.size.1
     }
-    pub fn is_recording(&self) -> bool {
-        self.length.is_some()
-    }
     /// "1624 × 920".
     pub fn pixels(&self) -> String {
         format!("{} × {}", self.px.0, self.px.1)
@@ -62,23 +59,23 @@ const fn e(
 
 pub const WEB: usize = 0;
 pub const VIDEO: usize = 2;
-pub const DIALOG: usize = 4;
+pub const INVOICE: usize = 3;
 
 pub const ENTRIES: [Entry; 16] = [
     Entry { annotated: true, ..e("Weekly orders – Larkspur", "Fennel", "14:02", 0, (1624, 920), (812.0, 460.0), web) },
     Entry { star: true, ..e("layout.rs – shelf", "Codewright", "13:40", 0, (1520, 960), (760.0, 480.0), code) },
     Entry { length: Some("0:41"), hdr: true, ..e("Harbour walk.mp4", "Reel", "11:15", 0, (1920, 1080), (800.0, 450.0), video) },
+    e("Invoice 2041", "Fennel", "11:02", 0, (880, 1152), (440.0, 576.0), invoice),
     e("cargo test", "Terminal", "10:58", 0, (1280, 800), (640.0, 400.0), terminal),
-    Entry { annotated: true, ..e("Sound", "Settings", "09:31", 0, (840, 1040), (420.0, 520.0), dialog) },
     e("Route to Alder Quay", "Waymark", "18:44", 1, (1440, 920), (720.0, 460.0), map),
     Entry { star: true, ..e("Desktop, both displays", "Whole screen", "17:20", 1, (5120, 1440), (1200.0, 338.0), pano) },
     e("Notes on slow starts", "Fennel", "16:05", 1, (800, 2960), (400.0, 1480.0), tall),
     Entry { length: Some("0:12"), ..e("Menu flicker", "Codewright", "12:12", 1, (1280, 800), (640.0, 400.0), terminal_b) },
+    Entry { annotated: true, ..e("Sound", "Settings", "09:31", 1, (840, 1040), (420.0, 520.0), dialog) },
     e("Design review", "Parley", "21:30", 2, (760, 1120), (380.0, 560.0), chat),
     Entry { annotated: true, ..e("Budget 2027.sheet", "Tally", "19:02", 2, (1520, 840), (760.0, 420.0), sheet) },
     e("Could not save", "Codewright", "15:47", 2, (840, 300), (420.0, 150.0), error),
     Entry { hdr: true, star: true, ..e("Lake at dusk.jxl", "Photos", "11:26", 2, (2560, 1920), (640.0, 480.0), photo) },
-    e("Invoice 2041", "Fennel", "09:10", 3, (1100, 1440), (440.0, 576.0), invoice),
     Entry { length: Some("1:03"), ..e("Onboarding flow", "Fennel", "16:48", 3, (1624, 920), (812.0, 460.0), web_b) },
     e("Release checklist", "Fennel", "10:20", 3, (1400, 900), (700.0, 450.0), checklist),
 ];
@@ -764,7 +761,50 @@ fn invoice(p: &mut Painter, w: f32, h: f32) {
     p.text_right(Face::Semibold, 16.0, w - 32.0, 356.0, "€ 466.90", INK);
     p.text(Face::Ui, 11.0, 32.0, 420.0, "PAY TO", SOFT, 200.0);
     p.text(Face::Mono, 12.0, 32.0, 440.0, "NL00 EXMP 0123 4567 89", INK, 300.0);
+    p.text(Face::Ui, 11.0, 32.0, 472.0, "QUESTIONS", SOFT, 200.0);
+    p.text(Face::Ui, 12.0, 32.0, 491.0, "accounts@cinder-rye.example", INK, 300.0);
+    p.text(Face::Ui, 12.0, 32.0, 509.0, "+31 20 555 0142", INK, 300.0);
+    qr(p, w - 32.0 - 84.0, 420.0, 84.0);
     p.text(Face::Ui, 11.5, 32.0, h - 40.0, "Thank you. Payment is due within 14 days.", SOFT, w - 64.0);
+}
+
+/// A made-up QR code: the three finders and a fixed scatter of modules.
+fn qr(p: &mut Painter, x: f32, y: f32, size: f32) {
+    let n = 25;
+    let m = size / n as f32;
+    let finder = |i: usize, j: usize| {
+        let near = |a: usize, b: usize| (a < 7 && b < 7) || (a < 7 && b >= n - 7) || (a >= n - 7 && b < 7);
+        if !near(i, j) {
+            return None;
+        }
+        let (a, b) = (if i >= n - 7 { i - (n - 7) } else { i }, if j >= n - 7 { j - (n - 7) } else { j });
+        let ring = a == 0 || a == 6 || b == 0 || b == 6;
+        let core = (2..=4).contains(&a) && (2..=4).contains(&b);
+        Some(ring || core)
+    };
+    for j in 0..n {
+        for i in 0..n {
+            let on = finder(i, j).unwrap_or_else(|| {
+                let quiet = (i == 7 && (j < 8 || j >= n - 8)) || (j == 7 && (i < 8 || i >= n - 8)) || (i < 8 && j == n - 8) || (j < 8 && i == n - 8);
+                !quiet && (i * 7 + j * 13 + (i * j) % 5 + (i ^ j)) % 3 != 0
+            });
+            if on {
+                p.fill(Rect::new(x + i as f32 * m, y + j as f32 * m, m + 0.05, m + 0.05), INK);
+            }
+        }
+    }
+}
+
+/// Where things are in the invoice capture, in its own 440 by 576: what text mode marks.
+pub mod invoice_at {
+    pub const SIZE: (f32, f32) = (440.0, 576.0);
+    /// The bank number, the e-mail address and the telephone number: x, centre y, width.
+    pub const IBAN: (f32, f32, f32) = (32.0, 440.0, 160.0);
+    pub const MAIL: (f32, f32, f32) = (32.0, 491.0, 172.0);
+    pub const PHONE: (f32, f32, f32) = (32.0, 509.0, 96.0);
+    pub const QR: (f32, f32, f32) = (324.0, 420.0, 84.0);
+    /// The billed-to lines, selected in the still: x, centre y, width.
+    pub const BILLED: [(f32, f32, f32); 2] = [(32.0, 124.0, 84.0), (32.0, 142.0, 152.0)];
 }
 
 fn checklist(p: &mut Painter, w: f32, h: f32) {

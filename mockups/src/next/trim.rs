@@ -18,7 +18,7 @@ use super::shell::{self, I_CAMERA, Title};
 /// The timeline panel's height: the transport row, the ruler, the frames, the sound, the
 /// summary.
 pub const PANEL_H: f32 = 196.0;
-pub const PANEL_SHORT: f32 = 132.0;
+pub const PANEL_SHORT: f32 = 152.0;
 
 struct Bar {
     export: Rect,
@@ -109,14 +109,18 @@ fn timeline(p: &mut Painter, cx: &Cx, panel: Rect) {
     right = sp.x;
     icon_btn(p, pal, Rect::new(right - 32.0, ty - 16.0, 32.0, 32.0), glyph::SPEAKER, St::Rest);
     right -= 32.0 + S2;
-    if panel.w >= 620.0 {
+    if panel.w >= 520.0 {
         vline(p, pal.line, right, ty - 10.0, 20.0);
         right -= S2;
-        let r = btn_right(p, pal, right, ty, None, "Put back", Kind::Subtle, St::Off);
-        right = r.x - S1;
+        if panel.w >= 700.0 {
+            let r = btn_right(p, pal, right, ty, None, "Put back", Kind::Subtle, St::Off);
+            right = r.x - S1;
+        }
         let r = btn_right(p, pal, right, ty, Some(glyph::CUT), "Cut out", Kind::Secondary, St::Rest);
         right = r.x - S3;
-        p.text_right(Face::Ui, T_META, right, ty, &format!("{} marked", clock(MARKED.1 - MARKED.0)), pal.muted);
+        if panel.w >= 760.0 {
+            p.text_right(Face::Ui, T_META, right, ty, &format!("{} marked", clock(MARKED.1 - MARKED.0)), pal.muted);
+        }
     }
 
     // The lanes.
