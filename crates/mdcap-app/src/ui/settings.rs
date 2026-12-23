@@ -831,6 +831,11 @@ impl PageState {
         page
     }
 
+    /// The palette is the system's contrast theme: the form's highlights follow it at once.
+    pub(super) fn set_high_contrast(&mut self, on: bool) {
+        self.form.set_high_contrast(on);
+    }
+
     pub(super) fn start(
         &mut self,
         cx: &mut Cx<'_, Msg>,

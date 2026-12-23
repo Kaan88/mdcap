@@ -10,12 +10,13 @@ use super::{
         Cadence, DEFAULT_REFRESH, HOLD, MAX_LEAD, composition_grid, measure_lead, next_tick,
     },
 };
+use mdshared_ui::theme::{DARK, LIGHT};
 
 #[test]
 fn a_pending_switch_blocks_new_trim_gestures_and_waits_for_the_active_drag_save() {
     let current = CaptureId::new(2, 0);
     let next = CaptureId::new(3, 0);
-    let mut shell = Shell::new(current, Ok(PathBuf::new()), LIGHT);
+    let mut shell = Shell::new(current, Ok(PathBuf::new()), Look::new(false));
     shell.save.status = SaveStatus::Saving;
     shell.save.edit = 1;
     assert!(shell.queue_selection(next));
@@ -38,7 +39,7 @@ fn a_pending_switch_blocks_new_trim_gestures_and_waits_for_the_active_drag_save(
 
 #[test]
 fn a_later_open_replaces_the_pending_id_while_export_and_trim_are_busy() {
-    let mut shell = Shell::new(CaptureId::new(2, 0), Ok(PathBuf::new()), LIGHT);
+    let mut shell = Shell::new(CaptureId::new(2, 0), Ok(PathBuf::new()), Look::new(false));
     let first = CaptureId::new(3, 0);
     let latest = CaptureId::new(4, 0);
     shell.exporting = Some(Arc::new(AtomicBool::new(false)));
@@ -54,7 +55,7 @@ fn a_later_open_replaces_the_pending_id_while_export_and_trim_are_busy() {
 
 #[test]
 fn screenshot_save_failure_survives_a_queued_switch() {
-    let mut shell = Shell::new(CaptureId::new(2, 0), Ok(PathBuf::new()), LIGHT);
+    let mut shell = Shell::new(CaptureId::new(2, 0), Ok(PathBuf::new()), Look::new(false));
     shell.screenshot_output = true;
     let next = CaptureId::new(4, 0);
     shell.queue_selection(next);
@@ -81,7 +82,7 @@ fn history_entry(id: CaptureId, used: bool) -> mdcap_library::HistoryEntry {
 #[test]
 fn a_load_result_from_a_superseded_entry_is_never_shown() {
     let id = CaptureId::new(2, 0);
-    let mut shell = Shell::new(id, Ok(PathBuf::new()), LIGHT);
+    let mut shell = Shell::new(id, Ok(PathBuf::new()), Look::new(false));
     let aiming = history_entry(id, false);
     let confirmed = history_entry(id, true);
     // Before any snapshot there is nothing to compare with: the result stands.
@@ -103,7 +104,7 @@ fn a_load_result_from_a_superseded_entry_is_never_shown() {
 #[test]
 fn a_silent_resident_delays_the_window_for_a_bounded_time_only() {
     use reuse::{Admission, Show};
-    let mut shell = Shell::new(None, Ok(PathBuf::new()), LIGHT);
+    let mut shell = Shell::new(None, Ok(PathBuf::new()), Look::new(false));
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
     assert_eq!(
@@ -142,7 +143,7 @@ fn a_silent_resident_delays_the_window_for_a_bounded_time_only() {
 #[test]
 fn a_resident_of_another_build_shows_the_window_with_the_restart_notice() {
     use reuse::{Admission, Show};
-    let mut shell = Shell::new(None, Ok(PathBuf::new()), LIGHT);
+    let mut shell = Shell::new(None, Ok(PathBuf::new()), Look::new(false));
     let now = Instant::now();
     assert_eq!(
         shell.admission_gate(Admission::VersionMismatch, now, true, false),
@@ -158,7 +159,7 @@ fn a_resident_of_another_build_shows_the_window_with_the_restart_notice() {
 }
 
 fn editor_playing_sound(now: Instant) -> Shell {
-    let mut shell = Shell::new(CaptureId::new(0, 0), Ok(PathBuf::new()), LIGHT);
+    let mut shell = Shell::new(CaptureId::new(0, 0), Ok(PathBuf::new()), Look::new(false));
     let transport = &mut shell.transport;
     let heard = PreviewClock {
         started: now,
@@ -285,7 +286,7 @@ fn close_waits_for_both_latest_trim_and_export() {
 
 #[test]
 fn export_feedback_clears_with_trim_and_save_errors_win() {
-    let mut shell = Shell::new(CaptureId::new(0, 0), Ok(PathBuf::new()), LIGHT);
+    let mut shell = Shell::new(CaptureId::new(0, 0), Ok(PathBuf::new()), Look::new(false));
     shell.export_folder = Some(PathBuf::from("folder"));
     shell.export_note = Some("Exported".into());
     shell.export_range = Some(Range { start: 0, end: 10 });
@@ -1548,7 +1549,7 @@ pub(crate) fn run_flash_click() {
     fixture.add(id, &fs::read(&path).unwrap());
     let result = Arc::new(std::sync::Mutex::new(LiveResult::default()));
     let app = LiveEditor {
-        shell: Shell::new(id, Ok(fixture.0.clone()), LIGHT),
+        shell: Shell::new(id, Ok(fixture.0.clone()), Look::new(false)),
         run: 0,
         result: Arc::clone(&result),
     };
@@ -2365,7 +2366,7 @@ fn cancellation_stops_reads_and_seeks_and_drop_signals_worker() {
     assert!(reader.read(&mut [0; 1]).is_err());
     assert!(reader.seek(SeekFrom::Start(0)).is_err());
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut shell = Shell::new(CaptureId::new(0, 0), Ok(PathBuf::new()), LIGHT);
+    let mut shell = Shell::new(CaptureId::new(0, 0), Ok(PathBuf::new()), Look::new(false));
     shell.cancel = cancel.clone();
     drop(shell);
     assert!(cancel.load(Ordering::Relaxed));
@@ -2373,7 +2374,7 @@ fn cancellation_stops_reads_and_seeks_and_drop_signals_worker() {
 #[test]
 fn a_loader_panic_is_an_error_for_its_entry_and_is_not_loaded_again() {
     let id = CaptureId::new(2, 0);
-    let mut shell = Shell::new(id, Ok(PathBuf::new()), LIGHT);
+    let mut shell = Shell::new(id, Ok(PathBuf::new()), Look::new(false));
     let entry = history_entry(id, true);
     shell.history.replace(vec![entry.clone()]);
     let loaded = guarded_load(Some(entry), || panic!("test panic"));
@@ -2386,7 +2387,7 @@ fn a_loader_panic_is_an_error_for_its_entry_and_is_not_loaded_again() {
 
 #[test]
 fn an_output_worker_panic_ends_the_output_with_a_failure() {
-    let mut shell = Shell::new(CaptureId::new(2, 0), Ok(PathBuf::new()), LIGHT);
+    let mut shell = Shell::new(CaptureId::new(2, 0), Ok(PathBuf::new()), Look::new(false));
     shell.screenshot_output = true;
     let (result, stale) = guarded_output("Save", || panic!("test panic"));
     assert!(!stale);
@@ -2402,7 +2403,7 @@ fn an_output_worker_panic_ends_the_output_with_a_failure() {
 #[test]
 fn a_window_hidden_by_a_recording_asks_once_a_second_after_the_first_two() {
     use reuse::{Admission, Show};
-    let mut shell = Shell::new(None, Ok(PathBuf::new()), LIGHT);
+    let mut shell = Shell::new(None, Ok(PathBuf::new()), Look::new(false));
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
     let mut asked = 0;

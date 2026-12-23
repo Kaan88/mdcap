@@ -12,8 +12,14 @@ mod export;
 mod library;
 #[path = "ui/load.rs"]
 mod load;
+#[path = "ui/look.rs"]
+#[allow(dead_code)] // The views still being rebuilt take the rest.
+mod look;
 #[path = "ui/open.rs"]
 mod open;
+#[path = "ui/parts.rs"]
+#[allow(dead_code)] // As above.
+mod parts;
 #[path = "ui/playback.rs"]
 mod playback;
 #[path = "ui/recording.rs"]
@@ -52,7 +58,7 @@ use mdshared_ui::{
     host::{self, App, Button, Config, Cx, Event, Presented},
     keys::KeyName,
     platform, slider,
-    theme::{DARK, LIGHT, Palette},
+    theme::Palette,
     tooltip::Tooltip,
     window,
 };
@@ -82,6 +88,7 @@ use trim::{Cuts, Frames, Handle, Marks, Range, Saver, Snapshot, Trim};
 
 use closing::{CloseProgress, SaveProgress, SaveStatus};
 use load::{FragmentInfo, Loaded, State, check_load, guarded_load, load_entry};
+use look::Look;
 use recording::{
     HandleGrab, device_bounds, draw_preview, export_rect, preview_rect, strip_rect, transport_rects,
 };
@@ -188,7 +195,7 @@ struct Shell {
     output_error: Option<String>,
     root: io::Result<PathBuf>,
     state: State,
-    pal: Palette,
+    look: Look,
     hover: Option<WinButton>,
     /// The pointer is on the settings gear in the title bar.
     gear_hot: bool,
@@ -223,7 +230,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const SAVE_DEADLINE: &str = "close after saving trim";
 
 impl Shell {
-    fn new(id: impl Into<Option<CaptureId>>, root: io::Result<PathBuf>, pal: Palette) -> Self {
+    fn new(id: impl Into<Option<CaptureId>>, root: io::Result<PathBuf>, look: Look) -> Self {
         let id = id.into();
         Self {
             settings: settings::PageState::new(),
@@ -253,7 +260,7 @@ impl Shell {
             } else {
                 State::Empty
             },
-            pal,
+            look,
             hover: None,
             gear_hot: false,
             pressed: None,
@@ -313,6 +320,7 @@ impl Shell {
                 self.transport.dimensions(cx);
             }
             Event::Theme { dark } => self.apply_appearance(cx, dark),
+            Event::Contrast(_) => self.apply_appearance(cx, platform::system_is_dark()),
             Event::PointerMove { x, y } => {
                 self.pointer = (x, y);
                 if let Some((id, start_x, start_y)) = self.screenshot_strip_drag
@@ -663,14 +671,15 @@ impl Shell {
             Theme::Light => false,
             Theme::Dark => true,
         };
-        self.pal = if dark { DARK } else { LIGHT };
+        self.look = Look::system(dark, cx.high_contrast());
+        self.settings.set_high_contrast(self.look.high_contrast);
         cx.set_dark(dark);
         let backdrop = match self.settings.settings.backdrop {
             Style::Off => Backdrop::Off,
             Style::Mica => Backdrop::Mica,
             Style::Acrylic => Backdrop::Acrylic,
         };
-        cx.set_backdrop(backdrop, &self.pal);
+        cx.set_backdrop(backdrop, &self.look.pal);
         cx.request_redraw_all();
     }
 }
@@ -1131,7 +1140,7 @@ impl App for Shell {
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, _: Rect) {
         let (w, h) = cx.size();
-        let pal = self.pal;
+        let pal = self.look.pal;
         p.fill(Rect::new(0., 0., w, h), pal.pane);
         let title = Rect::new(0., 0., w, chrome::TITLE_H);
         p.fill(title, pal.title);
@@ -1393,7 +1402,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         Err(_) => None,
     };
     let dark = platform::system_is_dark();
-    let mut shell = Shell::new(open.id, root, if dark { DARK } else { LIGHT });
+    let mut shell = Shell::new(open.id, root, Look::new(dark));
     shell.instance = open.instance.map(str::to_owned);
     shell.settings.shown = open.settings;
     if let Some(reuse::Launch::Host { name, .. }) = &launch {

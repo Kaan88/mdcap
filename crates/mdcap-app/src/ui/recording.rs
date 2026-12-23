@@ -623,7 +623,7 @@ impl Shell {
 
 impl Shell {
     pub(super) fn draw_strip(&self, p: &mut Painter, strip: Rect, h: f32) {
-        let pal = self.pal;
+        let pal = self.look.pal;
         let transport = &self.transport;
         if transport.duration <= 0 || strip.w <= 0. {
             self.draw_footer(p, strip, h, String::new);
@@ -788,7 +788,7 @@ impl Shell {
         h: f32,
         idle: impl FnOnce() -> String,
     ) {
-        let pal = self.pal;
+        let pal = self.look.pal;
         let status = self.footer_status();
         let warn = status.is_some();
         let line = status.unwrap_or_else(idle);
