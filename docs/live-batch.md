@@ -832,7 +832,7 @@ Use a named instance with its own library for the cleanup rows.
 - [ ] **Cleanup stays undecided after the upgrade.** With an existing library and settings file,
   start the new version, take screenshots and a recording, and restart the computer. Settings ▸
   Library says "Not decided yet", every capture is still there, and the resident log has no
-  `cleanup:` line.
+  line that starts with `cleanup: started`.
 - [ ] **Turning cleanup on.** In a disposable library set limits that some captures are over.
   The page counts them, turning it on asks with the same count, and No changes nothing. After Yes
   and the next screenshots the log shows the passes, and after ten minutes a pass deletes what the

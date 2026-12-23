@@ -214,7 +214,14 @@ fn without_an_explicit_decision_the_cleaner_is_never_started() {
         resident.screenshot();
         std::thread::sleep(Duration::from_secs(1));
         assert_eq!(resident.roles("clean"), [""; 0], "{label}");
-        assert!(!resident.log().contains("cleanup:"), "{label}");
+        // Not even tried. (A damaged record is named in the log, as every settings warning is.)
+        for tried in ["cleanup: started", "cleanup: could not start"] {
+            assert!(
+                !resident.log().contains(tried),
+                "{label}\n{}",
+                resident.log()
+            );
+        }
         resident.quit();
     }
 }

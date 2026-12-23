@@ -156,6 +156,7 @@ fn settings_that_leave_any_doubt_delete_nothing() {
     let fixture = Fixture::new("settings");
     fixture.trust_clock();
     for doubtful in [
+        // An escape that cannot be read makes the whole file one that decides nothing.
         "retention_days=%GG\n",
         "retention_days=1\nretention_days=2\n",
         // A misspelt or missing limit would otherwise silently become the default.
@@ -170,7 +171,13 @@ fn settings_that_leave_any_doubt_delete_nothing() {
         fs::write(fixture.settings.path(), text).unwrap();
         let output = fixture.clean();
         assert!(!output.status.success(), "{doubtful:?}: {output:?}");
-        assert!(said(&output, "settings need repair"), "{output:?}");
+        let why = if doubtful.contains("%GG") {
+            "the settings file cannot be relied on"
+        } else {
+            "settings need repair"
+        };
+        assert!(said(&output, "deleted nothing"), "{output:?}");
+        assert!(said(&output, why), "{output:?}");
         assert!(fixture.untouched(), "{doubtful:?}");
     }
 }
