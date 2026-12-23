@@ -1,6 +1,8 @@
 //! The library window and recording editor. Media loads and preview decoding run off the window thread.
 #[path = "ui/export.rs"]
 mod export;
+#[path = "ui/grid.rs"]
+mod grid;
 #[path = "ui/library.rs"]
 #[allow(unsafe_code)]
 mod library;

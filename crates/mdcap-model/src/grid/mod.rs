@@ -14,6 +14,7 @@ pub mod choice;
 pub mod days;
 pub mod filter;
 pub mod find;
+pub mod leaving;
 pub mod rows;
 
 use crate::ids::CaptureId;
