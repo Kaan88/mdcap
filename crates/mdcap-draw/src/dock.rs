@@ -331,6 +331,9 @@ impl<K: Copy + PartialEq> Dock<K> {
                 };
                 (measure(face, button::TEXT, label) + 2. * button::PAD).round() + lead
             }
+            Art::Text(label) | Art::Caption(label) => {
+                (measure(Face::Ui, TEXT, label) + 20.).round().max(CELL)
+            }
             _ => CELL,
         };
         let deliver_w = deliver.as_ref().map_or(0., |d| {

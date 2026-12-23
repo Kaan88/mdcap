@@ -80,6 +80,12 @@ pub(super) fn view_only_words(
             }
             (words, copy.then_some(Act::ShowCopy))
         }
+        ViewOnly::OutlineDamaged => (
+            "Its freeform outline can\u{2019}t be read, so the whole rectangle round it is \
+             shown. It can\u{2019}t be copied, saved or annotated."
+                .into(),
+            None,
+        ),
         ViewOnly::JournalDamaged | ViewOnly::AnnotationDamaged => (
             "Its record in the library is damaged.".into(),
             Some(Act::Repair),
@@ -201,9 +207,10 @@ impl Shell {
             (from == Some(Hit::Dock(DockKey::MoreTools))).then_some(DockKey::MoreTools)
         };
         let spec = match &self.state {
-            State::Screenshot(viewer) if viewer.can_edit() => {
-                Some(viewer.edit.dock(tall || self.desk.options, open))
-            }
+            State::Screenshot(viewer) if viewer.can_edit() => Some(match &viewer.text {
+                Some(text) => crate::annotation::text_dock(text, open),
+                None => viewer.edit.dock(tall || self.desk.options, open),
+            }),
             _ => None,
         };
         // An opening capture keeps the room of the dock it is about to get.
@@ -251,6 +258,7 @@ impl Shell {
             },
         );
         let deliver = self.docked();
+        let reading = matches!(&self.state, State::Screenshot(viewer) if viewer.text.is_some());
         let there = entry.is_some();
         let starred = entry.is_some_and(|entry| entry.capture.starred);
         let more = self.menu.as_ref().and_then(|menu| menu.from) == Some(Hit::Do(Command::More));
@@ -265,12 +273,21 @@ impl Shell {
             state: self.state_words().into(),
             parts: vec![
                 star,
+                Command::Text.part().enabled(deliver).open(reading),
                 Command::DragOut.part().enabled(deliver).line(),
                 Command::SaveAs
                     .button(button::Kind::Secondary, true)
                     .enabled(deliver),
                 Command::Copy
-                    .button(button::Kind::Primary, false)
+                    .button(
+                        // What the text mode delivers is the text.
+                        if reading {
+                            button::Kind::Secondary
+                        } else {
+                            button::Kind::Primary
+                        },
+                        false,
+                    )
                     .enabled(deliver),
                 Command::More
                     .part()
@@ -387,6 +404,10 @@ impl Shell {
     }
 
     fn desk_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event, laid: &Laid) {
+        if self.text_input(cx, event, laid) {
+            cx.request_redraw_all();
+            return;
+        }
         match event {
             Event::PointerMove { x, y } => {
                 let at = (*x, *y);
@@ -506,6 +527,9 @@ impl Shell {
         if viewer.panning() {
             return Cursor::Grabbing;
         }
+        if viewer.text.is_some() && laid.on_stage(x, y) && viewer.picture(&laid.at).contains(x, y) {
+            return Cursor::Text;
+        }
         let draws = viewer.can_edit() && viewer.edit.tool != Tool::Select;
         if draws && laid.on_stage(x, y) && viewer.picture(&laid.at).contains(x, y) {
             return match viewer.edit.tool {
@@ -586,8 +610,9 @@ impl Shell {
         }
         let point = viewer.point(&laid.at, at, false);
         let tolerance = viewer.tolerance(&laid.at);
-        let object =
-            viewer.can_edit() && point.is_some_and(|point| viewer.edit.select_at(point, tolerance));
+        let object = viewer.can_edit()
+            && viewer.text.is_none()
+            && point.is_some_and(|point| viewer.edit.select_at(point, tolerance));
         let rows = if object {
             commands::object_rows()
         } else {
@@ -644,6 +669,8 @@ impl Shell {
             (Some(KeyName::Char('d')), true, false) if once => {
                 self.edit(cx, Edit::Duplicate, false);
             }
+            (Some(KeyName::Char('t')), true, false) if once => self.run(cx, Command::Text),
+            (Some(KeyName::Char('p')), false, false) if once => self.run(cx, Command::Pointer),
             (Some(KeyName::Char(']')), false, _) if once => self.edit(cx, Edit::Forward, false),
             (Some(KeyName::Char('[')), false, _) if once => self.edit(cx, Edit::Backward, false),
             (Some(KeyName::Char(ch)), false, shift) if once => {
@@ -675,7 +702,16 @@ impl Shell {
         // A further edit withdraws the "close again to discard" warning.
         viewer.discard_on_close = false;
         viewer.note.clear();
-        viewer.edit.command(command);
+        match command {
+            Edit::Recognise => return self.toggle_text(cx),
+            Edit::Text(command) => return self.text_command(cx, command),
+            _ => viewer.leave_text(),
+        }
+        if command == Edit::Pointer {
+            viewer.toggle_pointer();
+        } else {
+            viewer.edit.command(command);
+        }
         if command == Edit::Tool(Tool::Eyedropper) {
             viewer.edit.use_sample = shift;
         }
@@ -709,7 +745,9 @@ impl Shell {
             || std::mem::take(&mut self.desk.flyout)
             || self.ring.take().is_some()
             || match &mut self.state {
-                State::Screenshot(viewer) => viewer.can_edit() && viewer.edit.step_back(),
+                State::Screenshot(viewer) => {
+                    viewer.text_steps_back() || viewer.can_edit() && viewer.edit.step_back()
+                }
                 _ => false,
             };
         if stepped {
@@ -997,6 +1035,9 @@ impl Shell {
                 pose,
             );
         }
+        if let (State::Screenshot(viewer), Some(laid)) = (&self.state, &self.desk.laid) {
+            viewer.draw_text_card(p, &look, &laid.at, self.pointer);
+        }
         if self.desk.details {
             self.draw_details(p);
         }
@@ -1192,6 +1233,8 @@ impl Shell {
                     _ => viewer.actual_size(&at),
                 }
             }
+            Command::Text => return self.edit(cx, Edit::Recognise, false),
+            Command::Pointer => return self.edit(cx, Edit::Pointer, false),
             Command::Retry => {
                 viewer.discard_on_close = false;
                 self.start_annotation_save(cx);
@@ -1241,7 +1284,7 @@ impl Shell {
                 }
                 let document = viewer.saved.clone();
                 let base = Arc::clone(&viewer.image);
-                let shown = (!document.is_empty()).then(|| viewer.rendered().clone());
+                let shown = (!document.is_empty()).then(|| Arc::clone(viewer.rendered()));
                 let job = if command == Command::SaveAs {
                     let Some((parent, id)) = reuse::hwnd(cx.window()).zip(self.id) else {
                         return;

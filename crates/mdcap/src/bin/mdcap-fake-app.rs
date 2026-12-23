@@ -17,7 +17,9 @@
 //! - `done:<outcome>`: reports that outcome (`opened-in-editor`, `pinned`) in `done`.
 //!
 //! The long-lived roles are accepted too: `ui --open <id>` and `pin --add <id>` append their
-//! arguments as one line to the file named by `MDCAP_FAKE_ROLES` and exit with 0. `sleep <s>`
+//! arguments as one line to the file named by `MDCAP_FAKE_ROLES` and exit with 0. So do the
+//! library roles `recover-recordings` and `clean`, to the file named by
+//! `MDCAP_FAKE_LIBRARY_ROLES` and only when it is set; `clean` also prints a line. `sleep <s>`
 //! sleeps (the grandchild).
 
 use std::io::{BufRead, Write};
@@ -84,18 +86,34 @@ fn is_ui_role(words: &[&str]) -> bool {
     true
 }
 
+/// Append a role's arguments as one line to the file a test named in `variable`.
+fn record_role(variable: &str, args: &[String]) -> bool {
+    let Some(roles) = std::env::var_os(variable) else {
+        return false;
+    };
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(roles)
+        .expect("roles file");
+    let _ = writeln!(f, "{}", args.join(" "));
+    true
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         role if is_ui_role(role) || matches!(role, ["pin", "--add", _]) => {
-            if let Some(roles) = std::env::var_os("MDCAP_FAKE_ROLES") {
-                let mut f = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(roles)
-                    .expect("roles file");
-                let _ = writeln!(f, "{}", args.join(" "));
+            record_role("MDCAP_FAKE_ROLES", &args);
+            std::process::exit(exit::OK);
+        }
+        [
+            role @ (mdcap_proto::args::RECOVER_RECORDINGS | mdcap_proto::args::CLEAN),
+            ..,
+        ] if record_role("MDCAP_FAKE_LIBRARY_ROLES", &args) => {
+            if *role == mdcap_proto::args::CLEAN {
+                println!("Library cleanup (fake)");
             }
             std::process::exit(exit::OK);
         }

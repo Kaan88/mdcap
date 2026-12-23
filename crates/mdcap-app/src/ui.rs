@@ -7,6 +7,8 @@ mod bar;
 mod capture_menu;
 #[path = "ui/captures.rs"]
 mod captures;
+#[path = "ui/cleanup.rs"]
+mod cleanup;
 #[path = "ui/closing.rs"]
 mod closing;
 #[path = "ui/commands.rs"]
@@ -38,6 +40,8 @@ mod outgoing;
 mod parts;
 #[path = "ui/playback.rs"]
 mod playback;
+#[path = "ui/recognise.rs"]
+mod recognise;
 #[path = "ui/recording.rs"]
 mod recording;
 #[path = "ui/removal.rs"]
@@ -153,6 +157,7 @@ fn finish_sound_shutdown() {
 pub fn exit(status: i32) -> ! {
     finish_sound_shutdown();
     removal::finish_deletions();
+    crate::recognise::finish_opening();
     if editor_workers_running() {
         use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
         // SAFETY: This is our own process, after the window loop has exited and
@@ -187,6 +192,10 @@ enum Msg {
         result: Result<String, String>,
         stale: bool,
     },
+    /// The text mode's worker has an answer for it.
+    TextRead,
+    /// What came of copying text or opening a link: what was done, or why it was not.
+    TextNote(Result<String, String>),
     Loaded(Box<Loaded>),
     Preview(Reply),
     Thumb(Reply),
@@ -1037,6 +1046,16 @@ impl Shell {
                 cx.request_redraw_all();
                 self.switch_if_saved(cx);
                 self.reconcile_screenshot(cx);
+                return;
+            }
+            Msg::TextRead => {
+                self.text_read(cx);
+                cx.request_redraw_all();
+                return;
+            }
+            Msg::TextNote(result) => {
+                self.text_note(cx, result);
+                cx.request_redraw_all();
                 return;
             }
             Msg::Item(..) => return,

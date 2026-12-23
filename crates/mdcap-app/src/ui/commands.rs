@@ -3,14 +3,13 @@
 //! everywhere; how an open menu takes events; and the menus and keys of the views that show one
 //! capture.
 //!
-//! A feature that is not in the program yet has no row here. Its place: text recognition ("Text",
-//! `Ctrl+T`, its icon in `mockups`) and "Copy text" after [`Command::Star`]; "Pin to the screen"
-//! (`P`, `glyph::PIN`) before [`Command::ShowInFolder`]; further export formats after
+//! A feature that is not in the program yet has no row here. Its place: "Pin to the screen"
+//! (`glyph::PIN`) before [`Command::ShowInFolder`]; further export formats after
 //! [`Command::SaveAs`].
 
 use super::{look::S1, parts::icons, *};
 use crate::annotation::Command as Edit;
-use mdcap_draw::icons as tools;
+use mdcap_draw::{icons as tools, toolbar::Art};
 use mdshared_ui::{
     a11y::{self, accesskit::NodeId},
     menu::{Item, MarkedItem},
@@ -24,6 +23,8 @@ pub(super) enum Command {
     /// Show the capture in a view of its own.
     Open,
     Star,
+    /// Read the text of the picture, or leave that mode again.
+    Text,
     DragOut,
     SaveAs,
     Copy,
@@ -37,6 +38,8 @@ pub(super) enum Command {
     ZoomIn,
     Fit,
     ActualSize,
+    /// Show or hide the pointer that was captured with the picture.
+    Pointer,
     Details,
     Delete,
     /// The menu of everything that has no button.
@@ -59,9 +62,10 @@ pub(super) struct Face {
 
 impl Command {
     #[cfg(test)]
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 21] = [
         Self::Open,
         Self::Star,
+        Self::Text,
         Self::DragOut,
         Self::SaveAs,
         Self::Copy,
@@ -74,6 +78,7 @@ impl Command {
         Self::ZoomIn,
         Self::Fit,
         Self::ActualSize,
+        Self::Pointer,
         Self::Details,
         Self::Delete,
         Self::More,
@@ -85,6 +90,7 @@ impl Command {
         let (label, key, icon) = match self {
             Self::Open => ("Open", "Enter", glyph::OPEN),
             Self::Star => ("Star", "S", icons::STAR),
+            Self::Text => ("Text", "Ctrl+T", tools::TEXT_SCAN),
             Self::DragOut => ("Drag out", "", tools::GRIP),
             Self::SaveAs => ("Save as\u{2026}", "Ctrl+S", glyph::SAVE_AS),
             Self::Copy => ("Copy", "Ctrl+C", glyph::COPY),
@@ -97,6 +103,7 @@ impl Command {
             Self::ZoomIn => ("Zoom in", "Ctrl++", glyph::ZOOM),
             Self::Fit => ("Fit to the window", "Ctrl+0", tools::FIT),
             Self::ActualSize => ("Actual size", "Ctrl+1", ""),
+            Self::Pointer => ("Show or hide the pointer", "P", tools::POINTER),
             Self::Details => ("Details", "Alt+Enter", glyph::INFO),
             Self::Delete => ("Delete", "Del", glyph::DELETE),
             Self::More => ("More", "", glyph::MORE),
@@ -203,6 +210,7 @@ pub(super) fn more_rows(can: Can) -> Vec<MarkedItem<Pick>> {
     if !can.recording {
         rows.push(Command::Fit.row().sep().into());
         rows.push(Command::ActualSize.row().into());
+        rows.push(Command::Pointer.row().enabled(can.deliver).sep().into());
     }
     rows.push(Command::Details.row().sep().into());
     rows.push(Command::Delete.row().sep().danger());
@@ -267,8 +275,16 @@ pub(super) fn tool_rows(
     behind
         .iter()
         .filter_map(|item| {
-            let crate::annotation::DockKey::Do(Edit::Tool(tool)) = item.key? else {
+            let crate::annotation::DockKey::Do(command) = item.key? else {
                 return None;
+            };
+            let Edit::Tool(tool) = command else {
+                // The text mode's: a word with nothing to look up.
+                let (Art::Text(label) | Art::Button { label, .. }) = &item.art else {
+                    return None;
+                };
+                let row = Item::new(Pick::Edit(command), label.clone()).enabled(item.enabled);
+                return Some(row.radio(item.on));
             };
             let (icon, tip) = tool.face();
             let (label, key) = tip.split_once(bar::DOT).unwrap_or((tip, ""));
@@ -689,7 +705,8 @@ mod tests {
                 );
                 let expected = !command.delivers() && !points;
                 assert!(
-                    enabled == expected || command == Command::ShowInFolder,
+                    enabled == expected
+                        || matches!(command, Command::ShowInFolder | Command::Pointer),
                     "{command:?}"
                 );
             }

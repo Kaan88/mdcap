@@ -818,11 +818,12 @@ impl PageState {
         self.ui.page = page;
         self.ui.scroll = 0.;
         self.ui.focus = Focus::List;
+        self.drop_question();
         self.status = None;
         self.draft.clear();
         self.refresh_form();
         if page == PageId::Library {
-            self.request_cleanup_status();
+            self.request_cleanup_status(true);
         }
     }
 

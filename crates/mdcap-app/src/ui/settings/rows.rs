@@ -4,7 +4,7 @@
 //! A page whose features are not in this version is not in [`pages`] at all, and neither is a
 //! row behind one of the `OFFER_` constants: nothing here says "not yet".
 
-use super::super::{look::*, parts::icons};
+use super::super::{cleanup, look::*, parts::icons};
 use super::*;
 use mdcap::owned::Conflict;
 use mdcap_model::keytable::Row as KeyRow;
@@ -465,14 +465,50 @@ fn limit<T: PartialEq>(
     Row::choice(id, label, &names, at)
 }
 
-/// The Cleaning group. With neither an age nor a size chosen nothing is ever removed, and
-/// "Clean now" waits for one of them.
+/// These limits with no age and no size to clean by.
+pub(super) fn no_limits(own: Limits) -> Limits {
+    Limits {
+        max_age_days: 0,
+        max_bytes: 0,
+        ..own
+    }
+}
+
+/// The limits after a choice in one of the lists, which were made from `from`.
+pub(super) fn chosen(from: Limits, id: u32, index: usize) -> io::Result<Limits> {
+    let mut limits = from;
+    match id {
+        RETENTION_AGE => {
+            limits.max_age_days = choice(&age_choices(from.max_age_days), index)?;
+        }
+        RETENTION_SIZE => limits.max_bytes = choice(&size_choices(from.max_bytes), index)?,
+        _ => limits.unused_age_days = choice(&unused_choices(from.unused_age_days), index)?,
+    }
+    Ok(limits)
+}
+
+/// The Cleaning group. "Never" and "No limit" stand for a library that is not cleaned: nothing
+/// is ever removed until the user has turned cleaning on by a limit, and "Clean now" waits for
+/// that.
 pub(super) fn cleaning_rows(view: &View<'_>) -> Vec<Item> {
-    let limits = view.s.retention;
-    let on = limits.max_age_days != 0 || limits.max_bytes != 0;
+    let cleanup = view.cleanup;
+    let on = view.cleaned;
+    let limits = if on {
+        view.s.retention
+    } else {
+        no_limits(view.s.retention)
+    };
+    let list = |row| {
+        let item = Item::new(row).dropdown();
+        if cleanup.busy {
+            item.disabled("One thing at a time: cleaning is busy.")
+        } else {
+            item
+        }
+    };
     let mut rows = vec![
         head("Cleaning"),
-        Item::new(
+        list(
             limit(
                 RETENTION_AGE,
                 "Remove captures older than",
@@ -487,9 +523,8 @@ pub(super) fn cleaning_rows(view: &View<'_>) -> Vec<Item> {
                 },
             )
             .help("Starred captures are never removed."),
-        )
-        .dropdown(),
-        Item::new(
+        ),
+        list(
             limit(
                 RETENTION_SIZE,
                 "Keep the library under",
@@ -497,42 +532,50 @@ pub(super) fn cleaning_rows(view: &View<'_>) -> Vec<Item> {
                 &limits.max_bytes,
                 |&bytes| match bytes {
                     0 => "No limit".into(),
-                    _ if bytes % GB == 0 => format!("{} GB", bytes / GB),
-                    _ => size(bytes),
+                    _ => format!("{} GB", cleanup::size_limit(bytes)),
                 },
             )
-            .help("The oldest go first."),
-        )
-        .dropdown(),
+            .help(cleanup::size_help()),
+        ),
     ];
     if on {
-        rows.push(
-            Item::new(
-                limit(
-                    RETENTION_UNUSED,
-                    "Remove screenshots you cancelled after",
-                    unused_choices(limits.unused_age_days),
-                    &limits.unused_age_days,
-                    |&count| match count {
-                        0 => "As the others".into(),
-                        _ => days(count),
-                    },
-                )
-                .help("Only ones you cancelled yourself."),
+        rows.push(list(
+            limit(
+                RETENTION_UNUSED,
+                "Remove screenshots you cancelled after",
+                unused_choices(limits.unused_age_days),
+                &limits.unused_age_days,
+                |&count| match count {
+                    0 => "As the others".into(),
+                    _ => days(count),
+                },
             )
-            .dropdown(),
-        );
+            .help("Only ones you cancelled yourself."),
+        ));
     }
-    let cleanup = view.cleanup;
-    let clean = action(CLEAN_NOW, usage(cleanup, view.captures), "Clean now");
+    let usage = usage(cleanup, view.captures);
+    let clean = action(CLEAN_NOW, usage, "Clean now");
+    let held_back = cleanup.decision.as_ref().and_then(cleanup::held_back);
     rows.push(if !on {
         clean.disabled("Choose an age or a size first.")
+    } else if held_back.is_some() {
+        clean.disabled("The settings file needs repair.")
     } else if cleanup.busy {
-        clean.disabled("Cleaning\u{2026}")
+        clean.disabled("Cleaning is busy.")
     } else {
         clean.describe(cleanup.said.clone())
     });
-    if on {
+    if !on {
+        return rows;
+    }
+    // "Never" and "No limit" chosen again say nothing, so what they don't show has its own end.
+    let unseen = limits.max_age_days == 0 && limits.max_bytes == 0;
+    if held_back.is_some() || unseen {
+        let label = held_back.unwrap_or_else(|| "Only cancelled screenshots are removed".into());
+        let off = action(CLEANUP_OFF, label, "Turn off cleaning");
+        rows.push(off.describe("Nothing is removed then.").child());
+    }
+    if matches!(cleanup.decision, Some(Decision::On(_))) {
         rows.extend(cleanup_rows(cleanup));
     }
     rows
@@ -680,6 +723,8 @@ pub(super) struct View<'a> {
     pub windows_slow: bool,
     pub profile: bool,
     pub cleanup: &'a Cleanup,
+    /// Cleaning is on, or was just turned on or off and the file is not read back yet.
+    pub cleaned: bool,
     pub stuck: &'a Stuck,
     /// Where "Copy now" copies, or why it can't.
     pub copy_folder: Result<PathBuf, String>,
@@ -725,10 +770,14 @@ fn keys_page(view: &View<'_>) -> Vec<Item> {
         rows.push(Item::note(TAKEOVER_NOTE, text).child());
     }
     rows.extend(windows_rows(Which::Takeover, view));
-    if OFFER_UNBUILT {
-        let count = plural(s.presets.len(), "preset");
-        rows.push(unavailable(104, "Size presets", &count));
-    }
+    rows.push(Item::new(
+        Row::text(PRESETS, "Size presets", presets::list_text(&s.presets))
+            .placeholder("Banner 1200x630; Wide 16:9")
+            .help(
+                "On the overlay's keys 1 to 9. A name and a size or an aspect ratio, with a \
+                 semicolon between two.",
+            ),
+    ));
     rows.push(Item::new(
         Row::toggle(
             STARTUP,
@@ -772,24 +821,23 @@ fn screenshots_page(view: &View<'_>) -> Vec<Item> {
 fn recording_page(view: &View<'_>) -> Vec<Item> {
     let s = view.s;
     let mut rows = vec![head("Picture")];
-    if OFFER_CODECS {
-        rows.push(
-            Item::new(
-                Row::choice(
-                    CODEC,
-                    "Codec",
-                    &["H.264", "HEVC", "AV1"],
-                    match s.recording.codec {
-                        Codec::H264 => 0,
-                        Codec::Hevc => 1,
-                        Codec::Av1 => 2,
-                    },
-                )
-                .help("Encoded by the graphics card. H.264 plays everywhere."),
+    rows.push(
+        Item::new(
+            Row::choice(
+                CODEC,
+                "Codec",
+                &["H.264", "HEVC", "AV1"],
+                match s.recording.codec {
+                    Codec::H264 => 0,
+                    Codec::Hevc => 1,
+                    Codec::Av1 => 2,
+                },
             )
-            .segments(),
-        );
-    }
+            // What they differ in, without a promise about this PC: the recorder finds out.
+            .help("H.264 plays anywhere. HEVC and AV1 may need a Windows video extension to play."),
+        )
+        .segments(),
+    );
     rows.push(
         Item::new(Row::choice(
             RATE,
@@ -804,16 +852,24 @@ fn recording_page(view: &View<'_>) -> Vec<Item> {
         ))
         .segments(),
     );
-    if OFFER_UNBUILT {
+    if OFFER_CONSTANT_RATE {
         rows.push(unavailable(106, "Frame rate mode", "Variable"));
+    }
+    if OFFER_QUALITY {
         rows.push(unavailable(108, "Quality", "High"));
     }
-    if OFFER_CODECS {
-        rows.push(Item::new(
-            Row::toggle(KEEP_HDR, "Record HDR as HDR10", s.recording.keep_hdr)
-                .help("On an HDR display, with HEVC or AV1. Off records a correct SDR picture."),
-        ));
-    }
+    let hdr = Item::new(
+        Row::toggle(KEEP_HDR, "Record HDR as HDR10", s.recording.keep_hdr).help(
+            "On a display in HDR mode, with HEVC or AV1. A followed window is recorded in SDR.",
+        ),
+    );
+    rows.push(
+        if s.recording.codec == Codec::H264 && !s.recording.keep_hdr {
+            hdr.disabled("Choose HEVC or AV1 first.")
+        } else {
+            hdr
+        },
+    );
     rows.extend([
         Item::new(Row::toggle(POINTER, "Show the pointer", s.recording.cursor)),
         head("Sound"),
@@ -848,13 +904,7 @@ fn recording_page(view: &View<'_>) -> Vec<Item> {
 fn library_page(view: &View<'_>) -> Vec<Item> {
     use FolderCopyMode::{All, Explicit, Off};
     let copy = &view.s.folder_copy;
-    let mut rows = if OFFER_CLEANUP {
-        cleaning_rows(view)
-    } else {
-        // No capture is ever removed: there is only what the library takes to say.
-        let usage = usage(view.cleanup, view.captures);
-        vec![head("Storage"), Item::value(USAGE, "The library", usage)]
-    };
+    let mut rows = cleaning_rows(view);
     rows.extend([
         head("Folder copy"),
         Item::new(
@@ -1008,7 +1058,14 @@ fn shown_path(path: &Path) -> String {
 }
 
 /// What the key table says under a key, and whether it is an error.
-pub(super) fn key_note(row: &KeyRow, states: &[(String, KeyState)]) -> Option<(String, bool)> {
+pub(super) fn key_note(
+    row: &KeyRow,
+    list: &[Preset],
+    states: &[(String, KeyState)],
+) -> Option<(String, bool)> {
+    if let Some(missing) = missing_preset(&row.mode, list) {
+        return Some((missing, true));
+    }
     let text = row.to_text();
     match &states.iter().find(|(key, _)| *key == text)?.1 {
         KeyState::Works => None,

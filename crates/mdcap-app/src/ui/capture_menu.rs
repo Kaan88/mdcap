@@ -19,17 +19,29 @@ pub(super) enum Ask {
     Region,
     Screen,
     LastRegion,
+    /// A region, after time to arrange the screen.
+    Delayed,
     Record,
 }
 
+/// The delay of the menu's own row, in seconds. Any other is a key's.
+const DELAY: u32 = 3;
+
 impl Ask {
-    const ALL: [Self; 4] = [Self::Region, Self::Screen, Self::LastRegion, Self::Record];
+    const ALL: [Self; 5] = [
+        Self::Region,
+        Self::Screen,
+        Self::LastRegion,
+        Self::Delayed,
+        Self::Record,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Region => "Region or window",
             Self::Screen => "Whole screen",
             Self::LastRegion => "Last region again",
+            Self::Delayed => "Region after 3 seconds",
             Self::Record => "Record a region",
         }
     }
@@ -40,6 +52,7 @@ impl Ask {
             Self::Region => Mode::Select,
             Self::Screen => Mode::Display,
             Self::LastRegion => Mode::LastRegion,
+            Self::Delayed => Mode::SelectAfterDelay(DELAY),
             Self::Record => Mode::Record,
         }
     }
@@ -119,6 +132,7 @@ mod tests {
         }
         assert!(items(&[]).iter().all(|row| row.hint.is_empty()));
         assert_eq!(items(table.rows())[0].hint, "PrtSc");
+        assert!(Ask::Delayed.label().contains(&DELAY.to_string()));
     }
 
     #[test]

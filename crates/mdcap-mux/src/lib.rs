@@ -21,7 +21,8 @@
 //!   kept samples are written as a new ordinary MP4 with the gaps closed.
 //!
 //! The codec parts ([`avc`], [`hevc`], [`av1`], [`aac`]) read the codecs' own headers to build
-//! the sample entries; [`entry`] holds the colour boxes for HDR10.
+//! the sample entries; [`entry`] holds the colour boxes for HDR10. [`feed`] turns a finished
+//! clip's samples back into what a decoder reads.
 //!
 //! Deliberately not here: encoding, decoding, threads, clocks,
 //! reordered video input for recording (the encoder must produce equal PTS and DTS), more than one
@@ -37,6 +38,7 @@ mod boxes;
 pub mod cut;
 pub mod entry;
 mod error;
+pub mod feed;
 pub mod fragment;
 pub mod hevc;
 pub mod movie;

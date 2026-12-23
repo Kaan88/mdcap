@@ -394,6 +394,7 @@ impl Shell {
             Some(true) => self.open_settings(cx),
             Some(false) => {
                 self.settings.shown = false;
+                self.settings.drop_question();
                 self.in_library = false;
             }
             None => {}

@@ -727,3 +727,90 @@ fn parse_size_rejects_bad_text() {
         assert_eq!(parse_size(text), None, "{text:?}");
     }
 }
+
+#[test]
+fn a_shaped_drag_keeps_its_ratio_in_every_direction_and_at_the_edges() {
+    let bounds = Rect::new(-1000, 0, 2000, 1000);
+    for (to, expected) in [
+        (Pt::new(320, 300), Rect::new(0, 200, 320, 180)),
+        (Pt::new(-160, 210), Rect::new(-160, 200, 160, 90)),
+        (Pt::new(10, 110), Rect::new(0, 110, 160, 90)),
+        // 200 px of room above the anchor: the width is what fits that height.
+        (Pt::new(-900, -500), Rect::new(-355, 0, 355, 200)),
+    ] {
+        let mut selection = Selection::new(bounds);
+        selection.begin_shaped_drag(Pt::new(0, 200), (16, 9));
+        selection.drag_to(to, DragMods::default());
+        selection.end_drag();
+        assert_eq!(selection.rect(), Some(expected), "{to:?}");
+        assert_eq!(selection.aspect(), Some((16, 9)));
+    }
+}
+
+#[test]
+fn a_placed_shape_is_kept_by_its_handles_until_it_gets_another() {
+    let bounds = Rect::new(0, 0, 4000, 3000);
+    let mut selection = Selection::new(bounds);
+    selection.place(Rect::new(1000, 1000, 320, 180), Some((16, 9)));
+    for (handle, to, expected) in [
+        (
+            Handle::SE,
+            Pt::new(1640, 1100),
+            Rect::new(1000, 1000, 640, 360),
+        ),
+        (
+            Handle::NW,
+            Pt::new(1320, 1200),
+            Rect::new(1320, 1180, 320, 180),
+        ),
+        (Handle::E, Pt::new(1480, 5), Rect::new(1320, 1180, 160, 90)),
+        (Handle::W, Pt::new(1160, 5), Rect::new(1160, 1180, 320, 180)),
+        (Handle::S, Pt::new(5, 1270), Rect::new(1160, 1180, 160, 90)),
+        (Handle::N, Pt::new(5, 1090), Rect::new(1160, 1090, 320, 180)),
+    ] {
+        let before = selection.rect().unwrap();
+        selection.resize_handle(handle, to);
+        let got = selection.rect().unwrap();
+        assert_eq!(
+            (got.w, got.h),
+            (expected.w, expected.h),
+            "{handle:?} from {before:?}"
+        );
+        assert_eq!((got.x, got.y), (expected.x, expected.y), "{handle:?}");
+    }
+    // On its own fixed corner a handle leaves what was there.
+    let before = selection.rect();
+    let corner = before.unwrap();
+    selection.resize_handle(Handle::SE, Pt::new(corner.x, corner.y));
+    assert_eq!(selection.rect(), before);
+
+    selection.nudge(3, 4);
+    assert_eq!(selection.aspect(), Some((16, 9)));
+    for change in [
+        (|s: &mut Selection| s.resize(1, 0)) as fn(&mut Selection),
+        |s| s.set_size(50, 50),
+        |s| s.set_rect(Some(Rect::new(1, 1, 9, 9))),
+        |s| s.clear(),
+        |s| {
+            s.begin_drag(Pt::new(5, 5));
+            s.drag_to(Pt::new(50, 90), DragMods::default());
+        },
+    ] {
+        let mut selection = selection;
+        change(&mut selection);
+        assert_eq!(selection.aspect(), None);
+    }
+    selection.place(Rect::default(), Some((1, 1)));
+    assert_eq!((selection.rect(), selection.aspect()), (None, None));
+}
+
+#[test]
+fn moving_a_placed_shape_whole_keeps_it() {
+    let mut selection = Selection::new(Rect::new(0, 0, 1000, 1000));
+    selection.place(Rect::new(10, 10, 40, 30), Some((4, 3)));
+    selection.begin_drag(Pt::new(20, 20));
+    selection.drag_to(Pt::new(120, 20), DragMods::new(false, true));
+    selection.end_drag();
+    assert_eq!(selection.rect(), Some(Rect::new(110, 10, 40, 30)));
+    assert_eq!(selection.aspect(), Some((4, 3)));
+}

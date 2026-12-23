@@ -294,6 +294,10 @@ pub(super) struct Viewer {
     /// An HDR original is kept beside the picture.
     pub hdr: bool,
     preview: mdcap_library::annotations::PreviewCache,
+    /// The text mode, while it is on.
+    pub text: Option<crate::recognise::TextMode>,
+    /// The lines Redact all did not cover for certain, marked until the user has covered them.
+    pub leftover: Option<crate::recognise::Leftover>,
 }
 
 impl Viewer {
@@ -329,6 +333,8 @@ impl Viewer {
             discard_on_close: false,
             annotation_error,
             preview: Default::default(),
+            text: None,
+            leftover: None,
         };
         if let Err(error) = viewer.render() {
             viewer.annotation_error = Some(error.to_string());
@@ -338,6 +344,15 @@ impl Viewer {
 
     pub fn can_edit(&self) -> bool {
         self.output() == Output::Allowed && self.annotation_error.is_none()
+    }
+
+    /// Shows or hides the pointer that was stored with the screenshot.
+    pub fn toggle_pointer(&mut self) {
+        self.edit.picture = Some([self.image.width as f32, self.image.height as f32]);
+        self.edit.toggle_pointer(|| {
+            mdcap_library::annotations::pointer::stored(&self.source)
+                .map_err(|error| error.to_string())
+        });
     }
 
     pub fn render(&mut self) -> io::Result<()> {
@@ -422,6 +437,8 @@ impl Viewer {
 
     /// Gives up the unsaved edits: the viewer shows the last revision it saved or loaded.
     pub fn abandon_edits(&mut self) {
+        self.text = None;
+        self.leftover = None;
         self.edit = crate::annotation::Session::new(self.saved.clone());
         self.saved_well();
         let _ = self.render();
@@ -435,7 +452,7 @@ impl Viewer {
         self.held_up = None;
     }
 
-    pub fn rendered(&self) -> &Image {
+    pub fn rendered(&self) -> &std::sync::Arc<Image> {
         self.preview.image().unwrap_or(&self.image)
     }
 
@@ -597,6 +614,7 @@ impl Viewer {
         let placed = self.picture(at);
         parts::lift(p, look, placed);
         paint_image(p, at.stage, placed, self.rendered(), look.stage());
+        self.draw_text_marks(p, at);
         if let Some((low, high)) = self.edit.outline() {
             let (x, y) = self.on_stage(at, low);
             let (right, bottom) = self.on_stage(at, high);

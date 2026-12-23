@@ -25,10 +25,7 @@ impl WindowsOcr {
     /// Query OCR capabilities on a background thread. Returns installed BCP 47 tags.
     pub fn installed_languages() -> Result<Vec<String>, Error> {
         let _apartment = Apartment::enter()?;
-        installed()?
-            .iter()
-            .map(|lang| Ok(lang.LanguageTag()?.to_string()))
-            .collect()
+        Ok(tags(&installed()?)?)
     }
 }
 
@@ -126,8 +123,11 @@ impl OcrEngine for WindowsOcr {
         control.check()?;
         let mut text = Text::new(Some(selected.LanguageTag()?.to_string()), direction, lines);
         if let Some(angle) = angle.filter(|&angle| angle != 0.) {
+            text.angle = Some(angle as f32);
             text.map_bounds(|rect| rotate_bounds(rect, width, height, angle as f32));
         }
+        // Only a choice: a list that cannot be read takes nothing from the text.
+        text.available = tags(&installed().unwrap_or_default()).unwrap_or_default();
         control.check()?;
         Ok(text)
     }
@@ -275,16 +275,20 @@ fn installed() -> Result<Vec<Language>, Error> {
         .collect::<Result<_, _>>()?)
 }
 
+fn tags(languages: &[Language]) -> windows::core::Result<Vec<String>> {
+    languages
+        .iter()
+        .map(|language| Ok(language.LanguageTag()?.to_string()))
+        .collect()
+}
+
 fn select_engine(preferred: Option<&str>) -> Result<NativeEngine, Error> {
     let languages = installed()?;
     if languages.is_empty() {
         return Err(Error::NoOcrLanguage);
     }
     if let Some(preferred) = preferred {
-        let tags = languages
-            .iter()
-            .map(|lang| lang.LanguageTag().map(|tag| tag.to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let tags = tags(&languages)?;
         for i in language_matches(&tags, preferred) {
             if let Ok(engine) = NativeEngine::TryCreateFromLanguage(&languages[i]) {
                 return Ok(engine);
@@ -617,15 +621,13 @@ mod tests {
 
     /// Requires an installed English OCR language pack. Uses only a memory bitmap.
     #[test]
+    #[ignore = "needs an English Windows OCR language"]
     fn windows_ocr_installed_english_renders_and_reads_words() {
         let tags = WindowsOcr::installed_languages().unwrap();
-        let Some(tag) = language_matches(&tags, "en-US")
+        let tag = language_matches(&tags, "en-US")
             .first()
             .map(|&i| tags[i].clone())
-        else {
-            eprintln!("skipped: install an English Windows OCR language pack to run this fixture");
-            return;
-        };
+            .expect("an English Windows OCR language is installed");
         let fonts = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("Fonts");
         let bytes = std::fs::read(fonts.join("segoeui.ttf")).unwrap();
         let font = FontRef::try_from_slice(&bytes)
@@ -669,6 +671,7 @@ mod tests {
                 .text
                 .unwrap();
             assert!(tags.contains(result.language.as_ref().unwrap()));
+            assert_eq!(result.available, tags);
             if preferred == tag {
                 assert_eq!(result.language.as_deref(), Some(tag.as_str()));
                 assert_eq!(

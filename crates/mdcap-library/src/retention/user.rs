@@ -75,12 +75,15 @@ pub(super) fn delete_in(
         uptime_ms: 0,
         space: &NoSpace,
         foreground: &|| false,
+        // The user asked for these captures; the decision about cleanup has no say in it.
+        decided: &|| true,
     };
     let control = Control {
         env: &env,
         deadline: now + PASS_BUDGET,
         max: usize::MAX,
         step,
+        preview: false,
     };
     let mut kept = BTreeMap::new();
     let stopped = loop {

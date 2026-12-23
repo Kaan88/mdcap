@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::annotation::{Command, Session, Tool};
 use mdcap_capture::{Event, Key, Overlay, Shown};
 use mdcap_draw::{
@@ -7,12 +9,20 @@ use mdcap_draw::{
 use mdcap_library::annotations::{Document, PreviewCache};
 use mdcap_model::{
     geom::{Pt, Rect},
+    outline::Outline,
     overlay::{RepeatRegion, Rounded},
 };
 use mdshared_text::image::Image;
 use mdshared_ui::gfx::Rect as BoxRect;
 
 use super::{Action, Aim, ResultBox};
+use crate::recognise::Overlaid;
+
+#[path = "recognise.rs"]
+mod recognise;
+pub(super) use recognise::Woken;
+
+mod pointer;
 
 /// The panel's two rows, each with its device rectangle.
 type Rows = [(Rect, Strip<Command>); 2];
@@ -27,14 +37,24 @@ pub(super) struct Edit {
     /// A press on the panel's own surface that is not an item: it and its drag stay here.
     idle_press: bool,
     last_text: Option<(Pt, std::time::Instant)>,
+    /// The pointer that was read with the key-time picture.
+    pointer: Option<pointer::Captured>,
+    /// The text mode, while it is on.
+    text: Option<recognise::Text>,
+    /// The lines Redact all did not cover for certain, marked until the user has covered them.
+    leftover: Option<recognise::Uncovered>,
+    /// Text the user copied, for the worker that owns the clipboard.
+    clip: Option<String>,
 }
 
 pub(super) struct Snapshot {
     pub rect: Rect,
     pub rounded: Option<Rounded>,
+    pub outline: Option<Outline>,
     pub repeat: Option<RepeatRegion>,
     pub coverage: Vec<Rect>,
-    pub base: Image,
+    /// Shared with the text mode's worker, which must not copy it on this thread.
+    pub base: Arc<Image>,
     pub rendered: Option<Image>,
     pub shown_rebuild: bool,
 }
@@ -112,12 +132,17 @@ impl Snapshot {
         if let Some(rounded) = aim.rounded {
             rounded.apply(rect, &mut base.rgba);
         }
+        let outline = aim.cut();
+        if let Some(outline) = &outline {
+            outline.apply(rect, &mut base.rgba);
+        }
         Ok(Self {
             rect,
             rounded: aim.rounded,
+            outline,
             repeat,
             coverage,
-            base,
+            base: Arc::new(base),
             rendered: None,
             shown_rebuild,
         })
@@ -129,6 +154,8 @@ pub(super) struct Layer<'a> {
     pub rect: Rect,
     pub image: &'a Image,
     pub dirty: Option<Rect>,
+    /// The text mode's boxes, over the picture.
+    marks: Option<&'a Overlaid>,
 }
 
 impl Layer<'_> {
@@ -136,6 +163,9 @@ impl Layer<'_> {
     pub fn row(&self, y: i32, x: i32, out: &mut [u8]) {
         let start = (y as usize * self.image.width as usize + x as usize) * 4;
         preview_bytes(&self.image.rgba[start..start + out.len()], out);
+        if let Some(marks) = self.marks {
+            marks.blend(y, x, out);
+        }
     }
 }
 
@@ -150,6 +180,10 @@ impl Edit {
             pending: None,
             idle_press: false,
             last_text: None,
+            pointer: None,
+            text: None,
+            leftover: None,
+            clip: None,
         }
     }
 
@@ -182,7 +216,8 @@ impl Edit {
         coverage: &[Rect],
     ) -> ResultBox<()> {
         if self.snapshot.is_none() {
-            self.snapshot = Some(Snapshot::take(overlay, aim, coverage)?);
+            let snapshot = Snapshot::take(overlay, aim, coverage)?;
+            self.freeze(snapshot);
             aim.wants_last = false;
         }
         Ok(())
@@ -200,6 +235,7 @@ impl Edit {
                 self.dirty.get().map_or(dirty, |other| other.union(dirty)),
             ));
         }
+        self.refresh_leftover();
         Ok(())
     }
 
@@ -207,10 +243,18 @@ impl Edit {
     /// part: the next call reports only what changed after this one.
     pub fn layer(&self) -> Option<Layer<'_>> {
         let snapshot = self.snapshot.as_ref()?;
+        let marked = self.text.is_some() || self.leftover.is_some();
+        let image = match self.cache.image() {
+            Some(image) => image,
+            // Nothing is drawn yet: the frozen selection itself, for the text mode's boxes.
+            None if marked => &snapshot.base,
+            None => return None,
+        };
         Some(Layer {
             rect: snapshot.rect,
-            image: self.cache.image()?,
+            image,
             dirty: self.dirty.take(),
+            marks: self.text_marks(),
         })
     }
 
@@ -231,10 +275,10 @@ impl Edit {
         let (_, [options, tools], dpi) = Self::panel(aim)?;
         let scale = dpi as f32 / 96.;
         let local = |r: Rect| BoxRect::new(0., 0., r.w as f32 / scale, r.h as f32 / scale);
-        let options_row = Row {
+        let options_row = self.text_row().unwrap_or_else(|| Row {
             left: self.session.option_groups(),
             right: vec![self.session.selection_group(false)],
-        };
+        });
         let tools_row = Row {
             left: self.session.tool_groups(false),
             right: vec![Session::file_group()],
@@ -313,6 +357,7 @@ impl Edit {
                 );
             }
         }
+        sprites.extend(self.text_card_sprite(draw, aim));
         sprites
     }
 
@@ -339,6 +384,9 @@ impl Edit {
         if matches!(event, Event::Down(..)) {
             self.pending = None;
             self.idle_press = false;
+        }
+        if let Some(handled) = self.text_event(event, overlay, aim, coverage, rect)? {
+            return Ok(Some(handled));
         }
         let panel_hit = |at: Pt| self.panel_hit(aim, at);
         let command = match event {
@@ -395,6 +443,9 @@ impl Edit {
                 "Spotlight" => Some(Command::Tool(Tool::Spotlight)),
                 "Magnifier" => Some(Command::Tool(Tool::Magnifier)),
                 "Measure" => Some(Command::Tool(Tool::Measure)),
+                // Until annotation begins the key only shows the pointer over the picture,
+                // so the selection can still change. The loop does that.
+                mdcap_capture::HINT_POINTER if self.locked() => Some(Command::Pointer),
                 feature if feature == mdcap_capture::HINT_RATE => {
                     Some(Command::Tool(Tool::Rectangle))
                 }
@@ -406,8 +457,14 @@ impl Edit {
             _ => None,
         };
         if let Some(command) = command {
+            if self.text_command(command, overlay, aim, coverage)? {
+                return Ok(Some(None));
+            }
             if command == Command::File {
                 return Ok(Some(Some(Action::CopyFile)));
+            }
+            if command == Command::Pointer && !self.locked() {
+                return Ok(Some(Some(Action::Pointer)));
             }
             if !self.locked()
                 && matches!(
@@ -428,7 +485,12 @@ impl Edit {
                 self.note = Some(error.to_string());
                 return Ok(Some(None));
             }
-            self.session.command(command);
+            if command == Command::Pointer {
+                self.note = None;
+                self.toggle_pointer(rect);
+            } else {
+                self.session.command(command);
+            }
             aim.size.clear();
             aim.hint = None;
             self.render()?;
@@ -534,13 +596,14 @@ mod tests {
         assert_eq!(edit.session.document.objects.len(), 1);
     }
 
-    fn frozen(rect: Rect, base: Image) -> Snapshot {
+    pub(super) fn frozen(rect: Rect, base: Image) -> Snapshot {
         Snapshot {
             rect,
             rounded: None,
+            outline: None,
             repeat: None,
             coverage: vec![rect],
-            base,
+            base: Arc::new(base),
             rendered: None,
             shown_rebuild: false,
         }

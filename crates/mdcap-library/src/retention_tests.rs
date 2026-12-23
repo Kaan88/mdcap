@@ -149,6 +149,7 @@ fn env<'a>(space: &'a dyn FreeSpace, foreground: &'a dyn Fn() -> bool) -> Env<'a
         uptime_ms: UP,
         space,
         foreground,
+        decided: &|| true,
     }
 }
 
@@ -165,6 +166,7 @@ fn sweep_steps(root: &Path, limits: Limits, step: &dyn Fn(Step) -> Result<(), St
             deadline: Instant::now() + PASS_BUDGET,
             max: MAX_DELETIONS,
             step,
+            preview: false,
         },
     )
 }
@@ -1182,12 +1184,14 @@ fn idle() -> Control<'static> {
         uptime_ms: UP,
         space: &PLENTY,
         foreground: &|| false,
+        decided: &|| true,
     };
     Control {
         env: &ENV,
         deadline: Instant::now() + PASS_BUDGET,
         max: MAX_DELETIONS,
         step: &|_| Ok(()),
+        preview: false,
     }
 }
 
@@ -1258,6 +1262,7 @@ fn at(root: &Path, now_ms: u64, uptime_ms: u64, limits: Limits, space: &dyn Free
             uptime_ms,
             space,
             foreground: &|| false,
+            decided: &|| true,
         },
     )
 }
@@ -1892,6 +1897,7 @@ fn a_second_cleaner_and_an_expired_budget_do_nothing() {
                 deadline,
                 max,
                 step: &|_| Ok(()),
+                preview: false,
             },
         )
     };
@@ -2419,3 +2425,177 @@ fn an_intent_reads_back_only_as_exactly_what_was_written() {
 
 #[path = "retention/user_tests.rs"]
 mod user;
+
+/// Every file under the library with its bytes and its last write.
+fn everything(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
+    let mut found = BTreeMap::new();
+    let mut open = vec![root.to_owned()];
+    while let Some(directory) = open.pop() {
+        for entry in fs::read_dir(directory).unwrap().map(Result::unwrap) {
+            let path = entry.path();
+            if path.is_dir() {
+                open.push(path);
+            } else {
+                let written = entry.metadata().unwrap().modified().unwrap();
+                found.insert(path.clone(), (fs::read(path).unwrap(), written));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn a_preview_counts_what_the_pass_then_deletes_and_changes_nothing() {
+    for (label, limits) in [
+        ("preview-age", AGE),
+        ("preview-size", Limits::new(0, 300_000, 0, DAY_MS)),
+        ("preview-both", Limits::new(90, 300_000, 0, DAY_MS)),
+        ("preview-none", Limits::new(0, 0, 0, DAY_MS)),
+    ] {
+        let lib = Library::new(label);
+        for seq in 0..4 {
+            lib.shot(seq, 100, 50_000);
+        }
+        for seq in 10..18 {
+            lib.shot(seq, 20, 100_000);
+        }
+        lib.recent();
+        // Also in a library cleanup has never seen: no baseline, no status, no lock file.
+        fs::remove_file(lib.root.join(CLOCK_FILE)).unwrap();
+        let before = everything(&lib.root);
+        let preview = preview_at(&lib.root, limits, NOW, &PLENTY).unwrap();
+        assert_eq!(everything(&lib.root), before, "{label}");
+
+        lib.trust_clock();
+        let report = sweep(&lib.root, limits, &PLENTY);
+        assert_eq!(report.outcome, Outcome::Done, "{label}: {report:?}");
+        assert_eq!(
+            preview,
+            Preview {
+                captures: report.deleted.len(),
+                bytes: report.deleted_bytes,
+                low_disk: 0,
+                still_over: report.still_over,
+            },
+            "{label}"
+        );
+        assert_eq!(preview.captures == 0, label == "preview-none", "{label}");
+        assert_eq!(preview.bytes == 0, label == "preview-none", "{label}");
+    }
+}
+
+/// What goes for low disk space goes below the size limit too, so the count has to name it.
+#[test]
+fn a_preview_counts_what_low_disk_space_deletes_below_the_limits() {
+    let lib = Library::new("preview-low-disk");
+    let old = lib.shot(1, 100, 64 * KB);
+    let first = lib.shot(2, 30, 64 * KB);
+    let second = lib.shot(3, 20, 64 * KB);
+    lib.recent();
+    let roomy = Limits::new(0, u64::MAX, 0, DAY_MS);
+    let aged = Limits::new(90, u64::MAX, 0, DAY_MS);
+    let count = |limits, free| {
+        let before = everything(&lib.root);
+        let preview = preview_at(&lib.root, limits, NOW, &Space(free)).unwrap();
+        assert_eq!(everything(&lib.root), before);
+        (preview.captures, preview.low_disk)
+    };
+    assert_eq!(count(roomy, START_FREE_BYTES), (0, 0));
+    // Short by less than one capture: one is enough, whichever rule takes it.
+    assert_eq!(count(roomy, SHORT), (1, 1));
+    assert_eq!(count(aged, SHORT), (1, 0));
+    // Short by two captures' worth: the aged one counts toward it.
+    let two_short = START_FREE_BYTES - 100 * 1024;
+    assert_eq!(count(roomy, two_short), (2, 2));
+    assert_eq!(count(aged, two_short), (2, 1));
+    // Out of reach, or without a size limit: nothing goes for the disk.
+    assert_eq!(count(roomy, 0), (0, 0));
+    assert_eq!(count(Limits::new(0, 0, 0, DAY_MS), SHORT), (0, 0));
+
+    // The pass agrees; its own deletions free the space the fake volume then has.
+    let report = sweep(&lib.root, aged, &Refilling(Cell::new(0)));
+    assert_eq!(report.deleted, [old, first], "{report:?}");
+    assert_eq!(report.deleted_for_low_disk, 1);
+    assert!(lib.exists(second));
+}
+
+#[test]
+fn a_preview_counts_past_one_pass_and_says_when_it_cannot_tell() {
+    let lib = Library::new("preview-many");
+    let old = MAX_DELETIONS as u64 + 3;
+    for seq in 0..old {
+        lib.shot(seq, 100, 10);
+    }
+    lib.recent();
+    assert_eq!(
+        preview_at(&lib.root, AGE, NOW, &PLENTY).unwrap().captures as u64,
+        old
+    );
+    // The same doubts that stop a pass leave the count unknown.
+    lib.append(b"not a record\n");
+    let before = everything(&lib.root);
+    assert!(preview_at(&lib.root, AGE, NOW, &PLENTY).is_err());
+    assert_eq!(everything(&lib.root), before);
+    // No library, nothing to count, and none is made.
+    let absent = lib.root.join("absent");
+    assert_eq!(
+        preview_at(&absent, AGE, NOW, &PLENTY).unwrap(),
+        Preview::default()
+    );
+    assert!(!absent.exists());
+}
+
+#[test]
+fn a_decision_withdrawn_during_a_pass_stops_it_before_the_next_deletion() {
+    let lib = Library::new("undecided");
+    let ids: Vec<_> = (0..3).map(|seq| lib.shot(seq, 100, 10)).collect();
+    lib.recent();
+    let asked = Cell::new(0);
+    let withdrawn = || {
+        // Twice for the first: before it is read, and before its deletion is written.
+        asked.set(asked.get() + 1);
+        asked.get() <= 2
+    };
+    let report = clean_in(
+        &lib.root,
+        AGE,
+        &Env {
+            decided: &withdrawn,
+            ..env(&PLENTY, &|| false)
+        },
+    );
+    assert_eq!(report.outcome, Outcome::Foreground);
+    assert!(report.stopped.unwrap().contains("turned off"));
+    assert_eq!(report.deleted, [ids[0]]);
+    assert!(!lib.exists(ids[0]) && lib.exists(ids[1]) && lib.exists(ids[2]));
+    assert!(!lib.pending(), "nothing is left half done");
+    // Withdrawn while the next one was being read: it stays, and nothing is left half done.
+    asked.set(1);
+    let withdrawn = || {
+        asked.set(asked.get() + 1);
+        asked.get() <= 2
+    };
+    let report = clean_in(
+        &lib.root,
+        AGE,
+        &Env {
+            decided: &withdrawn,
+            ..env(&PLENTY, &|| false)
+        },
+    );
+    assert!(
+        report.deleted.is_empty() && lib.exists(ids[1]),
+        "{report:?}"
+    );
+    assert!(!lib.pending());
+    // Withdrawn from the start: nothing goes.
+    let report = clean_in(
+        &lib.root,
+        AGE,
+        &Env {
+            decided: &|| false,
+            ..env(&PLENTY, &|| false)
+        },
+    );
+    assert!(report.deleted.is_empty() && lib.exists(ids[1]));
+}

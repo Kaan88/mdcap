@@ -117,6 +117,7 @@ impl Shell {
 
     pub(super) fn pause_for_close(&mut self, now: Instant, force_trim: bool) {
         self.closing.requested = true;
+        self.settings.drop_question();
         self.closing.force_trim |= force_trim;
         self.held = None;
         self.transport.pause_at(now, false);

@@ -428,7 +428,10 @@ fn media_output(command: &mut std::process::Command) -> String {
 fn preview_pts_match_ffprobe_for_ordinary_and_fragmented_clips() {
     use mdcap_media::decoder::{Backend, Factory};
     let mut backends = vec![None, Some(Backend::Software)];
-    if Factory::new().unwrap().has_hardware_mft() {
+    if Factory::new(mdcap_media::decoder::Stream::H264)
+        .unwrap()
+        .has_hardware_mft()
+    {
         backends.push(Some(Backend::HardwareMft));
     } else {
         eprintln!("No dedicated H.264 hardware MFT enumerated");

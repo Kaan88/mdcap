@@ -199,11 +199,22 @@ pub struct Snapshot {
 impl Snapshot {
     /// Captures the underlying hit target and the cursor handle before the overlay can alter them.
     pub fn sample() -> Result<Self> {
+        Self::sample_at(None)
+    }
+
+    /// As [`Snapshot::sample`], for a pointer whose place was already read: everything that is
+    /// said about the capture's pointer is then said about that one place.
+    pub fn sample_at(pointer: Option<Pt>) -> Result<Self> {
         check_input_desktop()?;
         // SAFETY: These are read-only queries on the input desktop and copy the handle values.
         unsafe {
             let mut pos = POINT::default();
-            GetCursorPos(&mut pos).map_err(|error| screen_error("GetCursorPos", error))?;
+            match pointer {
+                Some(at) => (pos.x, pos.y) = (at.x, at.y),
+                None => {
+                    GetCursorPos(&mut pos).map_err(|error| screen_error("GetCursorPos", error))?;
+                }
+            }
             let mut info = CURSORINFO {
                 cbSize: size_of::<CURSORINFO>() as u32,
                 ..Default::default()
@@ -628,6 +639,9 @@ pub(crate) fn check_input_desktop() -> Result<()> {
     Ok(())
 }
 
+/// The largest cursor side there is a picture of.
+const CURSOR_SIDE: i32 = 512;
+
 fn cursor(cursor: HICON) -> Option<Cursor> {
     if cursor.is_invalid() {
         return None;
@@ -658,23 +672,18 @@ fn cursor(cursor: HICON) -> Option<Cursor> {
             } else {
                 description.bmHeight / 2
             };
-            if !(1..=512).contains(&w) || !(1..=512).contains(&h) {
+            if !(1..=CURSOR_SIDE).contains(&w) || !(1..=CURSOR_SIDE).contains(&h) {
                 return None;
             }
             let black = draw_cursor(HCURSOR(cursor.0), w, h, 0)?;
             let white = draw_cursor(HCURSOR(cursor.0), w, h, 255)?;
-            Some(Cursor {
-                width: w as u32,
-                height: h as u32,
-                hotspot: Pt::new(icon.xHotspot as i32, icon.yHotspot as i32),
-                rgba: black
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(white.as_chunks::<4>().0)
-                    .flat_map(|(b, w)| cursor_pixel(b, w))
-                    .collect(),
-            })
+            let hotspot = Pt::new(icon.xHotspot as i32, icon.yHotspot as i32);
+            Some(cursor_picture(
+                &black,
+                &white,
+                [w as usize, h as usize],
+                hotspot,
+            ))
         })();
         if !icon.hbmColor.is_invalid() {
             let _ = DeleteObject(icon.hbmColor.into());
@@ -727,6 +736,55 @@ unsafe fn draw_cursor(cursor: HCURSOR, w: i32, h: i32, background: u8) -> Option
         let _ = DeleteDC(dc);
         result
     }
+}
+
+/// The cursor's picture from how it looks drawn over black and over white.
+///
+/// Some cursors invert the screen under them, the ordinary text caret among them. A picture
+/// with transparency cannot do that, and either colour alone is lost on a screen of that
+/// colour. So their inverting pixels become black with a white edge of one pixel, which shows
+/// on both. The edge needs room, so the picture grows by a pixel on every side for it.
+fn cursor_picture(black: &[u8], white: &[u8], [w, h]: [usize; 2], hotspot: Pt) -> Cursor {
+    let pairs = || {
+        let (black, white) = (black.as_chunks::<4>().0, white.as_chunks::<4>().0);
+        black.iter().zip(white)
+    };
+    let inverts: Vec<bool> = pairs().map(|(b, w)| inverting(b, w)).collect();
+    let room = inverts.contains(&true) && w.max(h) + 2 <= CURSOR_SIDE as usize;
+    let margin = usize::from(room);
+    let (width, height) = (w + 2 * margin, h + 2 * margin);
+    let mut pixels = vec![[0; 4]; width * height];
+    let at = |i: usize| (i / w + margin) * width + i % w + margin;
+    for (i, (b, w)) in pairs().enumerate() {
+        pixels[at(i)] = if inverts[i] {
+            [0, 0, 0, 255]
+        } else {
+            cursor_pixel(b, w)
+        };
+    }
+    for i in (0..inverts.len()).filter(|&i| inverts[i]) {
+        let (x, y) = (at(i) % width, at(i) / width);
+        for y in y.saturating_sub(1)..(y + 2).min(height) {
+            for x in x.saturating_sub(1)..(x + 2).min(width) {
+                let pixel = &mut pixels[y * width + x];
+                if pixel[3] == 0 {
+                    *pixel = [255; 4];
+                }
+            }
+        }
+    }
+    Cursor {
+        width: width as u32,
+        height: height as u32,
+        hotspot: Pt::new(hotspot.x + margin as i32, hotspot.y + margin as i32),
+        rgba: pixels.into_flattened(),
+    }
+}
+
+/// Whether a cursor pixel inverts what is under it. Covering, letting through and blending all
+/// leave it at least as light over white as over black; only inverting makes it darker.
+fn inverting(black: &[u8], white: &[u8]) -> bool {
+    black[..3].iter().zip(&white[..3]).any(|(b, w)| b > w)
 }
 
 fn cursor_pixel(black: &[u8], white: &[u8]) -> [u8; 4] {
@@ -2094,11 +2152,109 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "reads the input desktop"]
+    fn a_snapshot_is_of_the_place_it_was_given() {
+        // Not where the pointer is, so a second reading of it would show.
+        let given = pointer_position().map_or(Pt::new(3, 5), |at| Pt::new(at.x + 3, at.y + 5));
+        assert_eq!(Snapshot::sample_at(Some(given)).unwrap().pointer(), given);
+        let clock = Clock::new().unwrap();
+        let bounds = Rect::new(0, 0, 64, 64);
+        let read = Snapshot::sample_at(Some(given))
+            .unwrap()
+            .read(clock, bounds);
+        assert_eq!(read.unwrap().pointer, given);
+    }
+
+    #[test]
     fn a_cursor_pixel_preserves_transparency_and_unpremultiplies_colour() {
         assert_eq!(cursor_pixel(&[0, 0, 0], &[255, 255, 255]), [0; 4]);
         assert_eq!(
             cursor_pixel(&[0, 0, 128], &[127, 127, 255]),
             [255, 0, 0, 128]
         );
+    }
+
+    const CLEAR: [u8; 4] = [0; 4];
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
+    const WHITE: [u8; 4] = [255; 4];
+
+    /// The picture of a cursor given as (over black, over white) for each pixel.
+    fn drawn(pixels: &[(u8, u8)], size: [usize; 2]) -> (Cursor, Vec<[u8; 4]>) {
+        let side = |pick: fn(&(u8, u8)) -> u8| -> Vec<u8> {
+            pixels.iter().flat_map(|p| [pick(p); 4]).collect()
+        };
+        let cursor = cursor_picture(&side(|p| p.0), &side(|p| p.1), size, Pt::new(1, 0));
+        let rgba = cursor.rgba.as_chunks::<4>().0.to_vec();
+        (cursor, rgba)
+    }
+
+    #[test]
+    fn an_inverting_cursor_shows_on_light_and_on_dark() {
+        const INVERTS: (u8, u8) = (255, 0);
+        const THROUGH: (u8, u8) = (0, 255);
+        let (cursor, rgba) = drawn(&[THROUGH, INVERTS, THROUGH], [3, 1]);
+        // One pixel larger on every side, with the tip on the same pixel of the cursor.
+        assert_eq!((cursor.width, cursor.height), (5, 3));
+        assert_eq!(cursor.hotspot, Pt::new(2, 1));
+        let edge = [CLEAR, WHITE, WHITE, WHITE, CLEAR];
+        let line = [CLEAR, WHITE, BLACK, WHITE, CLEAR];
+        assert_eq!(rgba, [edge, line, edge].concat());
+        // Inverting only in part, as a grey in such a cursor does, is inverting.
+        assert_eq!(drawn(&[(128, 127)], [1, 1]).1[4], BLACK);
+        // The edge fills only what was clear.
+        let (_, rgba) = drawn(&[INVERTS, (90, 90), (0, 128)], [3, 1]);
+        assert_eq!(rgba[6..9], [BLACK, [90, 90, 90, 255], [0, 0, 0, 127]]);
+    }
+
+    #[test]
+    fn a_cursor_that_does_not_invert_keeps_its_size_and_pixels() {
+        let (cursor, rgba) = drawn(&[(0, 255), (0, 0), (255, 255), (0, 128)], [2, 2]);
+        assert_eq!((cursor.width, cursor.height), (2, 2));
+        assert_eq!(cursor.hotspot, Pt::new(1, 0));
+        assert_eq!(rgba, [CLEAR, BLACK, WHITE, [0, 0, 0, 127]]);
+    }
+
+    #[test]
+    fn the_largest_inverting_cursor_does_not_outgrow_the_limit() {
+        let side = CURSOR_SIDE as usize;
+        let (cursor, rgba) = drawn(&vec![(255, 0); side], [side, 1]);
+        assert_eq!((cursor.width, cursor.height), (512, 1));
+        assert!(rgba.iter().all(|pixel| *pixel == BLACK));
+    }
+
+    #[test]
+    fn windows_draws_a_caret_that_inverts_and_the_picture_of_it_has_an_edge() {
+        // A bar in column 16, from row 4 to row 27, that inverts: both masks set.
+        let row = |bar: bool| [0, 0, if bar { 0x80 } else { 0 }, 0];
+        let xor: Vec<u8> = (0..32).flat_map(|y| row((4..28).contains(&y))).collect();
+        let and = [0xff_u8; 32 * 4];
+        // SAFETY: Both masks hold 32 rows of 32 bits, as the call is told. The cursor is
+        // destroyed once, after its last use, and never set as the system's.
+        let picture = unsafe {
+            let caret = CreateCursor(
+                None,
+                16,
+                9,
+                32,
+                32,
+                and.as_ptr().cast(),
+                xor.as_ptr().cast(),
+            )
+            .unwrap();
+            let picture = cursor(HICON(caret.0));
+            DestroyCursor(caret).unwrap();
+            picture.unwrap()
+        };
+        assert_eq!((picture.width, picture.height), (34, 34));
+        assert_eq!(picture.hotspot, Pt::new(17, 10));
+        let pixel = |x: usize, y: usize| picture.rgba.as_chunks::<4>().0[y * 34 + x];
+        for y in 5..29 {
+            assert_eq!(
+                [15, 16, 17, 18, 19].map(|x| pixel(x, y)),
+                [CLEAR, WHITE, BLACK, WHITE, CLEAR]
+            );
+        }
+        assert_eq!([4, 29].map(|y| pixel(17, y)), [WHITE; 2]);
+        assert_eq!([3, 30].map(|y| pixel(17, y)), [CLEAR; 2]);
     }
 }

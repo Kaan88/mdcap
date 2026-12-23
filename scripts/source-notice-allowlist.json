@@ -53,7 +53,9 @@
     "reason": "Filename reference to the COPYRIGHT file included separately.",
     "lines": [
       "unicode-segmentation@1.14.0|Cargo.toml|COPYRIGHT\",",
-      "unicode-segmentation@1.14.0|Cargo.toml.orig|COPYRIGHT\","
+      "unicode-segmentation@1.14.0|Cargo.toml.orig|COPYRIGHT\",",
+      "encoding_rs@0.8.44|Cargo.toml.orig|COPYRIGHT\", \"LICENSE*\", \"README.md\"]",
+      "encoding_rs@0.8.44|Cargo.toml|COPYRIGHT\","
     ]
   },
   {
@@ -279,7 +281,8 @@
       "utf_types@1.0.0|CONTRIBUTING.md|copyright notice.",
       "utf_types@1.0.0|CONTRIBUTING.md|COPYRIGHT`",
       "utf_types@1.0.0|CONTRIBUTING.md|COPYRIGHT` file).",
-      "zerocopy@0.7.35|CONTRIBUTING.md|copyright to your contribution;"
+      "zerocopy@0.7.35|CONTRIBUTING.md|copyright to your contribution;",
+      "encoding_rs@0.8.44|README.md|copyright notices. (No features or bug fixes.)"
     ]
   },
   {
@@ -307,7 +310,8 @@
       "mdshared-ui@0.1.0|src/textarea/layout.rs|(c) if c >= old.start => None,",
       "rav1d@1.1.0|src/thread_task.rs|(c) as c_int;",
       "read-fonts@0.41.0|src/tables/name.rs|(c) as u32",
-      "unicode-normalization@0.1.26|scripts/unicode.py|(c) or self.canon_fully_decomp[c]"
+      "unicode-normalization@0.1.26|scripts/unicode.py|(c) or self.canon_fully_decomp[c]",
+      "url@2.5.9|src/parser.rs|(c) if f(c)) {"
     ]
   },
   {
@@ -562,7 +566,9 @@
   {
     "reason": "Character literal used to score code point pairs.",
     "lines": [
-      "memchr@2.8.3|src/arch/all/packedpair/default_rank.rs|©'"
+      "aho-corasick@1.1.5|src/util/byte_frequencies.rs|©'",
+      "memchr@2.8.3|src/arch/all/packedpair/default_rank.rs|©'",
+      "regex-syntax@0.8.12|src/rank.rs|©'"
     ]
   },
   {
@@ -577,13 +583,42 @@
     "reason": "Reference to the complete COPYRIGHT file included separately.",
     "lines": [
       "utf_types@1.0.0|README.md|COPYRIGHT](https://github.com/hsivonen/utf_types/blob/main/COPYRIGHT).",
-      "utf8_iter@1.1.0|README.md|COPYRIGHT](https://github.com/hsivonen/utf8_iter/blob/main/COPYRIGHT)."
+      "utf8_iter@1.1.0|README.md|COPYRIGHT](https://github.com/hsivonen/utf8_iter/blob/main/COPYRIGHT).",
+      "encoding_rs@0.8.44|README.md|COPYRIGHT](https://github.com/hsivonen/encoding_rs/blob/main/COPYRIGHT)."
     ]
   },
   {
     "reason": "Incidental byte sequence in the Windows import archive.",
     "lines": [
       "windows_x86_64_msvc@0.52.6|lib/windows.0.52.0.lib|©7"
+    ]
+  },
+  {
+    "reason": "Bound of a character range in a generated Unicode property table. The Unicode license is included.",
+    "lines": [
+      "regex-syntax@0.8.12|src/unicode_tables/general_category.rs|©', '©'),",
+      "regex-syntax@0.8.12|src/unicode_tables/general_category.rs|©'),",
+      "regex-syntax@0.8.12|src/unicode_tables/property_bool.rs|©', '©'),",
+      "regex-syntax@0.8.12|src/unicode_tables/script.rs|©'),",
+      "regex-syntax@0.8.12|src/unicode_tables/script_extension.rs|©'),"
+    ]
+  },
+  {
+    "reason": "Statement that the crate has the Rust project's terms. The complete MIT and Apache-2.0 texts are included.",
+    "lines": [
+      "core_detect@1.0.0|README.md|copyright as Rust — MIT/Apache-2.0 dual license."
+    ]
+  },
+  {
+    "reason": "Link to the README's own copyright section, whose license is included.",
+    "lines": [
+      "rxing@0.9.4|README.md|copyright-notes)"
+    ]
+  },
+  {
+    "reason": "Host name in a URL parser test case.",
+    "lines": [
+      "url@2.5.9|tests/urltestdata.json|©zbar\","
     ]
   }
 ]

@@ -7,13 +7,14 @@ pub mod dock;
 pub mod icons;
 pub mod look;
 pub mod marks;
+mod pill;
 pub mod toolbar;
 
 use mdcap_model::{
     geom::{Pt, Rect},
     overlay::{LOUPE_SIDE, Rounded},
     picker::frame_rate_label,
-    recording::{FrameRate, Options, Sound},
+    recording::{Codec, FrameRate, Options, Sound},
 };
 use mdshared_text::bitmap::Bitmap;
 use mdshared_text::image::Image;
@@ -155,27 +156,38 @@ pub enum Cell {
     Pointer,
     /// The 3-2-1 countdown, on or off.
     Countdown,
+    /// The video codec: shows the chosen one, and a press takes the next.
+    Codec,
+    /// Keep HDR, on or off.
+    Hdr,
     /// Start recording.
     Record,
 }
 
 impl Cell {
-    fn label(self) -> &'static str {
+    /// `compact` shortens the sound labels for a display the whole bar does not fit.
+    fn label(self, options: &Options, compact: bool) -> &'static str {
         match self {
             Self::Sound(false) => "No sound",
+            Self::ApplicationSound if compact => "App",
             Self::ApplicationSound => "One application",
+            Self::Sound(true) if compact => "System",
             Self::Sound(true) => "System sound",
             Self::Rate(rate) => frame_rate_label(rate),
             Self::Pointer => "Pointer",
             Self::Countdown => "3-2-1",
+            Self::Codec => options.codec.name(),
+            Self::Hdr => "HDR",
             Self::Record => "Record",
         }
     }
 
     /// The width in logical pixels.
-    fn width(self) -> f32 {
+    fn width(self, compact: bool) -> f32 {
         match self {
             Self::Sound(false) => 70.0,
+            Self::Sound(true) if compact => 60.0,
+            Self::ApplicationSound if compact => 44.0,
             Self::Sound(true) => 92.0,
             Self::ApplicationSound => 120.0,
             Self::Rate(FrameRate::Display) => 64.0,
@@ -183,6 +195,8 @@ impl Cell {
             Self::Rate(_) => 36.0,
             Self::Pointer => 66.0,
             Self::Countdown => 56.0,
+            Self::Codec => 54.0,
+            Self::Hdr => 44.0,
             Self::Record => 84.0,
         }
     }
@@ -197,12 +211,15 @@ impl Cell {
             Self::Rate(rate) => options.frame_rate == rate,
             Self::Pointer => options.cursor,
             Self::Countdown => options.countdown,
+            // Lit when it is not the default, so an unusual file format is seen before Record.
+            Self::Codec => options.codec != Codec::H264,
+            Self::Hdr => options.keep_hdr,
             Self::Record => false,
         }
     }
 }
 
-const CELLS: [Cell; 10] = [
+const CELLS: [Cell; 12] = [
     Cell::Sound(false),
     Cell::Sound(true),
     Cell::ApplicationSound,
@@ -212,10 +229,12 @@ const CELLS: [Cell; 10] = [
     Cell::Rate(FrameRate::Display),
     Cell::Pointer,
     Cell::Countdown,
+    Cell::Codec,
+    Cell::Hdr,
     Cell::Record,
 ];
 /// A gap precedes the cell at each of these indices.
-const GAPS: [usize; 3] = [3, 7, 9];
+const GAPS: [usize; 4] = [3, 7, 9, 11];
 const RECORD_RED: mdshared_ui::gfx::Rgb = mdshared_ui::gfx::rgb(0xe5484d);
 
 /// The placement of the recording picker's options bar in device pixels.
@@ -223,20 +242,26 @@ const RECORD_RED: mdshared_ui::gfx::Rgb = mdshared_ui::gfx::rgb(0xe5484d);
 pub struct RecordBar {
     rect: Rect,
     cells: Vec<(Cell, Rect)>,
+    compact: bool,
+    hdr: bool,
 }
 
 impl RecordBar {
-    /// Lays the bar below the selection, or above it, or inside its lower edge. `None` when the
-    /// display is too small for the whole bar; the keys still work then.
+    /// Lays the bar below the selection, or above it, or inside its lower edge, with shorter
+    /// labels where the display is too narrow for the full ones. `None` when it is too small
+    /// for those too; the keys still work then.
     pub fn place(bounds: Rect, selected: Rect, dpi: u32) -> Option<Self> {
         if selected.is_empty() {
             return None;
         }
         let s = scale(dpi);
         let (pad, gap) = (6.0, 10.0);
-        let total =
-            CELLS.iter().map(|c| c.width()).sum::<f32>() + GAPS.len() as f32 * gap + 2.0 * pad;
-        let w = (total * s).round() as i32;
+        let width = |compact: bool| {
+            let cells = CELLS.iter().map(|c| c.width(compact)).sum::<f32>();
+            ((cells + GAPS.len() as f32 * gap + 2.0 * pad) * s).round() as i32
+        };
+        let compact = width(false) > bounds.w;
+        let w = width(compact);
         let h = (40.0 * s).round() as i32;
         if w > bounds.w || h > bounds.h {
             return None;
@@ -255,13 +280,24 @@ impl RecordBar {
             if GAPS.contains(&i) {
                 x += gap * s;
             }
-            let cw = cell.width() * s;
+            let cw = cell.width(compact) * s;
             let left = rect.x + x.round() as i32;
             let right = rect.x + (x + cw).round() as i32;
             cells.push((cell, Rect::new(left, rect.y, right - left, h)));
             x += cw;
         }
-        Some(Self { rect, cells })
+        Some(Self {
+            rect,
+            cells,
+            compact,
+            hdr: false,
+        })
+    }
+
+    /// Whether Keep HDR can be chosen for what is selected; it is drawn faint otherwise.
+    pub fn with_hdr(mut self, offered: bool) -> Self {
+        self.hdr = offered;
+        self
     }
 
     /// The control at a device-pixel location.
@@ -1182,16 +1218,23 @@ fn paint(p: &mut Painter<'_>, pal: &Palette, r: BoxRect, art: Art<'_>) {
                         RECORD_RED
                     };
                     p.rbox(slot, 5.0, fill);
-                    p.text_center(Face::Semibold, 12.0, slot, cell.label(), [255; 3]);
+                    let label = cell.label(state.options, state.bar.compact);
+                    p.text_center(Face::Semibold, 12.0, slot, label, [255; 3]);
                 } else {
-                    let on = cell.on(state.options);
+                    let offered = cell != Cell::Hdr || state.bar.hdr;
+                    let on = offered && cell.on(state.options);
                     if on {
                         p.rbox(slot, 5.0, pal.on);
-                    } else if hot || down {
+                    } else if offered && (hot || down) {
                         p.rbox(slot, 5.0, if down { pal.press } else { pal.hover });
                     }
-                    let ink = if on { pal.text } else { pal.muted };
-                    p.text_center(Face::Semibold, 12.0, slot, cell.label(), ink);
+                    let ink = match (offered, on) {
+                        (false, _) => pal.faint,
+                        (_, true) => pal.text,
+                        (_, false) => pal.muted,
+                    };
+                    let label = cell.label(state.options, state.bar.compact);
+                    p.text_center(Face::Semibold, 12.0, slot, label, ink);
                 }
             }
         }
@@ -1412,6 +1455,66 @@ mod tests {
         assert!(
             RecordBar::place(Rect::new(0, 0, 300, 300), Rect::new(10, 10, 50, 50), 96).is_none()
         );
+    }
+
+    #[test]
+    fn the_record_bar_shows_the_codec_and_offers_hdr_only_when_told_to() {
+        let bounds = Rect::new(0, 0, 1920, 1080);
+        let sel = Rect::new(100, 100, 300, 200);
+        let mut draw = Draw::recording(true);
+        let h264 = Options::default();
+        let hevc = Options {
+            codec: Codec::Hevc,
+            keep_hdr: true,
+            ..h264
+        };
+        // The pixels of one cell.
+        let mut cell = |options: &Options, hdr: bool, cell: Cell, hover: Option<Cell>| {
+            let bar = RecordBar::place(bounds, sel, 96).unwrap().with_hdr(hdr);
+            let sprite = draw
+                .record_bar(bounds, 96, &bar, options, hover, None)
+                .unwrap();
+            let (whole, part) = (bar.rect(), bar.cell_rect(cell).unwrap());
+            let pixels = sprite.bgra.as_chunks::<4>().0;
+            (part.y..part.bottom())
+                .flat_map(|y| (part.x..part.right()).map(move |x| (x, y)))
+                .map(|(x, y)| pixels[((y - whole.y) * whole.w + x - whole.x) as usize])
+                .collect::<Vec<_>>()
+        };
+        assert_ne!(
+            cell(&h264, true, Cell::Codec, None),
+            cell(&hevc, true, Cell::Codec, None)
+        );
+        let on = cell(&hevc, true, Cell::Hdr, None);
+        let faint = cell(&hevc, false, Cell::Hdr, None);
+        assert_ne!(on, faint);
+        // Where HDR cannot be kept the cell looks the same whatever was saved or is hovered.
+        assert_eq!(faint, cell(&h264, false, Cell::Hdr, None));
+        assert_eq!(faint, cell(&hevc, false, Cell::Hdr, Some(Cell::Hdr)));
+    }
+
+    #[test]
+    fn a_narrow_display_gets_the_whole_bar_with_shorter_labels() {
+        let sel = Rect::new(10, 10, 50, 50);
+        let full = RecordBar::place(Rect::new(0, 0, 1920, 1080), sel, 96).unwrap();
+        // A 1920 pixel display at 250 percent has 768 logical pixels.
+        let narrow = RecordBar::place(Rect::new(0, 0, 768, 432), sel, 96).unwrap();
+        assert!(!full.compact && narrow.compact);
+        // The compact bar needs no more room than the bar did before the codec was on it.
+        assert!(
+            full.rect().w > 768 && narrow.rect().w <= 720,
+            "{:?}",
+            narrow.rect()
+        );
+        for bar in [full, narrow] {
+            let mut end = bar.rect().x;
+            for cell in CELLS {
+                let r = bar.cell_rect(cell).unwrap();
+                assert!(r.x >= end && r.w > 0, "{cell:?}");
+                end = r.right();
+            }
+            assert!(end <= bar.rect().right());
+        }
     }
 
     #[test]

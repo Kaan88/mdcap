@@ -356,7 +356,9 @@ fn a_refused_edit_is_said_on_its_row_or_in_an_info_bar() {
 fn an_edit_shows_at_once_and_a_refused_one_goes_back() {
     let mut page = open(PageId::Recording);
     page.saving = true;
-    page.sent = Some((COUNTDOWN, Value::Bool(false)));
+    let mut sent = page.settings.clone();
+    apply(&mut sent, COUNTDOWN, Value::Bool(false)).unwrap();
+    page.sent = Some(sent);
     page.refresh_form();
     let shown = |page: &PageState| page.form.value(COUNTDOWN) == Some(Value::Bool(true));
     assert!(page.settings.recording.countdown && !shown(&page));
@@ -413,18 +415,19 @@ fn the_list_opens_pages_by_mouse_keyboard_and_screen_reader() {
 #[test]
 fn cleaning_starts_at_never_and_no_limit_and_clean_now_waits_for_one() {
     let mut settings = Settings::default();
-    let cleanup = Cleanup {
+    let mut cleanup = Cleanup {
         bytes: Some(6_200_000_000),
         ..Default::default()
     };
-    let rows = |settings: &Settings| {
+    let rows = |settings: &Settings, cleanup: &Cleanup| {
         rows::cleaning_rows(&rows::View {
             s: settings,
             undecided: &Undecided::default(),
             windows: &None,
             windows_slow: false,
             profile: true,
-            cleanup: &cleanup,
+            cleanup,
+            cleaned: cleanup.turned_on(),
             stuck: &Stuck::default(),
             copy_folder: Err(String::new()),
             captures: Some(214),
@@ -438,7 +441,9 @@ fn cleaning_starts_at_never_and_no_limit_and_clean_now_waits_for_one() {
             _ => panic!("{id} is no list"),
         }
     };
-    let items = rows(&settings);
+    // Limits a file holds without the decision are no limits.
+    settings.retention = Limits::new(90, 20 * GB, 1, 0);
+    let items = rows(&settings, &cleanup);
     assert_eq!(chosen(&items, RETENTION_AGE), "Never");
     assert_eq!(chosen(&items, RETENTION_SIZE), "No limit");
     let clean = |items: &[Item]| {
@@ -451,9 +456,10 @@ fn cleaning_starts_at_never_and_no_limit_and_clean_now_waits_for_one() {
         panic!("Clean now is no button");
     };
     assert_eq!(label, "6.2 GB in 214 captures");
-    apply(&mut settings, RETENTION_AGE, Value::Choice(2)).unwrap();
-    let items = rows(&settings);
+    cleanup.decision = Some(Decision::On(settings.retention));
+    let items = rows(&settings, &cleanup);
     assert_eq!(chosen(&items, RETENTION_AGE), "90 days");
+    assert_eq!(chosen(&items, RETENTION_SIZE), "20 GB");
     assert!(!clean(&items).is_disabled());
     assert!(items.iter().any(|item| item.id() == Some(CLEANUP_STATUS)));
 }

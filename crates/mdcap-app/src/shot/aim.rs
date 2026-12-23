@@ -1,16 +1,20 @@
 //! Event-driven aiming state. The caller supplies layout, pointer events and window order.
 
+mod arm;
+
 use std::{borrow::Cow, sync::mpsc::TryRecvError};
 
 use mdcap_capture::{
-    Display, Event, Key, Modifiers, Wake, Window,
+    Display, Event, HINT_FREEFORM, HINT_POINTER, Key, Modifiers, Wake, Window,
     elements::{ElementFreeze, ElementIndex, ElementScan, ScanEvent, ScanLimits, WindowGeometry},
 };
 use mdcap_model::{
     geom::{Pt, Rect},
     keytable::Mode,
+    outline::Outline,
     overlay::RepeatRegion,
     select::{DragMods, Hit, Selection, parse_size},
+    settings::Preset,
     snap::{edges_of, snap_edge},
 };
 
@@ -29,6 +33,8 @@ pub(super) enum Action {
     Discard,
     Live,
     Colour,
+    /// Show or hide the captured pointer.
+    Pointer,
 }
 
 impl Action {
@@ -55,6 +61,9 @@ pub(super) struct Aim<'a> {
     pub window: Option<(usize, u32)>,
     pub last: Option<RepeatRegion>,
     pub repeat: Option<RepeatRegion>,
+    /// The line a freeform selection was drawn as, where it was drawn. [`Aim::cut`] is the
+    /// line as the selection has it now.
+    freeform: Option<Outline>,
     pub wants_last: bool,
     /// The window picks of the picture on screen: the first freeze's, or after a refreeze
     /// the list read with it.
@@ -97,6 +106,11 @@ pub(super) struct Aim<'a> {
     key: Option<(Cow<'a, [Window]>, Option<WindowGeometry>)>,
     /// The live desktop is on screen, by the last [`Aim::picture_live`].
     live: bool,
+    presets: Vec<Preset>,
+    /// The tool the next press on the picture uses instead of selecting.
+    armed: Option<arm::Armed>,
+    /// Something to say beside the pointer until the next press or key.
+    note: Option<String>,
 }
 
 /// A press this soon after the outline became a different one was not aimed at it, and
@@ -139,6 +153,7 @@ struct DragStart {
     window: Option<(usize, u32)>,
     full: bool,
     repeat: Option<RepeatRegion>,
+    freeform: Option<Outline>,
 }
 
 impl<'a> Aim<'a> {
@@ -158,6 +173,7 @@ impl<'a> Aim<'a> {
             window: None,
             last: None,
             repeat: None,
+            freeform: None,
             wants_last: false,
             windows: Cow::Borrowed(windows),
             displays,
@@ -181,6 +197,9 @@ impl<'a> Aim<'a> {
             controls: None,
             key: None,
             live: false,
+            presets: Vec::new(),
+            armed: None,
+            note: None,
         };
         match mode {
             Mode::Display => aim.pick_display(),
@@ -301,6 +320,7 @@ impl<'a> Aim<'a> {
         self.close_elements();
         self.geometry = None;
         self.live = true;
+        self.outline_cannot_be_drawn();
         self.seen = None;
         self.cancel_press();
         self.hover = self.listed_target_at(self.pointer);
@@ -531,6 +551,7 @@ impl<'a> Aim<'a> {
     fn pick_target(&mut self, target: Option<HoverTarget>) {
         self.full = false;
         self.repeat = None;
+        self.freeform = None;
         self.window = target.and_then(|target| target.window);
         self.rounded = target.and_then(|target| target.rounded);
         self.selection.set_rect(target.map(|target| target.rect));
@@ -540,6 +561,7 @@ impl<'a> Aim<'a> {
         if let Some(region) = &self.last {
             self.rounded = None;
             self.window = None;
+            self.freeform = None;
             self.full = false;
             self.selection.set_rect(Some(region.bounds));
             self.repeat = Some(region.clone());
@@ -595,6 +617,7 @@ impl<'a> Aim<'a> {
 
     fn pick_display(&mut self) {
         self.repeat = None;
+        self.freeform = None;
         self.rounded = None;
         self.window = None;
         let rect = if self.full {
@@ -611,6 +634,12 @@ impl<'a> Aim<'a> {
         if !matches!(event, Event::Wake | Event::Key(Key::Swallow)) {
             self.hint = None;
         }
+        if matches!(event, Event::Down(..) | Event::Right | Event::Key(_)) {
+            self.note = None;
+        }
+        if let Some(handled) = self.armed_event(event) {
+            return handled;
+        }
         match event {
             Event::Close => {
                 self.close_elements();
@@ -619,13 +648,7 @@ impl<'a> Aim<'a> {
             Event::Wake => {}
             Event::Down(at, _) => {
                 self.latch = self.frozen.then(|| self.latch_at(at));
-                self.before_drag = Some(DragStart {
-                    selection: self.selection,
-                    rounded: self.rounded,
-                    window: self.window,
-                    full: self.full,
-                    repeat: self.repeat.clone(),
-                });
+                self.before_drag = Some(self.state());
                 self.pointer = at;
                 self.size.clear();
                 self.moved = false;
@@ -692,6 +715,7 @@ impl<'a> Aim<'a> {
                 } else if self.selection.rect().is_some() {
                     self.selection.clear();
                     self.repeat = None;
+                    self.freeform = None;
                     self.rounded = None;
                     self.window = None;
                     self.full = false;
@@ -709,8 +733,12 @@ impl<'a> Aim<'a> {
             Event::Key(Key::Colour) => return Some(Action::Colour),
             Event::Key(Key::LastRegion) => self.pick_last(),
             Event::Key(Key::Swallow) => {}
+            Event::Key(Key::Unavailable(HINT_FREEFORM)) if self.frozen => self.arm_outline(),
+            Event::Key(Key::Unavailable(HINT_POINTER)) if self.frozen => {
+                return Some(Action::Pointer);
+            }
             // Keys reserved for features this version does not have do nothing in the
-            // screenshot overlay (the recording picker reads S, R, P and T before this point).
+            // screenshot overlay (the recording picker reads S, R, P, T, V and H before this point).
             Event::Key(Key::Unavailable(_)) => {}
             Event::Key(Key::Window) => self.pick_window(),
             Event::Key(Key::Full) => self.pick_display(),
@@ -727,6 +755,8 @@ impl<'a> Aim<'a> {
             // "x" only separates the two numbers of a typed size; as the first character it
             // would start a redaction, which this version does not have.
             Event::Key(Key::Size('x')) if self.size.is_empty() => {}
+            // A preset's digit may still begin a size: the next digit or "x" decides.
+            Event::Key(Key::Size(c)) if self.size.is_empty() && self.arm_digit(c) => {}
             Event::Key(Key::Size(c)) if self.size.len() < 24 => {
                 self.size.push(c);
             }
@@ -782,12 +812,24 @@ impl<'a> Aim<'a> {
         None
     }
 
+    fn state(&self) -> DragStart {
+        DragStart {
+            selection: self.selection,
+            rounded: self.rounded,
+            window: self.window,
+            full: self.full,
+            repeat: self.repeat.clone(),
+            freeform: self.freeform.clone(),
+        }
+    }
+
     fn restore(&mut self, before: DragStart) {
         self.selection = before.selection;
         self.rounded = before.rounded;
         self.window = before.window;
         self.full = before.full;
         self.repeat = before.repeat;
+        self.freeform = before.freeform;
     }
 
     fn drag(&mut self, mut at: Pt, mods: Modifiers) {
@@ -800,6 +842,11 @@ impl<'a> Aim<'a> {
         self.rounded = None;
         self.window = None;
         self.repeat = None;
+        // A handle stretches a freeform selection and Space moves it. Anything else draws a
+        // new rectangle.
+        if !self.handle && !mods.space {
+            self.freeform = None;
+        }
         self.moved = true;
         self.full = false;
         if !mods.ctrl && !mods.space {

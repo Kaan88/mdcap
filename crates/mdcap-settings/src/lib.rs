@@ -11,9 +11,10 @@ use document::Document;
 use mdcap_model::{
     keytable::KeyTable,
     recording::{Codec, FrameRate, Sound},
+    retention::Limits,
     settings::{
-        Backdrop, FolderCopy, FolderCopyMode, PictureEncoding, PictureFormat, Preset,
-        RecordingQuality, RecordingSound, SAFETY_FIELDS, ScreenshotAfter, Settings, Theme,
+        Backdrop, CLEANUP_LIMITS, FRESH_FIELDS, FolderCopy, FolderCopyMode, PictureEncoding,
+        PictureFormat, Preset, RecordingQuality, RecordingSound, ScreenshotAfter, Settings, Theme,
     },
 };
 use std::{
@@ -34,11 +35,12 @@ const WRITE_WAIT_MS: u32 = 3_000;
 /// One reading of the settings.
 ///
 /// `settings` is the typed view: every field the file does not state holds its value from
-/// [`Settings::default`]. For the fields that act outside the library ([`SAFETY_FIELDS`])
+/// [`Settings::default`]. For the fields that act outside the library or delete from it
+/// ([`SAFETY_FIELDS`](mdcap_model::settings::SAFETY_FIELDS))
 /// that value is the one that does nothing, and the typed view alone never says whether the
-/// user chose it. Code that copies files out of the library or changes Windows asks
-/// [`Loaded::takeover`], [`Loaded::start_with_windows`] or [`Loaded::folder_copy`], which
-/// answer only from an explicit, valid record in a file that leaves no doubt.
+/// user chose it. Code that copies files out of the library, changes Windows or deletes
+/// captures asks [`Loaded::takeover`], [`Loaded::start_with_windows`],
+/// [`Loaded::folder_copy`] or [`Loaded::cleanup`], which answer only from an explicit, valid record in a file that leaves no doubt.
 #[derive(Debug)]
 pub struct Loaded {
     pub settings: Settings,
@@ -50,6 +52,20 @@ pub struct Loaded {
     stated: BTreeSet<&'static str>,
     /// Names this version does not know. One of them may be a misspelt known name.
     doubts: Vec<String>,
+}
+
+/// The user's decision about the library cleanup, and whether it can be carried out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cleanup {
+    /// Turned on, within these limits, by a file that leaves no doubt.
+    On(Limits),
+    /// Turned off.
+    Off,
+    /// The file states no decision: nothing is deleted. Holds the reason.
+    Undecided(String),
+    /// Turned on, but something else in the file is in doubt: nothing is deleted until it is
+    /// repaired. Holds what is wrong.
+    Doubt(String),
 }
 
 /// What an edit was drafted against: the value, presence and validity of every field as one
@@ -174,6 +190,45 @@ impl Loaded {
             .then_some(self.settings.start_with_windows)
     }
 
+    /// The user's decision about the library cleanup, the only thing that lets a capture be
+    /// deleted without being asked for. Limits alone decide nothing: a file from a version
+    /// before this record has them (or not) without the user ever having seen them.
+    ///
+    /// A decision to clean holds only in a file that leaves no doubt: every line reads, the
+    /// version is this one, no name is set twice, no name is unknown (a misspelt limit would
+    /// otherwise become its default) and the limits themselves are there.
+    pub fn cleanup(&self) -> Cleanup {
+        if let Some(reason) = self.undecided_reason("library_cleanup") {
+            return Cleanup::Undecided(reason);
+        }
+        if !self.settings.library_cleanup {
+            return Cleanup::Off;
+        }
+        if let Some(reason) = self.warnings.first().or(self.doubts.first()) {
+            return Cleanup::Doubt(reason.clone());
+        }
+        if let Some(reason) = CLEANUP_LIMITS
+            .iter()
+            .find_map(|limit| self.undecided_reason(limit))
+        {
+            return Cleanup::Doubt(reason);
+        }
+        Cleanup::On(self.settings.retention.at_least_a_day())
+    }
+
+    /// The limits a question about turning cleanup on may name: what this reading of the file
+    /// holds, with the default for a limit it leaves out. The error says why there are none: a
+    /// limit is damaged, so what the page shows for it (an earlier value, or the default) is
+    /// not what the file says.
+    pub fn cleanup_limits(&self) -> Result<Limits, String> {
+        CLEANUP_LIMITS
+            .iter()
+            .chain(&["retention_min_age_ms"])
+            .find(|limit| !self.trusted(limit))
+            .and_then(|limit| self.undecided_reason(limit))
+            .map_or(Ok(self.settings.retention.at_least_a_day()), Err)
+    }
+
     /// The folder-copy settings, only when nothing about them is in doubt: the mode is
     /// decided, the folder and the template read, and a folder the file does not state is
     /// the system's default only when the file holds no unknown name (which might be the
@@ -264,6 +319,7 @@ impl Loaded {
         retain!("silent_recording_stop", silent_recording_stop);
         retain!("exclude_pins", exclude_pins);
         retain!("restore_pins", restore_pins);
+        retain!("library_cleanup", library_cleanup);
         retain!("retention_days", retention.max_age_days);
         retain!("retention_bytes", retention.max_bytes);
         retain!("retention_unused_days", retention.unused_age_days);
@@ -302,9 +358,6 @@ struct View {
     loaded: Loaded,
     version: Result<u32, String>,
     invalid: BTreeSet<&'static str>,
-    /// What a reader that must not guess holds against the file: a name set twice, or a name
-    /// this version does not know (which may be a misspelt one whose default then applies).
-    doubts: Vec<String>,
 }
 
 struct Snapshot {
@@ -573,7 +626,7 @@ impl Store {
             chosen.start_with_windows = start;
         }
         let mut document = Document::parse(b"version=1\n");
-        for (name, value) in encode_changes(&chosen, &chosen, &SAFETY_FIELDS) {
+        for (name, value) in encode_changes(&chosen, &chosen, &FRESH_FIELDS) {
             document
                 .replace(name.as_bytes(), value.as_bytes())
                 .map_err(io::Error::other)?;
@@ -619,24 +672,11 @@ impl Store {
         })
     }
 
-    /// The retention limits for the library cleaner, or why they cannot be relied on.
-    ///
-    /// The cleaner deletes files, so it takes the limits only from a file that leaves no
-    /// doubt: every line reads, the version is this one, no name is set twice and no name is
-    /// unknown (a misspelt limit would otherwise silently become its default). A missing file
-    /// means the defaults. The file is read without the store's lock, so a reader never makes
-    /// another role wait; writers replace the file whole, so the read is of one revision.
-    pub fn retention_for_cleanup(
-        &self,
-    ) -> io::Result<Result<mdcap_model::retention::Limits, String>> {
-        let view = self.read_snapshot()?.view;
-        if let Some(reason) = view.loaded.warnings.first().or(view.doubts.first()) {
-            return Ok(Err(reason.clone()));
-        }
-        if view.version != Ok(VERSION) {
-            return Ok(Err("unsupported settings version".into()));
-        }
-        Ok(Ok(view.loaded.settings.retention))
+    /// The decision for the library cleaner, read without the store's lock: a reader never
+    /// makes another role wait, and writers replace the file whole, so the read is of one
+    /// revision. See [`Loaded::cleanup`].
+    pub fn cleanup(&self) -> io::Result<Cleanup> {
+        Ok(self.read_snapshot()?.view.loaded.cleanup())
     }
 
     /// Load and pass every recovery warning to the caller's log.
@@ -1243,6 +1283,7 @@ fn encode_changes(
     );
     put!("exclude_pins", exclude_pins, s.exclude_pins);
     put!("restore_pins", restore_pins, s.restore_pins);
+    put!("library_cleanup", library_cleanup, s.library_cleanup);
     put!(
         "retention_days",
         retention.max_age_days,
@@ -1333,7 +1374,7 @@ fn decode(document: &Document) -> View {
     let mut invalid = BTreeSet::new();
     if let Some(raw) = values.get("keys") {
         if let Some(bytes) = unescape_bytes(raw) {
-            // A bad row (a typo, or `delay:`/`preset:`, which this release refuses) is reported
+            // A bad row (a typo, or a `delay:` out of bounds) is reported
             // and not registered, like in 0.4.0; the table's good rows still count. Bytes the
             // table cannot hold (invalid UTF-8) make the field invalid, so no edit replaces
             // them, and so does a value that cannot be read at all.
@@ -1488,6 +1529,7 @@ fn decode(document: &Document) -> View {
     boolean!("silent_recording_stop", s.silent_recording_stop);
     boolean!("exclude_pins", s.exclude_pins);
     boolean!("restore_pins", s.restore_pins);
+    boolean!("library_cleanup", s.library_cleanup);
     number!("retention_days", s.retention.max_age_days, u32);
     number!("retention_bytes", s.retention.max_bytes, u64);
     number!("retention_unused_days", s.retention.unused_age_days, u32);
@@ -1556,11 +1598,10 @@ fn decode(document: &Document) -> View {
             verified: version.is_ok() && !malformed_record && !duplicates.contains("version"),
             invalid: invalid.clone(),
             stated,
-            doubts: doubts.clone(),
+            doubts,
         },
         version,
         invalid,
-        doubts,
     }
 }
 
@@ -1832,10 +1873,11 @@ mod platform {
 pub use platform::Watcher;
 
 #[cfg(test)]
-mod cleanup_limits_tests {
+mod cleanup_tests {
     use super::*;
+    use mdcap_model::retention::DAY_MS;
 
-    fn limits(name: &str, text: Option<&[u8]>) -> Result<mdcap_model::retention::Limits, String> {
+    fn read(name: &str, text: Option<&[u8]>) -> Cleanup {
         let dir = std::env::temp_dir().join(format!(
             "mdcap-settings-cleanup-{name}-{}",
             std::process::id()
@@ -1846,49 +1888,180 @@ mod cleanup_limits_tests {
         if let Some(text) = text {
             fs::write(store.path(), text).unwrap();
         }
-        let result = store.retention_for_cleanup().unwrap();
+        let result = store.cleanup().unwrap();
         fs::remove_dir_all(&dir).unwrap();
         result
     }
 
+    const LIMITS: &str = "retention_days=3650\nretention_bytes=0\nretention_unused_days=1\n";
+
     #[test]
-    fn a_missing_or_clean_file_gives_its_limits() {
-        let defaults = Settings::default().retention;
-        assert_eq!(limits("missing", None), Ok(defaults));
-        assert_eq!(
-            limits("plain", Some(b"version=1\ntheme=dark\n")),
-            Ok(defaults)
-        );
-        let set = limits(
-            "set",
-            Some(b"version=1\nretention_days=7\nretention_bytes=0\n"),
-        )
-        .unwrap();
-        assert_eq!((set.max_age_days, set.max_bytes), (7, 0));
+    fn only_an_explicit_record_decides_and_limits_alone_do_not() {
+        let undecided: [(&str, Option<String>); 9] = [
+            ("missing", None),
+            ("empty", Some("version=1\n".into())),
+            // What 0.5.0 wrote for a user who never saw a limit, and what an older version
+            // may have written beside it.
+            (
+                "old",
+                Some(
+                    "version=1\nfolder_copy=all\nwindows_key_takeover=true\n\
+                     start_with_windows=true\n"
+                        .into(),
+                ),
+            ),
+            ("old-limits", Some(format!("version=1\n{LIMITS}"))),
+            (
+                "misspelt",
+                Some(format!("version=1\nlibrary_cleanu=true\n{LIMITS}")),
+            ),
+            (
+                "damaged",
+                Some(format!("version=1\nlibrary_cleanup=yes\n{LIMITS}")),
+            ),
+            (
+                "twice",
+                Some(format!(
+                    "version=1\nlibrary_cleanup=true\nlibrary_cleanup=true\n{LIMITS}"
+                )),
+            ),
+            (
+                "no-version",
+                Some(format!("library_cleanup=true\n{LIMITS}")),
+            ),
+            (
+                "newer",
+                Some(format!("version=9\nlibrary_cleanup=true\n{LIMITS}")),
+            ),
+        ];
+        for (name, text) in undecided {
+            let read = read(name, text.as_deref().map(str::as_bytes));
+            assert!(matches!(read, Cleanup::Undecided(_)), "{name}: {read:?}");
+        }
     }
 
     #[test]
-    fn any_doubt_about_the_file_withholds_the_limits() {
-        let cases: [(&str, &[u8]); 10] = [
-            ("misspelt", b"version=1\nretention_dayz=3650\n"),
-            ("unknown", b"version=1\nretention_days=3650\nfuture=1\n"),
-            (
-                "twice",
-                b"version=1\nretention_days=3650\nretention_days=1\n",
+    fn a_decision_reads_with_its_limits_and_off_is_off() {
+        assert_eq!(
+            read(
+                "on",
+                Some(format!("version=1\nlibrary_cleanup=true\n{LIMITS}").as_bytes())
             ),
-            ("invalid", b"version=1\nretention_days=%GG\n"),
+            Cleanup::On(Limits::new(
+                3650,
+                0,
+                1,
+                Settings::default().retention.min_age_ms
+            ))
+        );
+        // Off needs nothing else of the file.
+        for rest in ["", LIMITS, "retention_dayz=1\n", "theme=purple\n"] {
+            let text = format!("version=1\nlibrary_cleanup=false\n{rest}");
+            assert_eq!(read("off", Some(text.as_bytes())), Cleanup::Off, "{rest:?}");
+        }
+    }
+
+    /// The question promises that captures less than a day old stay.
+    #[test]
+    fn a_minimum_age_under_a_day_reads_as_a_day() {
+        for (stated, used) in [(0, DAY_MS), (9, DAY_MS), (2 * DAY_MS, 2 * DAY_MS)] {
+            let text =
+                format!("version=1\nlibrary_cleanup=true\n{LIMITS}retention_min_age_ms={stated}\n");
+            assert_eq!(
+                read("min-age", Some(text.as_bytes())),
+                Cleanup::On(Limits::new(3650, 0, 1, used))
+            );
+        }
+    }
+
+    /// Only limits the file holds, or leaves out, can be asked about; never a damaged one.
+    #[test]
+    fn a_damaged_limit_leaves_nothing_to_ask_about() {
+        let limits = |text: &str| {
+            decode(&Document::parse(text.as_bytes()))
+                .loaded
+                .cleanup_limits()
+        };
+        assert_eq!(
+            limits(&format!("version=1\n{LIMITS}retention_min_age_ms=1\n")),
+            Ok(Limits::new(3650, 0, 1, DAY_MS))
+        );
+        assert_eq!(
+            limits("version=1\ntheme=purple\n"),
+            Ok(Settings::default().retention)
+        );
+        for (text, why) in [
+            ("version=1\nretention_days=ten\n", "retention_days"),
+            ("version=1\nretention_bytes=-1\n", "retention_bytes"),
+            (
+                "version=1\nretention_unused_days=\n",
+                "retention_unused_days",
+            ),
+            (
+                "version=1\nretention_min_age_ms=x\n",
+                "retention_min_age_ms",
+            ),
+            (
+                "version=1\nretention_days=1\nretention_days=2\n",
+                "relied on",
+            ),
+            ("version=9\nretention_days=1\n", "relied on"),
+        ] {
+            let reason = limits(text).unwrap_err();
+            assert!(reason.contains(why), "{text:?}: {reason}");
+        }
+    }
+
+    #[test]
+    fn any_doubt_about_the_file_suspends_a_decision_to_clean() {
+        let head = "version=1\nlibrary_cleanup=true\n";
+        let cases: [(&str, Vec<u8>); 9] = [
+            ("no-limits", head.into()),
+            (
+                "a-limit-gone",
+                format!("{head}retention_bytes=0\nretention_unused_days=1\n").into(),
+            ),
+            (
+                "misspelt",
+                format!("{head}{LIMITS}retention_dayz=3650\n").into(),
+            ),
+            ("unknown", format!("{head}{LIMITS}future=1\n").into()),
+            ("twice", format!("{head}{LIMITS}retention_days=1\n").into()),
+            (
+                "invalid",
+                format!("{head}retention_days=%GG\nretention_bytes=0\nretention_unused_days=1\n")
+                    .into(),
+            ),
             (
                 "other-invalid",
-                b"version=1\nretention_days=3650\ntheme=purple\n",
+                format!("{head}{LIMITS}theme=purple\n").into(),
             ),
-            ("newer", b"version=9\nretention_days=3650\n"),
-            ("older", b"version=0\nretention_days=3650\n"),
-            ("no-version", b"retention_days=3650\n"),
-            ("torn", b"version=1\nretention_days=3650\nretention_by"),
-            ("not-text", b"version=1\nretention_days=3650\n\xff=1\n"),
+            (
+                "older",
+                format!("version=0\nlibrary_cleanup=true\n{LIMITS}").into(),
+            ),
+            (
+                "not-text",
+                [head.as_bytes(), LIMITS.as_bytes(), b"\xff=1\n"].concat(),
+            ),
         ];
         for (name, text) in cases {
-            assert!(limits(name, Some(text)).is_err(), "{name}");
+            let read = read(name, Some(&text));
+            assert!(
+                matches!(read, Cleanup::Doubt(_) | Cleanup::Undecided(_)),
+                "{name}: {read:?}"
+            );
+        }
+        // Torn in the middle of a line: whatever it is, it is not a decision to clean.
+        let whole = format!("{head}{LIMITS}");
+        for end in 0..whole.len() - 1 {
+            let read = read("torn", Some(&whole.as_bytes()[..end]));
+            assert!(
+                !matches!(&read, Cleanup::On(limits) if limits.max_age_days != 3650
+                    || limits.max_bytes != 0
+                    || limits.unused_age_days != 1),
+                "{end}: {read:?}"
+            );
         }
     }
 }
@@ -1960,6 +2133,7 @@ mod tests {
                 s.silent_recording_stop = true;
                 s.exclude_pins = false;
                 s.restore_pins = true;
+                s.library_cleanup = true;
                 s.retention.max_age_days = 5;
                 s.retention.max_bytes = 12;
                 s.retention.unused_age_days = 2;
@@ -1975,15 +2149,15 @@ mod tests {
             .settings;
         assert_eq!(store.load().unwrap().settings, expected);
     }
-    /// A 0.4.0 `keys.txt` with a typo or a refused `delay:` row keeps its good rows: the field
-    /// stays trusted, so the resident registers them (as 0.4.0 did) and Settings shows them.
+    /// A 0.4.0 `keys.txt` with a typo or a `delay:` row out of bounds keeps its good rows: the
+    /// field stays trusted, so the resident registers them (as 0.4.0 did) and Settings shows them.
     #[test]
     fn a_key_table_with_bad_rows_is_still_trusted_with_its_good_rows() {
         let f = Fixture::new();
         let store = f.store();
         fs::write(
             f.0.join("keys.txt"),
-            "F1 = select\nF2 = delay:5\nnonsense\nF3 = window\n",
+            "F1 = select\nF2 = delay:0\nnonsense\nF3 = window\nF4 = delay:5\n",
         )
         .unwrap();
         let loaded = store.load().unwrap();
@@ -1992,7 +2166,7 @@ mod tests {
         assert!(loaded.warnings.iter().any(|w| w.contains("line 3")));
         let effective = loaded.effective(Some(&Settings::default()));
         assert_eq!(effective.keys, loaded.settings.keys);
-        assert_eq!(loaded.settings.keys.len(), 2);
+        assert_eq!(loaded.settings.keys.len(), 3);
     }
 
     #[test]
@@ -2878,7 +3052,7 @@ mod tests {
             assert_eq!(loaded.start_with_windows(), None, "{text}");
             assert!(loaded.folder_copy(false).is_err(), "{text}");
             assert!(loaded.folder_copy(true).is_err(), "{text}");
-            for field in SAFETY_FIELDS {
+            for field in mdcap_model::settings::SAFETY_FIELDS {
                 assert!(loaded.undecided_reason(field).is_some(), "{text}");
             }
         }

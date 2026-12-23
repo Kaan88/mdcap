@@ -65,6 +65,10 @@
 //! only, never opens the files of the five newest captures or of a capture with a marker, and
 //! holds the shared journal lock only for one unflushed append, taken with a try-lock and
 //! made at normal priority.
+//!
+//! **Whether to clean at all is not decided here.** The caller has the user's explicit decision
+//! (`mdcap_settings::Cleanup::On`) with the limits; the pass asks before every deletion whether
+//! it still stands. [`preview`] answers what would go before the user decides.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -165,6 +169,9 @@ pub struct Env<'a> {
     pub space: &'a dyn FreeSpace,
     /// Whether a foreground role is announced. Asked before every operation.
     pub foreground: &'a dyn Fn() -> bool,
+    /// Whether the user's decision to clean, with these limits, still stands. Asked before
+    /// every deletion and again before it is written: turning cleanup off or changing a limit ends a pass under way.
+    pub decided: &'a dyn Fn() -> bool,
 }
 
 /// The system's elapsed time since it started, in milliseconds.
@@ -210,6 +217,10 @@ pub struct Held {
 pub struct Report {
     /// The captures deleted, in order.
     pub deleted: Vec<CaptureId>,
+    /// What the captures this pass chose and deleted occupied.
+    pub deleted_bytes: u64,
+    /// How many of them were over no limit and went because the disk was low.
+    pub deleted_for_low_disk: usize,
     /// How the pass ended.
     pub outcome: Outcome,
     /// Why the pass ended before its end, if it did.
@@ -298,6 +309,8 @@ struct Control<'a> {
     deadline: Instant,
     max: usize,
     step: &'a dyn Fn(Step) -> Result<(), Stop>,
+    /// Decide only: nothing is written, locked or deleted. See [`preview`].
+    preview: bool,
 }
 
 impl Control<'_> {
@@ -319,8 +332,14 @@ fn wall_ms() -> Option<u64> {
         .and_then(|now| u64::try_from(now.as_millis()).ok())
 }
 
-/// One pass with the real clock and the real foreground signal.
-pub fn clean(root: &Path, limits: Limits, space: &dyn FreeSpace) -> Report {
+/// One pass with the real clock and the real foreground signal. The caller has the user's
+/// decision to clean with exactly these limits; `decided` says whether it still stands.
+pub fn clean(
+    root: &Path,
+    limits: Limits,
+    space: &dyn FreeSpace,
+    decided: &dyn Fn() -> bool,
+) -> Report {
     let Some(now_ms) = wall_ms() else {
         return Report {
             stopped: Some("the system clock cannot be read".into()),
@@ -336,8 +355,70 @@ pub fn clean(root: &Path, limits: Limits, space: &dyn FreeSpace) -> Report {
             uptime_ms: uptime_ms(),
             space,
             foreground: &crate::presence::active,
+            decided,
         },
     )
+}
+
+/// What the first passes with these limits would delete. See [`preview`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Preview {
+    pub captures: usize,
+    /// What they occupy on disk.
+    pub bytes: u64,
+    /// How many of them would go only because the disk is low, and not for a limit.
+    pub low_disk: usize,
+    /// Whether the library would still be over its size limit without them.
+    pub still_over: bool,
+}
+
+/// How long [`preview`] may work before it gives up.
+const PREVIEW_BUDGET: Duration = Duration::from_secs(20);
+
+/// Answers what cleanup would delete now, for the user to see before turning it on.
+///
+/// It is the pass itself, up to and including its choice, so the two cannot disagree; every
+/// deletion is only counted. It writes nothing at all: no clock baseline, no status, no lock
+/// and no intent, and a deletion an earlier pass left pending is not finished. It takes the
+/// clock as it is, so a wrong clock gives a wrong count but never a deletion. All that is over
+/// the limits is counted, also what several passes would share, and so is what would go for
+/// low disk space, as if each counted capture had freed its bytes.
+pub fn preview(root: &Path, limits: Limits) -> io::Result<Preview> {
+    let now_ms = wall_ms().ok_or_else(|| io::Error::other("the system clock cannot be read"))?;
+    preview_at(root, limits, now_ms, &crate::SystemFreeSpace)
+}
+
+fn preview_at(
+    root: &Path,
+    limits: Limits,
+    now_ms: u64,
+    space: &dyn FreeSpace,
+) -> io::Result<Preview> {
+    let mut report = Report::default();
+    let control = Control {
+        env: &Env {
+            now_ms,
+            uptime_ms: uptime_ms(),
+            space,
+            foreground: &|| false,
+            decided: &|| false,
+        },
+        deadline: Instant::now() + PREVIEW_BUDGET,
+        max: usize::MAX,
+        step: &|_| Ok(()),
+        preview: true,
+    };
+    match pass(root, limits, &control, &mut report) {
+        Ok(()) => Ok(Preview {
+            captures: report.deleted.len(),
+            bytes: report.deleted_bytes,
+            low_disk: report.deleted_for_low_disk,
+            still_over: report.still_over,
+        }),
+        Err(
+            Stop::Uncertain(why) | Stop::Waiting(why) | Stop::Foreground(why) | Stop::Budget(why),
+        ) => Err(io::Error::other(why)),
+    }
 }
 
 /// One pass in an explicit environment.
@@ -350,6 +431,7 @@ pub fn clean_in(root: &Path, limits: Limits, env: &Env<'_>) -> Report {
             deadline: Instant::now() + PASS_BUDGET,
             max: MAX_DELETIONS,
             step: &|_| Ok(()),
+            preview: false,
         },
     )
 }
@@ -2267,9 +2349,16 @@ fn pass(
         };
     };
 
-    let _worker = lock_worker(root)?;
+    let _worker = if control.preview {
+        None
+    } else {
+        Some(lock_worker(root)?)
+    };
 
     let intent = read_intent(root)?;
+    if control.preview && intent.is_some() {
+        return Err(uncertain("an earlier deletion is still pending"));
+    }
     let newest_ms = journal
         .replayed
         .highest_id
@@ -2277,7 +2366,11 @@ fn pass(
         .chain(high_water(root)?)
         .max()
         .map_or(0, CaptureId::time_ms);
-    let now = trusted_now(root, control.env, newest_ms)?;
+    let now = if control.preview {
+        control.env.now_ms
+    } else {
+        trusted_now(root, control.env, newest_ms)?
+    };
     let marked = marked(root, control)?;
     let mut scan = Scan::default();
     walk(&mut scan, root, "", true, 0, control)?;
@@ -2400,6 +2493,24 @@ fn pass(
     // Whether the capture was deleted; `false` when it was kept for a cause of its own.
     let mut delete = |id: CaptureId, report: &mut Report| -> Result<bool, Stop> {
         control.check()?;
+        if control.preview {
+            // Counted, and nothing below is reached.
+            report.deleted.push(id);
+            report.deleted_bytes = report
+                .deleted_bytes
+                .saturating_add(sizes.get(&id).copied().unwrap_or(0));
+            return Ok(true);
+        }
+        let decided = || {
+            if (control.env.decided)() {
+                Ok(())
+            } else {
+                Err(Stop::Foreground(
+                    "cleanup was turned off or its limits were changed".into(),
+                ))
+            }
+        };
+        decided()?;
         if report.deleted.len() >= control.max {
             return Err(Stop::Budget(
                 "the pass reached its deletion count; the rest waits for the next".into(),
@@ -2422,7 +2533,8 @@ fn pass(
             report.keep(id, "the capture is in use");
             return Ok(false);
         }
-        let last = |_: &Intent, _: &Path| Ok(());
+        // Reading the capture took its time: asked once more, under the journal lock.
+        let last = |_: &Intent, _: &Path| decided();
         match remove_capture(
             root,
             root_id,
@@ -2439,6 +2551,9 @@ fn pass(
             }
         }
         report.deleted.push(id);
+        report.deleted_bytes = report
+            .deleted_bytes
+            .saturating_add(sizes.get(&id).copied().unwrap_or(0));
         Ok(true)
     };
 
@@ -2472,19 +2587,25 @@ fn pass(
         .filter(|candidate| !gone.contains(&candidate.id))
         .take_while(|candidate| candidate.managed && !kept_for_cause.contains(&candidate.id))
         .collect();
-    let free = || {
-        control
+    let free = |report: &Report| {
+        let free = control
             .env
             .space
             .free_bytes(root)
-            .map_err(unreadable("free space cannot be read"))
+            .map_err(unreadable("free space cannot be read"))?;
+        // A preview unlinks nothing, so what it counted is added as if it were free.
+        Ok(if control.preview {
+            free.saturating_add(report.deleted_bytes)
+        } else {
+            free
+        })
     };
     // Low disk counts only with a size limit set, and only when deleting everything
     // reachable would lift the volume over the guard. Otherwise captures would be lost
     // and the recorder still could not start.
     let mut low = false;
     if size_limited {
-        let free_now = free()?;
+        let free_now = free(report)?;
         report.low_disk = free_now < START_FREE_BYTES;
         if report.low_disk {
             let reclaimable = reachable
@@ -2498,12 +2619,13 @@ fn pass(
         control.check()?;
         let over = size_limited && total > limits.max_bytes;
         // The free space is asked for again before each deletion made for it.
-        if !over && !(low && free()? < START_FREE_BYTES) {
+        if !over && !(low && free(report)? < START_FREE_BYTES) {
             break;
         }
         if !delete(candidate.id, report)? {
             break;
         }
+        report.deleted_for_low_disk += usize::from(!over);
         total = total.saturating_sub(candidate.bytes);
     }
     report.still_over = size_limited && total > limits.max_bytes;
