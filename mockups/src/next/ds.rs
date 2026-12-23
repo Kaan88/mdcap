@@ -19,10 +19,15 @@ pub struct Cx<'a> {
 
 // ---- Colour -----------------------------------------------------------------------------------
 
-/// mdcap's accent: a violet. Most captures are full of blue (links, selections, other programs'
-/// accents) and the annotations are red, so the application's own marks are neither.
-pub const ACCENT_LIGHT: Rgb = rgb(0x5B4BD6);
-pub const ACCENT_DARK: Rgb = rgb(0xB1A4FF);
+/// mdcap's accent is its logo's teal (`packaging/logo/mdcap-master.png`, ground #17758A), as
+/// mdmail's orange is its icon's. Light: the logo's teal a step deeper, so that it reads as text
+/// on the card (5.6:1 on #FBFBFB, 4.8:1 on the chrome #E9E9E9) and white reads on it (5.8:1).
+/// Dark: the same hue lifted (7.3:1 on #202020, 6.5:1 on the chrome #2E2E2E; black on it 10:1).
+/// Both pass `tokens::accented` unchanged. The logo's amber is the star's and nothing else's.
+pub const ACCENT_LIGHT: Rgb = rgb(0x136F84);
+pub const ACCENT_DARK: Rgb = rgb(0x56C2D6);
+/// The logo's own ground, for a place that shows the brand and not a control.
+pub const LOGO_TEAL: Rgb = rgb(0x17758A);
 
 pub fn palette(dark: bool) -> Palette {
     if dark {
@@ -36,7 +41,7 @@ pub const WHITE: Rgb = [255, 255, 255];
 pub const BLACK: Rgb = [0, 0, 0];
 /// Recording, and the default annotation colour.
 pub const RED: Rgb = rgb(0xE5484D);
-/// A star.
+/// A star: the amber of the logo's centre (#FFB020), a little deeper so it holds on white.
 pub const AMBER: Rgb = rgb(0xF2A31B);
 /// The outline of text that looks sensitive: an amber that keeps 3:1 on a white capture.
 pub const AMBER_DEEP: Rgb = rgb(0xC27A00);
@@ -61,6 +66,21 @@ pub fn hairline(pal: &Palette) -> Rgb {
 /// The tint of a chosen tool or a chosen row on a popup or card.
 pub fn tint(pal: &Palette, ground: Rgb) -> Rgb {
     mix(ground, pal.accent, if pal.dark { 0.24 } else { 0.14 })
+}
+
+// ---- The logo --------------------------------------------------------------------------------
+
+static LOGO_PNG: &[u8] = include_bytes!("../../../packaging/logo/mdcap-128.png");
+
+/// The application's logo (the packaged icon: teal ground, white aperture, amber centre), `size`
+/// wide, centred on `(cx, cy)`. The application draws its icon resource the same way; nothing is
+/// redrawn by hand, so the title row and the taskbar show one mark.
+pub fn logo(p: &mut Painter, cx: f32, cy: f32, size: f32) {
+    use std::sync::OnceLock;
+    static PIXELS: OnceLock<Option<(Vec<u8>, u32, u32)>> = OnceLock::new();
+    if let Some((rgba, w, h)) = PIXELS.get_or_init(|| mdshared_text::decode_png_rgba(LOGO_PNG)) {
+        p.image(rgba, *w, *h, Rect::new(cx - size / 2.0, cy - size / 2.0, size, size), 0.0, 1.0);
+    }
 }
 
 // ---- Type scale -------------------------------------------------------------------------------
