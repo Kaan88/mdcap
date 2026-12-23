@@ -788,17 +788,26 @@ fn delay_rows_work_within_their_bounds_and_say_the_bounds_outside_them() {
 }
 
 #[test]
-fn preset_rows_are_refused_in_this_version() {
-    for text in ["preset:Wide", "PRESET: 720p"] {
-        let err = Mode::parse_available(text).unwrap_err();
-        assert!(
-            err.contains("not available in this version"),
-            "{text}: {err}"
-        );
-        let row = Row::parse(&format!("F5={text}"));
-        assert!(
-            row.unwrap_err().contains("not available in this version"),
-            "{text}"
-        );
+fn preset_rows_are_read_with_their_name_and_every_aiming_mode_says_so() {
+    let table = KeyTable::parse("F5=preset:Blog post, quiet\nF6=PRESET: 720p\n");
+    assert!(table.errors.is_empty());
+    let modes: Vec<_> = table.table.rows().iter().map(|row| &row.mode).collect();
+    assert_eq!(
+        modes,
+        [
+            &Mode::Preset("Blog post".into()),
+            &Mode::Preset("720p".into())
+        ]
+    );
+    for (mode, aims) in [
+        (Mode::Select, true),
+        (Mode::Preset("x".into()), true),
+        (Mode::SelectAfterDelay(3), true),
+        (Mode::Window, false),
+        (Mode::LastRegion, false),
+        (Mode::Record, false),
+    ] {
+        assert_eq!(mode.aims(), aims, "{mode:?}");
+        assert!(mode.available());
     }
 }

@@ -1,5 +1,7 @@
 //! Event-driven aiming state. The caller supplies layout, pointer events and window order.
 
+mod arm;
+
 use std::{borrow::Cow, sync::mpsc::TryRecvError};
 
 use mdcap_capture::{
@@ -11,6 +13,7 @@ use mdcap_model::{
     keytable::Mode,
     overlay::RepeatRegion,
     select::{DragMods, Hit, Selection, parse_size},
+    settings::Preset,
     snap::{edges_of, snap_edge},
 };
 
@@ -97,6 +100,11 @@ pub(super) struct Aim<'a> {
     key: Option<(Cow<'a, [Window]>, Option<WindowGeometry>)>,
     /// The live desktop is on screen, by the last [`Aim::picture_live`].
     live: bool,
+    presets: Vec<Preset>,
+    /// The tool the next press on the picture uses instead of selecting.
+    armed: Option<arm::Armed>,
+    /// Something to say beside the pointer until the next press or key.
+    note: Option<String>,
 }
 
 /// A press this soon after the outline became a different one was not aimed at it, and
@@ -181,6 +189,9 @@ impl<'a> Aim<'a> {
             controls: None,
             key: None,
             live: false,
+            presets: Vec::new(),
+            armed: None,
+            note: None,
         };
         match mode {
             Mode::Display => aim.pick_display(),
@@ -611,6 +622,12 @@ impl<'a> Aim<'a> {
         if !matches!(event, Event::Wake | Event::Key(Key::Swallow)) {
             self.hint = None;
         }
+        if matches!(event, Event::Down(..) | Event::Right | Event::Key(_)) {
+            self.note = None;
+        }
+        if let Some(handled) = self.armed_event(event) {
+            return handled;
+        }
         match event {
             Event::Close => {
                 self.close_elements();
@@ -619,13 +636,7 @@ impl<'a> Aim<'a> {
             Event::Wake => {}
             Event::Down(at, _) => {
                 self.latch = self.frozen.then(|| self.latch_at(at));
-                self.before_drag = Some(DragStart {
-                    selection: self.selection,
-                    rounded: self.rounded,
-                    window: self.window,
-                    full: self.full,
-                    repeat: self.repeat.clone(),
-                });
+                self.before_drag = Some(self.state());
                 self.pointer = at;
                 self.size.clear();
                 self.moved = false;
@@ -727,6 +738,8 @@ impl<'a> Aim<'a> {
             // "x" only separates the two numbers of a typed size; as the first character it
             // would start a redaction, which this version does not have.
             Event::Key(Key::Size('x')) if self.size.is_empty() => {}
+            // A preset's digit may still begin a size: the next digit or "x" decides.
+            Event::Key(Key::Size(c)) if self.size.is_empty() && self.arm_digit(c) => {}
             Event::Key(Key::Size(c)) if self.size.len() < 24 => {
                 self.size.push(c);
             }
@@ -780,6 +793,16 @@ impl<'a> Aim<'a> {
             }
         }
         None
+    }
+
+    fn state(&self) -> DragStart {
+        DragStart {
+            selection: self.selection,
+            rounded: self.rounded,
+            window: self.window,
+            full: self.full,
+            repeat: self.repeat.clone(),
+        }
     }
 
     fn restore(&mut self, before: DragStart) {

@@ -23,6 +23,7 @@ pub mod names;
 pub mod overlay;
 pub mod pacing;
 pub mod picker;
+pub mod presets;
 pub mod recording;
 pub mod retention;
 pub mod revision;

@@ -45,6 +45,7 @@ struct Options {
     library: Option<PathBuf>,
     folder: Option<PathBuf>,
     folder_copy: Option<Result<crate::folder_copy::Plan, String>>,
+    presets: Option<Vec<mdcap_model::settings::Preset>>,
     mode: Option<Mode>,
     after: Option<After>,
     script: Option<PathBuf>,
@@ -124,6 +125,11 @@ fn parse(args: Vec<OsString>) -> Result<Options, String> {
                 options.mode = Some(Mode::parse_available(&value()?.to_string_lossy())?)
             }
             Some("--after") => options.after = Some(After::parse(&value()?.to_string_lossy())?),
+            Some("--presets") => {
+                options.presets = Some(mdcap_model::presets::parse_list(
+                    &value()?.to_string_lossy(),
+                )?)
+            }
             Some("--script") => options.script = Some(value()?.into()),
             Some("--recorder-instance") => {
                 let instance = value()?.to_string_lossy().into_owned();
@@ -161,6 +167,9 @@ fn parse(args: Vec<OsString>) -> Result<Options, String> {
         && (!options.no_clipboard || options.library.is_none() || options.folder.is_none())
     {
         return Err("Test runs require --no-clipboard and explicit test directories".into());
+    }
+    if options.presets.is_some() && options.script.is_none() {
+        return Err("The presets come from the settings file except in a script".into());
     }
     if options.hdr_copy_test && (options.script.is_none() || !options.no_clipboard) {
         return Err("The HDR copy test requires --script and --no-clipboard".into());
@@ -1030,12 +1039,24 @@ fn record(options: &Options, stamp: Option<u64>) -> ResultBox<()> {
     result
 }
 
-/// This capture's after-action and folder-copy plan, read once from the settings.
+/// What this capture takes from the settings.
+struct CaptureSettings {
+    after: After,
+    copy: Result<crate::folder_copy::Plan, String>,
+    presets: Vec<mdcap_model::settings::Preset>,
+}
+
+/// This capture's after-action, folder-copy plan and size presets, read once from the settings.
 ///
 /// A scripted or headless run reads no settings: it names its folder on the command line.
 /// Otherwise the plan exists only when the settings file decides it beyond doubt
 /// ([`crate::folder_copy::plan`]); the error is why the capture stays in the library only.
-fn capture_settings(options: &Options) -> (After, Result<crate::folder_copy::Plan, String>) {
+fn capture_settings(options: &Options) -> CaptureSettings {
+    let only = |copy| CaptureSettings {
+        after: After::Annotate,
+        copy,
+        presets: Vec::new(),
+    };
     if options.script.is_some() || options.headless {
         let plan = crate::folder_copy::resolve(
             &crate::folder_copy::scripted(),
@@ -1044,26 +1065,33 @@ fn capture_settings(options: &Options) -> (After, Result<crate::folder_copy::Pla
             mdcap_library::default_folder,
         )
         .map_err(|error| error.to_string());
-        return (After::Annotate, plan);
+        return only(plan);
     }
     let store = match mdcap_settings::Store::for_run(
         options.library.as_deref(),
         options.recorder_instance.as_deref(),
     ) {
         Ok(store) => store,
-        Err(error) => return (After::Annotate, Err(error.to_string())),
+        Err(error) => return only(Err(error.to_string())),
     };
-    let after = store.load().map_or(After::Annotate, |loaded| {
-        loaded.effective(None).resolve_after(After::AsSetting)
-    });
-    let plan = crate::folder_copy::plan(&store, false, options.folder.as_deref(), || {
+    let (after, presets) = store
+        .load()
+        .map(|loaded| loaded.effective(None))
+        .map_or((After::Annotate, Vec::new()), |settings| {
+            (settings.resolve_after(After::AsSetting), settings.presets)
+        });
+    let copy = crate::folder_copy::plan(&store, false, options.folder.as_deref(), || {
         // A named run keeps its copies inside its own library.
         match (&options.library, store.contained()) {
             (Some(root), true) => Ok(root.join("exports")),
             _ => mdcap_library::default_folder(),
         }
     });
-    (after, plan)
+    CaptureSettings {
+        after,
+        copy,
+        presets,
+    }
 }
 
 fn take(
@@ -1102,22 +1130,29 @@ fn take(
         stamp = Some(order.stamp);
     }
     if matches!(options.after, None | Some(After::AsSetting)) {
-        let (after, plan) = capture_settings(&options);
-        options.after = Some(after);
-        options.folder_copy = Some(plan);
+        let settings = capture_settings(&options);
+        options.after = Some(settings.after);
+        options.folder_copy = Some(settings.copy);
+        options.presets.get_or_insert(settings.presets);
     }
     let mode = options.mode.as_ref().unwrap_or(&Mode::Select);
     if !matches!(
         mode,
-        Mode::Select | Mode::Window | Mode::Display | Mode::AllDisplays | Mode::LastRegion
-    ) {
-        return Err(format!("Mode {} is not in M1", mode.to_text()).into());
+        Mode::Select
+            | Mode::Preset(_)
+            | Mode::Window
+            | Mode::Display
+            | Mode::AllDisplays
+            | Mode::LastRegion
+    ) || options.headless && matches!(mode, Mode::Preset(_))
+    {
+        return Err(format!("Mode {} cannot be taken here", mode.to_text()).into());
     }
     let clock = Clock::new()?;
     let start = stamp.unwrap_or_else(|| clock.now());
     let open_editor = options.after == Some(After::OpenEditor);
     let mut quiet = options.after == Some(After::Quiet);
-    let mut needs_overlay = !options.headless && (!(quiet || open_editor) || *mode == Mode::Select);
+    let mut needs_overlay = !options.headless && (!(quiet || open_editor) || mode.aims());
     let profile = std::env::var_os("MDCAP_PROFILE").is_some() && options.script.is_some();
     let begin_keys = clock.now();
     let early =
@@ -1136,8 +1171,11 @@ fn take(
     // Resident commands already carry the resolved after-action. Read this take's
     // output settings only after freezing the key-time desktop.
     if options.folder_copy.is_none() {
-        options.folder_copy = Some(capture_settings(&options).1);
+        let settings = capture_settings(&options);
+        options.folder_copy = Some(settings.copy);
+        options.presets.get_or_insert(settings.presets);
     }
+    let presets = options.presets.take().unwrap_or_default();
     let cleanup_root = root.clone();
     let cleanup_folder = options
         .folder_copy
@@ -1314,6 +1352,17 @@ fn take(
             &metadata.displays,
             mode,
         );
+        aim.offer_presets(presets);
+        if let Mode::Preset(name) = mode
+            && !aim.arm_named(name)
+        {
+            // The picture is taken, so it is aimed by hand, and a quiet key does not finish
+            // with a rectangle of some other size.
+            warnings.push(format!(
+                "No size preset is called \"{name}\"; aiming by hand"
+            ));
+            quiet = false;
+        }
         let (history_tx, history) = mpsc::channel();
         let region_displays: Vec<RegionDisplay> =
             metadata.displays.iter().copied().map(Into::into).collect();
@@ -2260,10 +2309,12 @@ fn paint(
     (live, edit): (&live::LiveAim, &annotate::Edit),
 ) -> ResultBox<()> {
     let selected = aim.selection.rect();
-    let outline = (selected.is_none() && !aim.dragging() && !live.transparent())
+    let outline = (selected.is_none() && !aim.dragging() && !aim.armed() && !live.transparent())
         .then(|| aim.outline())
         .flatten();
-    let proposed = outline.map(|target| target.rect);
+    let proposed = outline
+        .map(|target| target.rect)
+        .or_else(|| aim.armed_frame());
     let rounded = if selected.is_some() {
         aim.rounded
     } else {
@@ -2289,6 +2340,8 @@ fn paint(
                 | "Colour copied"
         )
     });
+    let caption = aim.caption();
+    let hint = caption.as_deref().or(hint);
     let mut sprites: Vec<_> = aim
         .displays
         .iter()
@@ -2315,6 +2368,7 @@ fn paint(
         .collect();
     if selected.is_none()
         && !aim.dragging()
+        && !aim.armed()
         && !live.transparent()
         && let Some(display) = aim.displays.iter().find(|d| d.rect.contains(aim.pointer))
     {
@@ -2349,7 +2403,7 @@ fn paint(
     aim.presented(
         if live.transparent() {
             Shown::Live
-        } else if selected.is_none() && !aim.dragging() {
+        } else if selected.is_none() && !aim.dragging() && !aim.armed() {
             Shown::Outline(outline)
         } else {
             Shown::Hidden
@@ -4503,11 +4557,11 @@ mod tests {
     }
 
     #[test]
-    fn the_child_refuses_preset_modes_and_bad_delays_and_reads_the_others() {
+    fn the_child_refuses_bad_modes_and_delays_and_reads_the_others() {
         let args = |mode: &str| vec![OsString::from("--mode"), OsString::from(mode)];
         for (refused, why) in [
             ("delay:0", "from 1 to 600 seconds"),
-            ("preset:x", "not available in this version"),
+            ("preset:", "needs a name"),
         ] {
             assert!(
                 parse(args(refused)).err().is_some_and(|e| e.contains(why)),
@@ -4518,6 +4572,10 @@ mod tests {
         assert_eq!(
             parse(args("delay:5")).unwrap().mode,
             Some(Mode::SelectAfterDelay(5))
+        );
+        assert_eq!(
+            parse(args("preset:Blog post")).unwrap().mode,
+            Some(Mode::Preset("Blog post".into()))
         );
     }
 

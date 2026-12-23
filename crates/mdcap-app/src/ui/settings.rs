@@ -26,10 +26,12 @@ use std::{
 
 use mdcap_library::retention;
 use mdcap_model::{
-    keytable::{KeyTable, Problem},
+    keytable::{KeyTable, Mode, Problem},
+    presets,
     recording::{Codec, FrameRate},
     settings::{
-        Backdrop, FolderCopy, FolderCopyMode, RecordingSound, ScreenshotAfter, Settings, Theme,
+        Backdrop, FolderCopy, FolderCopyMode, Preset, RecordingSound, ScreenshotAfter, Settings,
+        Theme,
     },
 };
 use mdcap_settings::{Baseline, Loaded, Store};
@@ -84,6 +86,7 @@ const KEYS_KEEP_WINDOWS: u32 = 33;
 const KEYS_TAKE_AGAIN: u32 = 34;
 const STARTUP_KEEP_WINDOWS: u32 = 35;
 const STARTUP_ON_AGAIN: u32 = 36;
+const PRESETS: u32 = 104;
 const CODEC: u32 = 105;
 const KEEP_HDR: u32 = 107;
 const RETENTION_AGE: u32 = 109;
@@ -180,7 +183,7 @@ const UNAVAILABLE: &str = "Not yet available";
 
 // Release scope (DESIGN.md, "Release scope"): what is built but not offered stays in the code and
 // only its rows are left off the page, so nothing on it says "Not yet available".
-/// Rows for settings this release does not act on yet (save format, presets, pins, updates).
+/// Rows for settings this release does not act on yet (save format, pins, updates).
 const OFFER_UNBUILT: bool = false;
 /// The AV1/HEVC codec choice and Keep HDR: this release records H.264 without HDR only.
 const OFFER_CODECS: bool = false;
@@ -219,6 +222,16 @@ fn windows_text(
         None => "Checking the registry\u{2026}".into(),
         Some(Err(why)) => format!("Not verified: {why}"),
         Some(Ok(state)) => report(which, state).text(which),
+    }
+}
+
+/// What is wrong with a hotkey row whose preset is not in the list.
+fn missing_preset(mode: &Mode, list: &[Preset]) -> Option<String> {
+    match mode {
+        Mode::Preset(name) if presets::by_name(list, name).is_none() => {
+            Some(format!("No size preset is called \"{name}\"."))
+        }
+        _ => None,
     }
 }
 
@@ -514,6 +527,7 @@ fn pages(view: &View<'_>) -> Vec<Page> {
             .iter()
             .find_map(|(key, status)| (key == &text).then_some(status.as_str()))
             .unwrap_or("");
+        let status = missing_preset(&row.mode, &s.presets).unwrap_or_else(|| status.into());
         keys.push(
             item(Row::text(KEY_FIRST + index, format!("Hotkey {}", index + 1), text).help(status))
                 .stacked()
@@ -695,13 +709,23 @@ fn pages(view: &View<'_>) -> Vec<Page> {
                 &s.picture_quality
                     .map_or_else(|| "Encoder default".into(), |q| q.to_string()),
             ),
-            unavailable(
-                104,
-                "Size presets",
-                &format!("{} configured", s.presets.len()),
-            ),
         ]);
     }
+    screenshots.push(
+        item(
+            Row::text(
+                PRESETS,
+                "Size presets, on the overlay's keys 1 to 9",
+                presets::list_text(&s.presets),
+            )
+            .placeholder("Banner 1200x630; Wide 16:9")
+            .help(
+                "A name and a size in pixels or an aspect ratio, with a semicolon between presets. \
+                 A hotkey row can name one: Ctrl+Shift+F8 = preset:Banner.",
+            ),
+        )
+        .stacked(),
+    );
 
     let mut recording = vec![
         item(Row::choice(
@@ -1915,6 +1939,9 @@ fn apply(settings: &mut Settings, id: u32, value: Value) -> io::Result<()> {
         (RETENTION_UNUSED, Value::Text(text)) => {
             settings.retention.unused_age_days = whole_number(&text, "Cancelled screenshots")?
         }
+        (PRESETS, Value::Text(text)) => {
+            settings.presets = presets::parse_list(&text).map_err(|why| invalid(&why))?
+        }
         (RATE, Value::Choice(index)) => {
             settings.recording.frame_rate = [
                 FrameRate::Fps30,
@@ -1978,6 +2005,11 @@ fn apply(settings: &mut Settings, id: u32, value: Value) -> io::Result<()> {
             if !row.mode.available() {
                 return Err(invalid("This capture mode is not yet available."));
             }
+            if let Some(missing) = missing_preset(&row.mode, &settings.presets) {
+                return Err(invalid(&format!(
+                    "{missing} Add it under Screenshots first."
+                )));
+            }
             let editing = (id != ADD_KEY).then(|| (id - KEY_FIRST) as usize);
             if settings
                 .keys
@@ -2022,6 +2054,7 @@ fn edited_fields(id: u32) -> &'static [&'static str] {
         RETENTION_AGE => &["retention_days"],
         RETENTION_SIZE => &["retention_bytes"],
         RETENTION_UNUSED => &["retention_unused_days"],
+        PRESETS => &["presets"],
         RATE => &["record_rate"],
         SOUND => &["record_sound"],
         POINTER => &["record_pointer"],
@@ -2254,6 +2287,35 @@ mod tests {
         assert_eq!(now.keys.len(), before.keys.len() + 1);
     }
 
+    #[test]
+    fn presets_are_edited_as_one_line_and_hotkeys_may_only_name_one_of_them() {
+        let mut now = Settings::default();
+        let row = "Ctrl+Shift+F8 = preset:Banner";
+        let refused = apply(&mut now, ADD_KEY, Value::Text(row.into())).unwrap_err();
+        assert!(refused.to_string().contains("No size preset is called"));
+        apply(
+            &mut now,
+            PRESETS,
+            Value::Text("Banner 1200x630; Wide 16:9".into()),
+        )
+        .unwrap();
+        assert_eq!(now.presets.len(), 2);
+        apply(&mut now, ADD_KEY, Value::Text(row.into())).unwrap();
+
+        // A list that cannot be read changes nothing and says which entry is wrong.
+        let before = now.clone();
+        let refused = apply(&mut now, PRESETS, Value::Text("Banner".into())).unwrap_err();
+        assert!(refused.to_string().contains("Banner"));
+        assert_eq!(now, before);
+
+        // A row that lost its preset says so.
+        let mode = Mode::Preset("banner".into());
+        assert_eq!(missing_preset(&mode, &now.presets), None);
+        apply(&mut now, PRESETS, Value::Text(String::new())).unwrap();
+        assert!(missing_preset(&mode, &now.presets).is_some());
+        assert_eq!(missing_preset(&Mode::Select, &now.presets), None);
+    }
+
     /// z.ai medium 1: a look at the Windows settings that is not answered in time shows
     /// "Windows is not answering" until an answer comes; a late timer for an answered look
     /// changes nothing.
@@ -2331,6 +2393,7 @@ mod tests {
             RETENTION_AGE,
             RETENTION_SIZE,
             RETENTION_UNUSED,
+            PRESETS,
             RATE,
             SOUND,
             POINTER,
@@ -2603,7 +2666,6 @@ mod tests {
             101,
             102,
             103,
-            104,
             106,
             108,
             112,
@@ -2613,6 +2675,7 @@ mod tests {
         ] {
             assert!(!ids.contains(&hidden), "row {hidden} is offered");
         }
+        assert!(ids.contains(&PRESETS));
         assert!(ids.contains(&RATE) && ids.contains(&COPY) && ids.contains(&OPEN_FILE));
         std::fs::remove_dir_all(dir).unwrap();
     }
