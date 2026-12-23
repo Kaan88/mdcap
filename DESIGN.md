@@ -562,7 +562,7 @@ What is joined:
   rows whose numbers lie under a side column; a log that repeats the same lines at the same
   second; a nearly empty ruled page. In the same places "already taken" can be said of a part that
   only looks like one that was. Of 40 such runs over cards under a fixed header none went wrong
-  (12 before).
+  (12 before), and with a footer as well 4 did (8 before).
 - A page holds at most 32,000 rows and 50 million pixels, which every reader of the library opens.
   At the limit the bar says so and the page is kept as it is.
 
