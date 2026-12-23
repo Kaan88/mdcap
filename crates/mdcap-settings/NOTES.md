@@ -39,7 +39,9 @@ The design requests a startup update check; it is enabled. Pins are not restored
 Size presets start empty because none are specified. Folder paths left empty use the Windows known
 Pictures/Screenshots and Videos/Screen Recordings folders. Folder copy is on for all captures.
 Retention is 90 days, 20 decimal GB, and one day for unused captures; starred captures are always
-protected by the existing retention rule. Silent recording stop is off (the trim editor opens).
+protected by the existing retention rule. These limits delete nothing by themselves: cleanup needs
+an explicit `library_cleanup=true`, which nothing but the user's yes in Settings writes, and the
+limits stated beside it (`Loaded::cleanup`). Silent recording stop is off (the trim editor opens).
 
 Settings integration: call `Store::subscribe` before the first snapshot, then join its reload worker
 handle to the resident wait set; log its warnings and register keys after the worker completes.

@@ -5,7 +5,7 @@ State on 2026-12-04, after the owner's edit of this file.
 - `[x]` selected: in the design.
 - `[ ]` not selected: listed under "Future, maybe" in `DESIGN.md`, not designed further.
 
-The first release offers a subset (screenshots and H.264 recording): see "Release scope" in
+The first release offers a subset (screenshots and recording): see "Release scope" in
 `DESIGN.md`. The list below is the design, not the first release.
 
 Only choices that were put to the owner are listed. The details added while writing the design
@@ -82,7 +82,7 @@ keys), and it is listed here under Keys.
 - [x] Pause and resume, countdown
 - [x] A file that survives a crash
 - [x] Smooth high frame rates, up to the display's own (143)
-- [x] MP4 with AV1 (default, at 60) and HEVC; 120 and display rate chosen per recording
+- [x] MP4 with AV1 and HEVC (H.264 is the default, at 60); 120 and display rate chosen per recording
 - [x] System sound
 - [x] One application's sound only
 - [x] Controls on a bar on the region's frame; a pill at the top for full screen
@@ -108,7 +108,7 @@ keys), and it is listed here under Keys.
 
 - [x] History holds every capture, not only the last
 - [x] Private library with originals and annotations
-- [x] Cleaned by age and total size; starred captures never cleaned
+- [x] Cleaned by age and total size, once turned on in Settings; starred captures never cleaned
 - [x] A flat copy of each capture in an ordinary folder, switchable
 - [x] PNG (default), JPEG, WebP, AVIF, JPEG XL
 - [ ] Print (Snipping Tool has it; never offered)

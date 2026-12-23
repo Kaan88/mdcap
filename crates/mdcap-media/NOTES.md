@@ -55,3 +55,11 @@ after the compositor showed it, and the recorder's 120 fps and display-rate opti
 reach. With the setting the R15 live test's own probe session and the recorder saw the flash in
 the same composition, with equal `SystemRelativeTime`. Builds before Windows 11 24H2 lack the
 setting and keep the default.
+
+## Decoding AV1, HEVC and HDR10 for the trim editor
+
+`decoder::Stream` names the codec and whether the clip is 10-bit PQ. SDR streams come out as NV12,
+HDR10 as P010, and the video processor makes the SDR picture. P010 in PQ is used only when
+`CheckVideoProcessorFormatConversion` accepts the conversion; otherwise opening the clip fails with a
+message, because the picture would have the wrong colours. CI covers the packet feed and the
+choice of messages. No AV1, HEVC or HDR10 clip has been decoded by this code on real hardware.
