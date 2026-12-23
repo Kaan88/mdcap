@@ -791,6 +791,10 @@ impl Shell {
         };
         if let Some(id) = entries.get(index).map(|e| e.capture.id) {
             self.select(cx, id);
+            // The keyboard's place in the strip goes with it.
+            if let Some(viewer::Hit::Strip(captures::Hit::Capture(at))) = &mut self.ring {
+                *at = id;
+            }
         }
     }
 

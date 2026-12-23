@@ -572,11 +572,12 @@ fn draw_ruler(p: &mut Painter, look: &Look, lanes: &Lanes) {
             p.fill(Rect::new(x, r.y + 6., 1., 8.), pal.faint);
             let words = ruler_label(t, label);
             let w = p.measure(Face::Ui, T_MICRO, &words);
-            if x + S1 + w <= r.right() {
+            // Clear of the playhead's head when it stands on the tick, as it does at the start.
+            if x + S2 + w <= r.right() {
                 p.text(
                     Face::Ui,
                     T_MICRO,
-                    x + S1,
+                    x + S2,
                     r.y + 6.,
                     &words,
                     pal.muted,

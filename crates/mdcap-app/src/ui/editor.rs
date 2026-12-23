@@ -596,8 +596,15 @@ impl Shell {
         self.show_menu(cx, rows, Place::At(at.0, at.1), None);
     }
 
-    /// The menu key: the selected object's menu, or the picture's.
+    /// The menu key: the menu of the thumbnail the keyboard is on, else the selected object's,
+    /// or the picture's.
     pub(super) fn editor_menu_key(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let (Some(Hit::Strip(captures::Hit::Capture(id))), Some(left)) =
+            (self.ring, self.rects(cx).left)
+            && let Some(r) = self.strip.place(&self.history, left, id)
+        {
+            return self.thumb_menu(cx, id, (r.cx(), r.cy()));
+        }
         if self.view() == View::Recording {
             return self.recording_menu_key(cx);
         }

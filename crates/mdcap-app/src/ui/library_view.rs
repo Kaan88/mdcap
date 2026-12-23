@@ -504,10 +504,21 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    /// A key the search field has no use for, while the Library shows. Whether it was the page's.
+    /// A key the search field has no use for that takes the keyboard on from it: into the page,
+    /// or to the next region of any other view.
     pub(super) fn leave_search(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
-        if self.view() != View::Library || k.mods.ctrl || k.mods.alt {
+        if k.mods.ctrl || k.mods.alt {
             return false;
+        }
+        let view = self.view();
+        if view != View::Library {
+            let on = matches!(k.name, Some(KeyName::Tab | KeyName::F(6)));
+            match on {
+                true if view.of_capture() => self.next_region(cx, k.mods.shift),
+                true => self.focus_search(cx, false),
+                false => {}
+            }
+            return on;
         }
         match k.name {
             Some(KeyName::Down | KeyName::Enter) => self.go_to_region(cx, Some(Region::Tiles)),

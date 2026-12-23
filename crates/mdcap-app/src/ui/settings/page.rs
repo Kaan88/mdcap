@@ -831,11 +831,12 @@ impl PageState {
         let pages = self.pages.iter().map(|page| page.id);
         let items = pages.map(|page| {
             let chosen = page == self.ui.page;
-            MenuItem::new(page, page.name()).checked(chosen)
+            MenuItem::new(page, page.name()).radio(chosen)
         });
         let r = self.ui.at.page.title;
         let around = Rect::new(r.x, r.y, r.w, r.h + S1);
-        let mut menu = Menu::new(items.collect(), r.x, around.bottom(), false).around(around);
+        let mut menu =
+            Menu::new_marked(items.collect::<Vec<_>>(), r.x, around.bottom(), false).around(around);
         let at = self.pages.iter().position(|page| page.id == self.ui.page);
         menu.highlight(at.unwrap_or(0));
         self.ui.popup = Some(Popup::Pages(menu));

@@ -537,8 +537,10 @@ impl Shell {
 
     /// What the keyboard can be on in the open view, by region: the strip, the bar and the
     /// dock.
-    fn regions(&self) -> Vec<Vec<Hit>> {
-        let strip = self.id.map_or_else(Vec::new, |id| {
+    fn regions(&self, cx: &Cx<'_, Msg>) -> Vec<Vec<Hit>> {
+        // A narrow window has no strip.
+        let open = self.id.filter(|_| self.rects(cx).left.is_some());
+        let strip = open.map_or_else(Vec::new, |id| {
             let library = Hit::Strip(captures::Hit::Library);
             vec![library, Hit::Strip(captures::Hit::Capture(id))]
         });
@@ -560,8 +562,8 @@ impl Shell {
 
     /// `F6`: the search field, the strip, the bar, the picture (where the keys are the tools')
     /// and the dock, in turn.
-    fn next_region(&mut self, cx: &mut Cx<'_, Msg>, back: bool) {
-        let regions = self.regions();
+    pub(super) fn next_region(&mut self, cx: &mut Cx<'_, Msg>, back: bool) {
+        let regions = self.regions(cx);
         const PICTURE: usize = 3;
         let at = if self.search_focused {
             0
@@ -595,7 +597,7 @@ impl Shell {
 
     /// `Tab` goes round the region the keyboard is in; from the picture it goes to the bar.
     fn tab(&mut self, cx: &mut Cx<'_, Msg>, back: bool) {
-        let regions = self.regions();
+        let regions = self.regions(cx);
         let here = self.ring.and_then(|ring| {
             let region = regions.iter().find(|region| region.contains(&ring))?;
             let at = region.iter().position(|hit| *hit == ring)?;
