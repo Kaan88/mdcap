@@ -147,7 +147,7 @@ pub fn text_mode(p: &mut Painter, cx: &Cx) {
     for (i, (x, cy, w)) in [at::IBAN, at::MAIL, at::PHONE].into_iter().enumerate() {
         let r = line(x, cy, w);
         p.rbox_a(r, 3.0, AMBER, if i == 1 { 0.34 } else { 0.16 });
-        p.frame_dashed(r, 3.0, 1.5, 1000.0, 0.0, AMBER);
+        p.frame_dashed(r, 3.0, 1.5, 1000.0, 0.0, AMBER_DEEP);
     }
     // The code: outlined in the accent, with its kind.
     let (qx, qy, qs) = at::QR;

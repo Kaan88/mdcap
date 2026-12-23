@@ -38,7 +38,8 @@ pub const BLACK: Rgb = [0, 0, 0];
 pub const RED: Rgb = rgb(0xE5484D);
 /// A star.
 pub const AMBER: Rgb = rgb(0xF2A31B);
-pub const GREEN: Rgb = rgb(0x2E9E5B);
+/// The outline of text that looks sensitive: an amber that keeps 3:1 on a white capture.
+pub const AMBER_DEEP: Rgb = rgb(0xC27A00);
 
 /// The window's ground: the title row and the left column (Mica behind it when active).
 pub fn chrome(pal: &Palette) -> Rgb {

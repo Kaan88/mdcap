@@ -29,7 +29,7 @@ fn side(p: &mut Painter, cx: &Cx, selected: usize) {
         row(glyph::INFO, "About", ""),
     ];
     shell::rows(p, cx, back.bottom() + S2 + 2.0, &pages, Some(selected), None);
-    p.text(Face::Ui, T_MICRO, S2 + 12.0, cx.h - 20.0, "mdcap 0.6.0", pal.faint, 150.0);
+    p.text(Face::Ui, T_MICRO, S2 + 12.0, cx.h - 20.0, "mdcap 0.6.0", pal.muted, 150.0);
 }
 
 /// The window with a settings page's title; returns the rectangle for the page's content.

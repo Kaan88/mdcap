@@ -1439,6 +1439,9 @@ picture can be had as well.
 
 ### Main window
 
+The window's look and layout are being redesigned: see [docs/ui-design.md](docs/ui-design.md)
+(2026-12-23), whose "Behaviour that changes" table lists where it departs from this section.
+
 The first slice ships the recent strip, screenshot viewer and recording trim pane. The library
 starts on the newest capture or an empty state. Open preserves the active selection in a running
 window. Explicit capture IDs select their row after a pending trim save succeeds. The screenshot
