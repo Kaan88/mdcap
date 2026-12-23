@@ -344,6 +344,8 @@ pub(crate) mod tests {
 
     #[test]
     fn one_wrong_line_refuses_the_whole_manifest() {
+        // A checkout on Windows gives the sample other line ends.
+        let sample = SAMPLE.replace("\r\n", "\n");
         for (from, to) in [
             ("hub: 1", "hub: 2"),
             ("hub: 1\n", ""),
@@ -377,8 +379,8 @@ pub(crate) mod tests {
             ),
             ("setup: mdcap-Setup-0.1.0.exe", "setup: CON.exe"),
         ] {
-            assert!(SAMPLE.contains(from), "{from}");
-            let text = SAMPLE.replacen(from, to, 1);
+            assert!(sample.contains(from), "{from}");
+            let text = sample.replacen(from, to, 1);
             assert!(!refused(&text).is_empty(), "{from} -> {to}");
         }
     }

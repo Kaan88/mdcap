@@ -13,6 +13,28 @@ function Shot([string]$Name) {
     $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
     $bmp.Save((Join-Path $Out "$Name.png"))
 }
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$tree = [System.Windows.Automation.TreeScope]::Descendants
+$any = [System.Windows.Automation.Condition]::TrueCondition
+function Window {
+    $p = Get-Process mdcap-app -ErrorAction Ignore | Where-Object MainWindowHandle -NE 0 | Select-Object -First 1
+    if ($p) { [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle) }
+}
+function Said([string]$Name) {
+    $w = Window
+    if (!$w) { Write-Host "[$Name] no window"; return }
+    $null = $w.FindAll($tree, $any); Start-Sleep 2
+    $texts = @($w.FindAll($tree, $any) | ForEach-Object { $_.Current.Name } | Where-Object { $_ })
+    $texts | ForEach-Object { Write-Host "[$Name] $_" }
+    $texts
+}
+function Press([string]$Like) {
+    $e = (Window).FindAll($tree, $any) | Where-Object { $_.Current.Name -like $Like -and $_.Current.IsEnabled } |
+        Where-Object { $_.GetSupportedPatterns() -contains [System.Windows.Automation.InvokePattern]::Pattern } | Select-Object -First 1
+    if (!$e) { throw "nothing to press like $Like" }
+    Write-Host "press: $($e.Current.Name)"
+    $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
 function Processes { Get-CimInstance Win32_Process -Filter "Name like 'mdcap%'" | Select-Object ProcessId, Name, CommandLine }
 function Until([scriptblock]$Test, [string]$What, [int]$Seconds = 60) {
     $end = (Get-Date).AddSeconds($Seconds)
@@ -70,6 +92,8 @@ Until { Tray } 'the tray is back after the failed update'
 Write-Host "tray before $tray, after $(Tray)"
 Start-Sleep 4
 Shot 'busy'
+$text = Said 'busy'
+if (!($text -like '*99.0.0 was not installed. mdcap was busy*')) { throw 'the window does not say why' }
 Processes | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
 Until { !(Test-Path (Join-Path $data 'update\outcome.txt')) } 'the window has told the outcome'
 Get-Process mdcap-app | Where-Object MainWindowTitle | ForEach-Object { $_.CloseMainWindow() | Out-Null }
@@ -86,6 +110,8 @@ Write-Host "tray before $tray, after $(Tray)"
 Until { Processes | Where-Object CommandLine -Match 'ui --page updates' } 'the window is open again'
 Start-Sleep 4
 Shot 'installed'
+$text = Said 'installed'
+if (!($text -like '*99.0.0 was installed*')) { throw 'the window does not say that it was installed' }
 Processes | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
 if (Test-Path (Join-Path $data 'update\found.txt')) { throw 'the installed release is still on offer' }
 Get-ChildItem -Recurse (Join-Path $data 'update') | ForEach-Object FullName
@@ -99,4 +125,17 @@ $p = Start-Process $runner -ArgumentList 'update', '--setup', '--app', "`"$app`"
 if (!$p.WaitForExit(60000) -or $p.ExitCode -ne 1) { throw 'a changed Setup was run' }
 Start-Sleep 4
 Shot 'refused'
+$text = Said 'refused'
+if (!($text -like '*99.0.0 was not installed*')) { throw 'the window does not say why' }
+
+Write-Host '--- a press in the window: the release is not on GitHub, so its Setup is not there'
+Press '*99.0.0 is ready*'
+Start-Sleep 10
+$text = Said 'pressed'
+if (!($text -like '*no longer there*')) { throw 'the failed download is not told' }
+Press 'Check now*'
+Start-Sleep 10
+$text = Said 'checked'
+if (!($text -like '*This is the newest version*')) { throw 'Check now said something else' }
+if (Test-Path (Join-Path $data 'update\found.txt')) { throw 'an older release is still on offer' }
 Copy-Item $log (Join-Path $Out 'resident.log')
