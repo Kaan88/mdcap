@@ -214,7 +214,8 @@ impl Default for Settings {
             silent_recording_stop: false,
             exclude_pins: true,
             restore_pins: false,
-            retention: Limits::new(90, 20_000_000_000, 1, DAY_MS),
+            // Nothing is removed until the user chooses an age or a size.
+            retention: Limits::new(0, 0, 1, DAY_MS),
             theme: Theme::System,
             backdrop: Backdrop::Acrylic,
             start_with_windows: false,
@@ -271,7 +272,8 @@ mod tests {
             After::Quiet
         );
         assert_eq!(settings.recording, RecordingSettings::default());
-        assert_eq!(settings.retention.max_age_days, 90);
+        assert_eq!(settings.retention.max_age_days, 0);
+        assert_eq!(settings.retention.max_bytes, 0);
         assert_eq!(settings.retention.unused_age_days, 1);
     }
 }
