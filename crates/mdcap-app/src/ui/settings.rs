@@ -983,6 +983,13 @@ impl PageState {
         self.updates.look();
     }
 
+    /// The button of the window's bar for a newer release ([`Updates::bar`]) was pressed.
+    #[allow(dead_code)] // For the main window's bar, which comes with the window's design.
+    pub(super) fn press_update(&mut self) {
+        self.updates.press();
+        self.refresh_form();
+    }
+
     /// Show the Updates page, now or when Settings is opened.
     pub(super) fn show_updates(&mut self) {
         if let Some(index) = self

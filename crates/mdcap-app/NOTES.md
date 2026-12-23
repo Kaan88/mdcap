@@ -499,8 +499,8 @@ module of `shot/annotate.rs`, because it works on the frozen selection and its l
 
 `ui/updates.rs` is the Updates page and its workers; the words and what a press may do are
 `mdcap_update::Model`'s, which a test drives without a window. The settings page hands it its own
-actions and notes, and `ui.rs` asks `take_close` after each note. `Updates::bar` is for the main
-window's info bar.
+actions and notes, and `ui.rs` asks `take_close` after each note. For the main window's info bar
+there are `Updates::bar` (title, text, button, or none) and `PageState::press_update`.
 
 `update.rs` has the two processes. The runner is recognised before anything else in `main`,
 because it must not hold the launch gate Setup takes. The window's process keeps the updater's

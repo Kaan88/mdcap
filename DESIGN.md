@@ -1950,11 +1950,12 @@ through Hub". Hub does not write that marker yet. **A named instance** updates n
 
 **Not built:** installing without a press. The interface design lists "Update automatically"; the
 owner's design asks for a press. The bar in the main window ("mdcap 0.5.1 is ready", with the
-button) is drawn by the main window's own design work from `ui/updates.rs`, `Updates::bar`.
+button) comes with the main window's own design work, from `Updates::bar` in `ui/updates.rs`.
 
-**What was tried.** CI builds the Setup at two versions and runs the whole path from the runner
-on: see [ci.md](docs/ci.md#the-updater). The runner's download from a real newer release, the
-tray's notice on screen, and a press in the real window have not been tried; they are in the
+**What was tried.** On the CI runner the real Setup was run by the updater, busy, successful and
+tampered with, and the real window said the right thing each time: see
+[ci.md](docs/ci.md#the-updater). A press that ends in a real newer release, and the tray's notice on
+screen, wait for a release to be newer than an installed one; they are in the
 [live batch](docs/live-batch.md#updater-hand-checks).
 
 ### Crates
@@ -2311,7 +2312,7 @@ GPU is not needed.
 | Idle: memory | under 10 MB private memory; no GPU device, no window bitmap, no fonts held | about 2.5 MiB resident with icon, about 1.5 MiB standby child without a GPU device (S1). With the held device and duplication (owner's decision of 2026-12-05) the standby child is 52.4 to 54.3 MiB private; with the standby-start copy 91.2 to 93.3 MiB private (about 95 MiB with the resident) and about +79 MiB local graphics memory per 3440 x 1440 HDR output (release, one output, 170 standbys). The copy's cost awaits the owner's acceptance |
 | Recording at 3440 x 1440, 143 frames a second | no dropped frames; under 5 % of one core outside the encoder | one minute: AV1 and H.264 no drops, HEVC 360 dropped; 5.44 % and 5.47 % (S4); ten minutes not measured |
 | Start at sign-in to hotkeys live | under 300 ms | not measured |
-| Executables | under 6 MB together without the helper's encoders | 31.96 MB together with the encoders, text recognition, the recording options, cleanup and the capture modes: `mdcap.exe` 1.72 MB, `mdcap-app.exe` 30.24 MB (release, CI budgets job, 2026-12-23; 24.48 MB together on 2026-12-16). Text recognition is 4.22 MB of it, measured alone on its branch. The size without the encoders not measured |
+| Executables | under 6 MB together without the helper's encoders | 32.21 MB together with the encoders, text recognition, the recording options, cleanup, the capture modes and the updater: `mdcap.exe` 1.74 MB, `mdcap-app.exe` 30.47 MB (release, CI budgets job, 2026-12-23; 24.48 MB together on 2026-12-16). Text recognition is 4.22 MB of it, measured alone on its branch. The size without the encoders not measured |
 
 Held-GPU durability experiment (10 December 2026, owner PC, HDR, debug build, scripted real
 standby captures). A fullscreen fixture was attempted, but later verification showed that it
