@@ -168,6 +168,10 @@ impl Shell {
                 self.settings.close();
                 self.view_changed(cx);
             }
+            // The page keeps `Tab`; the search field leads back to it.
+            Some(KeyName::F(6)) if view == View::Settings && !k.mods.ctrl && !k.mods.alt => {
+                self.focus_search(cx, true);
+            }
             _ if view == View::Settings => return false,
             Some(KeyName::Char('w'))
                 if ctrl

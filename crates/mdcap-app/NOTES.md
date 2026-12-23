@@ -39,7 +39,7 @@ A view is added or rebuilt in five places, all reading one rectangle struct:
 
 1. **Layout**: a function without a painter, `layout(&ShellRects, notices) -> Rects`, on `card` and `left`. Test it at the widths of `shell.rs`'s tests. `Shell::content` returns its content rectangle so that info bars know where to go.
 2. **Draw**: `draw_x(&self, p, &ShellRects)`, called from `App::draw` after the chrome and the card. Info bars, the title row and menus are drawn over it.
-3. **Pointer**: `x_event(&mut self, cx, &Event)`, called last by `route`. A pointer move over an info bar does not arrive, and an open menu takes everything.
+3. **Pointer**: `x_event(&mut self, cx, &Event)`, called last by `route`. A pointer move over an info bar does not arrive, and an open menu takes everything (`commands::menu_outcome`). Tooltips go through `Shell::hover` with a `viewer::Hit`; `draw_floating` draws the one there is, over the toasts and under the menus.
 4. **Keys**: the same function. Keys for every view go in `shell_key`, which runs first; plain keys do not arrive while the search field has the keyboard.
 5. **Accessibility**: add nodes in `App::accessibility` from the same rectangles and answer them in `route` as `shell_action` does. Only `Action::Click` presses a button.
 
@@ -55,7 +55,7 @@ A view is added or rebuilt in five places, all reading one rectangle struct:
 - **Closing during the seven seconds deletes at once.** The person asked for the deletion and closing is not Undo. The window hides, and the process waits up to 8 s for the deletion (`removal::finish_deletions`; the library itself waits 5 s for a file another program holds). A process that is killed has written nothing, and the captures are there next time. One killed in the middle leaves the library's own record of the deletion, which the next deletion or cleanup finishes.
 - **Cost.** 5,000 captures, release build under wine: listing them 20 to 40 ms on the window thread, a frame 3 ms at the median and 11 ms at the 95th percentile while scrolling, a letter typed into the search 16 ms. Reading the library is off the window thread. Nothing is drawn at rest.
 
-Wine's own limits here: a capture's folder cannot be held for deletion, so a deletion ends as "Another program is using its files"; `SHDoDragDrop` needs a drop source; and a recording cannot be opened.
+Wine's own limits here: a capture's folder cannot be held for deletion, so a deletion ends as "Another program is using its files"; `SHDoDragDrop` needs a drop source; and a recording cannot be opened without the stub named below. `mdcap-app`'s tests want `--test-threads=1` there.
 
 Under wine, set `Managed` and `Decorated` to `N` in `HKCU\Software\Wine\X11 Driver`, or the title row is cut off the picture.
 
