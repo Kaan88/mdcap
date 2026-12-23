@@ -745,6 +745,7 @@ fn setup_ends_the_pins_and_they_come_back_only_with_the_setting() {
             .arg("--library")
             .arg(&run.root)
             .env("LOCALAPPDATA", &local)
+            .env("APPDATA", &local)
             .stdin(Stdio::null())
             .spawn()
             .unwrap()
