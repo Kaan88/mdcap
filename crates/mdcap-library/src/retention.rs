@@ -217,6 +217,8 @@ pub struct Report {
     pub deleted: Vec<CaptureId>,
     /// What the captures this pass chose and deleted occupied.
     pub deleted_bytes: u64,
+    /// How many of them were over no limit and went because the disk was low.
+    pub deleted_for_low_disk: usize,
     /// How the pass ended.
     pub outcome: Outcome,
     /// Why the pass ended before its end, if it did.
@@ -362,6 +364,8 @@ pub struct Preview {
     pub captures: usize,
     /// What they occupy on disk.
     pub bytes: u64,
+    /// How many of them would go only because the disk is low, and not for a limit.
+    pub low_disk: usize,
     /// Whether the library would still be over its size limit without them.
     pub still_over: bool,
 }
@@ -375,19 +379,25 @@ const PREVIEW_BUDGET: Duration = Duration::from_secs(20);
 /// deletion is only counted. It writes nothing at all: no clock baseline, no status, no lock
 /// and no intent, and a deletion an earlier pass left pending is not finished. It takes the
 /// clock as it is, so a wrong clock gives a wrong count but never a deletion. All that is over
-/// the limits is counted, also what several passes would share.
+/// the limits is counted, also what several passes would share, and so is what would go for
+/// low disk space, as if each counted capture had freed its bytes.
 pub fn preview(root: &Path, limits: Limits) -> io::Result<Preview> {
     let now_ms = wall_ms().ok_or_else(|| io::Error::other("the system clock cannot be read"))?;
-    preview_at(root, limits, now_ms)
+    preview_at(root, limits, now_ms, &crate::SystemFreeSpace)
 }
 
-fn preview_at(root: &Path, limits: Limits, now_ms: u64) -> io::Result<Preview> {
+fn preview_at(
+    root: &Path,
+    limits: Limits,
+    now_ms: u64,
+    space: &dyn FreeSpace,
+) -> io::Result<Preview> {
     let mut report = Report::default();
     let control = Control {
         env: &Env {
             now_ms,
             uptime_ms: uptime_ms(),
-            space: &crate::SystemFreeSpace,
+            space,
             foreground: &|| false,
             decided: &|| false,
         },
@@ -400,6 +410,7 @@ fn preview_at(root: &Path, limits: Limits, now_ms: u64) -> io::Result<Preview> {
         Ok(()) => Ok(Preview {
             captures: report.deleted.len(),
             bytes: report.deleted_bytes,
+            low_disk: report.deleted_for_low_disk,
             still_over: report.still_over,
         }),
         Err(
@@ -2487,19 +2498,25 @@ fn pass(
         .filter(|candidate| !gone.contains(&candidate.id))
         .take_while(|candidate| candidate.managed && !kept_for_cause.contains(&candidate.id))
         .collect();
-    let free = || {
-        control
+    let free = |report: &Report| {
+        let free = control
             .env
             .space
             .free_bytes(root)
-            .map_err(unreadable("free space cannot be read"))
+            .map_err(unreadable("free space cannot be read"))?;
+        // A preview unlinks nothing, so what it counted is added as if it were free.
+        Ok(if control.preview {
+            free.saturating_add(report.deleted_bytes)
+        } else {
+            free
+        })
     };
     // Low disk counts only with a size limit set, and only when deleting everything
     // reachable would lift the volume over the guard. Otherwise captures would be lost
     // and the recorder still could not start.
     let mut low = false;
-    if size_limited && !control.preview {
-        let free_now = free()?;
+    if size_limited {
+        let free_now = free(report)?;
         report.low_disk = free_now < START_FREE_BYTES;
         if report.low_disk {
             let reclaimable = reachable
@@ -2513,12 +2530,13 @@ fn pass(
         control.check()?;
         let over = size_limited && total > limits.max_bytes;
         // The free space is asked for again before each deletion made for it.
-        if !over && !(low && free()? < START_FREE_BYTES) {
+        if !over && !(low && free(report)? < START_FREE_BYTES) {
             break;
         }
         if !delete(candidate.id, report)? {
             break;
         }
+        report.deleted_for_low_disk += usize::from(!over);
         total = total.saturating_sub(candidate.bytes);
     }
     report.still_over = size_limited && total > limits.max_bytes;

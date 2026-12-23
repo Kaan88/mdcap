@@ -2460,7 +2460,7 @@ fn a_preview_counts_what_the_pass_then_deletes_and_changes_nothing() {
         // Also in a library cleanup has never seen: no baseline, no status, no lock file.
         fs::remove_file(lib.root.join(CLOCK_FILE)).unwrap();
         let before = everything(&lib.root);
-        let preview = preview_at(&lib.root, limits, NOW).unwrap();
+        let preview = preview_at(&lib.root, limits, NOW, &PLENTY).unwrap();
         assert_eq!(everything(&lib.root), before, "{label}");
 
         lib.trust_clock();
@@ -2471,6 +2471,7 @@ fn a_preview_counts_what_the_pass_then_deletes_and_changes_nothing() {
             Preview {
                 captures: report.deleted.len(),
                 bytes: report.deleted_bytes,
+                low_disk: 0,
                 still_over: report.still_over,
             },
             "{label}"
@@ -2478,6 +2479,41 @@ fn a_preview_counts_what_the_pass_then_deletes_and_changes_nothing() {
         assert_eq!(preview.captures == 0, label == "preview-none", "{label}");
         assert_eq!(preview.bytes == 0, label == "preview-none", "{label}");
     }
+}
+
+/// What goes for low disk space goes below the size limit too, so the count has to name it.
+#[test]
+fn a_preview_counts_what_low_disk_space_deletes_below_the_limits() {
+    let lib = Library::new("preview-low-disk");
+    let old = lib.shot(1, 100, 64 * KB);
+    let first = lib.shot(2, 30, 64 * KB);
+    let second = lib.shot(3, 20, 64 * KB);
+    lib.recent();
+    let roomy = Limits::new(0, u64::MAX, 0, DAY_MS);
+    let aged = Limits::new(90, u64::MAX, 0, DAY_MS);
+    let count = |limits, free| {
+        let before = everything(&lib.root);
+        let preview = preview_at(&lib.root, limits, NOW, &Space(free)).unwrap();
+        assert_eq!(everything(&lib.root), before);
+        (preview.captures, preview.low_disk)
+    };
+    assert_eq!(count(roomy, START_FREE_BYTES), (0, 0));
+    // Short by less than one capture: one is enough, whichever rule takes it.
+    assert_eq!(count(roomy, SHORT), (1, 1));
+    assert_eq!(count(aged, SHORT), (1, 0));
+    // Short by two captures' worth: the aged one counts toward it.
+    let two_short = START_FREE_BYTES - 100 * 1024;
+    assert_eq!(count(roomy, two_short), (2, 2));
+    assert_eq!(count(aged, two_short), (2, 1));
+    // Out of reach, or without a size limit: nothing goes for the disk.
+    assert_eq!(count(roomy, 0), (0, 0));
+    assert_eq!(count(Limits::new(0, 0, 0, DAY_MS), SHORT), (0, 0));
+
+    // The pass agrees; its own deletions free the space the fake volume then has.
+    let report = sweep(&lib.root, aged, &Refilling(Cell::new(0)));
+    assert_eq!(report.deleted, [old, first], "{report:?}");
+    assert_eq!(report.deleted_for_low_disk, 1);
+    assert!(lib.exists(second));
 }
 
 #[test]
@@ -2489,17 +2525,20 @@ fn a_preview_counts_past_one_pass_and_says_when_it_cannot_tell() {
     }
     lib.recent();
     assert_eq!(
-        preview_at(&lib.root, AGE, NOW).unwrap().captures as u64,
+        preview_at(&lib.root, AGE, NOW, &PLENTY).unwrap().captures as u64,
         old
     );
     // The same doubts that stop a pass leave the count unknown.
     lib.append(b"not a record\n");
     let before = everything(&lib.root);
-    assert!(preview_at(&lib.root, AGE, NOW).is_err());
+    assert!(preview_at(&lib.root, AGE, NOW, &PLENTY).is_err());
     assert_eq!(everything(&lib.root), before);
     // No library, nothing to count, and none is made.
     let absent = lib.root.join("absent");
-    assert_eq!(preview_at(&absent, AGE, NOW).unwrap(), Preview::default());
+    assert_eq!(
+        preview_at(&absent, AGE, NOW, &PLENTY).unwrap(),
+        Preview::default()
+    );
     assert!(!absent.exists());
 }
 

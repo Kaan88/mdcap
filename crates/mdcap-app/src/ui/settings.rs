@@ -121,6 +121,11 @@ struct Undecided {
 struct Cleanup {
     /// The user's decision, as the file states it. `None` until first read.
     decision: Option<Decision>,
+    /// The limits a question may name, or why there are none: the file's own, not an earlier
+    /// value the page keeps showing for a damaged one. `None` until first read.
+    limits: Option<Result<Limits, String>>,
+    /// The question being counted: the reading it is made from, and the limits it will name.
+    asking: Option<(Baseline, Limits)>,
     /// What these limits would delete now, counted while cleanup is not on. `None` until
     /// counted.
     preview: Option<(Limits, Result<retention::Preview, String>)>,
@@ -128,10 +133,19 @@ struct Cleanup {
     status: Option<Result<Option<retention::Status>, String>>,
     /// The bytes under the library, when counted.
     bytes: Option<u64>,
-    /// "Clean now" or the clock confirmation is running.
+    /// A question about cleanup, "Clean now" or the clock confirmation is running.
     busy: bool,
     /// What the last "Clean now" said.
     said: String,
+}
+
+impl Cleanup {
+    fn limits(&self) -> Result<Limits, &str> {
+        match &self.limits {
+            None => Err("the settings are still being read"),
+            Some(limits) => limits.as_ref().copied().map_err(String::as_str),
+        }
+    }
 }
 
 /// Recordings whose folder copy no retry will make, as the page shows them.
@@ -277,7 +291,7 @@ fn held_text(status: &retention::Status) -> Option<(String, String)> {
     Some((label, value))
 }
 
-fn cleanup_rows(cleanup: &Cleanup, limits: Limits) -> Vec<Item> {
+fn cleanup_rows(cleanup: &Cleanup) -> Vec<Item> {
     let mut rows = Vec::new();
     let mut size = match cleanup.bytes {
         Some(bytes) => format!("Library size: {:.2} GB", bytes as f64 / GB as f64),
@@ -285,10 +299,11 @@ fn cleanup_rows(cleanup: &Cleanup, limits: Limits) -> Vec<Item> {
     };
     let on = matches!(cleanup.decision, Some(Decision::On(_)));
     if !matches!(cleanup.decision, Some(Decision::On(_) | Decision::Doubt(_))) {
+        let limits = cleanup.limits();
         let counted = cleanup
             .preview
             .as_ref()
-            .filter(|(counted, _)| *counted == limits)
+            .filter(|(counted, _)| limits == Ok(*counted))
             .map(|(_, preview)| preview);
         rows.push(
             Item::new(Row::action(
@@ -646,7 +661,7 @@ fn pages(view: &View<'_>) -> Vec<Page> {
                 "Library size limit (GB)",
                 super::cleanup::size_limit(s.retention.max_bytes),
             )
-            .help("0 sets no size limit. The oldest captures go first."),
+            .help(super::cleanup::size_help()),
         ),
         item(
             Row::text(
@@ -657,7 +672,7 @@ fn pages(view: &View<'_>) -> Vec<Page> {
             .help("Only a screenshot you cancelled yourself. 0 treats it like any other."),
         ),
     ]);
-    library.extend(cleanup_rows(view.cleanup, s.retention));
+    library.extend(cleanup_rows(view.cleanup));
     library.extend(stuck_rows(view.stuck, &view.copy_folder));
     if OFFER_UNBUILT {
         library.extend([
@@ -1057,6 +1072,7 @@ impl PageState {
             self.settings.clone(),
             self.undecided.clone(),
             self.cleanup.decision.clone(),
+            self.cleanup.limits.clone(),
         );
         match result {
             Ok(loaded) if self.present && !loaded.present() => {
@@ -1073,6 +1089,7 @@ impl PageState {
                     startup: why.clone(),
                     cleanup: why.clone(),
                 };
+                self.cleanup.limits = why.clone().map(Err);
                 self.cleanup.decision = why.map(Decision::Undecided);
                 self.recording_copy = Err("the settings file is missing".into());
             }
@@ -1089,6 +1106,7 @@ impl PageState {
                     cleanup: loaded.undecided_reason("library_cleanup"),
                 };
                 self.cleanup.decision = Some(loaded.cleanup());
+                self.cleanup.limits = Some(loaded.cleanup_limits());
                 self.recording_copy = loaded.folder_copy(true).cloned();
                 self.settings = loaded.effective(self.base.is_some().then_some(&self.settings));
                 self.base = Some(loaded.baseline());
@@ -1096,15 +1114,17 @@ impl PageState {
             Err(error) => {
                 self.warnings = format!("Settings could not be read: {error}");
                 self.recording_copy = Err(format!("the settings could not be read: {error}"));
+                self.cleanup.limits = Some(Err("the settings could not be read".into()));
             }
         }
         let after = (
             self.settings.clone(),
             self.undecided.clone(),
             self.cleanup.decision.clone(),
+            self.cleanup.limits.clone(),
         );
         if before != after {
-            if before.0.retention != after.0.retention || before.2 != after.2 {
+            if before.2 != after.2 || before.3 != after.3 {
                 self.count_cleanup();
             }
             self.refresh_form();
@@ -1168,11 +1188,21 @@ impl PageState {
                     CleanupNote::Preview(limits, preview) => {
                         self.cleanup.preview = Some((limits, preview));
                     }
-                    CleanupNote::TurnOn(base) => {
+                    CleanupNote::Question(question) => self.put_question(question),
+                    CleanupNote::TurnOn(yes) => {
                         self.cleanup.busy = false;
-                        if let Some(base) = base
-                            && let Err(error) =
-                                self.change(CLEANUP, Value::Bool(true), Some(base), None)
+                        if let Some((base, limits)) = yes
+                            && let Err(error) = self.save(
+                                CLEANUP,
+                                super::cleanup::DECISION,
+                                None,
+                                Some(base),
+                                None,
+                                move |settings| {
+                                    super::cleanup::turn_on(settings, limits);
+                                    Ok(())
+                                },
+                            )
                         {
                             self.status = error.to_string();
                         }
@@ -1228,10 +1258,11 @@ impl PageState {
         {
             return;
         }
-        if let (Some(proxy), Some(root)) = (self.proxy.clone(), self.root.clone()) {
-            let limits = self.settings.retention;
+        if let (Some(proxy), Some(root), Ok(limits)) =
+            (self.proxy.clone(), self.root.clone(), self.cleanup.limits())
+        {
             std::thread::spawn(move || {
-                let preview = preview(&root, limits);
+                let preview = super::cleanup::count(&root, limits);
                 proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::Preview(
                     limits, preview,
                 ))));
@@ -1239,31 +1270,91 @@ impl PageState {
         }
     }
 
-    /// The press that turns cleanup on: the question names the saved limits and what they
-    /// delete now, and only a yes is saved. The draft's baseline is the reading the question
-    /// was made from, so limits changed elsewhere in the meantime refuse it.
+    /// The press that turns cleanup on: count, then ask, and only a yes is saved. The draft's
+    /// baseline is the reading the question is made from, so limits changed elsewhere in the
+    /// meantime refuse it.
     fn ask_cleanup(&mut self) {
-        let (Some(proxy), Some(root), Some(base)) =
-            (self.proxy.clone(), self.root.clone(), self.base.clone())
-        else {
-            self.status = "The settings are still being read. Try again in a moment.".into();
-            self.refresh_form();
-            return;
-        };
         if self.cleanup.busy {
             return;
         }
-        self.cleanup.busy = true;
+        if let Some(limits) = self.begin_question()
+            && let (Some(proxy), Some(root)) = (self.proxy.clone(), self.root.clone())
+        {
+            std::thread::spawn(move || {
+                let question = super::cleanup::prepare(&root, limits);
+                proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::Question(
+                    question,
+                ))));
+            });
+        }
         // The toggle shows what is saved until the answer is.
         self.refresh_form();
-        let limits = self.settings.retention;
-        std::thread::spawn(move || {
-            let preview = preview(&root, limits);
-            let yes = super::reuse::ask_yes_no(&super::cleanup::question(limits, &preview));
-            proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::TurnOn(
-                yes.then_some(base),
-            ))));
-        });
+    }
+
+    /// Start counting for the question, or say why it cannot be asked: with a damaged limit
+    /// the page shows another value than the file holds, and a yes must be about one of them.
+    fn begin_question(&mut self) -> Option<Limits> {
+        let limits = match (self.cleanup.limits(), &self.base) {
+            (Ok(limits), Some(base)) if self.root.is_some() => {
+                self.cleanup.asking = Some((base.clone(), limits));
+                limits
+            }
+            (Err(why), _) => {
+                self.status = super::cleanup::refusal(why);
+                return None;
+            }
+            _ => {
+                self.status = "The library is unavailable.".into();
+                return None;
+            }
+        };
+        self.cleanup.busy = true;
+        self.cleanup.preview = None;
+        self.status = super::cleanup::COUNTING.into();
+        Some(limits)
+    }
+
+    /// The question is counted: show it, unless the page was closed or the limits changed.
+    fn put_question(&mut self, question: super::cleanup::Question) {
+        if let Some((base, text)) = self.take_question(question)
+            && let Some(proxy) = self.proxy.clone()
+        {
+            std::thread::spawn(move || {
+                let yes = super::reuse::ask_yes_no(&text);
+                proxy.send(Msg::Settings(Note::Cleanup(CleanupNote::TurnOn(
+                    yes.then_some(base),
+                ))));
+            });
+        }
+    }
+
+    /// The counted question when it is still the one to ask: what a yes saves, and its text.
+    /// It stays `busy` until the answer.
+    fn take_question(
+        &mut self,
+        question: super::cleanup::Question,
+    ) -> Option<((Baseline, Limits), String)> {
+        let limits = question.limits;
+        self.cleanup.preview = Some((limits, question.preview));
+        // One counted for an earlier press that was dropped answers nothing.
+        let asked = self.cleanup.asking.take_if(|(_, asked)| *asked == limits)?;
+        if self.cleanup.limits() != Ok(limits) {
+            self.cleanup.busy = false;
+            self.status = "The limits changed while they were counted. Cleanup was not turned \
+                           on; try again."
+                .into();
+            return None;
+        }
+        self.status.clear();
+        Some((asked, question.text))
+    }
+
+    /// The page or the window was closed: a question still being counted is not asked.
+    pub(super) fn drop_question(&mut self) {
+        if self.cleanup.asking.take().is_some() {
+            self.cleanup.busy = false;
+            self.status.clear();
+        }
     }
 
     /// Bring Windows to the saved decision (`decide`: the user's explicit answer to a
@@ -1356,14 +1447,34 @@ impl PageState {
         }
     }
 
-    /// Save one edit, drafted against `base`, on a worker. `then` is what follows a save in
-    /// Windows.
+    /// Save one row's edit, drafted against `base`.
     fn change(
         &mut self,
         id: u32,
         value: Value,
         base: Option<Baseline>,
         then: Option<(Which, bool)>,
+    ) -> io::Result<()> {
+        let draft = if let Value::Text(text) = &value {
+            Some(text.clone())
+        } else {
+            None
+        };
+        self.save(id, edited_fields(id), draft, base, then, move |settings| {
+            apply(settings, id, value.clone())
+        })
+    }
+
+    /// Save an edit of these fields, drafted against `base`, on a worker. `then` is what
+    /// follows a save in Windows.
+    fn save(
+        &mut self,
+        id: u32,
+        fields: &'static [&'static str],
+        draft: Option<String>,
+        base: Option<Baseline>,
+        then: Option<(Which, bool)>,
+        edit: impl Fn(&mut Settings) -> io::Result<()> + Send + 'static,
     ) -> io::Result<()> {
         if self.saving {
             return Err(io::Error::other(
@@ -1383,7 +1494,7 @@ impl PageState {
             .ok_or_else(|| io::Error::other("The settings window is unavailable"))?;
         // Checked here against what the page shows, and again by the store, under its lock,
         // against the same legacy-aware reading as it is then.
-        apply(&mut self.settings.clone(), id, value.clone())?;
+        edit(&mut self.settings.clone())?;
         let then = then.filter(|_| self.profile);
         if then.is_some() {
             self.watch_windows(&proxy);
@@ -1391,15 +1502,8 @@ impl PageState {
         std::thread::Builder::new()
             .name("ui-settings-edit".into())
             .spawn(move || {
-                let draft = if let Value::Text(text) = &value {
-                    Some(text.clone())
-                } else {
-                    None
-                };
                 let result = store
-                    .edit(&base, edited_fields(id), |settings| {
-                        apply(settings, id, value)
-                    })
+                    .edit(&base, fields, edit)
                     .map(|loaded| loaded.baseline())
                     .map_err(|error| error.to_string());
                 let saved = result.is_ok();
@@ -1589,6 +1693,7 @@ impl PageState {
             }
             Outcome::Closed => {
                 self.shown = false;
+                self.drop_question();
                 self.capturing = false;
                 self.draft.clear();
                 self.new_key.clear();
@@ -2058,7 +2163,8 @@ fn apply(settings: &mut Settings, id: u32, value: Value) -> io::Result<()> {
         (TEMPLATE, Value::Text(text)) if mdcap_model::names::valid_template(&text) => {
             settings.folder_copy.filename_template = text
         }
-        (CLEANUP, Value::Bool(on)) => settings.library_cleanup = on,
+        // Turning it on is the answer to a question: see `cleanup::turn_on`.
+        (CLEANUP, Value::Bool(false)) => settings.library_cleanup = false,
         (RETENTION_AGE, Value::Text(text)) => {
             settings.retention.max_age_days = whole_number(&text, "Age limit")?
         }
@@ -2172,15 +2278,8 @@ fn edited_fields(id: u32) -> &'static [&'static str] {
         SCREENSHOTS => &["screenshots_folder"],
         RECORDINGS => &["recordings_folder"],
         TEMPLATE => &["filename_template"],
-        // The decision is about the limits shown with it, so they are recorded with it, and
-        // the floor under them.
-        CLEANUP => &[
-            "library_cleanup",
-            "retention_days",
-            "retention_bytes",
-            "retention_unused_days",
-            "retention_min_age_ms",
-        ],
+        // Off alone: turning it on is `cleanup::DECISION`, with the limits asked about.
+        CLEANUP => &["library_cleanup"],
         RETENTION_AGE => &["retention_days"],
         RETENTION_SIZE => &["retention_bytes"],
         RETENTION_UNUSED => &["retention_unused_days"],
@@ -2227,15 +2326,13 @@ pub(super) enum CleanupNote {
     Bytes(u64),
     /// What these limits would delete now.
     Preview(Limits, Result<retention::Preview, String>),
-    /// The question before turning cleanup on was answered: the reading it was made from on
-    /// yes, nothing on no.
-    TurnOn(Option<Baseline>),
+    /// The question before turning cleanup on is counted and can be asked.
+    Question(super::cleanup::Question),
+    /// It was answered: on yes, the reading it was made from and the limits it named; nothing
+    /// on no.
+    TurnOn(Option<(Baseline, Limits)>),
     /// "Clean now" or the clock confirmation ended, with what it said.
     Done(String),
-}
-
-fn preview(root: &Path, limits: Limits) -> Result<retention::Preview, String> {
-    retention::preview(root, limits).map_err(|error| error.to_string())
 }
 
 fn post_cleanup_state(proxy: &Proxy<Msg>, root: &Path, size: bool) {
@@ -2412,6 +2509,7 @@ impl Drop for Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mdcap_model::retention::DAY_MS;
 
     #[test]
     fn key_edits_validate_against_the_table_they_are_applied_to() {
@@ -2873,13 +2971,10 @@ mod tests {
             page.cleanup.status = Some(Ok(Some(stopped())));
             assert_eq!(page.cleanup_paused(), None);
 
-            store
-                .edit(
-                    &page.base.clone().unwrap(),
-                    edited_fields(CLEANUP),
-                    |settings| apply(settings, CLEANUP, Value::Bool(true)),
-                )
-                .unwrap();
+            // The row's own edit can only turn it off: on is the answer to the question.
+            assert!(apply(&mut page.settings.clone(), CLEANUP, Value::Bool(true)).is_err());
+            let limits = page.cleanup.limits().unwrap();
+            yes(&store, page.base.as_ref().unwrap(), limits).unwrap();
             page.loaded(store.load());
             let limits = page.settings.retention;
             assert_eq!(limits.max_age_days, 60);
@@ -2933,14 +3028,142 @@ mod tests {
         store
             .update(|settings| settings.retention.max_age_days = 1)
             .unwrap();
-        let refused = store.edit(&asked, edited_fields(CLEANUP), |settings| {
-            apply(settings, CLEANUP, Value::Bool(true))
-        });
+        let refused = yes(&store, &asked, Limits::new(3650, 0, 0, DAY_MS));
         assert!(matches!(
             refused,
             Err(mdcap_settings::EditError::Changed("retention_days"))
         ));
         assert!(matches!(store.cleanup().unwrap(), Decision::Undecided(_)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What a yes to the question saves, as the page saves it.
+    fn yes(
+        store: &Store,
+        base: &Baseline,
+        limits: Limits,
+    ) -> Result<Loaded, mdcap_settings::EditError> {
+        store.edit(base, super::super::cleanup::DECISION, |settings| {
+            super::super::cleanup::turn_on(settings, limits);
+            Ok(())
+        })
+    }
+
+    fn question(limits: Limits) -> super::super::cleanup::Question {
+        super::super::cleanup::Question {
+            limits,
+            preview: Ok(retention::Preview::default()),
+            text: "Turn on cleanup?".into(),
+        }
+    }
+
+    /// Review finding 1: the page keeps showing 3650 days for `retention_days=ten`, while the
+    /// file reads as the default of 90. Neither is asked about until the limit is repaired,
+    /// and a yes writes the limits it was asked, never what the file reads as.
+    #[test]
+    fn a_damaged_limit_is_not_asked_about_and_never_saved_as_its_default() {
+        let (store, dir) = scratch("cleanup-damaged");
+        let mut page = PageState::new();
+        page.root = Some(dir.clone());
+        assert_eq!(page.begin_question(), None, "before the first reading");
+        let whole = "version=1\nretention_days=3650\nretention_bytes=0\nretention_unused_days=0\n";
+        std::fs::write(store.path(), whole).unwrap();
+        page.loaded(store.load());
+        std::fs::write(store.path(), whole.replace("3650", "ten")).unwrap();
+        page.loaded(store.load());
+        assert_eq!(page.settings.retention.max_age_days, 3650);
+        assert_eq!(store.load().unwrap().settings.retention.max_age_days, 90);
+        assert_eq!(page.begin_question(), None);
+        assert!(page.cleanup.asking.is_none() && !page.cleanup.busy);
+        assert!(page.status.contains("retention_days"), "{}", page.status);
+        let Row::Action { label, .. } = row(&page, CLEANUP_FORECAST).unwrap().row() else {
+            panic!("an action row")
+        };
+        assert!(label.contains("can't be turned on yet"), "{label}");
+
+        // "Keep off" states only that: the damaged limit stays for the user to see.
+        store
+            .edit(
+                page.base.as_ref().unwrap(),
+                edited_fields(CLEANUP),
+                |settings| apply(settings, CLEANUP, Value::Bool(false)),
+            )
+            .unwrap();
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        assert!(text.contains("retention_days=ten"), "{text}");
+        page.loaded(store.load());
+        assert_eq!(page.begin_question(), None);
+
+        // Whatever the file reads as, a yes writes the limits it was given for.
+        let asked = Limits::new(400, 7 * GB, 3, DAY_MS);
+        yes(&store, page.base.as_ref().unwrap(), asked).unwrap();
+        assert_eq!(store.cleanup().unwrap(), Decision::On(asked));
+
+        // Entered again, the limit can be asked about.
+        std::fs::write(store.path(), whole.replace("3650", "ten")).unwrap();
+        page.loaded(store.load());
+        store
+            .edit(
+                page.base.as_ref().unwrap(),
+                edited_fields(RETENTION_AGE),
+                |settings| apply(settings, RETENTION_AGE, Value::Text("30".into())),
+            )
+            .unwrap();
+        page.loaded(store.load());
+        let limits = Limits::new(30, 0, 0, DAY_MS);
+        assert_eq!(page.begin_question(), Some(limits));
+        let (answer, _) = page.take_question(question(limits)).unwrap();
+        assert_eq!(answer, (page.base.clone().unwrap(), limits));
+
+        // The file is gone: what is shown is only a memory of it.
+        page.cleanup.busy = false;
+        std::fs::remove_file(store.path()).unwrap();
+        page.loaded(store.load());
+        assert_eq!(page.begin_question(), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The count can take seconds: it is shown, and a page closed meanwhile asks nothing.
+    #[test]
+    fn a_question_is_counted_visibly_and_dropped_when_the_page_closes() {
+        let (store, dir) = scratch("cleanup-counting");
+        std::fs::write(store.path(), "version=1\nretention_days=30\n").unwrap();
+        let mut page = PageState::new();
+        page.root = Some(dir.clone());
+        page.loaded(store.load());
+        page.shown = true;
+        let limits = page.begin_question().unwrap();
+        page.refresh_form();
+        assert!(page.status.contains("Counting"), "{}", page.status);
+        let Row::Action { label, .. } = row(&page, CLEANUP_FORECAST).unwrap().row() else {
+            panic!("an action row")
+        };
+        assert!(label.contains("Counting"), "{label}");
+        assert!(page.cleanup.busy);
+
+        assert!(page.outcome(Outcome::Closed));
+        assert!(!page.shown && !page.cleanup.busy && page.status.is_empty());
+        assert!(page.take_question(question(limits)).is_none());
+        // Its count is still a count.
+        assert!(page.cleanup.preview.is_some());
+
+        // Limits that changed while they were counted are not the ones to ask about.
+        page.begin_question().unwrap();
+        store
+            .update(|settings| settings.retention.max_age_days = 5)
+            .unwrap();
+        page.loaded(store.load());
+        assert!(page.take_question(question(limits)).is_none());
+        assert!(!page.cleanup.busy && page.status.contains("changed"));
+
+        // Undisturbed, it is asked once, and stays busy until the answer.
+        let limits = page.begin_question().unwrap();
+        assert_eq!(limits.max_age_days, 5);
+        assert!(page.take_question(question(limits)).is_some());
+        assert!(page.status.is_empty() && page.cleanup.busy);
+        assert!(page.take_question(question(limits)).is_none());
+        page.note(Note::Cleanup(CleanupNote::TurnOn(None)));
+        assert!(!page.cleanup.busy);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2959,6 +3182,7 @@ mod tests {
         let preview = retention::Preview {
             captures: 3,
             bytes: 2 * GB,
+            low_disk: 0,
             still_over: false,
         };
         page.note(Note::Cleanup(CleanupNote::Preview(

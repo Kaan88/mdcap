@@ -1658,6 +1658,7 @@ impl Shell {
 
     fn pause_for_close(&mut self, now: Instant, force_trim: bool) {
         self.closing.requested = true;
+        self.settings.drop_question();
         self.closing.force_trim |= force_trim;
         self.transport.play_pressed = false;
         self.transport.pause_at(now, false);
@@ -2850,7 +2851,10 @@ impl Shell {
         }
         match page {
             Some(true) => self.open_settings(cx),
-            Some(false) => self.settings.shown = false,
+            Some(false) => {
+                self.settings.shown = false;
+                self.settings.drop_question();
+            }
             None => {}
         }
         self.show_when_admitted(cx);
