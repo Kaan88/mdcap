@@ -67,7 +67,6 @@ enum Step {
 pub struct Model {
     current: Version,
     place: Place,
-    hub: bool,
     offer: Option<Offer>,
     step: Step,
     /// What the last check, download or installation came to.
@@ -85,7 +84,6 @@ impl Model {
         Self {
             current,
             place,
-            hub: false,
             offer: None,
             step: Step::Idle,
             said: None,
@@ -148,15 +146,6 @@ impl Model {
             .then(|| format!("{what} and stay closed unless \"Bring pins back at start\" is on"))
     }
 
-    /// Whether Hub manages the updates. While it does there is nothing to press here.
-    pub fn set_hub(&mut self, hub: bool) {
-        self.hub = hub;
-    }
-
-    pub fn hub(&self) -> bool {
-        self.hub
-    }
-
     /// Which copy this turned out to be.
     pub fn set_place(&mut self, place: Place) {
         self.place = place;
@@ -189,7 +178,7 @@ impl Model {
 
     /// Whether "Check now" can be pressed.
     pub fn can_check(&self) -> bool {
-        !self.hub && self.step == Step::Idle
+        self.step == Step::Idle
     }
 
     pub fn checking(&self) -> bool {
@@ -232,7 +221,7 @@ impl Model {
 
     /// The newer release on offer.
     pub fn offer(&self) -> Option<&Offer> {
-        self.offer.as_ref().filter(|_| !self.hub)
+        self.offer.as_ref()
     }
 
     /// What can be done about the newer release now.
@@ -307,10 +296,6 @@ impl Model {
     /// The line beside "Check now".
     pub fn line(&self) -> String {
         let mut line = format!("mdcap {}", self.current);
-        if self.hub {
-            line.push_str(". Updates come through Hub");
-            return line;
-        }
         if self.checking() {
             line.push_str(". Checking\u{2026}");
         } else if let Some(said) = &self.said {
@@ -586,18 +571,6 @@ mod tests {
         m.checked(&Ok(Answer::Newer(Box::new(bare))));
         assert_eq!(m.act(), Some(Act::OpenPage));
         assert!(m.install().is_none());
-    }
-
-    #[test]
-    fn under_hub_there_is_one_line_and_nothing_to_press() {
-        let mut m = model(Place::Installed);
-        m.check();
-        m.checked(&newer("0.5.1"));
-        m.set_hub(true);
-        assert!(m.hub());
-        assert_eq!(m.line(), "mdcap 0.5.0. Updates come through Hub");
-        assert!(m.bar().is_none() && m.act().is_none() && m.offer_line().is_none());
-        assert!(!m.check() && m.install().is_none());
     }
 
     #[test]

@@ -18,7 +18,7 @@ use std::sync::{
 
 use mdcap_settings::Loaded;
 use mdcap_update::{
-    Answer, Failure, Model, Offer, Place, Stage, managed_by_hub,
+    Answer, Failure, Model, Offer, Place, Stage,
     setup::Outcome,
     stage::{Lock, Prepared},
     state::{Act, Bar},
@@ -36,10 +36,9 @@ pub(super) const ACT: u32 = 310;
 
 /// What the workers report.
 pub(super) enum Note {
-    /// What this PC says: who updates mdcap, which copy this is, what was found earlier, and
-    /// what became of the last installation.
+    /// What this PC says: which copy this is, what was found earlier, and what became of the
+    /// last installation.
     Found {
-        hub: bool,
         place: Place,
         offer: Option<Box<Offer>>,
         outcome: Option<Outcome>,
@@ -96,8 +95,8 @@ impl Updates {
         self.look();
     }
 
-    /// Read what this PC says. The page asks again each time it is opened: Hub may have been
-    /// installed since, and the check at start may have found something.
+    /// Read what this PC says. The page asks again each time it is opened: the check
+    /// at start may have found something since.
     pub fn look(&self) {
         let Some(local) = update::local_app_data().filter(|_| self.offered) else {
             return;
@@ -106,7 +105,6 @@ impl Updates {
             let stage = Stage::new(&local);
             sweep(stage.clone());
             Note::Found {
-                hub: managed_by_hub(&local),
                 place: update::place(),
                 offer: stage.known(&update::current()).map(Box::new),
                 outcome: stage.take_outcome(),
@@ -169,12 +167,10 @@ impl Updates {
     pub fn note(&mut self, note: Note) {
         match note {
             Note::Found {
-                hub,
                 place,
                 offer,
                 outcome,
             } => {
-                self.model.set_hub(hub);
                 self.model.set_place(place);
                 self.model.found(offer.map(|offer| *offer));
                 if let Some(outcome) = &outcome {
@@ -262,11 +258,7 @@ impl Updates {
         };
         if self.model.check() {
             self.work(move || {
-                let result = if managed_by_hub(&local) {
-                    Err(Failure::Local("Updates come through Hub now".into()))
-                } else {
-                    update::ask()
-                };
+                let result = update::ask();
                 update::keep(&Stage::new(&local), &result);
                 Note::Checked(result)
             });
@@ -363,7 +355,7 @@ impl Updates {
     /// A press with `said` pins on the screen, and a Setup that is ready when there are `now`.
     /// Nothing is left to run at the end.
     pub(super) fn prepared_fixture(&mut self, said: usize, now: usize) {
-        tests::found(self, false, Place::Installed, tests::offer());
+        tests::found(self, Place::Installed, tests::offer());
         let counted: fn(usize) -> fn() -> usize = |pins| match pins {
             0 => || 0,
             1 => || 1,
@@ -381,7 +373,7 @@ impl Updates {
     /// A newer release for an installed copy.
     pub(super) fn offer_fixture(&mut self) {
         self.count = || 0;
-        tests::found(self, false, Place::Installed, tests::offer());
+        tests::found(self, Place::Installed, tests::offer());
     }
 
     pub(super) fn pin_fixture(&mut self) {
@@ -411,9 +403,8 @@ mod tests {
         }
     }
 
-    pub(super) fn found(updates: &mut Updates, hub: bool, place: Place, offer: Option<Offer>) {
+    pub(super) fn found(updates: &mut Updates, place: Place, offer: Option<Offer>) {
         updates.note(Note::Found {
-            hub,
             place,
             offer: offer.map(Box::new),
             outcome: None,
@@ -452,7 +443,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = mdcap_settings::Store::new(&dir);
         let mut updates = Updates::new();
-        found(&mut updates, false, Place::Installed, None);
+        found(&mut updates, Place::Installed, None);
         std::fs::write(store.path(), "version=1\nfolder_copy=all\n").unwrap();
         assert!(updates.loaded(&store.load().unwrap()));
         assert!(!updates.at_start);
@@ -471,13 +462,13 @@ mod tests {
     #[test]
     fn a_newer_release_has_one_row_with_the_button_for_this_copy() {
         let mut updates = Updates::new();
-        found(&mut updates, false, Place::Installed, offer());
+        found(&mut updates, Place::Installed, offer());
         let row = rows(&updates)[1].clone();
         assert!(row.1.starts_with("mdcap 99.0.0 is ready"));
         assert_eq!((row.0, row.2.as_str()), (ACT, "Restart to update"));
         assert_eq!(updates.bar().unwrap().title, "mdcap 99.0.0 is ready");
         let mut portable = Updates::new();
-        found(&mut portable, false, Place::Portable, offer());
+        found(&mut portable, Place::Portable, offer());
         assert_eq!(rows(&portable)[1].2, "Open the release page");
     }
 
@@ -487,7 +478,7 @@ mod tests {
         static PINS: AtomicUsize = AtomicUsize::new(0);
         let mut updates = Updates::new();
         updates.count = || PINS.load(Ordering::Relaxed);
-        found(&mut updates, false, Place::Installed, offer());
+        found(&mut updates, Place::Installed, offer());
         let line = |updates: &Updates| rows(updates)[1].1.clone();
         assert!(!line(&updates).contains("on the screen"));
         // Pinned since: the press says so and starts nothing, and the next one goes on.
@@ -517,15 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn under_hub_and_in_a_named_run_nothing_can_be_pressed() {
-        let mut updates = Updates::new();
-        found(&mut updates, true, Place::Installed, offer());
-        let row = rows(&updates);
-        assert_eq!(row.len(), 1);
-        assert!(row[0].1.ends_with("Updates come through Hub.") && !row[0].3);
-        assert!(updates.bar().is_none());
-        updates.press();
-        assert!(!updates.take_close());
+    fn in_a_named_run_nothing_can_be_pressed() {
         let mut named = Updates::new();
         named.offered = false;
         assert_eq!(ids(&named), [CHECK]);
@@ -535,7 +518,7 @@ mod tests {
     #[test]
     fn a_download_closes_the_window_once_and_a_stopped_one_never() {
         let mut updates = Updates::new();
-        found(&mut updates, false, Place::Installed, offer());
+        found(&mut updates, Place::Installed, offer());
         // Without a window there is no worker: its reports are given here.
         assert!(updates.action(ACT));
         let job = updates.job.0;
@@ -564,7 +547,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mdcap-ui-ready-{}", std::process::id()));
         let stage = Stage::new(&dir);
         let mut updates = Updates::new();
-        found(&mut updates, false, Place::Installed, offer());
+        found(&mut updates, Place::Installed, offer());
         updates.press();
         let prepared = Prepared {
             version: Version::parse("99.0.0").unwrap(),
@@ -597,7 +580,7 @@ mod tests {
         for before in [true, false] {
             let mut updates = Updates::new();
             updates.count = || 0;
-            found(&mut updates, false, Place::Installed, offer());
+            found(&mut updates, Place::Installed, offer());
             updates.press();
             if before {
                 updates.count = || 1;

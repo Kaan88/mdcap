@@ -27,7 +27,7 @@ try {
     $notesName = "release-notes-$Version.md"
     $notesSource = "docs/release-notes/$Version.md"
     $notesFile = Get-Item -LiteralPath $notesSource
-    if ($notesFile.Length -gt 64KB) { throw 'Release notes exceed the Hub 64 KiB limit.' }
+    if ($notesFile.Length -gt 64KB) { throw 'Release notes exceed 64 KiB.' }
     $notes = Get-Content -LiteralPath $notesSource -Encoding UTF8 |
         Where-Object { $_.Trim() -and $_ -notmatch '^\s*#' } | Select-Object -First 1
     if (-not $notes) { throw 'Put a one-line summary after the release notes heading.' }
@@ -130,7 +130,7 @@ try {
     & ./tools/write-hub-txt.ps1 -App mdcap -Repo $repoName -Version $Version -Notes $notes `
         -NotesFile $notesName -Kind setup -Exe mdcap.exe -Uninstall $uninstallKey `
         -Wait @('mdcap.exe', 'mdcap-app.exe') -Files $files -Out (Join-Path $root "$stage/hub.txt")
-    if ($LASTEXITCODE -ne 0) { throw "Hub manifest generation failed ($LASTEXITCODE)." }
+    if ($LASTEXITCODE -ne 0) { throw "hub.txt was not written ($LASTEXITCODE)." }
 
     $assetNames = @($setupName, $zipName, $notesName, 'hub.txt')
     $sums = foreach ($asset in $assetNames) {

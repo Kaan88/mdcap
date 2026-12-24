@@ -1,4 +1,4 @@
-# Hub commit 76c8c94c65fbdae55a0f4fe75dd9bb6eac4b673c
+# This repository's own script. It came from Hub (Kaan88/mdhub, commit 76c8c94), which is retired. mdcap's updater reads the file it writes.
 <#
 .SYNOPSIS
   Writes hub.txt, the one manifest every app's release carries for Hub (docs/launcher-plan.md 3.4,

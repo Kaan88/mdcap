@@ -172,7 +172,7 @@ arguments, and the check of the real newest release named above. The hand-off fr
 is run in its parts: whether an unsaved annotation lets the window close, with Settings open, for the
 user and for the updater; the runner's arguments as the closed window makes them and as the runner
 reads them, with the lock held; and the runner as a process (`mdcap-app --test update`), which waits
-for the lock, runs nothing where Setup did not install mdcap or Hub updates it, and leaves why.
+for the lock, runs nothing where Setup did not install mdcap, and leaves why.
 
 The real Setup was tried once, on 2026-12-23, by a temporary workflow that is not kept (run
 51337556006, script `.github/ci/updater-e2e.ps1` at commit 95b9111). It built the release

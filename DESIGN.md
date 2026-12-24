@@ -2186,9 +2186,9 @@ replaced together, under the launch gate, with the resident stopped and started 
 already does all of that ([RELEASE.md](docs/RELEASE.md)).
 
 **What is asked.** One file, `hub.txt`, at the address GitHub resolves to the newest release that
-is neither a draft nor a prerelease. Every release carries it for Hub, so there is no second
-manifest, and the toolkit's `updater`, which reads another format and swaps files, is not used.
-It is read as strictly as Hub reads it (16 KiB, one wrong line refuses all of it), and more
+is neither a draft nor a prerelease. Every release carries it. The name is that of Hub, a
+retired launcher that read it first. The toolkit's `updater`, which reads another format and swaps files, is not used.
+It is read strictly (16 KiB, one wrong line refuses all of it), and
 narrowly: the Setup has to be `v<version>/<name>` of this repository's own releases, for one user,
 under mdcap's own uninstall key. A version that is not newer, or is a prerelease, is not offered.
 The request holds the address and the user agent `mdcap`: no version, no identifier, no cookie.
@@ -2252,9 +2252,7 @@ are more than were said at the press, nothing is installed: the window stays ope
 when the user closes it, and shows the Updates page, which says why. The next close is only a close.
 
 **A portable copy** (its folder is not the one the uninstall entry names) is offered the release
-page instead: Setup would put a second mdcap beside it. **Under Hub**, while
-`%LOCALAPPDATA%\Hub\managed\mdcap` exists, nothing is checked and Settings says "Updates come
-through Hub". Hub does not write that marker yet. **A named instance** updates nothing.
+page instead: Setup would put a second mdcap beside it. **A named instance** updates nothing.
 
 **Not built:** installing without a press. The interface design lists "Update automatically"; the
 owner's design asks for a press.

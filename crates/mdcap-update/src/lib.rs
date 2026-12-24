@@ -1,7 +1,7 @@
 //! mdcap's updater: is there a newer release, and its Setup downloaded, checked and started.
 //!
-//! The source is one small file, `hub.txt`, that every release carries (Hub's contract,
-//! `docs/RELEASE.md`). It is asked for at `releases/latest`, which GitHub resolves to the newest
+//! The source is one small file, `hub.txt`, that every release carries (`docs/RELEASE.md`; named after
+//! Hub, a retired launcher). It is asked for at `releases/latest`, which GitHub resolves to the newest
 //! release that is neither a draft nor a prerelease. Nothing about the user, the PC or the
 //! installed version is sent: a request holds the address and the user agent `mdcap`.
 //!
@@ -14,8 +14,7 @@
 //! - [`setup`] runs the checked Setup and says what its exit code means.
 //! - [`http`] is the system's edge: `GET` over WinHTTP, the only `unsafe` code here.
 //!
-//! What decides *when* any of this runs (the user's settings, Hub's marker, a capture in
-//! progress) is the caller's.
+//! What decides *when* any of this runs (the user's settings, a capture in progress) is the caller's.
 
 #![deny(unsafe_code)]
 
@@ -46,17 +45,6 @@ pub const RELEASES_PAGE: &str = "https://github.com/Kaan88/mdcap/releases";
 pub const USER_AGENT: &str = "mdcap";
 /// The uninstall key of mdcap's Setup (`packaging/windows/mdcap.iss`), under `HKEY_CURRENT_USER`.
 pub const UNINSTALL: &str = "{F4461865-8F2D-44DD-9603-B7F0EB28112D}_is1";
-
-/// Whether Hub has taken over mdcap's updates: its marker is there. When that cannot be told,
-/// the answer is yes, because two programs must never install the same update.
-pub fn managed_by_hub(local_app_data: &std::path::Path) -> bool {
-    local_app_data
-        .join("Hub")
-        .join("managed")
-        .join("mdcap")
-        .try_exists()
-        .unwrap_or(true)
-}
 
 #[cfg(test)]
 pub(crate) mod testing {
@@ -93,20 +81,6 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hub_manages_updates_while_its_marker_exists() {
-        let dir = testing::Scratch::new();
-        assert!(!managed_by_hub(dir.path()));
-        let managed = dir.path().join("Hub").join("managed");
-        std::fs::create_dir_all(&managed).unwrap();
-        std::fs::write(managed.join("mdview"), "hub").unwrap();
-        assert!(!managed_by_hub(dir.path()));
-        std::fs::write(managed.join("mdcap"), "hub").unwrap();
-        assert!(managed_by_hub(dir.path()));
-        std::fs::remove_file(managed.join("mdcap")).unwrap();
-        assert!(!managed_by_hub(dir.path()));
-    }
 
     /// The installer, the release script and this crate name the same installation.
     #[test]
