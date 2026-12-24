@@ -519,7 +519,7 @@ fn run(
                     .is_err()
                     {
                         kept.push_back(stop);
-                        kept.extend(pending.drain(..));
+                        kept.append(&mut pending);
                         pending = kept;
                         break 'connected;
                     }
