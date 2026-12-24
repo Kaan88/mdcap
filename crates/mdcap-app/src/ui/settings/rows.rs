@@ -1018,9 +1018,6 @@ pub(in super::super) fn updates_page(updates: &Updates, at_start: bool) -> Vec<I
     if !updates.offered() {
         return vec![check.disabled("Only the ordinary mdcap updates itself.")];
     }
-    if model.hub() {
-        return vec![check.disabled("Updates come through Hub.")];
-    }
     let mut rows = vec![if model.can_check() {
         check
     } else if model.checking() {

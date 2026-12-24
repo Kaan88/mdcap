@@ -2,10 +2,10 @@
 
 Decisions and limits are in `DESIGN.md`, Updating. What the modules rely on:
 
-- `manifest.rs` is Hub's grammar (`crates/hub-core/src/manifest.rs` in `Kaan88/mdhub`) for one
-  application and one platform. `tests/samples` holds Hub's sample of 0.1.0 and the file that the
-  0.5.0 release carries. When Hub adds a key, this reader has to learn it before a release uses it:
-  an unknown key refuses the file.
+- `manifest.rs` reads what `tools/write-hub-txt.ps1` writes, for one application and one platform.
+  The format came from Hub, a retired launcher. `tests/samples` holds a sample of 0.1.0 and the file
+  that the 0.5.0 release carries. This reader has to learn a new key before a release uses it: an
+  unknown key refuses the file.
 - `http.rs` sets the time that is left before every call. WinHTTP has a separate limit for the
   first line of an answer (`WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT`, 90 seconds unless set);
   without it a silent server holds a request far past its deadline. `check::within` ends a check

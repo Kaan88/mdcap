@@ -1,5 +1,5 @@
-//! `hub.txt`, read as strictly as Hub reads it (Hub's `docs/COMPLIANCE.md`, section 3), and one
-//! step narrower: the Setup it names must be the asset of that very version in mdcap's own
+//! `hub.txt`, as `tools/write-hub-txt.ps1` writes it (the format came from Hub, a retired launcher),
+//! read strictly, and one step narrower: the Setup it names must be the asset of that very version in mdcap's own
 //! repository, for one user, under mdcap's own uninstall key.
 //!
 //! Everything here comes from outside. Nothing indexes, unwraps or slices on it, and one unknown
@@ -19,7 +19,7 @@ const MAX_URL: usize = 512;
 const MAX_NAME: usize = 128;
 const MAX_SILENT: usize = 200;
 const MAX_WAIT: usize = 8;
-/// The largest file Hub's format may announce.
+/// The largest file the format may announce.
 const MAX_SIZE: u64 = 8 << 30;
 /// The largest Setup mdcap downloads. Its own is a few dozen megabytes.
 pub const MAX_SETUP: u64 = 512 << 20;

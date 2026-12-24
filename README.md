@@ -16,8 +16,7 @@ and local state are in `%LOCALAPPDATA%\mdcap`. The optional hotkey table is
 
 Settings ▸ Updates looks for a newer release on GitHub and installs it when you
 press its button. mdcap looks by itself when it starts only if you say so there;
-a new installation starts with that on. While Hub manages mdcap, updates come
-through Hub.
+a new installation starts with that on.
 
 See the [beta release notes](docs/release-notes/0.1.0.md) and the
 [release guide](docs/RELEASE.md).
@@ -27,9 +26,3 @@ See the [beta release notes](docs/release-notes/0.1.0.md) and the
 Every push to any branch builds and tests the workspace on GitHub's `windows-2025`
 runner, including a real GDI screenshot of the runner's desktop. Recording needs a GPU
 and stays with the [live batch](docs/live-batch.md). See [docs/ci.md](docs/ci.md).
-
-## Hub
-
-This app is installed and updated by Hub (`Kaan88/mdhub`). What a release, the installer and the exe
-must do for that is in https://github.com/Kaan88/mdhub/blob/main/docs/COMPLIANCE.md. Before changing
-the release workflow, the installer, the exe's version resource or `tools/write-hub-txt.ps1`, read it.

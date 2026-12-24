@@ -33,7 +33,6 @@ use mdcap_update::{
     Answer, Failure, Offer, Place, Stage, Transport, Version,
     check::{CHECK_LIMIT, within},
     http::{self, Http},
-    managed_by_hub,
     setup::{Ended, Outcome},
     stage::{Lock, Prepared, beside, open_checked},
 };
@@ -135,12 +134,6 @@ fn check_role() -> i32 {
         ));
         return exit::OK;
     }
-    if managed_by_hub(&local) {
-        say(&Event::Diagnostic(
-            "Update check: updates come through Hub".into(),
-        ));
-        return exit::OK;
-    }
     let stage = Stage::new(&local);
     look(
         &stage,
@@ -218,9 +211,6 @@ pub(crate) fn prepare(
     more: &mut dyn FnMut(u64) -> bool,
 ) -> Result<(Prepared, Lock), Failure> {
     let local = local_app_data().ok_or_else(|| Failure::Local("LOCALAPPDATA is not set".into()))?;
-    if managed_by_hub(&local) {
-        return Err(Failure::Local("Updates come through Hub now".into()));
-    }
     if capturing() {
         return Err(Failure::Local(BUSY.into()));
     }
@@ -426,9 +416,8 @@ pub(crate) fn runner(args: &[OsString]) -> i32 {
     let had_tray = tray();
     let ended = match wait_for_lock(&Stage::new(&local), WINDOW_ENDS) {
         Ok(Some(lock)) => {
-            let ended = if managed_by_hub(&local) {
-                Ended::NotRun("Updates come through Hub now.".into())
-            } else if !installed_folder().is_some_and(|installed| same_folder(app, &installed)) {
+            let ended = if !installed_folder().is_some_and(|installed| same_folder(app, &installed))
+            {
                 Ended::NotRun("This copy of mdcap was not installed by Setup.".into())
             } else {
                 install(&me, &asked, &current())

@@ -10,7 +10,7 @@ and embeds the owner's icon at `packaging/windows/mdcap.ico`.
 
 1. Set the workspace version in `Cargo.toml`, refresh `Cargo.lock` with a
    Cargo build, and write `docs/release-notes/<version>.md`. Put a one-line
-   summary immediately after the heading for Hub.
+   summary immediately after the heading, for `hub.txt`.
 2. Run the workspace tests and Clippy. Keep the default Cargo target directory.
 3. From the repository root, build and assemble the release.
 
@@ -21,11 +21,11 @@ and embeds the owner's icon at `packaging/windows/mdcap.ico`.
 4. In `dist/`, check the setup EXE, portable ZIP, release notes, `hub.txt`
    and `SHA256SUMS`. The ZIP should contain `mdcap.exe`, `mdcap-app.exe`,
    `README.txt` and `THIRD-PARTY-NOTICES.txt`. Compare the manifest's setup hash and byte count to
-   the actual file. Compare the manifest shape with Hub's checked-in setup
-   samples. The script verifies normal and delay-load imports with
+   the actual file. Compare the manifest shape with the samples in
+   `crates/mdcap-update/tests/samples`. The script verifies normal and delay-load imports with
    `dumpbin /imports`. It requires `RUSTFLAGS` and
    `CARGO_ENCODED_RUSTFLAGS` to be unset. It cleans the release builds of both libwebp bindings
-   before rebuilding the locked vendored C sources. [Hub manifest rules](https://github.com/Kaan88/mdhub/blob/main/docs/COMPLIANCE.md)
+   before rebuilding the locked vendored C sources.
 5. Test on a separate Windows 11 laptop. Cover interactive and silent first
    install, silent updates with the resident idle and already stopped, the
    startup task checked and unchecked, and install/uninstall attempts
@@ -42,7 +42,7 @@ Extract it on the offline machine and use
 
 ## Installer identity and behavior
 
-- Stable AppId `{F4461865-8F2D-44DD-9603-B7F0EB28112D}`. Hub's uninstall key
+- Stable AppId `{F4461865-8F2D-44DD-9603-B7F0EB28112D}`. The uninstall key
   under HKCU is `{F4461865-8F2D-44DD-9603-B7F0EB28112D}_is1`. Keep the AppId
   and default location `%LOCALAPPDATA%\Programs\mdcap` stable.
 - The sign-in task writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\mdcap`.
@@ -55,7 +55,7 @@ Extract it on the offline machine and use
   same-account copies in other sessions if they prevent an update. The wait also covers detached editors, recorders
   and completion workers. Setup and uninstall abort if that check fails.
   Both executables share the launch gate, and Setup holds it exclusively
-  across file replacement. Hub delegates maintenance to Setup. The window's
+  across file replacement. The window's
   guarded close remains available if it receives a Windows close request.
   Only an acknowledgement to Setup from the resident at the install path
   is remembered across retries. Elevated Setup logs and skips restart.
@@ -70,7 +70,7 @@ Extract it on the offline machine and use
 
 A published release is what installed copies offer. `mdcap-app` reads `hub.txt` from the newest
 regular release and runs the Setup it names, with its silent arguments, when the user presses
-"Restart to update" (`DESIGN.md`, Updating). So, beside Hub's rules:
+"Restart to update" (`DESIGN.md`, Updating). So:
 
 - The tag is `v<version>` and the Setup is an asset of that tag, named in `windows-x86_64.setup`.
   The updater refuses any other address.
@@ -81,7 +81,7 @@ regular release and runs the Setup it names, with its silent arguments, when the
 - Do not rename or replace the assets of a published release: a copy that has read the manifest
   downloads the address and checks the hash it saw.
 
-Copies up to 0.5.0 have no updater. Hub or a hand-run Setup brings them to the first version that
+Copies up to 0.5.0 have no updater. A hand-run Setup brings them to the first version that
 has one, where the check at the start is undecided until the user answers it in Settings.
 
 ## Publish by hand
@@ -91,17 +91,10 @@ After the artifacts pass the laptop checks, the release owner can tag the
 tested commit as `v<version>`, push the tag to `Kaan88/mdcap`, and run that
 command from the repository root. Upload `hub.txt` and the notes under their
 exact generated names. Use plain numeric versions for betas, starting at
-`0.1.0`, because Hub compares the executable's fixed numeric version. Put
+`0.1.0`, because the executable's fixed version is numeric. Put
 the beta label in the title and notes.
-For Hub's `releases/latest` URL, publish as a regular GitHub release marked
+The updater reads `releases/latest`, so publish as a regular GitHub release marked
 `--latest`. GitHub's draft and prerelease flags hide a release from that URL.
 
-The Hub owner needs to add `mdcap` to Hub's compiled catalog with repo
-`mdcap`, folder `mdcap`, the uninstall key above, launcher `mdcap.exe`,
-wait list `mdcap.exe,mdcap-app.exe` and `setup_closes_app = true`.
-`-Repo` can select another public release repository under `Kaan88`. Hub's
-catalog must name that repository because it validates asset URLs against it.
-
-Keep the local copy of `tools/write-hub-txt.ps1` in sync with Hub. Record the
-upstream commit in the first line and run it in-process so PowerShell passes
-its file metadata as objects.
+`tools/write-hub-txt.ps1` is this repository's own script now. Run it in-process so PowerShell passes
+its file metadata as objects. Whatever it writes, `crates/mdcap-update/src/manifest.rs` has to read.
