@@ -797,14 +797,19 @@ fn screenshots_page(view: &View<'_>) -> Vec<Item> {
             Row::choice(
                 AFTER,
                 "After a screenshot",
-                &[keys::ANNOTATE, keys::QUIET, keys::OPEN],
+                &[keys::ANNOTATE, keys::QUIET, keys::OPEN, keys::AUTO_COPY],
                 match view.s.screenshot_after {
                     ScreenshotAfter::Annotate => 0,
                     ScreenshotAfter::Quiet => 1,
                     ScreenshotAfter::Editor => 2,
+                    ScreenshotAfter::AutoCopy => 3,
                 },
             )
-            .help("A key can have a choice of its own, on the Keys page."),
+            .help(if view.s.screenshot_after == ScreenshotAfter::AutoCopy {
+                "Copy on selection without a toolbar or thumbnail. Keys can override this."
+            } else {
+                "A key can have a choice of its own, on the Keys page."
+            }),
         )
         .dropdown(),
     ];

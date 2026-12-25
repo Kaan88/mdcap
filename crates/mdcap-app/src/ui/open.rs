@@ -280,8 +280,18 @@ impl Shell {
                 SHOW_WHEN_ADMITTED,
                 self.next_admission_check(admission, cx.now()),
             ),
-            reuse::Show::Reveal => cx.show_window(),
-            reuse::Show::Activate => reuse::activate(cx.window()),
+            reuse::Show::Reveal => {
+                if let Some(saved) = self.pending_place.take() {
+                    cx.restore_place(&saved);
+                }
+                cx.show_window();
+            }
+            reuse::Show::Activate => {
+                if let Some(saved) = self.pending_place.take() {
+                    cx.restore_place(&saved);
+                }
+                reuse::activate(cx.window());
+            }
             reuse::Show::Stay => {}
         }
         if noticed != self.restart_notice {

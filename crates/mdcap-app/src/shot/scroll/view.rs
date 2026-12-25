@@ -184,7 +184,7 @@ impl<'a> View<'a> {
             }
             self.trouble = Some(trouble);
         }
-        if self.size != Some(seen.rows) {
+        if seen.rows != 0 && self.size != Some(seen.rows) {
             let words = size(region.w.into(), seen.rows as i64);
             let tag = self.draw.scroll_tag(&screen, region, &words, None);
             let plate = self.draw.own(&screen, tag.bounds(), |p, _| tag.draw(p));

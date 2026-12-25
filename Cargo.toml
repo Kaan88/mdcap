@@ -7,7 +7,7 @@ members = ["crates/*"]
 exclude = ["spikes", "mockups"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 publish = false
 
@@ -24,6 +24,11 @@ windows-core = "=0.62.2"
 # many times slower: a development build could not follow the scrolling, nor its tests end.
 [profile.dev.package.mdcap-model]
 opt-level = 2
+
+# HDR screenshots must rebuild a full display within 150 ms even for a small crop.
+# Unoptimised pixel loops miss that deadline and silently fall back to clipped GDI.
+[profile.dev.package.mdcap-capture]
+opt-level = 3
 
 # Wide codec regression fixtures exercise the production job's wall and CPU limits.
 [profile.test.package.rav1e]

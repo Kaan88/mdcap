@@ -672,9 +672,9 @@ fn picture_failure(error: PictureError) -> Failure {
         PictureError::HdrInMemory => {
             Failure::playback("This decoder does not decode HDR recordings on the display adapter")
         }
-        PictureError::HdrAdapter => {
-            Failure::playback("This display adapter cannot show an HDR recording in the preview")
-        }
+        PictureError::HdrAdapter => Failure::playback(
+            "The driver cannot convert HDR to SDR for preview. Try More > Export a chat copy.",
+        ),
         PictureError::InvalidRaster => {
             Failure::playback("Invalid decoded NV12 raster or clean aperture")
         }
@@ -1280,7 +1280,7 @@ mod tests {
     #[test]
     fn an_adapter_that_cannot_show_hdr_is_said_and_no_other_decoder_is_tried() {
         for (error, said) in [
-            (PictureError::HdrAdapter, "display adapter cannot show"),
+            (PictureError::HdrAdapter, "cannot convert HDR to SDR"),
             (PictureError::HdrInMemory, "does not decode HDR"),
         ] {
             assert!(matches!(

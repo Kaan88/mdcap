@@ -40,22 +40,35 @@ pub fn work_area(display: Rect) -> Rect {
     }
 }
 
-/// Offers an existing file to the shell's drag loop. Call on a dedicated thread.
-pub fn drag_file(path: &std::path::Path) -> Result<()> {
+/// Offers an existing file to the shell's drag loop. Use an STA or uninitialized thread.
+/// Returns `Ok(false)` when the mouse button was already released before staging finished.
+pub fn drag_file(path: &std::path::Path) -> Result<bool> {
     drag_files(&[path])
 }
 
-/// Offers existing files to the shell's drag loop, all in one drag. Call on a dedicated thread.
-pub fn drag_files(paths: &[&std::path::Path]) -> Result<()> {
+/// Offers existing files to the shell's drag loop, all in one drag. Run on the source window's
+/// thread for interactive drags so OLE receives mouse release and Escape.
+pub fn drag_files(paths: &[&std::path::Path]) -> Result<bool> {
     use windows::Win32::System::Ole::{
         DROPEFFECT_COPY, IDropSource, OleInitialize, OleUninitialize,
     };
     use windows::Win32::UI::Shell::SHDoDragDrop;
-    // SAFETY: The shell objects and apartment belong to this dedicated worker.
+    // SAFETY: All shell objects are created and released on this thread. OleInitialize
+    // also succeeds on an existing STA and must be balanced even then.
     unsafe {
         OleInitialize(None)?;
         let result = file_data(paths).and_then(|data| {
-            SHDoDragDrop(None, &data, None::<&IDropSource>, DROPEFFECT_COPY).map(|_| ())
+            // Staging a large PNG can outlast the gesture. Never enter a modal drag
+            // loop after the release: no further button-up is guaranteed to arrive.
+            let primary = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+                VK_RBUTTON
+            } else {
+                VK_LBUTTON
+            };
+            if GetAsyncKeyState(i32::from(primary.0)) >= 0 {
+                return Ok(false);
+            }
+            SHDoDragDrop(None, &data, None::<&IDropSource>, DROPEFFECT_COPY).map(|_| true)
         });
         OleUninitialize();
         result

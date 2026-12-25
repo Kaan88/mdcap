@@ -322,7 +322,7 @@ impl Shell {
         self.hint = None;
     }
 
-    pub(super) fn export(&mut self, cx: &mut Cx<'_, Msg>) {
+    pub(super) fn export(&mut self, cx: &mut Cx<'_, Msg>, chat: bool) {
         if self.closing.requested {
             return;
         }
@@ -346,11 +346,18 @@ impl Shell {
             return;
         }
         let resolved = resolved.and_then(Result::ok);
-        let (path, movie, name) = (
+        let hdr = clip.facts.hdr;
+        let (path, movie, mut name) = (
             clip.path.clone(),
             Arc::clone(&clip.movie),
             clip.export_name.clone(),
         );
+        if chat {
+            name = format!(
+                "{} (chat).mp4",
+                name.trim_end_matches(".mp4").trim_end_matches(" (trimmed)")
+            );
+        }
         let capture = self.shown_from.as_ref().map(|entry| entry.capture.clone());
         // Where the export goes: the recording folder of settings that were read and leave
         // no doubt, or a file the user names now. While the settings are still being read,
@@ -403,10 +410,11 @@ impl Shell {
                         folder.map_or_else(mdcap_library::recordings_folder, Ok)?,
                         match capture {
                             Some(capture) => format!(
-                                "{} (trimmed).mp4",
+                                "{} ({}).mp4",
                                 mdcap_library::recording_export_stem_with_template(
                                     &capture, &template
-                                )?
+                                )?,
+                                if chat { "chat" } else { "trimmed" }
                             ),
                             None => name,
                         },
@@ -422,6 +430,35 @@ impl Shell {
                         )
                     }
                 };
+                if chat {
+                    let duration = kept.iter().map(|r| r.end - r.start).sum::<i64>();
+                    return export::chat::run(
+                        &folder,
+                        &name,
+                        hdr,
+                        duration,
+                        &cancel,
+                        |scratch| {
+                            if full && validated_end.is_none() {
+                                return Ok(path);
+                            }
+                            // Respect the same cuts and recovery boundary as a regular export.
+                            export::run_validated(
+                                &path,
+                                scratch,
+                                "selection.mp4",
+                                &movie,
+                                &kept,
+                                full,
+                                validated_end,
+                                resolved,
+                                &cancel,
+                                |_| {},
+                            )
+                        },
+                        |p| proxy(Msg::ExportProgress(p)),
+                    );
+                }
                 export::run_validated(
                     &path,
                     &folder,

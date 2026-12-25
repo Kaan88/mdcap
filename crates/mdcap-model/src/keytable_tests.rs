@@ -251,6 +251,7 @@ fn every_after_choice_round_trips_through_its_text() {
         After::Annotate,
         After::Quiet,
         After::OpenEditor,
+        After::AutoCopy,
     ] {
         assert_eq!(After::parse(after.to_text()), Ok(after), "{after:?}");
     }

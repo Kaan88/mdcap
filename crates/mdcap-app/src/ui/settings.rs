@@ -1533,6 +1533,7 @@ fn apply(settings: &mut Settings, id: u32, value: Value) -> io::Result<()> {
                 ScreenshotAfter::Annotate,
                 ScreenshotAfter::Quiet,
                 ScreenshotAfter::Editor,
+                ScreenshotAfter::AutoCopy,
             ][index]
         }
         (COPY, Value::Choice(index)) => {

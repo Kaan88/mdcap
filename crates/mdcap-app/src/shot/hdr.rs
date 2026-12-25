@@ -174,7 +174,7 @@ impl<'a> Jobs<'a> {
             frozen,
             capture_available: available,
             rebuild_available,
-            quiet: options.after == Some(mdcap_model::keytable::After::Quiet),
+            quiet: options.immediate(),
             verified_awake: options.script.is_some()
                 && options.no_clipboard
                 && crate::selftest::verified_awake(),

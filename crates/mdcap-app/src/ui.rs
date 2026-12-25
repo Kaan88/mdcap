@@ -142,6 +142,7 @@ use transport::{EditPlayback, TICKS_PER_SECOND, Transport};
 
 thread_local! {
     static EDITOR_WORKERS: RefCell<Vec<JoinHandle<()>>> = const { RefCell::new(Vec::new()) };
+    static PLACE_WORKERS: RefCell<Vec<JoinHandle<()>>> = const { RefCell::new(Vec::new()) };
     static SOUND_SHUTDOWN: RefCell<Option<(Receiver<()>, Instant)>> = const { RefCell::new(None) };
 }
 
@@ -150,6 +151,19 @@ fn track_worker(worker: JoinHandle<()>) {
         workers.retain(|worker| !worker.is_finished());
         workers.push(worker);
     });
+}
+
+fn track_place_worker(worker: JoinHandle<()>) {
+    PLACE_WORKERS.with_borrow_mut(|workers| {
+        workers.retain(|worker| !worker.is_finished());
+        workers.push(worker);
+    });
+}
+
+fn finish_place_workers() {
+    for worker in PLACE_WORKERS.with_borrow_mut(std::mem::take) {
+        let _ = worker.join();
+    }
 }
 
 fn editor_workers_running() -> bool {
@@ -165,6 +179,7 @@ fn finish_sound_shutdown() {
 #[allow(unsafe_code)]
 pub fn exit(status: i32) -> ! {
     finish_sound_shutdown();
+    finish_place_workers();
     removal::finish_deletions();
     crate::recognise::finish_opening();
     if editor_workers_running() {
@@ -200,6 +215,7 @@ enum Msg {
         Result<(), (bool, String)>,
     ),
     ScreenshotOutput {
+        drag: Option<(u64, mdcap_library::handoff::Handoff)>,
         result: Result<String, String>,
         stale: bool,
     },
@@ -323,6 +339,13 @@ struct Shell {
     timeline_words: timeline::Words,
     /// The recording view as it is drawn and hit. `None` while another view is open.
     film: Option<recording::Laid>,
+    drag_gesture: u64,
+    window_place: mdshared_ui::window_state::Saver,
+    last_window_place: Option<mdshared_ui::window_state::WindowState>,
+    pending_place: Option<String>,
+    latest_place: Arc<std::sync::Mutex<Option<String>>>,
+    place_writing: Arc<AtomicBool>,
+    place_io: Arc<std::sync::Mutex<()>>,
 }
 
 /// A waveform and the file it was made from: its path and its length.
@@ -331,6 +354,11 @@ type Outline = ((PathBuf, u64), Arc<Peaks>);
 /// What an output that pinned the picture says.
 const PINNED: &str = "Pinned to the screen";
 
+const DEFAULT_WINDOW_W: f32 = 1120.;
+const DEFAULT_WINDOW_H: f32 = 740.;
+const MIN_WINDOW_W: f32 = 560.;
+const MIN_WINDOW_H: f32 = 360.;
+
 const PRESENT: &str = "present video";
 const TIP: &str = "toolbar tip";
 const SHOW_WHEN_ADMITTED: &str = "show when capture is idle";
@@ -338,6 +366,12 @@ const ASIDE: &str = "come back after a capture";
 const OPEN_DEADLINE: &str = "open recording deadline";
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const SAVE_DEADLINE: &str = "close after saving trim";
+const WINDOW_PLACE: &str = "save window place";
+
+fn valid_window_place(saved: &str) -> bool {
+    mdshared_ui::window_state::WindowState::from_setting(saved)
+        .is_some_and(|state| state.rect.w >= MIN_WINDOW_W && state.rect.h >= MIN_WINDOW_H)
+}
 
 impl Shell {
     fn new(id: impl Into<Option<CaptureId>>, root: io::Result<PathBuf>, look: Look) -> Self {
@@ -414,7 +448,51 @@ impl Shell {
             outlines: VecDeque::new(),
             timeline_words: timeline::Words::default(),
             film: None,
+            drag_gesture: 0,
+            window_place: mdshared_ui::window_state::Saver::new(),
+            last_window_place: None,
+            pending_place: None,
+            latest_place: Arc::new(std::sync::Mutex::new(None)),
+            place_writing: Arc::new(AtomicBool::new(false)),
+            place_io: Arc::new(std::sync::Mutex::new(())),
         }
+    }
+
+    fn queue_window_place(&self, place: String) {
+        let Ok(root) = &self.root else { return };
+        if root.as_os_str().is_empty() {
+            return;
+        }
+        *self.latest_place.lock().unwrap_or_else(|e| e.into_inner()) = Some(place);
+        if self.place_writing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let root = root.clone();
+        let latest = Arc::clone(&self.latest_place);
+        let writing = Arc::clone(&self.place_writing);
+        let io = Arc::clone(&self.place_io);
+        track_place_worker(std::thread::spawn(move || {
+            loop {
+                let wrote = {
+                    let _guard = io.lock().unwrap_or_else(|e| e.into_inner());
+                    let next = latest.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(place) = next {
+                        let _ = mdcap_library::write_window_place(&root, &place);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !wrote {
+                    writing.store(false, Ordering::Release);
+                    if latest.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+                        || writing.swap(true, Ordering::AcqRel)
+                    {
+                        break;
+                    }
+                }
+            }
+        }));
     }
 }
 
@@ -625,6 +703,23 @@ impl Shell {
     /// Sends an event to whoever it is for, from the top down: an open menu, the search field,
     /// the window's own keys, the title row, the info bars, then the open view.
     fn route(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if matches!(
+            &event,
+            Event::Press { .. } | Event::Release { .. } | Event::Focus(false)
+        ) {
+            self.drag_gesture = self.drag_gesture.wrapping_add(1);
+        }
+        if matches!(&event, Event::Moved { .. } | Event::Resize { .. })
+            && !cx.hidden()
+            && self.pending_place.is_none()
+            && !self.closing.requested
+        {
+            if let Some(state) = mdshared_ui::window_state::capture(cx.window()) {
+                self.last_window_place = Some(state);
+            }
+            let at = self.window_place.changed(cx.now());
+            cx.timer_at(WINDOW_PLACE, at);
+        }
         if let Event::PointerMove { x, y } = &event {
             self.pointer = (*x, *y);
         }
@@ -1059,7 +1154,26 @@ impl Shell {
                 cx.request_redraw_all();
                 return;
             }
-            Msg::ScreenshotOutput { result, stale } => {
+            Msg::ScreenshotOutput {
+                mut result,
+                stale,
+                drag,
+            } => {
+                if let Some((gesture, file)) = drag {
+                    let can_drag = !self.closing.requested && self.output_close.is_none();
+                    if result.is_ok() && can_drag {
+                        if gesture == self.drag_gesture {
+                            match mdcap_capture::drag_file(file.path()) {
+                                Ok(true) => {}
+                                Ok(false) => result = Ok("Released too soon. Drag again.".into()),
+                                Err(error) => result = Err(format!("The drag failed: {error}")),
+                            }
+                        } else {
+                            result = Ok("Released too soon. Drag again.".into());
+                        }
+                    }
+                    cx.forget_click();
+                }
                 self.record_screenshot_output(&result);
                 let closer = self.close_after_output(result.as_deref() == Ok(PINNED), &result);
                 if stale {
@@ -1316,16 +1430,32 @@ impl App for Shell {
         }
         // App::start returns directly to the host's first reveal. Check after
         // preparing the window and starting the load workers.
+        let saved_place = self
+            .root
+            .as_deref()
+            .ok()
+            .and_then(mdcap_library::read_window_place)
+            .filter(|saved| valid_window_place(saved));
+        if let Some(saved) = &saved_place {
+            self.window_place = mdshared_ui::window_state::Saver::new().with_saved(saved);
+        }
+        let mut deferred = false;
         if self.endpoint.is_some() {
             let admission = reuse::admission(self.instance.as_deref());
             let show = self.admission_gate(admission, cx.now(), true, cx.background());
             if show == reuse::Show::Defer {
+                deferred = true;
                 cx.hide_window();
                 cx.timer_at(
                     SHOW_WHEN_ADMITTED,
                     self.next_admission_check(admission, cx.now()),
                 );
             }
+        }
+        if deferred {
+            self.pending_place = saved_place;
+        } else if let Some(saved) = &saved_place {
+            cx.restore_place(saved);
         }
     }
 
@@ -1359,6 +1489,17 @@ impl App for Shell {
         }
         if name == SHOW_WHEN_ADMITTED {
             self.show_when_admitted(cx);
+        }
+        if name == WINDOW_PLACE
+            && !cx.hidden()
+            && self.pending_place.is_none()
+            && !self.closing.requested
+        {
+            let state = mdshared_ui::window_state::capture(cx.window())
+                .or_else(|| self.last_window_place.clone());
+            if let Some(place) = self.window_place.settle(cx.now(), state.as_ref()) {
+                self.queue_window_place(place);
+            }
         }
         if name == ASIDE {
             self.look_for_the_end(cx);
@@ -1548,8 +1689,8 @@ pub fn run(args: Vec<OsString>) -> i32 {
         .map_or_else(|| "mdcap".into(), |name| format!("mdcap ({name})"));
     match host::run(
         Config::new(&title)
-            .size(1120., 740.)
-            .min_size(560., 360.)
+            .size(DEFAULT_WINDOW_W, DEFAULT_WINDOW_H)
+            .min_size(MIN_WINDOW_W, MIN_WINDOW_H)
             .dark(dark)
             .background_from_env(),
         shell,

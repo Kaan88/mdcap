@@ -1,6 +1,9 @@
 //! Pixel comparison, rotation and colour conversion without Win32.
 
-use crate::rebuild::{self, Counts, Distortion, Rebuilt, TileKind};
+use crate::{
+    curve::Curve,
+    rebuild::{self, Counts, Distortion, Rebuilt, TileKind},
+};
 use mdcap_model::geom::Rect;
 use std::sync::Arc;
 
@@ -13,6 +16,7 @@ pub(crate) struct Output {
 pub(crate) struct Float {
     pub rgba: Vec<u16>,
     pub white: f64,
+    pub curve: Curve,
 }
 
 /// The late float and GDI samples, grouped by display.
@@ -127,7 +131,7 @@ impl LateFrame {
             {
                 return Err(PrepareError::Incomplete);
             }
-            let table = srgb_table(float.white);
+            let table = capture_table(float.white, float.curve);
             let threshold = white_limit(float.white);
             let mut a = Vec::with_capacity(len);
             let mut gpu = Vec::with_capacity(len);
@@ -143,16 +147,16 @@ impl LateFrame {
                         .as_chunks::<4>()
                         .0
                         .iter()
-                        .map(|p| pack_float(p, &table, threshold)),
+                        .map(|p| pack_float(p, &table, threshold, float.curve)),
                 );
             }
-            let rebuilt = rebuild::rebuild(
+            let rebuilt = rebuild::rebuild_with_curve(
                 rect,
                 &a,
                 &output.gdi,
                 &gpu,
                 windows,
-                float.white,
+                (float.white, float.curve),
                 &keep_going,
             )
             .ok_or(PrepareError::Budget)?;
@@ -343,10 +347,13 @@ impl Reconstruction {
         }
         if exact.above_white != 0 {
             let mut hdr = vec![0; words];
-            let table = std::array::from_fn::<_, 256, _>(|i| to_half(linear(i as u8) * reference));
             for (display, rect, sample) in targets {
                 let rebuilt = sample.and_then(|(_, rebuilt, _)| rebuilt);
                 let float = sample.and_then(|(output, _, _)| output.float.as_ref());
+                let curve = float.map_or(Curve::Srgb, |f| f.curve);
+                let table = std::array::from_fn::<_, 256, _>(|i| {
+                    to_half(curve.decode(i as u8) * reference)
+                });
                 for y in rect.y..rect.bottom() {
                     if !keep_going() {
                         return FrameDecision::Budget;
@@ -395,11 +402,11 @@ fn peak(rgb: &[u16]) -> u16 {
         .unwrap_or(0)
 }
 
-pub(crate) fn pack_float(pixel: &[u16; 4], table: &[u8], threshold: u16) -> u32 {
+pub(crate) fn pack_float(pixel: &[u16; 4], table: &[u8], threshold: u16, curve: Curve) -> u32 {
     let max = pixel[0].max(pixel[1]).max(pixel[2]);
     let rgb = if max > threshold && peak(&pixel[..3]) > threshold {
         let max = peak(&pixel[..3]);
-        std::array::from_fn(|i| srgb(half(pixel[i]) / half(max)))
+        std::array::from_fn(|i| curve.encode(half(pixel[i]) / half(max)))
     } else {
         std::array::from_fn(|i| table[pixel[i] as usize])
     };
@@ -433,9 +440,31 @@ fn offset(bounds: Rect, x: i32, y: i32) -> usize {
 }
 
 pub(crate) fn srgb_table(white: f64) -> Vec<u8> {
+    capture_table(white, Curve::Srgb)
+}
+
+pub(crate) fn capture_table(white: f64, curve: Curve) -> Vec<u8> {
     (0..=u16::MAX)
-        .map(|bits| srgb(half(bits) / white))
+        .map(|bits| curve.encode(half(bits) / white))
         .collect()
+}
+
+impl Curve {
+    pub(crate) fn encode(self, v: f64) -> u8 {
+        match self {
+            Self::Srgb => srgb(v),
+            Self::Gamma(gamma) => {
+                (255.0 * v.clamp(0.0, 1.0).powf(1.0 / f64::from(gamma))).round() as u8
+            }
+        }
+    }
+
+    fn decode(self, channel: u8) -> f64 {
+        match self {
+            Self::Srgb => linear(channel),
+            Self::Gamma(gamma) => (f64::from(channel) / 255.0).powf(f64::from(gamma)),
+        }
+    }
 }
 
 pub(crate) fn srgb(v: f64) -> u8 {
@@ -501,6 +530,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gamma_capture_round_trips_the_measured_ramp() {
+        let curve = Curve::Gamma(2.2);
+        let white = 2.7;
+        let table = capture_table(white, curve);
+        for byte in [0, 8, 16, 24, 32, 48, 64, 96, 128, 192, 255] {
+            let captured = to_half(curve.decode(byte) * white);
+            let pixel = [captured, captured, captured, 0x3c00];
+            assert_eq!(
+                rebuild::rgb(pack_float(&pixel, &table, white_limit(white), curve)),
+                [byte; 3]
+            );
+        }
+        assert_eq!(srgb(0.01039), 26);
+    }
+
+    #[test]
     fn every_lifted_sdr_channel_returns_its_original_byte() {
         let table = srgb_table(3.0);
         for i in 0..=255 {
@@ -530,6 +575,70 @@ mod tests {
         }
     }
 
+    // Same dark greys on both sides of a window boundary. Only Edge has lifted GDI bytes.
+    fn gamma_window_pair(display: Rect) {
+        let mid = display.w / 2;
+        let edge = Rect::new(0, 0, mid, display.h);
+        let explorer = Rect::new(mid, 0, mid, display.h);
+        let levels = [8, 16, 24, 32, 48, 64, 96, 128];
+        let lifted = [4, 18, 33, 47, 74, 101, 152, 202];
+        let ramp = levels.map(|v| {
+            let h = to_half((f64::from(v) / 255.0).powf(2.2) * 2.7);
+            [h, h, h, 0x3c00]
+        });
+        let row: Vec<_> = (0..display.w)
+            .map(|x| {
+                let bytes = if x < mid { &lifted } else { &levels };
+                rebuild::pack([bytes[x as usize % 8]; 3])
+            })
+            .collect();
+        let len = area(display).unwrap();
+        let frozen = row.repeat(display.h as usize);
+        let frame = Arc::new(LateFrame {
+            acquired_qpc: None,
+            outputs: vec![Output {
+                rect: display,
+                gdi: frozen.clone(),
+                float: Some(Float {
+                    rgba: ramp.as_flattened().repeat(len / 8),
+                    white: 2.7,
+                    curve: Curve::Gamma(2.2),
+                }),
+            }],
+            elapsed_ms: 0,
+            pointer_frames: 0,
+            unclear_frames: 0,
+            sampled_at: std::time::Instant::now(),
+        });
+        let crop = Rect::new(mid - 8, 0, 16, display.h.min(272));
+        let start = std::time::Instant::now();
+        let Ok(rebuilt) = frame.prepare(&frozen, display, &[display], &[edge, explorer], || true)
+        else {
+            panic!("failed to rebuild paired windows")
+        };
+        let FrameDecision::Exact(exact) = rebuilt.crop(&frozen, crop, &[display], || true) else {
+            panic!("lost the GPU correction")
+        };
+        eprintln!("HDR rebuild and crop: {:?}", start.elapsed());
+        assert!(exact.profiles.contains(&(edge, Distortion::HdrPresenting)));
+        assert!(exact.profiles.contains(&(explorer, Distortion::Identity)));
+        for (i, &pixel) in exact.rgba.as_chunks::<4>().0.iter().enumerate() {
+            let v = levels[i % 8];
+            assert_eq!(pixel, [v, v, v, 255]);
+        }
+    }
+
+    #[test]
+    fn gamma_crop_corrects_edge_and_preserves_explorer() {
+        gamma_window_pair(Rect::new(0, 0, 16, 1));
+    }
+
+    #[test]
+    #[ignore = "manual timing against the 150 ms reconstruction budget"]
+    fn gamma_ultrawide_rebuild() {
+        gamma_window_pair(Rect::new(0, 0, 3440, 1440));
+    }
+
     #[test]
     fn equality_is_local_and_preserves_above_white_half_words_and_transparent_gaps() {
         let display = Rect::new(-2, 3, 2, 1);
@@ -542,6 +651,7 @@ mod tests {
                 float: Some(Float {
                     rgba: vec![0x4400, 0x4200, 0x4000, 0x3c00, 0, 0, 0, 0x3c00],
                     white: 3.0,
+                    curve: Curve::Srgb,
                 }),
             }],
             elapsed_ms: 0,
@@ -611,6 +721,7 @@ mod tests {
                     float: Some(Float {
                         rgba: vec![0x4400, 0, 0, 0x3c00],
                         white: 3.05,
+                        curve: Curve::Srgb,
                     }),
                 },
                 Output {
@@ -639,7 +750,8 @@ mod tests {
             rebuild::rgb(pack_float(
                 &[to_half(6.0), to_half(3.0), to_half(1.0), 0x3c00],
                 &table,
-                white_limit(3.0)
+                white_limit(3.0),
+                Curve::Srgb,
             )),
             [255, srgb(0.5), srgb(1.0 / 6.0)]
         );
@@ -659,6 +771,7 @@ mod tests {
                     float: Some(Float {
                         rgba: vec![to_half(6.0), 0, 0, 0x3c00],
                         white: 3.0,
+                        curve: Curve::Srgb,
                     }),
                 },
                 Output {
@@ -667,6 +780,7 @@ mod tests {
                     float: Some(Float {
                         rgba: vec![to_half(2.0), to_half(1.0), 0, 0x3c00],
                         white: 2.0,
+                        curve: Curve::Srgb,
                     }),
                 },
             ],
@@ -716,6 +830,7 @@ mod tests {
                 float: Some(Float {
                     rgba: vec![to_half(6.0), to_half(3.0), 0, 0x3c00],
                     white: 3.0,
+                    curve: Curve::Srgb,
                 }),
             }],
             elapsed_ms: 0,
@@ -756,6 +871,7 @@ mod tests {
                 float: Some(Float {
                     rgba: vec![0, 0, 0, 0x3c00, to_half(6.0), 0, 0, 0x3c00, 0, 0, 0, 0x3c00],
                     white: 3.0,
+                    curve: Curve::Srgb,
                 }),
             }],
             elapsed_ms: 0,

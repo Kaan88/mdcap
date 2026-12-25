@@ -1,7 +1,8 @@
 // BGRA8 or FP16 scRGB to BT.709 limited-range NV12. Two passes: luma into the Y plane
 // (full size, R8) and chroma into the UV plane (half size, R8G8).
 // FP16 input is tone mapped as in the S6 spike: divide by SDR white, scale down the pixels
-// that are still above 1 by their largest channel (keeps the hue), sRGB-encode.
+// that are still above 1 by their largest channel (keeps the hue), then encode using
+// the capture's SDR curve.
 // Chroma is left-sited (the H.264 / BT.709 default, MPEG-2 style): the sample for luma columns
 // 2x and 2x+1 sits at column 2x, filtered 1:2:1 over columns 2x-1, 2x, 2x+1 and averaged over
 // the two rows. Reads outside the source repeat the edge pixel, which also pads an odd size.
@@ -12,6 +13,8 @@ cbuffer Params : register(b0) {
     float inv_white;  // 1 / SDR white as an scRGB multiple (1.0 is 80 nits)
     float input_mode; // BGRA SDR, scRGB to SDR, scRGB to PQ, packed PQ
     float2 size;      // source size in pixels
+    float inv_gamma;  // 0 uses sRGB; otherwise 1 / desktop gamma
+    float3 padding;
 };
 
 float4 vertex(uint id : SV_VertexID) : SV_Position {
@@ -48,7 +51,8 @@ float3 fetch(int2 p) {
     float peak = max(c.r, max(c.g, c.b));
     if (peak > 1.000977)
         c /= peak;
-    return encode_srgb(saturate(c));
+    c = saturate(c);
+    return inv_gamma > 0.0 ? pow(c, inv_gamma) : encode_srgb(c);
 }
 
 float luma(float3 c) {

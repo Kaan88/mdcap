@@ -268,6 +268,7 @@ pub struct Converter {
     /// The output size: the source size rounded up to even.
     padded: (u32, u32),
     hdr10: bool,
+    inverse_gamma: f32,
     vertex: ID3D11VertexShader,
     luma: ID3D11PixelShader,
     chroma: ID3D11PixelShader,
@@ -351,7 +352,7 @@ impl Converter {
             device
                 .CreateBuffer(
                     &D3D11_BUFFER_DESC {
-                        ByteWidth: 16,
+                        ByteWidth: 32,
                         Usage: D3D11_USAGE_DEFAULT,
                         BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                         ..Default::default()
@@ -371,6 +372,7 @@ impl Converter {
                 source: (width, height),
                 padded,
                 hdr10,
+                inverse_gamma: 0.0,
                 vertex: vertex.ok_or_else(missing)?,
                 luma: luma.ok_or_else(missing)?,
                 chroma: chroma.ok_or_else(missing)?,
@@ -421,6 +423,15 @@ impl Converter {
     /// The device the output textures live on.
     pub fn device(&self) -> &ID3D11Device {
         &self.device
+    }
+
+    /// Sets the transfer for FP16 desktop captures converted to SDR. BGRA and HDR10 ignore it.
+    pub fn set_capture_gamma(&mut self, gamma: Option<f32>) {
+        self.inverse_gamma = gamma
+            .filter(|g| g.is_finite() && *g > 0.0)
+            .map(f32::recip)
+            .filter(|g| g.is_finite())
+            .unwrap_or(0.0);
     }
 
     /// Converts `frame` to NV12. The GPU work is submitted (flushed) before this returns, so the
@@ -493,6 +504,10 @@ impl Converter {
             input,
             self.source.0 as f32,
             self.source.1 as f32,
+            self.inverse_gamma,
+            0.0,
+            0.0,
+            0.0,
         ];
         let _guard = Locked::new(&self.lock);
         let readable = self.readable(texture)?;
@@ -1013,6 +1028,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fp16_gamma_capture_recovers_sdr_shadow_codes() {
+        let Some((dev, ctx)) = gpu_or_skip("fp16_gamma_capture_recovers_sdr_shadow_codes") else {
+            return;
+        };
+        let mut conv = Converter::new(&dev, &ctx, 64, 64, 2).unwrap();
+        conv.set_capture_gamma(Some(2.2));
+        let code = 16.0f32 / 255.0;
+        let s = source(&dev, DXGI_FORMAT_R16G16B16A16_FLOAT, 64, 64, |_, _| {
+            [3.0 * code.powf(2.2); 3]
+        });
+        let out = conv.convert_texture(&s.0, s.1, s.2, white(240.0)).unwrap();
+        check(
+            &read_back(&dev, &ctx, &out),
+            10,
+            10,
+            [code; 3],
+            1.0,
+            "gamma 2.2 shadow",
+        );
     }
 
     #[test]

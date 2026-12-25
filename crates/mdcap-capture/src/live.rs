@@ -73,14 +73,27 @@ pub struct LiveFrame {
 }
 
 impl LiveFrame {
-    pub(crate) fn from_float(bounds: Rect, rgba: Vec<u16>, white: f64, hdr: bool) -> Self {
-        let table = hdr::srgb_table(white);
+    pub(crate) fn from_float(
+        bounds: Rect,
+        rgba: Vec<u16>,
+        white: f64,
+        hdr: bool,
+        curve: crate::curve::Curve,
+    ) -> Self {
+        let curve = if hdr {
+            curve
+        } else {
+            crate::curve::Curve::Srgb
+        };
+        let table = hdr::capture_table(white, curve);
         let threshold = hdr::white_limit(white);
         let bgra = rgba
             .as_chunks::<4>()
             .0
             .iter()
-            .flat_map(|p| (hdr::pack_float(p, &table, threshold) | 0xff00_0000).to_le_bytes())
+            .flat_map(|p| {
+                (hdr::pack_float(p, &table, threshold, curve) | 0xff00_0000).to_le_bytes()
+            })
             .collect();
         Self {
             bounds,
@@ -397,10 +410,15 @@ fn sample_outputs(
     } else {
         (latest.0.clone(), None)
     };
+    let curve = if outputs.iter().any(|o| o.hdr && targets.contains(&o.bounds)) {
+        crate::curve::Curve::current()
+    } else {
+        crate::curve::Curve::Srgb
+    };
     let frames = outputs
         .iter_mut()
         .filter(|o| targets.contains(&o.bounds))
-        .map(|o| o.sample(start))
+        .map(|o| o.sample(start, curve))
         .collect::<Result<_, _>>()?;
     Ok(LiveSample {
         frames,
@@ -598,7 +616,7 @@ impl Output {
         Ok(advanced)
     }
 
-    fn sample(&mut self, start: Instant) -> Result<LiveFrame, String> {
+    fn sample(&mut self, start: Instant, curve: crate::curve::Curve) -> Result<LiveFrame, String> {
         let frame = self.last.as_ref().ok_or("Live capture supplied no frame")?;
         let size = frame
             .ContentSize()
@@ -633,6 +651,7 @@ impl Output {
             rgba,
             self.white,
             self.hdr,
+            curve,
         ))
     }
 }
@@ -671,6 +690,27 @@ mod tests {
             worker.join().unwrap(),
             Some(("bordered frame", AppCapabilityAccessStatus::Allowed))
         );
+    }
+
+    #[test]
+    fn desktop_gamma_only_changes_the_hdr_displays_sdr_view() {
+        use super::*;
+        let level = hdr::to_half((16.0_f64 / 255.0).powf(2.2));
+        let rgba = vec![level, level, level, 0x3c00];
+        let sample = |is_hdr| {
+            LiveFrame::from_float(
+                Rect::new(0, 0, 1, 1),
+                rgba.clone(),
+                1.0,
+                is_hdr,
+                crate::curve::Curve::Gamma(2.2),
+            )
+        };
+        let patched = sample(true);
+        assert_eq!(patched.bgra, [16, 16, 16, 255]);
+        assert_eq!(patched.rgba, rgba);
+        let sdr = hdr::srgb(hdr::half(level));
+        assert_eq!(sample(false).bgra, [sdr, sdr, sdr, 255]);
     }
 
     #[test]

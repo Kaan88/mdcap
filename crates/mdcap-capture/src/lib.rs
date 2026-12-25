@@ -4,6 +4,7 @@
 #![cfg(windows)]
 
 mod clipboard;
+mod curve;
 mod desktop;
 pub mod elements;
 mod flip;
@@ -21,6 +22,7 @@ mod spoken;
 mod warm;
 
 pub use clipboard::{ClipboardError, clipboard_files, publish_clipboard};
+pub use curve::desktop_capture_gamma;
 pub use desktop::{
     BackgroundThread, Capture, Clock, Cursor, Display, FrozenPixels, Metadata, Snapshot, Source,
     Stacking, Window, display_bounds, displays, foreground, foreground_source, pointer_position,

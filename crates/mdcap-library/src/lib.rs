@@ -2734,7 +2734,7 @@ pub use star::{star, star_all};
 #[cfg(windows)]
 mod status;
 #[cfg(windows)]
-pub use status::{StatusFile, library_identity};
+pub use status::{StatusFile, library_identity, read_window_place, write_window_place};
 
 /// Finds the candidate clip path for a live recording in the local-date tree.
 /// The file may not have been published yet.

@@ -232,6 +232,7 @@ fn joined(rows: Rows, page: &[u32], width: usize, height: usize) -> Page {
         joiner,
         rows,
         not_stored: None,
+        missed_last: false,
     }
 }
 
@@ -440,16 +441,28 @@ fn a_page_ended_while_the_place_is_lost_says_that_its_end_is_missing() {
     let page = page(120, 300);
     let other = self::page(120, 900);
     let lost: Vec<u32> = other[700 * 120..800 * 120].iter().map(|p| !p).collect();
-    for (last, cut) in [
-        (&page[100 * 120..200 * 120], None),
-        (&lost[..], Some(finish::Cut::Lost)),
-        (&vec![0x00fa_fafa; 100 * 120][..], Some(finish::Cut::Unsure)),
+    for (last, missed_last, cut) in [
+        (&page[100 * 120..200 * 120], false, None),
+        (
+            &page[100 * 120..200 * 120],
+            true,
+            Some(finish::Cut::MissedLast),
+        ),
+        (&lost[..], false, Some(finish::Cut::Lost)),
+        (
+            &vec![0x00fa_fafa; 100 * 120][..],
+            false,
+            Some(finish::Cut::Unsure),
+        ),
     ] {
         let shot = Shot::new(Rect::new(0, 0, 200, 200), 96);
         let stored = &shot.commit.stored;
         let rows = Rows::create(stored, 120).unwrap();
         let mut joined = joined(rows, &page, 120, 100);
         joined.joiner.push(last);
+        // Waiting at the end repeats the same picture. It cannot clear a lost join.
+        joined.joiner.push(last);
+        joined.missed_last = missed_last;
         let finished = Finished {
             region: Rect::new(10, 10, 120, 100),
             page: joined,
@@ -459,6 +472,9 @@ fn a_page_ended_while_the_place_is_lost_says_that_its_end_is_missing() {
         let displays = &shot.frozen.region_displays;
         let (_, ready) = commit(&shot.root(), stored, displays, finished).unwrap();
         assert_eq!(ready.cut, cut);
+        if let Some(reason) = ready.cut {
+            assert!(reason.words().contains("missing"));
+        }
         // What was joined is kept as it was.
         assert_eq!(shot.shown().rgba, picture(120, &page).rgba);
     }
@@ -470,6 +486,7 @@ struct Hand<'a> {
     window: &'a mdcap_capture::ScrollingWindow,
     /// The page's last place.
     last: usize,
+    region: Rect,
     began: Instant,
     /// When the page stopped moving, and what was done since.
     rested: Option<Instant>,
@@ -493,7 +510,17 @@ impl Hand<'_> {
 
     /// Scrolls down by hand and ends the capture at the page's end.
     fn scrolls(&mut self) -> Event {
-        self.pump(120);
+        // Do not outscroll the watcher on a busy runner. Wait for the real size tag,
+        // including the first frame. pump still bounds the whole run.
+        self.pump(30);
+        let size = mdcap_draw::scroll::size(
+            self.region.w.into(),
+            i64::from(self.region.h) + self.window.top() as i64,
+        );
+        let tag = format!("mdcap: the page so far is {size}");
+        if !mdcap_capture::window_names().contains(&tag) {
+            return Event::Wake;
+        }
         if self.window.top() == self.last {
             return Event::Key(Key::Enter);
         }
@@ -593,6 +620,7 @@ fn live_scrolling_joins_the_screen_without_taking_focus() {
             let hand = RefCell::new(Hand {
                 window: &window,
                 last: rows - height,
+                region,
                 began: Instant::now(),
                 rested: None,
                 steps: 0,
@@ -621,12 +649,20 @@ fn live_scrolling_joins_the_screen_without_taking_focus() {
             assert!(!shot.meta().contains("scrolled="));
 
             window.scroll_to(0);
+            wait_for_composition();
             let mut ended = false;
             let mut ends = |_: Option<u32>| -> ResultBox<Event> {
                 if ended {
                     // The finished page is up. It is in the library already.
-                    assert_eq!(shot.shown().height as usize, rows);
                     let names = mdcap_capture::window_names();
+                    let height = shot.shown().height as usize;
+                    if height < rows {
+                        assert!(
+                            names.iter().any(|name| name.contains("missing")),
+                            "short page without warning: {height}/{rows}, {names:?}"
+                        );
+                    }
+                    assert_eq!(height, rows, "{names:?}");
                     for name in [
                         &format!(
                             "mdcap scrolled page: ready {}. In the library",

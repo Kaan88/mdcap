@@ -11,6 +11,7 @@ pub enum ScreenshotAfter {
     Annotate,
     Quiet,
     Editor,
+    AutoCopy,
 }
 
 impl ScreenshotAfter {
@@ -21,6 +22,7 @@ impl ScreenshotAfter {
                 Self::Annotate => After::Annotate,
                 Self::Quiet => After::Quiet,
                 Self::Editor => After::OpenEditor,
+                Self::AutoCopy => After::AutoCopy,
             },
             explicit => explicit,
         }
@@ -308,6 +310,14 @@ mod tests {
         assert_eq!(
             settings.screenshot_after.resolve(After::Quiet),
             After::Quiet
+        );
+        assert_eq!(
+            ScreenshotAfter::AutoCopy.resolve(After::AsSetting),
+            After::AutoCopy
+        );
+        assert_eq!(
+            ScreenshotAfter::AutoCopy.resolve(After::Annotate),
+            After::Annotate
         );
         assert_eq!(settings.recording, RecordingSettings::default());
         assert_eq!(settings.retention.max_age_days, 0);

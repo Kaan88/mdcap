@@ -757,6 +757,7 @@ impl Page {
             starred: self.all_starred(&ids),
             recording: false,
             pin: !self.pinnable(ids.clone()).is_empty(),
+            exporting: false,
         };
         commands::capture_rows(can, Some(files && ids.len() == 1), Pick::Do)
     }

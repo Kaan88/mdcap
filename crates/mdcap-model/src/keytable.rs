@@ -519,7 +519,7 @@ impl Mode {
 
 /// What happens after a screenshot is taken.
 ///
-/// The design's one setting has three choices, and a row may override it. A recording ignores
+/// Each key may override the choice in Settings. A recording ignores
 /// this, which `check` reports as a problem so the row can be tidied.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum After {
@@ -529,6 +529,8 @@ pub enum After {
     Annotate,
     /// Copy and save at once, with a thumbnail that can be ignored.
     Quiet,
+    /// Copy on selection without a toolbar, card or success notice.
+    AutoCopy,
     /// Open the main window with this capture.
     OpenEditor,
 }
@@ -540,6 +542,7 @@ impl After {
             After::AsSetting => "as-setting",
             After::Annotate => "annotate",
             After::Quiet => "quiet",
+            After::AutoCopy => "auto-copy",
             After::OpenEditor => "open-editor",
         }
     }
@@ -551,6 +554,7 @@ impl After {
             "as-setting" => Ok(After::AsSetting),
             "annotate" => Ok(After::Annotate),
             "quiet" => Ok(After::Quiet),
+            "auto-copy" => Ok(After::AutoCopy),
             "open-editor" => Ok(After::OpenEditor),
             _ => Err(format!("unknown after-capture choice \"{text}\"")),
         }

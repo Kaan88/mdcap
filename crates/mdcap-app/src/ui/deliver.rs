@@ -65,24 +65,13 @@ pub(super) fn copy_text(value: &str) -> Result<(), String> {
     mdcap_capture::publish_clipboard(&mdcap_clip::Formats::text(value)).map_err(|e| e.to_string())
 }
 
-/// Stages the outgoing file in the library's handoff area and offers it. The file is
-/// pinned against the sweeper until the clipboard names it, or until the shell's drag loop
-/// has returned.
+/// Pin the file until the clipboard names it or the UI thread's drag loop returns.
 pub(super) fn handoff(
     root: &Path,
     prepared: &mdcap_library::annotations::VerifiedOutput,
-    drag: bool,
-) -> Result<String, String> {
-    let staged = mdcap_library::handoff::stage(root, prepared, &crate::annotation::advertised)
-        .map_err(|e| e.to_string())?;
-    if drag {
-        mdcap_capture::drag_file(staged.path()).map_err(|e| e.to_string())?;
-        // The program it was dropped on shows it.
-        Ok(String::new())
-    } else {
-        crate::annotation::copy_file(staged.path())?;
-        Ok("Copied as a file".into())
-    }
+) -> Result<mdcap_library::handoff::Handoff, String> {
+    mdcap_library::handoff::stage(root, prepared, &crate::annotation::advertised)
+        .map_err(|e| e.to_string())
 }
 
 /// The Save As destination and whether the user agreed to replace a file that is there.

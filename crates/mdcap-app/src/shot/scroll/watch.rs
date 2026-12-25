@@ -31,6 +31,8 @@ pub(in crate::shot) struct Page {
     pub rows: Rows,
     /// Why the last rows could not be stored, if they could not.
     pub not_stored: Option<String>,
+    /// Windows refused the last copy, so even a successful earlier join is incomplete.
+    pub missed_last: bool,
 }
 
 /// How far the watcher got.
@@ -58,7 +60,7 @@ impl Watcher {
         let seen = Arc::new(Mutex::new(Seen {
             watch: Watch::default(),
             mini: Mini::new(strip, region.w as usize),
-            rows: region.h as usize,
+            rows: 0,
             place: 0,
             moved: 0,
         }));
@@ -176,6 +178,7 @@ fn watch(
                 joiner,
                 rows,
                 not_stored: Some(error.to_string()),
+                missed_last: false,
             });
         }
         joiner.took_settled();
@@ -193,5 +196,6 @@ fn watch(
         joiner,
         rows,
         not_stored: None,
+        missed_last: refused.is_some(),
     })
 }

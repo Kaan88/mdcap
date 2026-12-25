@@ -10,10 +10,14 @@ const CLOSED: u8 = 1;
 const HDR_MODE_CHANGED: u8 = 2;
 
 pub(super) type HdrProbe = (Box<dyn Fn() -> Option<bool> + Send>, Option<bool>);
+/// Returns `None` when the display probe failed transiently (keep current curve),
+/// or `Some(gamma)` for the resolved SDR capture curve (`None` means sRGB).
+pub(super) type GammaProbe = (Box<dyn Fn() -> Option<Option<f32>> + Send>, Option<f32>);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Change {
     White(SdrWhite),
+    CaptureGamma(Option<f32>),
     Closed,
     HdrModeChanged,
 }
@@ -30,8 +34,9 @@ impl DisplayWatch {
     pub(super) fn start(
         display: Option<RecordingDisplay>,
         hdr: Option<HdrProbe>,
+        gamma: Option<GammaProbe>,
     ) -> io::Result<Self> {
-        let (updates, changes) = mpsc::sync_channel(1);
+        let (updates, changes) = mpsc::sync_channel(4);
         let (stop, stopped) = mpsc::channel();
         let terminal = Arc::new(AtomicU8::new(0));
         let publish = Arc::clone(&terminal);
@@ -40,12 +45,22 @@ impl DisplayWatch {
             .spawn(move || {
                 let mut missed = false;
                 let mut hdr = hdr;
+                let mut gamma = gamma;
                 while stopped.recv_timeout(INTERVAL) == Err(mpsc::RecvTimeoutError::Timeout) {
                     if let Some((probe, baseline)) = &mut hdr
                         && observe_hdr(baseline, probe())
                     {
                         publish.store(HDR_MODE_CHANGED, Ordering::Release);
                         break;
+                    }
+                    if let Some((probe, current)) = &mut gamma
+                        && let Some(next) = pending_gamma(*current, probe())
+                    {
+                        match updates.try_send(Change::CaptureGamma(next)) {
+                            Ok(()) => *current = next,
+                            Err(mpsc::TrySendError::Full(_)) => {}
+                            Err(mpsc::TrySendError::Disconnected(_)) => break,
+                        }
                     }
                     if let Some(change) = display
                         .as_ref()
@@ -82,6 +97,11 @@ impl DisplayWatch {
 
 fn observe_hdr(baseline: &mut Option<bool>, mode: Option<bool>) -> bool {
     mode.is_some_and(|mode| baseline.replace(mode).is_some_and(|old| old != mode))
+}
+
+fn pending_gamma(current: Option<f32>, sampled: Option<Option<f32>>) -> Option<Option<f32>> {
+    let next = sampled?;
+    (current != next).then_some(next)
 }
 
 fn observe(sample: RecordingDisplaySample, missed: &mut bool) -> Option<Change> {
@@ -144,5 +164,14 @@ mod tests {
     #[test]
     fn a_resolution_or_rotation_change_closes_the_fixed_canvas() {
         assert_eq!(observe(GeometryChanged, &mut false), Some(Change::Closed));
+    }
+
+    #[test]
+    fn capture_gamma_ignores_transient_probe_errors_and_reports_only_transitions() {
+        assert_eq!(pending_gamma(Some(2.2), None), None);
+        assert_eq!(pending_gamma(Some(2.2), Some(Some(2.2))), None);
+        assert_eq!(pending_gamma(Some(2.2), Some(None)), Some(None));
+        assert_eq!(pending_gamma(None, Some(None)), None);
+        assert_eq!(pending_gamma(None, Some(Some(2.4))), Some(Some(2.4)));
     }
 }

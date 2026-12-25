@@ -225,6 +225,26 @@ pub fn rebuild(
     white: f64,
     keep_going: impl Fn() -> bool,
 ) -> Option<Rebuilt> {
+    rebuild_with_curve(
+        bounds,
+        at_key,
+        later,
+        gpu,
+        windows,
+        (white, crate::curve::Curve::Srgb),
+        keep_going,
+    )
+}
+
+pub(crate) fn rebuild_with_curve(
+    bounds: Rect,
+    at_key: &[u32],
+    later: &[u32],
+    gpu: &[u32],
+    windows: &[Rect],
+    (white, curve): (f64, crate::curve::Curve),
+    keep_going: impl Fn() -> bool,
+) -> Option<Rebuilt> {
     if bounds.is_empty() || !white.is_finite() || white <= 0.0 || !keep_going() {
         return None;
     }
@@ -271,7 +291,8 @@ pub fn rebuild(
             evidence[usize::from(owner[i])].observe(a, c);
         }
     }
-    let inverse = std::array::from_fn(|i| super::hdr::srgb(super::hdr::linear(i as u8) / white));
+    // GDI encodes the lifted HDR window with sRGB. Only the destination curve changes.
+    let inverse = std::array::from_fn(|i| curve.encode(super::hdr::linear(i as u8) / white));
     let regions: Vec<_> = evidence.into_iter().map(|e| e.table(&inverse)).collect();
     let profiles = regions.iter().map(|region| region.profile).collect();
     let mut rebuilt = Rebuilt {
@@ -489,6 +510,25 @@ mod tests {
         assert!(tile_hashes(Rect::new(1, 0, 4, 2), desktop, &gdi).is_none());
         assert!(tile_hashes(Rect::new(0, 0, 4, 2), desktop, &gdi[1..]).is_none());
         assert!(tile_hashes(Rect::new(0, 0, 0, 2), desktop, &gdi).is_none());
+    }
+
+    #[test]
+    fn recognizes_the_measured_gamma_22_edge_ramp() {
+        let gdi = [4, 18, 33, 47, 74, 101, 152, 202].map(grey);
+        let gpu = [8, 16, 24, 32, 48, 64, 96, 128].map(grey);
+        let bounds = Rect::new(0, 0, gdi.len() as i32, 1);
+        let result = rebuild_with_curve(
+            bounds,
+            &gdi,
+            &gdi,
+            &gpu,
+            &[bounds],
+            (2.7, crate::curve::Curve::Gamma(2.2)),
+            || true,
+        )
+        .unwrap();
+        assert_eq!(result.profiles[0], Distortion::HdrPresenting);
+        assert_eq!(result.rgb, gpu);
     }
 
     #[test]

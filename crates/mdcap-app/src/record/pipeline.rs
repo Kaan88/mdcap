@@ -191,10 +191,23 @@ impl Pipeline {
                         diagnostic("prepare capture", error)
                     }
                 })?;
+                let snapshot = source.hdr_snapshot();
+                let initial_gamma = snapshot
+                    .as_ref()
+                    .is_ok_and(|s| s.hdr_mode)
+                    .then(mdcap_capture::desktop_capture_gamma)
+                    .flatten();
+                let gamma_probe = {
+                    let probe = source.hdr_mode_probe();
+                    Box::new(move || {
+                        let hdr_on = probe().ok()?;
+                        Some(hdr_on.then(mdcap_capture::desktop_capture_gamma).flatten())
+                    })
+                };
                 let keep_hdr = options.keep_hdr.then(|| {
                     // One reading decides the colour, the notice and the watch's baseline.
                     let probe = source.hdr_mode_probe();
-                    KeepHdr::from_snapshot(source.hdr_snapshot(), Box::new(move || probe().ok()))
+                    KeepHdr::from_snapshot(snapshot, Box::new(move || probe().ok()))
                 });
                 if white.is_none() {
                     eprintln!(
@@ -208,6 +221,7 @@ impl Pipeline {
                     white: white.unwrap_or(1.0),
                     watched,
                     keep_hdr,
+                    capture_gamma: Some((gamma_probe, initial_gamma)),
                 }
             }
             PreparedSource::Window(_) => {
@@ -229,6 +243,7 @@ impl Pipeline {
                     white: 1.0,
                     watched: None,
                     keep_hdr: None,
+                    capture_gamma: None,
                 }
             }
         };
@@ -282,6 +297,7 @@ impl Pipeline {
             white,
             watched,
             keep_hdr,
+            capture_gamma,
         } = setup;
         let white = SdrWhite::from_scrgb(white as f32).map_err(|e| diagnostic("SDR white", e))?;
         let (ceiling, fps) = capture_rate(options.frame_rate, refresh, !display_capture)?;
@@ -309,7 +325,7 @@ impl Pipeline {
         })?;
         video_warnings.extend(fallback);
         let VideoPath {
-            converter,
+            mut converter,
             encoder,
             format,
         } = video;
@@ -340,9 +356,13 @@ impl Pipeline {
         let hdr_probe = keep_hdr
             .filter(|_| settled.hdr10)
             .map(|hdr| (hdr.probe, hdr.mode));
-        let display = if watched.is_some() || hdr_probe.is_some() {
+        let gamma_probe = capture_gamma.filter(|_| !settled.hdr10);
+        if let Some((_, initial)) = &gamma_probe {
+            converter.set_capture_gamma(*initial);
+        }
+        let display = if watched.is_some() || hdr_probe.is_some() || gamma_probe.is_some() {
             Some(
-                DisplayWatch::start(watched, hdr_probe)
+                DisplayWatch::start(watched, hdr_probe, gamma_probe)
                     .map_err(|e| io_diagnostic("watch display", e))?,
             )
         } else {
@@ -827,20 +847,22 @@ impl Pipeline {
     }
 
     fn check_display(&mut self, notify: &mut dyn FnMut(WorkerEvent)) -> bool {
-        match self.display.as_ref().and_then(DisplayWatch::change) {
-            Some(Change::White(white)) => self.white = white,
-            Some(Change::HdrModeChanged) => {
-                notify(WorkerEvent::VideoWarning(
-                    "Display HDR changed · stopping".into(),
-                ));
-                notify(WorkerEvent::HdrModeChanged);
-                return false;
+        while let Some(change) = self.display.as_ref().and_then(DisplayWatch::change) {
+            match change {
+                Change::White(white) => self.white = white,
+                Change::CaptureGamma(gamma) => self.converter.set_capture_gamma(gamma),
+                Change::HdrModeChanged => {
+                    notify(WorkerEvent::VideoWarning(
+                        "Display HDR changed · stopping".into(),
+                    ));
+                    notify(WorkerEvent::HdrModeChanged);
+                    return false;
+                }
+                Change::Closed => {
+                    notify(WorkerEvent::TargetClosed);
+                    return false;
+                }
             }
-            Some(Change::Closed) => {
-                notify(WorkerEvent::TargetClosed);
-                return false;
-            }
-            None => {}
         }
         true
     }
@@ -1137,6 +1159,7 @@ pub(super) struct SourceSetup {
     pub(super) white: f64,
     pub(super) watched: Option<mdcap_capture::RecordingDisplay>,
     pub(super) keep_hdr: Option<KeepHdr>,
+    pub(super) capture_gamma: Option<display::GammaProbe>,
 }
 
 /// The Keep HDR decision. All of it comes from one reading of the display, so the colour
