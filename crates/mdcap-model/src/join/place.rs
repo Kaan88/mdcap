@@ -1344,6 +1344,67 @@ impl Joiner {
             .collect()
     }
 
+    /// Whether `frame` tore mid-paint along a horizontal scanline while scrolling down from
+    /// `self.top` to `top`: its upper rows already moved by `top - self.top`, while lower rows not
+    /// part of an established footer still hold the previous picture and repeat what just moved up
+    /// `shift` rows above the tear seam.
+    pub(super) fn is_torn(&self, frame: &Frame, _still: &Stillness, top: i64) -> bool {
+        let Ok(shift) = usize::try_from(top - self.top) else {
+            return false;
+        };
+        let shape = self.shape;
+        let Shape {
+            height, columns, ..
+        } = shape;
+        if shift == 0 || shift >= height {
+            return false;
+        }
+        let mut frozen_bottom = 0;
+        for y in (0..height).rev() {
+            if shape.row(&frame.luma, y) == shape.row(&self.anchor.luma, y) {
+                frozen_bottom += 1;
+            } else {
+                break;
+            }
+        }
+        let split = height - frozen_bottom;
+        if frozen_bottom > self.foot + TILE_H && split > 0 {
+            let mut ink_marks = 0;
+            let mut same_rows = 0;
+            for y in split.max(shift)..height.min(split + shift) {
+                if shape.row(&frame.luma, y) == shape.row(&frame.luma, y - shift) {
+                    same_rows += 1;
+                    ink_marks += frame.mark[y * columns..(y + 1) * columns]
+                        .iter()
+                        .filter(|&&m| m > 0)
+                        .count();
+                }
+            }
+            if same_rows >= TILE_H && ink_marks >= EVIDENCE {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether only the bottom `height % TILE_H` remainder rows changed across the region while
+    /// all whole tile lines above them stayed identical to the anchor.
+    pub(super) fn tail_tore(&self, frame: &Frame, still: &Stillness) -> bool {
+        let shape = self.shape;
+        let covered = shape.lines * TILE_H;
+        if covered >= shape.height || still.moved.iter().any(|&m| m) {
+            return false;
+        }
+        let changed_cols = (0..shape.columns)
+            .filter(|&col| {
+                (covered..shape.height).any(|y| {
+                    frame.mark[y * shape.columns + col] != self.anchor.mark[y * shape.columns + col]
+                })
+            })
+            .count();
+        changed_cols > WIDE
+    }
+
     /// Whether what a fit leaves out bears it out. Where the picture lies on the page to the
     /// pixel, next to nothing of it may be at odds with the page. Where it is said to lie
     /// between two pixels, nothing may lie there to the pixel: in a table that moved by whole

@@ -265,6 +265,7 @@ pub(super) fn records(mode: &Mode) -> bool {
 }
 
 pub(super) const ANNOTATE: &str = "Annotate in place";
+pub(super) const AUTO_COPY: &str = "Automatically copy screenshots";
 pub(super) const QUIET: &str = "Copy and save, no toolbar";
 pub(super) const OPEN: &str = "Open in mdcap";
 
@@ -274,6 +275,8 @@ pub(super) fn after_label(after: After, usual: ScreenshotAfter) -> &'static str 
     match (after, usual) {
         (After::Annotate, _) => ANNOTATE,
         (After::Quiet, _) => QUIET,
+        (After::AutoCopy, _) => AUTO_COPY,
+        (After::AsSetting, ScreenshotAfter::AutoCopy) => "Default: automatically copy",
         (After::OpenEditor, _) => OPEN,
         (After::AsSetting, ScreenshotAfter::Annotate) => "Default: annotate in place",
         (After::AsSetting, ScreenshotAfter::Quiet) => "Default: copy and save",
@@ -303,11 +306,12 @@ fn modes(presets: &[Preset], own: &Mode) -> Vec<Mode> {
     all
 }
 
-const AFTERS: [After; 4] = [
+const AFTERS: [After; 5] = [
     After::AsSetting,
     After::Annotate,
     After::Quiet,
     After::OpenEditor,
+    After::AutoCopy,
 ];
 
 /// One key as the table shows it.

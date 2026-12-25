@@ -29,6 +29,7 @@ pub(super) enum Command {
     Copy,
     /// Writes what is kept of a recording to a file; while it does, gives that up.
     Export,
+    ChatCopy,
     CopyFile,
     CopyPath,
     CopyLink,
@@ -63,7 +64,7 @@ pub(super) struct Face {
 
 impl Command {
     #[cfg(test)]
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::Open,
         Self::Star,
         Self::Text,
@@ -71,6 +72,7 @@ impl Command {
         Self::SaveAs,
         Self::Copy,
         Self::Export,
+        Self::ChatCopy,
         Self::CopyFile,
         Self::CopyPath,
         Self::CopyLink,
@@ -97,6 +99,7 @@ impl Command {
             Self::SaveAs => ("Save as\u{2026}", "Ctrl+S", glyph::SAVE_AS),
             Self::Copy => ("Copy", "Ctrl+C", glyph::COPY),
             Self::Export => ("Export", "", glyph::DOWNLOAD),
+            Self::ChatCopy => ("Export a chat copy", "", glyph::DOWNLOAD),
             Self::CopyFile => ("Copy as a file", "Ctrl+Shift+C", tools::COPY_FILE),
             Self::CopyPath => ("Copy path", "", ""),
             Self::CopyLink => ("Copy Markdown link", "", ""),
@@ -192,6 +195,8 @@ pub(super) struct Can {
     pub recording: bool,
     /// Its picture can be pinned to the screen.
     pub pin: bool,
+    /// A recording export is currently running.
+    pub exporting: bool,
 }
 
 /// The words of a star's button or row.
@@ -217,7 +222,14 @@ pub(super) fn more_rows(can: Can) -> Vec<MarkedItem<Pick>> {
     let mut rows = sharing(can, Pick::Do);
     let folder = Command::ShowInFolder.row();
     if can.recording {
-        rows.push(folder.sep().into());
+        rows.push(
+            Command::ChatCopy
+                .row()
+                .enabled(can.deliver && !can.exporting)
+                .sep()
+                .into(),
+        );
+        rows.push(folder.into());
     } else {
         rows.push(Command::Pin.row().enabled(can.pin).sep().into());
         rows.push(folder.into());
@@ -513,7 +525,12 @@ impl Shell {
             command if command.delivers() && self.can().recording => {
                 self.take_out(cx, command, self.id.into_iter().collect());
             }
-            Command::Export => self.export(cx),
+            Command::Export => self.export(cx, false),
+            Command::ChatCopy => {
+                if self.exporting.is_none() {
+                    self.export(cx, true);
+                }
+            }
             command => self.screenshot_command(cx, command),
         }
         cx.request_redraw_all();
@@ -721,6 +738,16 @@ mod tests {
         assert_eq!(pin(more_rows(shot)), Some(true));
         assert_eq!(pin(capture_rows(shot, None, Pick::Do)), Some(true));
         assert_eq!(pin(more_rows(film)), None);
+        let chat = (Pick::Do(Command::ChatCopy), true);
+        assert!(ids(more_rows(film)).contains(&chat));
+        assert!(
+            ids(more_rows(Can {
+                exporting: true,
+                ..film
+            }))
+            .contains(&(Pick::Do(Command::ChatCopy), false))
+        );
+        assert!(!ids(more_rows(shot)).contains(&chat));
         assert_eq!(pin(capture_rows(film, None, Pick::Do)), Some(false));
         assert_eq!(Command::Pin.tip(), "Pin to the screen \u{b7} P");
     }

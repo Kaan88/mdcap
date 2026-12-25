@@ -3003,3 +3003,29 @@ fn every_view_draws_at_every_size_and_keeps_to_the_card() {
         }
     }
 }
+
+#[test]
+fn window_place_validation_and_persistence_keep_minimum_bounds_and_latest_value() {
+    let valid = "x=120.00;y=80.00;w=1280.00;h=820.00;max=0;scale=1.2500;mon=DP-1;monx=0;mony=0;monw=3440;monh=1440";
+    let valid_max = "x=120.00;y=80.00;w=560.00;h=360.00;max=1;scale=1.0000;mon=;monx=0;mony=0;monw=1920;monh=1080";
+    let too_narrow = "x=120.00;y=80.00;w=559.00;h=740.00;max=0;scale=1.0000;mon=;monx=0;mony=0;monw=1920;monh=1080";
+    let too_short = "x=120.00;y=80.00;w=1120.00;h=359.00;max=0;scale=1.0000;mon=;monx=0;mony=0;monw=1920;monh=1080";
+
+    assert!(valid_window_place(valid));
+    assert!(valid_window_place(valid_max));
+    assert!(!valid_window_place(too_narrow));
+    assert!(!valid_window_place(too_short));
+    assert!(!valid_window_place("corrupt"));
+
+    let directory = crate::annotation::TestDirectory::new("window-place-ui");
+    let root = directory.path().join("library");
+    std::fs::create_dir_all(&root).unwrap();
+    let shell = Shell::new(None, Ok(root.clone()), Look::new(false));
+    shell.queue_window_place(valid.to_owned());
+    shell.queue_window_place(valid_max.to_owned());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mdcap_library::read_window_place(&root).as_deref() != Some(valid_max) {
+        assert!(Instant::now() < deadline, "window place writer timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

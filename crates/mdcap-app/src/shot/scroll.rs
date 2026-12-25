@@ -155,9 +155,10 @@ pub(super) fn run(
         return Ok(Left::DisplaysChanged);
     }
     request.log(format!(
-        "scrolling rows={rows} automatic={automatic} last={:?} not_stored={:?}",
+        "scrolling rows={rows} automatic={automatic} last={:?} not_stored={:?} missed_last={}",
         page.joiner.step(),
-        page.not_stored
+        page.not_stored,
+        page.missed_last
     ));
     let (reply, answer) = mpsc::channel();
     library(Ask::Commit(

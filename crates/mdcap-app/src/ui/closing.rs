@@ -241,6 +241,24 @@ impl Shell {
         self.history.thumbnails.stop();
         self.delete_before_exit();
         self.endpoint.take();
+        if !cx.hidden() && self.pending_place.is_none() {
+            let state = mdshared_ui::window_state::capture(cx.window())
+                .or_else(|| self.last_window_place.clone());
+            if let Some(place) = self.window_place.flush(state.as_ref()) {
+                *self.latest_place.lock().unwrap_or_else(|e| e.into_inner()) = Some(place);
+            }
+        }
+        let _io = self.place_io.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Ok(root), Some(place)) = (
+            &self.root,
+            self.latest_place
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        ) && !root.as_os_str().is_empty()
+        {
+            let _ = mdcap_library::write_window_place(root, &place);
+        }
         cx.hide_window();
         cx.exit();
     }

@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 pub(super) struct Taken {
     said: Option<String>,
     failed: Vec<String>,
-    dragged: bool,
+    drag: Option<(u64, Vec<Ready>)>,
     /// At least one was pinned to the screen.
     pinned: bool,
 }
@@ -97,11 +97,9 @@ impl Shell {
         let Some(entries) = self.leaving_entries(cx, &ids, true) else {
             return;
         };
+        let gesture = self.drag_gesture;
         self.carry(cx, move |root| {
-            let mut taken = Taken {
-                dragged: true,
-                ..Taken::default()
-            };
+            let mut taken = Taken::default();
             let mut files = Vec::new();
             for (entry, seen) in entries.iter().zip(&seen) {
                 match file(root, entry, seen.as_ref()) {
@@ -109,13 +107,9 @@ impl Shell {
                     Err(error) => taken.failed.push(failure(entry, &error)),
                 }
             }
-            let paths: Vec<&Path> = files.iter().map(Ready::path).collect();
-            // Some of them alone would be another drag than the one that was begun.
-            if taken.failed.is_empty()
-                && let Err(error) = mdcap_capture::drag_files(&paths)
-            {
-                taken.failed.push(format!("The drag failed: {error}"));
-            }
+            // Keep the handoffs pinned through the UI thread's OLE loop. Never
+            // offer a partial selection.
+            taken.drag = Some((gesture, files));
             taken
         });
     }
@@ -188,9 +182,23 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    pub(super) fn taken(&mut self, cx: &mut Cx<'_, Msg>, taken: Taken) {
+    pub(super) fn taken(&mut self, cx: &mut Cx<'_, Msg>, mut taken: Taken) {
         self.library.taking = false;
-        if taken.dragged {
+        if let Some((gesture, files)) = taken.drag.take() {
+            let can_drag =
+                taken.failed.is_empty() && !self.closing.requested && self.output_close.is_none();
+            if can_drag {
+                if gesture == self.drag_gesture {
+                    let paths: Vec<_> = files.iter().map(Ready::path).collect();
+                    match mdcap_capture::drag_files(&paths) {
+                        Ok(true) => {}
+                        Ok(false) => taken.said = Some("Released too soon. Drag again.".into()),
+                        Err(error) => taken.failed.push(format!("The drag failed: {error}")),
+                    }
+                } else {
+                    taken.said = Some("Released too soon. Drag again.".into());
+                }
+            }
             // Windows ran the drag: no release of the button reached the window.
             self.library.page.press_ended();
             cx.forget_click();

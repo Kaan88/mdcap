@@ -641,9 +641,19 @@ impl Warm {
                 });
             }
         }
+        let acquired = clock.now();
+        let curve = if outputs
+            .iter()
+            .any(|o| o.hdr_name.is_some() && o.staging.is_some())
+        {
+            crate::curve::Curve::current()
+        } else {
+            crate::curve::Curve::Srgb
+        };
         Ok(KeyFrame {
             outputs,
-            acquired: clock.now(),
+            acquired,
+            curve,
             sources,
             prime: self.prime,
         })
@@ -712,6 +722,7 @@ impl Warm {
 /// A complete desktop image acquired from the sleeping child's duplications at the hotkey.
 pub struct KeyFrame {
     outputs: Vec<KeyOutput>,
+    curve: crate::curve::Curve,
     /// Performance counter when the last output was acquired.
     pub acquired: u64,
     /// Where each HDR output's key-time image came from, as `DISPLAY1:copy`, in output order.
@@ -1000,7 +1011,7 @@ impl KeyFrame {
                     .map(|(_, white)| *white)
                     .ok_or("DisplayConfig did not supply the SDR white level")?;
                 let rgba = map_staging(context, staging, *rotation, &time)?;
-                frames.push(LiveFrame::from_float(*rect, rgba, white, true));
+                frames.push(LiveFrame::from_float(*rect, rgba, white, true, self.curve));
             } else {
                 let bgra = map_staging(context, staging, *rotation, &time)?;
                 frames.push(LiveFrame {
@@ -1572,6 +1583,7 @@ mod tests {
         let frame = KeyFrame {
             outputs: Vec::new(),
             acquired: 0,
+            curve: crate::curve::Curve::Srgb,
             sources: vec!["DISPLAY1:copy".into(), "DISPLAY12:after-key".into()],
             prime: PrimeCost::default(),
         };

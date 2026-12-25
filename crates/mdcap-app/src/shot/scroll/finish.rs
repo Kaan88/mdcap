@@ -35,6 +35,7 @@ pub(in crate::shot) enum Cut {
     Lost,
     /// It could not be told whether what it showed is in the page.
     Unsure,
+    MissedLast,
 }
 
 impl Cut {
@@ -56,6 +57,7 @@ impl Cut {
             Self::Full => "The end is missing: as long as it gets",
             Self::Lost => "The end is missing: lost the place",
             Self::Unsure => "The end may be missing: it looked alike",
+            Self::MissedLast => "The end may be missing: could not copy the last view",
         }
     }
 }
@@ -93,7 +95,8 @@ pub(in crate::shot) fn commit(
         .picture(page.joiner.rest())
         .map_err(|e| e.to_string())?;
     // The rows are in the picture now, and it needs their place on a disk that may be full.
-    let cut = Cut::of(page.joiner.step(), page.not_stored);
+    let cut = Cut::of(page.joiner.step(), page.not_stored)
+        .or_else(|| page.missed_last.then_some(Cut::MissedLast));
     drop((page.rows, page.joiner));
     let selection = scroll::commit(root, stored, region, displays, &picture, automatic)
         .map_err(|e| e.to_string())?;

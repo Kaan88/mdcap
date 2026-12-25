@@ -864,10 +864,17 @@ fn closing(action: Action, objects: &mdcap_library::annotations::Document) -> Ac
     }
 }
 
+impl Options {
+    fn immediate(&self) -> bool {
+        matches!(self.after, Some(After::Quiet | After::AutoCopy))
+    }
+}
+
 /// Whether an event ends a quiet capture that has a selection now. Enter does when it was what
 /// `placed` the preset in hand, as the click that places one does; it also takes a typed size,
 /// which can still be moved.
 fn finishes_quiet(event: Event, placed: bool) -> bool {
+    // Both immediate modes use the same confirmation events.
     use mdcap_capture::Key;
     match event {
         Event::Up(..) | Event::Key(Key::Window | Key::Full) => true,
@@ -1298,7 +1305,7 @@ fn take(
     let start = stamp.unwrap_or_else(|| clock.now());
     let open_editor = options.after == Some(After::OpenEditor);
     // A scrolled page is offered when it is there, whatever a selection is used for.
-    let mut quiet = options.after == Some(After::Quiet) && *mode != Mode::Scroll;
+    let mut quiet = options.immediate() && *mode != Mode::Scroll;
     let mut needs_overlay = !options.headless && (!(quiet || open_editor) || mode.aims());
     let profile = std::env::var_os("MDCAP_PROFILE").is_some() && options.script.is_some();
     let begin_keys = clock.now();
@@ -1882,9 +1889,8 @@ fn take(
                 live
             };
             if let Some(prepared) = drag {
-                let root = root.clone();
-                let drag = thread::spawn(move || drag_out(&root, &prepared));
-                drag.join().map_err(|_| "File drag worker stopped")??;
+                let staged = stage_for_drag(&root, prepared, || next_event(Some(30)).map(|_| ()))?;
+                mdcap_capture::drag_file(staged.path()).map_err(|error| error.to_string())?;
             }
             let delivered = (|| -> ResultBox<()> {
                 if let Some(reason) = &report.failure {
@@ -2921,34 +2927,36 @@ fn quiet_card(
         staying,
     )?;
     if matches!(end, CardEnd::Drag) {
-        let root = root.to_owned();
-        let wake = Wake::current();
-        let worker = thread::spawn(move || {
-            let result = drag_out(&root, &thumbnail.prepared);
-            wake.post();
-            result
-        });
-        // The shell's drag loop runs on the worker for as long as the user holds the button; a
-        // release or Esc ends it there. This process, its foreground presence and the pin on
-        // the outgoing file stay until it has returned, exactly as for a drag from the overlay.
-        wait_for_drag(&worker, || {
+        let staged = stage_for_drag(root, thumbnail.prepared, || {
             staying.in_use();
             next_event(Some(30)).map(|_| ())
         })?;
-        worker.join().map_err(|_| "File drag worker stopped")??;
+        // Interactive OLE drag runs on the window's thread so mouse release and Esc end it,
+        // while the resident still receives periodic in-use notices during a long hold.
+        let _in_use = staying.while_blocked();
+        mdcap_capture::drag_file(staged.path()).map_err(|error| error.to_string())?;
     }
     Ok(end)
 }
 
-/// Stages the outgoing file and offers it to the shell's drag loop. The file stays pinned
-/// against the handoff sweeper until the loop has returned.
-fn drag_out(
+/// Stages the outgoing file on a worker while keeping the window responsive, returning the
+/// pinned handoff so the caller's STA thread can run the shell's drag loop.
+fn stage_for_drag<E: std::error::Error + Send + Sync + 'static>(
     root: &Path,
-    prepared: &mdcap_library::annotations::VerifiedOutput,
-) -> Result<(), String> {
-    let staged = mdcap_library::handoff::stage(root, prepared, &crate::annotation::advertised)
-        .map_err(|error| error.to_string())?;
-    mdcap_capture::drag_file(staged.path()).map_err(|error| error.to_string())
+    prepared: mdcap_library::annotations::VerifiedOutput,
+    pump: impl FnMut() -> Result<(), E>,
+) -> ResultBox<mdcap_library::handoff::Handoff> {
+    let root = root.to_owned();
+    let wake = Wake::current();
+    let worker = thread::spawn(move || {
+        let result =
+            mdcap_library::handoff::stage(&root, &prepared, &crate::annotation::advertised)
+                .map_err(|error| error.to_string());
+        wake.post();
+        result
+    });
+    wait_for_drag(&worker, pump)?;
+    Ok(worker.join().map_err(|_| "File drag worker stopped")??)
 }
 
 /// Keeps the interface thread serving its messages until the drag worker is done. There is
@@ -3717,8 +3725,7 @@ fn write_shot(
         if held.poll() {
             match held.picture() {
                 Some(Ok(Some((frames, _))))
-                    if options.after != Some(After::Quiet)
-                        && !worker.preview_cancel.load(Ordering::Acquire) =>
+                    if !options.immediate() && !worker.preview_cancel.load(Ordering::Acquire) =>
                 {
                     let _ = worker.preview.send(hdr::Preview {
                         control: None,
@@ -3768,11 +3775,7 @@ fn write_shot(
             .unwrap_or(std::slice::from_ref(&rect));
         held.select(covered_displays(coverage, pieces));
     }
-    let held = held.finish(hdr::deadline(
-        *durable_at,
-        confirmed,
-        options.after == Some(After::Quiet),
-    ));
+    let held = held.finish(hdr::deadline(*durable_at, confirmed, options.immediate()));
     if let Err(error) = fill_held_sdr(held, pixels, bounds, coverage) {
         *held = Err(HeldMiss::new("crop", error));
     }
@@ -3822,9 +3825,10 @@ fn write_shot(
         selection_committed = true;
     }
     if let Some(mut rect) = pick.rect {
+        let auto_copy = pick.action == Action::Quiet && options.after == Some(After::AutoCopy);
         outcome = Outcome::Saved;
-        // A pin is its own notice.
-        if !matches!(pick.action, Action::Keep | Action::Pin) {
+        // A pin is its own notice, and a quiet auto-copy stays silent when it succeeds.
+        if !matches!(pick.action, Action::Keep | Action::Pin) && !auto_copy {
             notice = "Saved".into();
         }
         let copy_test = options.hdr_copy_test && pick.action == Action::Copy;
@@ -4036,12 +4040,16 @@ fn write_shot(
                     match send_clipboard(&crate::annotation::picture_formats(picture, png.clone())?)
                     {
                         Ok(()) => {
-                            let _ = delivery
-                                .send((format!("Copied {} × {}", rect.w, rect.h), confirmed));
-                            notified = Some(confirmed.elapsed().as_micros());
-                            wake.post();
-                            if failure.is_none() {
-                                notice = format!("Copied {} × {}", rect.w, rect.h);
+                            if !auto_copy {
+                                let copied = format!("Copied {} × {}", rect.w, rect.h);
+                                let _ = delivery.send((copied.clone(), confirmed));
+                                notified = Some(confirmed.elapsed().as_micros());
+                                wake.post();
+                                if failure.is_none() {
+                                    notice = copied;
+                                }
+                            } else if failure.is_none() {
+                                notice.clear();
                             }
                             outcome = if export.is_some() {
                                 Outcome::CopiedAndSaved
@@ -4147,6 +4155,7 @@ fn write_shot(
                 // The thumbnail hands out the verified picture from the handoff area, so
                 // it does not depend on whether this capture got a folder copy.
                 if pick.action == Action::Quiet
+                    && !auto_copy
                     && let Some(image) = crate::annotation::note_thumbnail(picture)
                 {
                     thumbnail = Some(ShotThumbnail { image, prepared });
@@ -5679,6 +5688,166 @@ mod tests {
                 assert_eq!(closing(action, &objects), action);
             }
         }
+    }
+
+    #[test]
+    fn auto_copy_uses_quiet_selection_but_not_the_default_toolbar() {
+        for (after, immediate) in [
+            (After::AutoCopy, true),
+            (After::Quiet, true),
+            (After::Annotate, false),
+            (After::OpenEditor, false),
+        ] {
+            let options = Options {
+                after: Some(after),
+                ..Options::default()
+            };
+            assert_eq!(options.immediate(), immediate);
+        }
+    }
+
+    #[test]
+    fn auto_copy_stays_silent_on_success_and_reports_errors_or_manual_copy() {
+        let directory = crate::annotation::TestDirectory::new("auto-copy-notices");
+        let run_case = |name: &str,
+                        action: Action,
+                        folder_copy: Option<Result<crate::folder_copy::Plan, String>>,
+                        clipboard: Result<(), ClipboardError>| {
+            let root = directory.path().join(name);
+            let bounds = Rect::new(0, 0, 40, 30);
+            let rect = Rect::new(4, 3, 30, 20);
+            let pixels = vec![0x0041_6a8c; bounds.w as usize * bounds.h as usize];
+            let fields = mdcap_model::names::Fields {
+                year: 2026,
+                month: 12,
+                day: 25,
+                ..Default::default()
+            };
+            let stored = mdcap_library::store(
+                &root,
+                &mdcap_library::Shot {
+                    time_ms: 10,
+                    fields: fields.clone(),
+                    bounds,
+                    pointer: None,
+                    displays: "",
+                    coverage: &[bounds],
+                    cursor: None,
+                },
+                &pixels,
+            )
+            .unwrap();
+            let frozen = Frozen {
+                pixels: ShotPixels::Fixture(pixels.into()),
+                source: Default::default(),
+                bounds,
+                coverage: vec![bounds],
+                region_displays: vec![],
+                pointer: None,
+                displays: String::new(),
+                cursor: None,
+                windows: vec![],
+            };
+            let now = Instant::now();
+            let clock = Clock::new().unwrap();
+            let (send, requests) = mpsc::channel();
+            let (preview, _) = mpsc::channel();
+            let (delivery, deliveries) = mpsc::channel();
+            send.send(Request::Pick(
+                Pick {
+                    action,
+                    user_cancel: false,
+                    rect: Some(rect),
+                    rounded: None,
+                    outline: None,
+                    window: None,
+                    repeat: None,
+                    picture: live::PickedPicture::Key,
+                    objects: Default::default(),
+                    snapshot: None,
+                },
+                now,
+            ))
+            .unwrap();
+            let worker = Worker {
+                requests,
+                notify_requests: std::sync::Weak::new(),
+                preview,
+                delivery,
+                wake: Wake::current(),
+                cancelled: Default::default(),
+                run_gpu: false,
+                initial_interest: hdr::Interest::Selection(vec![bounds]),
+                preview_cancel: Default::default(),
+                confirm_state: Default::default(),
+                gpu_flights: Default::default(),
+                clock,
+                key: clock.now(),
+            };
+            let commit = Commit {
+                stored,
+                fields,
+                durable_at: now,
+                durable_ms: 0,
+                coverage: vec![bounds],
+                warnings: vec![],
+            };
+            let options = Options {
+                after: Some(After::AutoCopy),
+                folder_copy,
+                no_gpu: true,
+                ..Options::default()
+            };
+            let cell = std::cell::RefCell::new(Some(clipboard));
+            let report = write_shot(
+                &root,
+                &options,
+                &frozen,
+                worker,
+                &commit,
+                HeldStart::Decided(Ok(None)),
+                |_| cell.borrow_mut().take().unwrap(),
+            )
+            .unwrap();
+            (report, deliveries.try_recv().ok())
+        };
+
+        // 1. Quiet AutoCopy succeeds silently with no card or "Saved" toast.
+        let (ok_report, ok_live) = run_case("quiet-ok", Action::Quiet, None, Ok(()));
+        assert_eq!(ok_report.outcome, Outcome::Copied);
+        assert_eq!(ok_report.notice, "");
+        assert!(ok_report.failure.is_none());
+        assert!(ok_report.thumbnail.is_none());
+        assert!(ok_live.is_none());
+
+        // 2. FolderCopyMode::All still writes the folder copy while staying silent.
+        let exports = directory.path().join("exports");
+        let (all_report, all_live) = run_case(
+            "quiet-folder-all",
+            Action::Quiet,
+            Some(Ok(copy_to(&exports))),
+            Ok(()),
+        );
+        assert_eq!(all_report.outcome, Outcome::CopiedAndSaved);
+        assert_eq!(all_report.notice, "");
+        assert_eq!(std::fs::read_dir(&exports).unwrap().count(), 1);
+        assert!(all_live.is_none());
+
+        // 3. Clipboard failure still reports the problem.
+        let (busy_report, _) = run_case(
+            "quiet-busy",
+            Action::Quiet,
+            None,
+            Err(ClipboardError::Busy("locked".into())),
+        );
+        assert_eq!(busy_report.notice, "Clipboard busy");
+        assert!(busy_report.failure.is_some());
+
+        // 4. Fallback interactive toolbar Copy still reports "Copied W × H".
+        let (manual_report, manual_live) = run_case("toolbar-copy", Action::Copy, None, Ok(()));
+        assert_eq!(manual_report.outcome, Outcome::Copied);
+        assert_eq!(manual_report.notice, "Copied 30 × 20");
+        assert!(manual_live.is_some());
     }
 
     #[test]

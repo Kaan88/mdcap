@@ -263,7 +263,11 @@ fn acquire_desktop(
                     outputs: vec![Output {
                         rect,
                         gdi,
-                        float: Some(Float { rgba, white }),
+                        float: Some(Float {
+                            rgba,
+                            white,
+                            curve: crate::curve::Curve::current(),
+                        }),
                     }],
                     elapsed_ms: time.start.elapsed().as_millis(),
                     pointer_frames: skipped.pointer,

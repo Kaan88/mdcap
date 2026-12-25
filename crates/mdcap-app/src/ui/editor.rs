@@ -380,6 +380,7 @@ impl Shell {
             starred: entry.is_some_and(|entry| entry.capture.starred),
             recording,
             pin: deliver && !recording,
+            exporting: self.exporting.is_some(),
         }
     }
 
@@ -1349,9 +1350,11 @@ impl Shell {
                 self.output_error = None;
                 let proxy = self.item_sender(cx);
                 let instance = self.instance.clone();
+                let gesture = self.drag_gesture;
                 track_worker(std::thread::spawn(move || {
                     let what = if job.is_some() { "Save" } else { "Copy" };
-                    let (result, stale) = guarded_output(what, move || {
+                    let mut drag = None;
+                    let (result, stale) = guarded_output(what, || {
                         let verified =
                             deliver::output_pixels(&root, &source, Some((&base, &document)))
                                 .and_then(|prepared| {
@@ -1383,8 +1386,14 @@ impl Shell {
                                         .map_err(|error| format!("Not pinned: {error}"))
                                 }
                                 None if command != Command::Copy => {
-                                    let drag = command == Command::DragOut;
-                                    deliver::handoff(&root, &prepared, drag)
+                                    let staged = deliver::handoff(&root, &prepared)?;
+                                    if command == Command::DragOut {
+                                        drag = Some((gesture, staged));
+                                        Ok(String::new())
+                                    } else {
+                                        crate::annotation::copy_file(staged.path())?;
+                                        Ok("Copied as a file".into())
+                                    }
                                 }
                                 None => deliver::copy(prepared.image())
                                     .map(|()| {
@@ -1395,7 +1404,11 @@ impl Shell {
                             });
                         (result, stale)
                     });
-                    proxy(Msg::ScreenshotOutput { result, stale });
+                    proxy(Msg::ScreenshotOutput {
+                        result,
+                        stale,
+                        drag,
+                    });
                 }));
             }
             _ => {}

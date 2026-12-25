@@ -29,6 +29,7 @@ pub struct RegionCopy {
     old: HGDIOBJ,
     bits: *const u32,
     len: usize,
+    settled: Vec<u32>,
 }
 
 impl RegionCopy {
@@ -83,15 +84,15 @@ impl RegionCopy {
                 old: SelectObject(dc, bitmap.into()),
                 bits: bits.cast(),
                 len,
+                settled: Vec::with_capacity(len),
             })
         }
     }
 
-    /// Copies what the region shows now: XRGB words, rows from the top.
-    pub fn take(&mut self) -> Result<&[u32]> {
+    fn blit(&self) -> Result<()> {
         let r = self.rect;
-        // SAFETY: The DCs and the section are this value's own. GdiFlush ends the only write to
-        // the section before it is read, and the borrow keeps `take` from writing again.
+        // SAFETY: The DCs and the section are this value's own. GdiFlush ends the write to the
+        // section before its caller reads `self.bits`.
         unsafe {
             // Without CAPTUREBLT: the compositor's picture has layered windows in it anyway,
             // and with the flag Windows hides and shows the pointer for every copy.
@@ -106,9 +107,36 @@ impl RegionCopy {
                 r.y,
                 SRCCOPY,
             )?;
-            GdiFlush().ok()?;
-            Ok(slice::from_raw_parts(self.bits, self.len))
+            GdiFlush().ok()
         }
+    }
+
+    /// Copies what the region shows now: XRGB words, rows from the top.
+    ///
+    /// When the picture changed since the previous copy, re-checks across a short pause so an
+    /// unbuffered GDI paint or software compositor blit caught halfway through can finish.
+    pub fn take(&mut self) -> Result<&[u32]> {
+        self.blit()?;
+        // SAFETY: `self.bits` points to `self.len` initialized `u32` pixels in the DIB section,
+        // and `&mut self` ensures no concurrent `blit` while the slice is borrowed.
+        let first = unsafe { slice::from_raw_parts(self.bits, self.len) };
+        if self.settled.is_empty() || first != self.settled.as_slice() {
+            if self.settled.is_empty() {
+                self.settled.extend_from_slice(first);
+            } else {
+                self.settled.copy_from_slice(first);
+            }
+            for _ in 0..3 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                self.blit()?;
+                let next = unsafe { slice::from_raw_parts(self.bits, self.len) };
+                if next == self.settled.as_slice() {
+                    break;
+                }
+                self.settled.copy_from_slice(next);
+            }
+        }
+        Ok(unsafe { slice::from_raw_parts(self.bits, self.len) })
     }
 }
 
@@ -392,6 +420,7 @@ mod fixture {
                             &info,
                             DIB_RGB_COLORS,
                         );
+                        let _ = GdiFlush();
                         let _ = EndPaint(window, &paint);
                     }
                 });

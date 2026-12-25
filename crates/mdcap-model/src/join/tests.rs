@@ -1235,3 +1235,85 @@ fn speed() {
         start.elapsed()
     );
 }
+
+#[test]
+fn a_torn_picture_mid_scroll_does_not_poison_or_corrupt_the_page() {
+    let (width, height) = (480, 300);
+    let total = height + 1500;
+    let mut seed = 0x2545_f491_u32;
+    let mut next = |below: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % below
+    };
+    let mut rows = vec![0x00fa_fafa; width * total];
+    for line in 0..total / 22 {
+        let mut x = 16;
+        let end = width - 16 - next(width as u32 / 3) as usize;
+        while x < end {
+            let letters = 2 + next(8) as usize;
+            for letter in 0..letters {
+                let shape = next(1 << 15);
+                for y in 0..15 {
+                    for dot in 0..5 {
+                        let cell = y / 3 * 3 + dot / 2;
+                        let at = x + letter * 7 + dot;
+                        if shape >> cell & 1 == 1 && at < end {
+                            rows[(line * 22 + 4 + y) * width + at] = 0x0028_2c34;
+                        }
+                    }
+                }
+            }
+            x += letters * 7 + 8;
+        }
+    }
+    let view = |top: usize| &rows[top * width..(top + height) * width];
+
+    for (prev_top, step_top) in [(0, 60), (1140, 1200), (1440, 1500)] {
+        for (dir, splits) in [("top_new", 1..height - 8), ("top_old", 296..height)] {
+            for split in splits {
+                let mut j = Joiner::new(width, height, Limits::PRODUCT).unwrap();
+                let mut out = Vec::new();
+                for top in (0..=prev_top).step_by(60) {
+                    j.push(view(top));
+                    out.extend_from_slice(j.settled());
+                    j.took_settled();
+                }
+                let mut torn = Vec::with_capacity(width * height);
+                if dir == "top_new" {
+                    torn.extend_from_slice(&view(step_top)[..split * width]);
+                    torn.extend_from_slice(&view(prev_top)[split * width..]);
+                } else {
+                    torn.extend_from_slice(&view(prev_top)[..split * width]);
+                    torn.extend_from_slice(&view(step_top)[split * width..]);
+                }
+                j.push(&torn);
+                out.extend_from_slice(j.settled());
+                j.took_settled();
+                for _ in 0..2 {
+                    j.push(view(step_top));
+                    out.extend_from_slice(j.settled());
+                    j.took_settled();
+                }
+                assert_eq!(
+                    j.rows(),
+                    height + step_top,
+                    "stuck at step {prev_top}->{step_top} dir={dir} split={split}"
+                );
+                for top in (step_top + 60..=1500).step_by(60) {
+                    j.push(view(top));
+                    out.extend_from_slice(j.settled());
+                    j.took_settled();
+                }
+                out.extend_from_slice(j.rest());
+                assert!(
+                    out == rows,
+                    "corrupted pixels at step {prev_top}->{step_top} dir={dir} split={split} (len {} vs {})",
+                    out.len(),
+                    rows.len()
+                );
+            }
+        }
+    }
+}

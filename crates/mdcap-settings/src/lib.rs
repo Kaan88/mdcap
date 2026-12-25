@@ -1199,6 +1199,7 @@ fn encode_changes(
             ScreenshotAfter::Annotate => "annotate",
             ScreenshotAfter::Quiet => "quiet",
             ScreenshotAfter::Editor => "editor",
+            ScreenshotAfter::AutoCopy => "auto-copy",
         }
     );
     put!(
@@ -1444,6 +1445,7 @@ fn decode(document: &Document) -> View {
             "annotate" => Some(ScreenshotAfter::Annotate),
             "quiet" => Some(ScreenshotAfter::Quiet),
             "editor" => Some(ScreenshotAfter::Editor),
+            "auto-copy" => Some(ScreenshotAfter::AutoCopy),
             _ => None,
         },
         s.screenshot_after
@@ -2086,6 +2088,23 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn auto_copy_is_opt_in_and_persists() {
+        let f = Fixture::new();
+        let store = f.store();
+        assert_eq!(
+            store.load().unwrap().settings.screenshot_after,
+            ScreenshotAfter::Annotate
+        );
+        store
+            .update(|s| s.screenshot_after = ScreenshotAfter::AutoCopy)
+            .unwrap();
+        assert_eq!(
+            store.load().unwrap().settings.screenshot_after,
+            ScreenshotAfter::AutoCopy
+        );
+    }
+
     #[test]
     fn defaults_and_roundtrip_all_fields() {
         let f = Fixture::new();

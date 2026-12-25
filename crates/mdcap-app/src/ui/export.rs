@@ -1,4 +1,6 @@
 //! Streaming export; all file and mux work runs on the export worker.
+#[path = "export/chat.rs"]
+pub(super) mod chat;
 use super::Range;
 use mdcap_library::FreeSpace;
 use mdcap_mux::{

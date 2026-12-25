@@ -115,6 +115,49 @@ pub fn library_identity(root: &Path) -> io::Result<(u64, u128)> {
     disk::directory_identity(root)
 }
 
+const WINDOW_PLACE: &str = "window-place.txt";
+const WINDOW_PLACE_MAX_BYTES: u64 = 8192;
+
+/// Reads the main window's saved placement from `<root>/log/window-place.txt`.
+pub fn read_window_place(root: &Path) -> Option<String> {
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    let log = root.join("log");
+    for directory in [root, &log] {
+        let metadata = fs::symlink_metadata(directory).ok()?;
+        if !metadata.is_dir() || is_reparse_point(&metadata) {
+            return None;
+        }
+    }
+    let bytes = history::bounded_asset(&log, WINDOW_PLACE, WINDOW_PLACE_MAX_BYTES).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Atomically writes the main window's saved placement under `<root>/log/window-place.txt`.
+pub fn write_window_place(root: &Path, place: &str) -> io::Result<()> {
+    if root.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Library path is empty",
+        ));
+    }
+    let trimmed = place.trim();
+    if trimmed.is_empty() || trimmed.len() as u64 >= WINDOW_PLACE_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid window placement value",
+        ));
+    }
+    let log = log_directory(root)?;
+    let mut line = String::with_capacity(trimmed.len() + 1);
+    line.push_str(trimmed);
+    line.push('\n');
+    write_through(&log, &log.join(WINDOW_PLACE), line.as_bytes(), true, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +286,25 @@ mod tests {
         assert_ne!(same.1, 0);
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(other).unwrap();
+    }
+
+    #[test]
+    fn window_place_roundtrips_without_touching_hardlinked_targets_or_empty_roots() {
+        assert_eq!(read_window_place(Path::new("")), None);
+        assert!(write_window_place(Path::new(""), "x=10").is_err());
+
+        let root = temp_root("window-place");
+        assert_eq!(read_window_place(&root), None);
+        let original = root.join(crate::owned::ORIGINAL);
+        fs::write(&original, b"capture pixels").unwrap();
+        fs::create_dir(root.join("log")).unwrap();
+        fs::hard_link(&original, root.join("log").join(WINDOW_PLACE)).unwrap();
+
+        let value = "x=40.00;y=50.00;w=1200.00;h=800.00;max=0;scale=1.2500;mon=DP-1;monx=0;mony=0;monw=3440;monh=1440";
+        write_window_place(&root, value).unwrap();
+        assert_eq!(fs::read(&original).unwrap(), b"capture pixels");
+        assert_eq!(read_window_place(&root).as_deref(), Some(value));
+        assert_eq!(names(&root.join("log")), [WINDOW_PLACE]);
+        fs::remove_dir_all(root).unwrap();
     }
 }
