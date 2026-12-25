@@ -215,6 +215,9 @@ impl Joiner {
         let still = Stillness::between(self.shape, &frame, &self.anchor, [self.head, self.foot]);
         let foot = still.foot.max(self.foot);
         match self.locate(&frame, &still, foot) {
+            place::Found::At(top, _) if self.is_torn(&frame, &still, top) => {
+                self.unplaced(frame, Step::Unsure)
+            }
             place::Found::At(top, exact) => {
                 if top != self.top {
                     self.stirred = (0, 0);
@@ -230,7 +233,10 @@ impl Joiner {
             // else is. The column that tells one row of a table from another also changes where
             // it stands when the user jumps to other rows, and once that is not looked at any
             // more, any row fits.
-            place::Found::Nowhere if still.same_page() || self.goes_on(&still) => {
+            place::Found::Nowhere
+                if !self.tail_tore(&frame, &still)
+                    && (still.same_page() || self.goes_on(&still)) =>
+            {
                 self.place = self.top;
                 self.restless.learn(self.shape, &still, self.top);
                 self.land(self.top, picture, frame, &still, foot)

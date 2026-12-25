@@ -497,9 +497,10 @@ impl Hand<'_> {
     fn pump(&self, ms: u32) -> Event {
         assert!(
             self.began.elapsed() < Duration::from_secs(60),
-            "the page never ended, at {} of {}",
+            "the page never ended, at {} of {}: {:?}",
             self.window.top(),
-            self.last
+            self.last,
+            mdcap_capture::window_names()
         );
         let until = Instant::now() + Duration::from_millis(ms.into());
         while Instant::now() < until {
